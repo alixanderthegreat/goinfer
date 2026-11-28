@@ -257,9 +257,10 @@ func splitCtxCap(request, modelCtx int) int {
 	return c
 }
 
-// checkWeightsFit is the weights check of bindKernels. A whole-model build prices the model's dense weights (checkWeightsFit on
-// the resident). A split range prices only the weights it planned, against its own device's free memory.
-func (s *buildState) checkWeightsFit(r *cudaResident) error {
+// checkRangeWeightsFit is the weights check of bindKernels. A whole-model build prices the model's dense weights (checkWeightsFit on
+// the resident). A split range prices only the weights it planned, against its own device's free memory, with its layers' share
+// of the plan's allocation rounding (decoder.Model.PlanSlack, by layer count): the plan stays the one place that rounding is computed.
+func (s *buildState) checkRangeWeightsFit(r *cudaResident) error {
 	if !s.part.split() {
 		return r.checkWeightsFit(s.m)
 	}
@@ -270,6 +271,23 @@ func (s *buildState) checkWeightsFit(r *cudaResident) error {
 			weights += weightAligned(n)
 		}
 	})
-	weights += packedAllocSlack([]any{s.hls, s.hlm})
+	if total := s.m.BackendView().Dims().Layers; total > 0 {
+		weights += s.m.PlanSlack("cuda") * int64(s.nLayers) / int64(total)
+	}
 	return fitdecide.WeightsFitDecision(weights, 0, int64(free), err == nil, r.ctxMargin())
+}
+
+// resolveContext sets r.ctxCap and its margin. A whole-model build plans the context against free VRAM (resolveCtxCapFitFree). The
+// plan prices the whole model against one device, so a split range takes the requested context (the default when none was asked),
+// bounded by the model's window; the KV allocation and checkKVFits refuse one that does not fit.
+func (s *buildState) resolveContext(r *cudaResident, kvSlotsReq int, kvRound int64, readFree func() (int64, bool)) {
+	m := s.m
+	if s.part.split() {
+		r.ctxCap = splitCtxCap(m.ResidentContextRequest(), m.Config().MaxPositions)
+		r.ctxMarginCtx = r.ctxCap
+		r.ctxMarginBytes = r.ctxMarginFor(r.ctxCap)
+		return
+	}
+	r.ctxCap, r.ctxMarginBytes = resolveCtxCapFitFree(m, m.ResidentContextRequest(), m.Config().MaxPositions, kvSlotsReq,
+		func(ctx int) int64 { r.ctxMarginCtx = ctx; return r.ctxMarginFor(ctx) }, kvRound, readFree)
 }

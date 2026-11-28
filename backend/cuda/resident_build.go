@@ -501,17 +501,7 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 	if recurrentStatePlannedForTest != nil && mp == nil {
 		recurrentStatePlannedForTest(m.Plan("cuda", 1<<40, fit.PlanRequest{Ctx: 1}).StateBytes) // the state does not grow with the context
 	}
-	if s.part.split() {
-		// The context plan prices the whole model against one device. A split range takes the requested context (the default when
-		// none was asked), bounded by the model's window; the KV allocation and checkKVFits refuse one that does not fit.
-		r.ctxCap = splitCtxCap(m.ResidentContextRequest(), m.Config().MaxPositions)
-		r.ctxMarginCtx = r.ctxCap
-		r.ctxMarginBytes = r.ctxMarginFor(r.ctxCap)
-	} else {
-		r.ctxCap, r.ctxMarginBytes = resolveCtxCapFitFree(m, m.ResidentContextRequest(), m.Config().MaxPositions, kvSlotsReq,
-			func(ctx int) int64 { r.ctxMarginCtx = ctx; return r.ctxMarginFor(ctx) },
-			kvRoundingBound(owners, mlaPools), readFree)
-	}
+	s.resolveContext(r, kvSlotsReq, kvRoundingBound(owners, mlaPools), readFree)
 	planned := r.layers
 	r.planning, r.layers = false, nil
 	r.ctxPlanned = r.ctxCap
@@ -545,7 +535,7 @@ func (s *buildState) bindKernels(r *cudaResident) error {
 	// checkWeightsFit runs first, right after the device exists and before the kernel compiles and uploads, and before this
 	// backend's other declines, so a model whose fixed (non-expert) weights exceed free VRAM gets a clean decline naming
 	// that rather than whichever raw driver error the first oversized allocation produced.
-	if e := s.checkWeightsFit(r); e != nil {
+	if e := s.checkRangeWeightsFit(r); e != nil {
 		return e
 	}
 	// The module and pipeline handles cached here do not survive device exhaustion. Once the device has been drained to
