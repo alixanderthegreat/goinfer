@@ -29,13 +29,13 @@ func (s *buildState) planLayer(l int, hls []hlayer, loadAbort <-chan struct{}, e
 		return fmt.Errorf("cuda: resident build aborted while planning layer %d of %d: %w", l, nLayers, decoder.ErrLoadAborted)
 	default:
 	}
-	lw := &w.Layers[l]
+	lw := &w.Layers[s.ml(l)]
 	var hl hlayer
 	hl.isMoE = isMoE && lw.Experts != nil // same key as decoder/mlp.go; false on dense prefix layers
 	var mixerOK bool
-	hl.mixer, hl.ffn, mixerOK = cudaMixerOf(m.Program().Layers[l])
+	hl.mixer, hl.ffn, mixerOK = cudaMixerOf(m.Program().Layers[s.ml(l)])
 	if !mixerOK {
-		x, _ := program.MixerOf(m.Program().Layers[l])
+		x, _ := program.MixerOf(m.Program().Layers[s.ml(l)])
 		return decline(fmt.Errorf("layer %d: the %v mixer is not built on CUDA", l, x))
 	}
 	switch hl.mixer {
@@ -49,12 +49,12 @@ func (s *buildState) planLayer(l int, hls []hlayer, loadAbort <-chan struct{}, e
 	}
 	// The layer's steps come from its operations through CUDA's fusion table (OP4cu-b2); after the upload, the sublayers they
 	// run are checked against what each layer's upload holds.
-	progSteps, stepErr := cudaStepsOf(m.Program().Layers[l])
+	progSteps, stepErr := cudaStepsOf(m.Program().Layers[s.ml(l)])
 	if stepErr != nil && legacyLayerForTest == nil {
 		return decline(fmt.Errorf("layer %d: %w", l, stepErr))
 	}
 	hl.steps = progSteps
-	g4b, isG4 := bv.Layer(l).Gemma4MoEBundle()
+	g4b, isG4 := bv.Layer(s.ml(l)).Gemma4MoEBundle()
 	hl.g4moe = isG4
 	if e := s.planLayerProjs(l, &hl, lw, g4b); e != nil {
 		return e
@@ -86,9 +86,9 @@ func (s *buildState) planLayerProjs(l int, hl *hlayer, lw *decoder.LayerWeights,
 		// projections carry the model's quant; inB/inA are f32 on the CPU by deliberate
 		// choice (they feed the write/decay gates) and packWeight quantizes them to int8
 		// here — the one place this port is knowingly coarser than the reference.
-		qkv, z, outP, inB, inA, cW, dtB, negA, nW := bv.Layer(l).Qwen35DeltaWeights()
+		qkv, z, outP, inB, inA, cW, dtB, negA, nW := bv.Layer(s.ml(l)).Qwen35DeltaWeights()
 		hl.dnConvW, hl.dnDtBias, hl.dnNegExpA, hl.dnNormW = cW, dtB, negA, nW
-		hl.dnBetaScale, hl.dnONormEps = deltaNetGateSettings(m.Program().Layers[l])
+		hl.dnBetaScale, hl.dnONormEps = deltaNetGateSettings(m.Program().Layers[s.ml(l)])
 		// Name the missing tensor. Every one of these becomes a device up32, and an empty
 		// slice there is a 0-byte allocation — which this driver reports as "invalid length"
 		// with no hint at WHICH of the four (or which loader) produced it. Two different
@@ -107,7 +107,7 @@ func (s *buildState) planLayerProjs(l int, hl *hlayer, lw *decoder.LayerWeights,
 		proj = []projEnt{{&hl.dnQKV, qkv}, {&hl.dnZ, z}, {&hl.dnOut, outP},
 			{&hl.dnB, &bWM}, {&hl.dnA, &aWM}}
 	case hl.mixer == decoder.MixerMamba:
-		hm, e := packMambaLayer(m, l, H, s.mambaP)
+		hm, e := packMambaLayer(m, s.ml(l), H, s.mambaP)
 		if e != nil {
 			return decline(e)
 		}
@@ -120,7 +120,7 @@ func (s *buildState) planLayerProjs(l int, hl *hlayer, lw *decoder.LayerWeights,
 		// full-attention layer is olmo3's plain scheme, dnAttnGate=false, and falls through to default below). Its weights live
 		// off lw.QProj, and q_proj is double width, [query ‖ gate] per head.
 		hl.qGate = s.dnAttnGate
-		qP, kP, vP, oP, qN, kN := bv.Layer(l).Qwen35AttnWeights()
+		qP, kP, vP, oP, qN, kN := bv.Layer(s.ml(l)).Qwen35AttnWeights()
 		hl.qNorm, hl.kNorm = qN, kN
 		// Same reason as the DeltaNet check below: these become device uploads, and an empty
 		// one is an "invalid length" with no indication of which.
@@ -130,8 +130,8 @@ func (s *buildState) planLayerProjs(l int, hl *hlayer, lw *decoder.LayerWeights,
 		}
 		proj = []projEnt{{&hl.q, qP}, {&hl.k, kP}, {&hl.v, vP}, {&hl.o, oP}}
 	case hl.mixer == decoder.MixerMLA:
-		qA, qANorm, qB, qProj, kvA, kvANorm, kvB, oProj := bv.Layer(l).MLAWeights()
-		qAQ, qBQ, qQ, kvAQ, oQ := m.MLALayerInt8(l)
+		qA, qANorm, qB, qProj, kvA, kvANorm, kvB, oProj := bv.Layer(s.ml(l)).MLAWeights()
+		qAQ, qBQ, qQ, kvAQ, oQ := m.MLALayerInt8(s.ml(l))
 		hl.mlaQANorm, hl.mlaKVANorm = qANorm, kvANorm
 		latDim := s.kvLoRA + s.qkRope
 		// wm is a projection's int8 form when the load holds one (the codes packWeight makes from the f32), else its f32.
@@ -175,12 +175,12 @@ func (s *buildState) planLayerProjs(l int, hl *hlayer, lw *decoder.LayerWeights,
 		}
 		hl.mlaWUK, hl.mlaWUV = wuk, wuv
 	default:
-		if bv.Layer(l).KVSrc() != l {
+		if bv.Layer(s.ml(l)).KVSrc() != s.ml(l) {
 			// A KV-shared layer (Gemma 4 E-model) carries only Q and O: its K/V are its source layer's.
 			proj = []projEnt{{&hl.q, &lw.QProj}, {&hl.o, &lw.OProj}}
 		} else {
 			proj = []projEnt{{&hl.q, &lw.QProj}, {&hl.k, &lw.KProj}, {&hl.o, &lw.OProj}}
-			if !bv.Layer(l).VFromK() { // K=V (attention_k_eq_v) global layers carry NO v_proj — V=v_norm(k)
+			if !bv.Layer(s.ml(l)).VFromK() { // K=V (attention_k_eq_v) global layers carry NO v_proj — V=v_norm(k)
 				proj = append(proj, projEnt{&hl.v, &lw.VProj})
 			}
 		}
@@ -381,12 +381,12 @@ func (s *buildState) planLayerNorms(l int, hl *hlayer, lw *decoder.LayerWeights)
 	// Uniform-rope families hand back the same slice for every layer.
 	if mambaP != nil {
 		// Nemotron-H's attention is NoPE: an all-zero table makes rope_kv the identity rotation (cos 0 = 1, sin 0 = 0), as WebGPU's zeroed invFreq does.
-		hl.invFreq = make([]float32, bv.Layer(l).RotaryDim()/2)
+		hl.invFreq = make([]float32, bv.Layer(s.ml(l)).RotaryDim()/2)
 	} else if hl.mixer != decoder.MixerDeltaNet {
-		hl.invFreq = bv.Layer(l).RopeInvFreq() // Gemma 4: real per-layer table, not the generic one
+		hl.invFreq = bv.Layer(s.ml(l)).RopeInvFreq() // Gemma 4: real per-layer table, not the generic one
 	}
 	// Per-layer window: only LOCAL layers are windowed; global layers stay full causal.
-	if bv.Layer(l).IsLocal() {
+	if bv.Layer(s.ml(l)).IsLocal() {
 		hl.window = int32(bv.SlidingWindow())
 	}
 	if hl.mixer == decoder.MixerDeltaNet {
@@ -415,20 +415,20 @@ func (s *buildState) planLayerNorms(l int, hl *hlayer, lw *decoder.LayerWeights)
 				l, H, len(hl.postAttnNorm), len(hl.postMLPNorm)))
 		}
 	}
-	if hdL := bv.Layer(l).HeadDim(); s.shape.QKNorm {
+	if hdL := bv.Layer(s.ml(l)).HeadDim(); s.shape.QKNorm {
 		// Per-layer head_dim: Gemma 4's global layers have q_norm/k_norm of GlobalHeadDim, not the model HeadDim, so validate
 		// against the layer's own width. QKNormWhole (Olmo 3/Olmo Hybrid): the norm reduces over the whole q/k vector, so the
 		// weight is nH*hdL / nKV*hdL wide, and the resident launch (one Q block plus one K block, see segA) sizes both blocks
 		// from a single hd, which is correct only when nH==nKV (MHA). Decline rather than mis-normalize a GQA family.
 		wantQ, wantK := hdL, hdL
-		nKVL := bv.Layer(l).KVHeads()
+		nKVL := bv.Layer(s.ml(l)).KVHeads()
 		if s.qkNormWhole {
 			if nH != nKVL {
 				return decline(fmt.Errorf("layer %d: arch claims QKNormWhole but nH=%d != nKV=%d — the resident whole-vector kernel launch requires MHA", l, nH, nKVL))
 			}
 			wantQ, wantK = nH*hdL, nKVL*hdL
 		}
-		if bv.Layer(l).KVSrc() != l {
+		if bv.Layer(s.ml(l)).KVSrc() != s.ml(l) {
 			wantK = 0 // a KV-shared layer has no k_norm either
 		}
 		if len(hl.qNorm) != wantQ || len(hl.kNorm) != wantK {

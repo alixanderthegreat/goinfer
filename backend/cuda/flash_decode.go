@@ -66,7 +66,7 @@ func (r *cudaResident) loadFlashDecode(m *decoder.Model, nLayers int) {
 	}
 	maxHd := 0
 	for l := range nLayers {
-		if h := m.BackendView().Layer(l).HeadDim(); h > maxHd {
+		if h := m.BackendView().Layer(r.ml(l)).HeadDim(); h > maxHd {
 			maxHd = h
 		}
 	}

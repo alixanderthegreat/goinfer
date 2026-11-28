@@ -180,18 +180,76 @@ func (b *cudaBackend) buildResidentMode(m *decoder.Model, planOnly bool, mp *mem
 		return nil, false, err
 	}
 
-	s := &buildState{m: m, plans: plans}
-	defer func() { _ = s.kq.Close() }()
-	if err := s.admit(); err != nil {
+	// finish maps a build's error to the build's return.
+	finish := func(err error) (decoder.ResidentForward, bool, error) {
+		if setupErr, ok := errors.AsType[setupFailure](err); ok {
+			// A silent decline suits a shape this backend does not implement (the staged path serves it, slower). It is wrong when
+			// the operator explicitly asked for a resident context that does not fit: degrading quietly turns that into a latency
+			// mystery under load, so errKVWontFit is a hard startup error naming the GB. Everything else keeps the decline.
+			if errors.Is(setupErr.error, errKVWontFit) {
+				return nil, false, decoder.PinnedContextRefusal(setupErr.error) // decoder.Load stops the load on it
+			}
+			if errors.Is(setupErr.error, decoder.ErrLoadAborted) {
+				return nil, false, setupErr.error // the tripwire stopping the load is the load's error, not a decline that carries on on the CPU
+			}
+			return declined(setupErr.error)
+		}
 		return stopped(err)
 	}
+
+	// A layer split (GOINFER_CUDA_SPLIT, split.go) builds one runner per range. Planning a split's memory is not implemented, so
+	// the plan-only and memory-plan modes price the whole model as before.
+	if !plans {
+		spec, _ := m.Knob("GOINFER_CUDA_SPLIT")
+		parts, err := splitPlan(spec, m.BackendView().Dims().Layers)
+		if err != nil {
+			return declined(err)
+		}
+		if parts != nil {
+			sr := &splitResident{}
+			for _, p := range parts {
+				s := &buildState{m: m, part: p}
+				r, err := s.build(false, nil)
+				_ = s.kq.Close()
+				if err != nil {
+					_ = sr.Close()
+					return finish(fmt.Errorf("layer split: layers %d-%d on device %d: %w", p.lo, p.hi-1, p.dev, err))
+				}
+				sr.parts = append(sr.parts, r)
+				logs.Infof("[cuda] layer split: layers %d-%d resident on device %d (%s)", p.lo, p.hi-1, p.dev, r.dev.Name())
+			}
+			return sr, true, nil
+		}
+	}
+
+	s := &buildState{m: m, plans: plans}
+	defer func() { _ = s.kq.Close() }()
+	r, err := s.build(planOnly, mp)
+	if err != nil {
+		return finish(err)
+	}
+	b.resident = r
+	return r, true, nil
+}
+
+// setupFailure marks an error from the build's setup job, which buildResidentMode maps differently from a phase's decline.
+type setupFailure struct{ error }
+
+func (e setupFailure) Unwrap() error { return e.error }
+
+// build runs the resident build's phases: admit, plan, the resident and its executor, the setup job on the device, and the fusion
+// choice. A phase's decline comes back as buildDecline, a setup job's error as setupFailure.
+func (s *buildState) build(planOnly bool, mp *memPlanRun) (*cudaResident, error) {
+	if err := s.admit(); err != nil {
+		return nil, err
+	}
 	if err := s.planLayers(); err != nil {
-		return stopped(err)
+		return nil, err
 	}
 	// ---- resident + pinned executor ----
 	r, err := s.newResident(planOnly, mp)
 	if err != nil {
-		return stopped(err)
+		return nil, err
 	}
 
 	// setup job: create the context on the pinned thread, JIT kernels, upload everything.
@@ -232,23 +290,13 @@ func (b *cudaBackend) buildResidentMode(m *decoder.Model, planOnly bool, mp *mem
 	})
 	if setupErr != nil {
 		r.Close()
-		// A silent decline suits a shape this backend does not implement (the staged path serves it, slower). It is wrong when
-		// the operator explicitly asked for a resident context that does not fit: degrading quietly turns that into a latency
-		// mystery under load, so errKVWontFit is a hard startup error naming the GB. Everything else keeps the decline.
-		if errors.Is(setupErr, errKVWontFit) {
-			return nil, false, decoder.PinnedContextRefusal(setupErr) // decoder.Load stops the load on it
-		}
-		if errors.Is(setupErr, decoder.ErrLoadAborted) {
-			return nil, false, setupErr // the tripwire stopping the load is the load's error, not a decline that carries on on the CPU
-		}
-		return declined(setupErr)
+		return nil, setupFailure{setupErr}
 	}
 	if err := s.selectFusion(r); err != nil {
 		r.Close()
-		return stopped(err)
+		return nil, err
 	}
-	b.resident = r
-	return r, true, nil
+	return r, nil
 }
 
 // kvPoolsDoneForTest and postPoolDoneForTest, when set (tests only), are called after the KV pools are allocated and before the
@@ -309,7 +357,7 @@ func (r *cudaResident) payRoutePool() error {
 // modules again with the rest of their kernels.
 func (r *cudaResident) openForPlan(m *decoder.Model) error {
 	var e error
-	if r.dev, e = CreateSystemDefaultDevice(); e != nil {
+	if r.dev, e = r.createDevice(); e != nil {
 		return e
 	}
 	if e := r.dev.BindCurrentThread(); e != nil {

@@ -323,6 +323,8 @@ type cudaResident struct {
 // activation scheme, the softcaps and scales, and the per-family switches. Per-layer geometry is cudaLayer's.
 type modelGeom struct {
 	hidden, nLayers, inter, vocab int
+	// part is this runner's layer range in a split (split.go); the zero value is the whole model on device 0.
+	part layerPart
 	// Gemma 4 E-model: pleP is the per-layer-embedding width (0 otherwise), embLen the length of every embedding row a forward
 	// takes (hidden, or hidden+nLayers*pleP), pleG the PLE gate's output scratch. r.x is embLen floats; the PLE inputs are its tail.
 	pleP, embLen int

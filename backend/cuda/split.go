@@ -1,0 +1,275 @@
+//go:build cuda
+
+package cuda
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/townsendmerino/goinfer/backend/cuda/internal/fitdecide"
+	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
+	"github.com/townsendmerino/goinfer/decoder"
+)
+
+// A layer split runs a model too large for one device across several, the way llama.cpp's layer split does: each device holds
+// a contiguous range of layers, built and run by an ordinary cudaResident restricted to that range, and the residual stream is
+// copied from one range's device to the next once per token. Only the last range holds the final norm and the LM head.
+//
+// Each runner is the single-device code unchanged. It sees its range as layers 0..n-1: its own state (r.layers, the KV, the
+// recurrent state) is indexed locally, and only the reads of the model's per-layer data (the weights, the program, the backend
+// view) add the range's first layer through ml. With the zero layerPart that offset is 0, so a whole-model build is unaffected.
+
+// layerPart is one runner's share of a layer split: model layers [lo, hi) on device dev. head marks the last range, the one
+// whose final norm and LM head produce the logits. Every range uploads the head for now (the build and its graphs assume one);
+// only the last runs it. The zero value, lo == hi == 0, is not a split.
+type layerPart struct {
+	lo, hi int
+	dev    int
+	head   bool
+}
+
+func (p layerPart) split() bool { return p.hi > 0 }
+
+// admit checks that the model can be split at this range: the range lies inside the model, and no feature reaches across a range
+// boundary. Gemma 4's per-layer embeddings feed every layer from the embedding row, and its KV-shared layers read another layer's
+// cache; both would need state carried between devices, so both decline.
+func (p layerPart) admit(m *decoder.Model, nLayers, pleP int) error {
+	if p.lo < 0 || p.hi > nLayers || p.lo >= p.hi {
+		return fmt.Errorf("layer split: range [%d,%d) is outside the model's %d layers", p.lo, p.hi, nLayers)
+	}
+	if pleP > 0 {
+		return errors.New("layer split: Gemma 4 per-layer embeddings feed every layer from the embedding row")
+	}
+	bv := m.BackendView()
+	for l := range nLayers {
+		if bv.Layer(l).KVSrc() != l {
+			return fmt.Errorf("layer split: layer %d reads layer %d's KV cache", l, bv.Layer(l).KVSrc())
+		}
+	}
+	if m.MoECacheExperts() {
+		return errors.New("layer split: the MoE expert cache is not split-aware")
+	}
+	return nil
+}
+
+// ml is the model's index of this build's local layer l.
+func (s *buildState) ml(l int) int { return s.part.lo + l }
+
+// ml is the model's index of this runner's local layer l.
+func (r *cudaResident) ml(l int) int { return r.part.lo + l }
+
+// createDevice opens the device this runner's range lives on: device 0 unless the build is part of a split.
+func (r *cudaResident) createDevice() (*Device, error) {
+	if r.part.split() {
+		return CreateDevice(r.part.dev)
+	}
+	return CreateSystemDefaultDevice()
+}
+
+// forwardHidden runs this runner's layers for one token and returns the residual stream after them (hidden floats): what the
+// next range takes as its input row. It writes this position's K/V like Forward and skips the head, which a range that is not
+// the last does not hold.
+func (r *cudaResident) forwardHidden(input []float32, pos int) ([]float32, error) {
+	if e := r.checkCap(pos, 1); e != nil {
+		return nil, e
+	}
+	if pos == 0 {
+		r.Reset() // fresh sequence: re-zero recurrent state, as Forward does
+		if r.resetErr != nil {
+			return nil, r.resetErr
+		}
+	}
+	out := make([]float32, r.hidden)
+	err := r.do(func() error {
+		if e := r.launchToken(input, pos, pos, false); e != nil {
+			return e
+		}
+		if e := r.stream.Sync(); e != nil {
+			return e
+		}
+		return gpu.Download(r.x, out)
+	})
+	return out, err
+}
+
+// splitPlan reads GOINFER_CUDA_SPLIT: the number of layers on each device, in device order, comma separated ("33,32"), or
+// "even" for an equal share over every visible device. "" or "off" is no split.
+func splitPlan(spec string, nLayers int) ([]layerPart, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" || spec == "off" {
+		return nil, nil
+	}
+
+	var counts []int
+	if spec == "even" {
+		n, err := DeviceCount()
+		if err != nil {
+			return nil, err
+		}
+		if n < 2 {
+			return nil, fmt.Errorf("GOINFER_CUDA_SPLIT=even: %d CUDA device(s) visible, a split needs 2 or more", n)
+		}
+		for i := range n {
+			counts = append(counts, nLayers/n+boolInt(i < nLayers%n))
+		}
+	} else {
+		for f := range strings.SplitSeq(spec, ",") {
+			c, err := strconv.Atoi(strings.TrimSpace(f))
+			if err != nil || c <= 0 {
+				return nil, fmt.Errorf("GOINFER_CUDA_SPLIT=%q: want layer counts per device (\"33,32\") or \"even\"", spec)
+			}
+			counts = append(counts, c)
+		}
+	}
+
+	total := 0
+	for _, c := range counts {
+		total += c
+	}
+	if total != nLayers {
+		return nil, fmt.Errorf("GOINFER_CUDA_SPLIT=%q: the counts add to %d, the model has %d layers", spec, total, nLayers)
+	}
+	if len(counts) < 2 {
+		return nil, fmt.Errorf("GOINFER_CUDA_SPLIT=%q: a split needs 2 or more devices", spec)
+	}
+
+	parts := make([]layerPart, len(counts))
+	lo := 0
+	for i, c := range counts {
+		parts[i] = layerPart{lo: lo, hi: lo + c, dev: i, head: i == len(counts)-1}
+		lo += c
+	}
+	return parts, nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// =============================================================================
+
+// splitResident is the decoder's ResidentForward over a layer split: each token runs every range in order, the residual stream
+// copied through host memory between them (one row of hidden floats each way per token per boundary), and the last range
+// returns the logits. It offers only the base contract; the decoder runs prefill and verify through it token by token.
+type splitResident struct {
+	parts []*cudaResident
+}
+
+var _ decoder.ResidentForward = (*splitResident)(nil)
+
+func (s *splitResident) last() *cudaResident { return s.parts[len(s.parts)-1] }
+
+// through runs every range but the last, returning the residual row the last one takes.
+func (s *splitResident) through(embedding []float32, pos int) ([]float32, error) {
+	row := embedding
+	for i, p := range s.parts[:len(s.parts)-1] {
+		h, err := p.forwardHidden(row, pos)
+		if err != nil {
+			return nil, fmt.Errorf("layer split: range %d (layers %d-%d, device %d): %w", i, p.part.lo, p.part.hi-1, p.part.dev, err)
+		}
+		row = h
+	}
+	return row, nil
+}
+
+// Forward runs one token through every range and returns its logits.
+func (s *splitResident) Forward(embedding []float32, pos int) ([]float32, error) {
+	row, err := s.through(embedding, pos)
+	if err != nil {
+		return nil, err
+	}
+	return s.last().Forward(row, pos)
+}
+
+// ForwardN runs consecutive tokens one at a time: bit-identical to len(embeddings) Forward calls, as the contract requires.
+func (s *splitResident) ForwardN(embeddings [][]float32, startPos int) ([][]float32, error) {
+	out := make([][]float32, 0, len(embeddings))
+	for i, e := range embeddings {
+		logits, err := s.Forward(e, startPos+i)
+		if err != nil {
+			return out, err
+		}
+		// Forward returns the runner's reused logits buffer: keep a copy per row.
+		out = append(out, append([]float32(nil), logits...))
+	}
+	return out, nil
+}
+
+// UploadKV writes a layer's K/V into the range that holds it.
+func (s *splitResident) UploadKV(layer, base int, keys, vals []float32) error {
+	for _, p := range s.parts {
+		if layer >= p.part.lo && layer < p.part.hi {
+			return p.UploadKV(layer-p.part.lo, base, keys, vals)
+		}
+	}
+	return fmt.Errorf("layer split: no range holds layer %d", layer)
+}
+
+// TruncateTo is a no-op on every range (the resident caches are positional).
+func (s *splitResident) TruncateTo(pos int) {
+	for _, p := range s.parts {
+		p.TruncateTo(pos)
+	}
+}
+
+// Reset clears every range's state for a fresh generation.
+func (s *splitResident) Reset() {
+	for _, p := range s.parts {
+		p.Reset()
+	}
+}
+
+// Close releases every range.
+func (s *splitResident) Close() error {
+	var errs []error
+	for _, p := range s.parts {
+		if err := p.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// ContextCap is the smallest range's resident KV capacity, so callers clamp to what every range can hold.
+func (s *splitResident) ContextCap() int {
+	c := s.parts[0].ContextCap()
+	for _, p := range s.parts[1:] {
+		c = min(c, p.ContextCap())
+	}
+	return c
+}
+
+// splitCtxCap is a split range's resident context: the request, or the single-device default when none was made, bounded by the
+// model's own window.
+func splitCtxCap(request, modelCtx int) int {
+	c := request
+	if c <= 0 {
+		c = cudaCtxCapDefault
+	}
+	if modelCtx > 0 && c > modelCtx {
+		c = modelCtx
+	}
+	return c
+}
+
+// checkWeightsFit is the weights check of bindKernels. A whole-model build prices the model's dense weights (checkWeightsFit on
+// the resident). A split range prices only the weights it planned, against its own device's free memory.
+func (s *buildState) checkWeightsFit(r *cudaResident) error {
+	if !s.part.split() {
+		return r.checkWeightsFit(s.m)
+	}
+	free, _, err := r.dev.Context().MemInfo()
+	var weights int64
+	walkWeightBuffers([]any{s.hls, s.hlm}, func(n int64, _ bool) {
+		if n > 0 {
+			weights += weightAligned(n)
+		}
+	})
+	weights += packedAllocSlack([]any{s.hls, s.hlm})
+	return fitdecide.WeightsFitDecision(weights, 0, int64(free), err == nil, r.ctxMargin())
+}

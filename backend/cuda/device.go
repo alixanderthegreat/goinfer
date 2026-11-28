@@ -32,6 +32,8 @@ type HostBuffer[T Scalar] = gpu.HostBuffer[T]
 
 var (
 	CreateSystemDefaultDevice = gpu.CreateSystemDefaultDevice
+	CreateDevice              = gpu.CreateDevice
+	DeviceCount               = gpu.DeviceCount
 	Arg                       = gpu.Arg
 	ArgNull                   = gpu.ArgNull // null device-ptr arg for an absent optional buffer (was gc.ArgDevicePtr(0))
 	Grid1D                    = gpu.Grid1D

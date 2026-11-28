@@ -200,10 +200,10 @@ func planLayerGeometry(m *decoder.Model, hls []hlayer, nH int, r *cudaResident) 
 			L.hd, L.nKV, L.qDim, L.kvDim = r.mlaQKHead, 1, nH*r.mlaVHead, r.mlaLatDim
 		default:
 			v := m.BackendView()
-			lv := v.Layer(l)
+			lv := v.Layer(r.ml(l))
 			L.hd, L.nKV = lv.HeadDim(), lv.KVHeads()
 			L.qDim, L.kvDim = nH*L.hd, L.nKV*L.hd
-			if src := lv.KVSrc(); src != l {
+			if src := lv.KVSrc(); src != r.ml(l) {
 				L.kvShared, L.kvSrc = true, src
 			}
 			L.kEqV = lv.VFromK() && !L.kvShared

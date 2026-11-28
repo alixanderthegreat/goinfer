@@ -34,7 +34,7 @@ func (r *cudaResident) readRecurrentFloats(m *decoder.Model) error {
 		if !r.layers[l].isRecurrent() {
 			continue
 		}
-		rf, err := recurrentFloatsOf(m, l)
+		rf, err := recurrentFloatsOf(m, r.ml(l))
 		if err != nil {
 			return err
 		}
