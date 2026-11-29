@@ -169,8 +169,8 @@ const (
 )
 
 // GemmTC80Tile is the token tile gemm_w4a8_tc80 runs an m-row pass at: the smallest of 16, 32 and 48 that holds it, else 64,
-// with a pass wider than 64 rows run as several 64-row tiles. A 96- or 128-row tile needs ~150 registers a thread and fits one
-// block on an SM, which two 64-row tiles beat (docs/task-prefill-gemm-mmq.md).
+// with a pass wider than 64 rows run as several 64-row tiles: a 96- or 128-row tile needs ~150 registers a thread, which leaves
+// room for one block on an SM (docs/task-prefill-gemm-mmq.md measures both).
 func GemmTC80Tile(m int) int {
 	switch {
 	case m <= 16:

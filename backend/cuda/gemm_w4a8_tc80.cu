@@ -10,7 +10,7 @@
 // The int32 -> fp32 conversion is exact either way (|group dot| <= 32 * 8 * 127 < 2^22), done with the magic-number add
 // rather than cvt, which runs at a quarter rate on these parts and would otherwise cost more than the mma it follows.
 //
-// WHAT CHANGES AGAINST gemm_w4a8_mma (docs/task-prefill-gemm-mmq.md):
+// WHAT CHANGES AGAINST gemm_w4a8_mma:
 //   - m16n8k32 (sm_80) instead of two m8n8k16 (the sm_75 form);
 //   - the weight tile is staged in shared memory with coalesced 16-byte loads, unpacked to int8 ONCE there, and read with
 //     ldmatrix, instead of each lane fetching its own word from global memory at every use;
@@ -29,7 +29,7 @@
 // Regenerate (sm_80 PTX, not the directory's compute_75): ARCH=compute_80 ./build_ptx.sh gemm_w4a8_tc80
 
 #ifndef TC_WARPS
-#define TC_WARPS 4  // 64 weight rows a block: more blocks for 36 SMs at short passes (docs/task-prefill-gemm-mmq.md)
+#define TC_WARPS 4  // 64 weight rows a block: enough blocks to fill the SMs on a short pass
 #endif
 #define TC_BN (16 * TC_WARPS)  // weight rows per block
 #define TC_KT 128              // k elements staged per pass: 4 groups
@@ -40,8 +40,8 @@ __device__ __forceinline__ unsigned smem_u32(const void* p) {
     return static_cast<unsigned>(__cvta_generic_to_shared(p));
 }
 
-// ldsm_x4 takes a 32-bit shared-window address: the kernel converts its tile bases once, so no compiler has to hoist a
-// generic-to-shared conversion out of the inner loop (NVRTC 12.9 did not, and lost ~10% at 128 rows).
+// ldsm_x4 takes a 32-bit shared-window address: the kernel converts its tile bases once, so the inner loop does not depend
+// on the compiler hoisting a generic-to-shared conversion out of it.
 __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
@@ -110,8 +110,9 @@ __device__ __forceinline__ void gemm_tc80_impl(const unsigned int* __restrict__ 
 #pragma unroll
         for (int i = 0; i < ACH; i++) {
             const int c = threadIdx.x + i * T, r = c / (TC_KT / 16), q = c - r * (TC_KT / 16);
+            const int kq = k0 + q * 16;  // this chunk's first k
             ar[i] = make_uint4(0, 0, 0, 0);
-            if (r < BM && m0 + r < M && k0 + q * 16 < K)
+            if (r < BM && m0 + r < M && kq < K)
                 ar[i] = *reinterpret_cast<const uint4*>(A + (long)(m0 + r) * aWords + (k0 >> 2) + q * 4);
         }
     };
@@ -128,7 +129,8 @@ __device__ __forceinline__ void gemm_tc80_impl(const unsigned int* __restrict__ 
 #pragma unroll
         for (int i = 0; i < ACH; i++) {
             const int c = threadIdx.x + i * T, r = c / (TC_KT / 16), q = c - r * (TC_KT / 16);
-            if (r < BM) *reinterpret_cast<uint4*>(As + r * TC_RS + q * 16) = ar[i];
+            const int off = r * TC_RS + q * 16;  // byte offset of this chunk in the activation tile
+            if (r < BM) *reinterpret_cast<uint4*>(As + off) = ar[i];
         }
     };
 
@@ -147,7 +149,8 @@ __device__ __forceinline__ void gemm_tc80_impl(const unsigned int* __restrict__ 
             {
                 const int row = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
                 const int kb = g * 32 + (lane >> 4) * 16;
-                ldsm_x4(a0, a1, a2, a3, wsBase + row * TC_RS + kb);
+                const int off = row * TC_RS + kb;
+                ldsm_x4(a0, a1, a2, a3, wsBase + off);
             }
             const float s0 = Ss[warp * 16 + lr][g], s1 = Ss[warp * 16 + lr + 8][g];
 #pragma unroll
@@ -158,7 +161,8 @@ __device__ __forceinline__ void gemm_tc80_impl(const unsigned int* __restrict__ 
                 {
                     const int row = (j + (lane >> 4)) * 8 + (lane & 7);
                     const int kb = g * 32 + ((lane >> 3) & 1) * 16;
-                    ldsm_x4(b0, b1, b2, b3, asBase + row * TC_RS + kb);
+                    const int off = row * TC_RS + kb;
+                    ldsm_x4(b0, b1, b2, b3, asBase + off);
                 }
                 int c0[4], c1[4];
                 mma_s8_16832(c0, a0, a1, a2, a3, b0, b1);
