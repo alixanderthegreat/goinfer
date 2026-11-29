@@ -10,6 +10,7 @@ import (
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
+	dresident "github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 	"math"
 )
@@ -617,19 +618,31 @@ func (r *cudaResident) SetBatchedCapture(taps []int) error {
 		r.capBTaps, r.capBOut = nil, nil
 		return nil
 	}
-	prev := -1
+	prev := dresident.TapInput - 1
 	for _, t := range taps {
 		if t <= prev {
 			return fmt.Errorf("cuda: batched capture taps must be ascending, got %v", taps)
 		}
-		if t < 0 || t >= r.nLayers {
-			return fmt.Errorf("cuda: batched capture tap %d out of range [0,%d)", t, r.nLayers)
+		if t < dresident.TapInput || t >= r.nLayers {
+			return fmt.Errorf("cuda: batched capture tap %d out of range [%d,%d)", t, dresident.TapInput, r.nLayers)
 		}
 		prev = t
 	}
 	r.capBTaps = slices.Clone(taps)
 	r.capBOut = make([][]float32, len(taps))
 	return nil
+}
+
+// captureInputs records a batched pass's input rows for an armed input tap (decoder/resident.TapInput), which sorts first.
+func (r *cudaResident) captureInputs(rows [][]float32) {
+	if len(r.capBTaps) == 0 || r.capBTaps[0] != dresident.TapInput {
+		return
+	}
+	buf := make([]float32, 0, len(rows)*r.hidden)
+	for _, e := range rows {
+		buf = append(buf, e[:r.hidden]...)
+	}
+	r.capBOut[0] = buf
 }
 
 // BatchedCapture returns the rows recorded by the last batched forward, as [tap][M*hidden].
@@ -713,6 +726,9 @@ func (r *cudaResident) StreamsDrafterRows() {}
 var _ decoder.StreamingDrafterHost = (*cudaResident)(nil)
 
 func (r *cudaResident) AttachBlockDrafter(w decoder.BlockDrafterWeights) (decoder.ResidentBlockDrafter, error) {
+	if m, ok := w.(*dresident.MTPDrafter); ok {
+		return attachMTPTo(r, m)
+	}
 	return r.AttachDrafter(w)
 }
 

@@ -164,6 +164,9 @@ type splitResident struct {
 	// batchedPrefills counts PrefillLast calls that ran batched through every range, so a test can tell the batched path from
 	// the decoder's sequential fallback.
 	batchedPrefills atomic.Int64
+
+	// capAt places each armed capture tap: its range and its slot among that range's taps (SetBatchedCapture, mtp.go).
+	capAt [][2]int
 }
 
 var _ decoder.ResidentForward = (*splitResident)(nil)

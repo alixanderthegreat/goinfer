@@ -254,6 +254,9 @@ func (r *cudaResident) knobValue(name string) string { v, _ := r.lookupKnob(name
 // round-trip per token. BuildResident decides which families it takes (dense, MoE, MLA, Gated-DeltaNet, ...), with
 // mixed int4/int8/f32 weights as the real q4_k_m checkpoint stores them.
 type cudaResident struct {
+	// companions close with this resident, first: what was attached to it on a device context of its own (the MTP head, mtp.go).
+	companions []func() error
+
 	// prog is the model's program (decoder.Model.Program), shared and read-only, decoded into each layer's walk.
 	prog *program.Program
 	line string // the plan line (a mem line) the allocation helpers lease on: onLine sets it
@@ -841,6 +844,10 @@ func (r *cudaResident) resetState() error {
 // Returns error to satisfy io.Closer (see the assertion in backend.go); the native releases are best-effort and
 // cannot meaningfully fail, so it always returns nil.
 func (r *cudaResident) Close() error {
+	for _, c := range r.companions {
+		_ = c() // a companion (the MTP head's resident) runs on its own executor: close it before this one's
+	}
+	r.companions = nil
 	if r.reqCh == nil {
 		return nil
 	}

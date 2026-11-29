@@ -1242,7 +1242,10 @@ func (s *buildState) selectFusion(r *cudaResident) error {
 	r.fuseQKV = true
 	for l := range hls {
 		h := &hls[l]
-		if !layerFusable(
+		// fused_rms_qkv writes Q at head width, and a gated-Q projection (Qwen3.5's full attention) carries the output gate in the same
+		// rows: its unfused chain splits the two. A Qwen3.5 target never reaches here fusable (its DeltaNet layers are not); a model of
+		// full-attention layers alone, its MTP block (mtp.go), does.
+		if h.qGate || !layerFusable(
 			h.q.kind == "int4" && h.k.kind == "int4" && h.v.kind == "int4",
 			h.isMoE,
 			h.g.kind == "int4" && h.u.kind == "int4" && h.d.kind == "int4") {

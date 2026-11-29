@@ -448,6 +448,7 @@ func (r *cudaResident) prefillCore(ctx context.Context, embeddings [][]float32, 
 	if e := r.prefillRoomDecline(startPos, M, tail, blocks, mropePos, rows); e != nil {
 		return nil, nil, e
 	}
+	r.captureInputs(embeddings)
 	// Image-block prefill (decoder.ResidentPrefillSubsystem); empty blocks is the "no block" case. checkPrefillShmemImgBlocks is
 	// a separate call from checkPrefillShmem above, not a replacement: TestPrefillCoreAndDraftBlockCallTheShmemGuards pins
 	// prefillCore's call to checkPrefillShmem by name (see the header of cuda/attn_img_prefill.cu).

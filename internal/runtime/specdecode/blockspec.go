@@ -69,17 +69,33 @@ func BlockSpecRoundWidth(width, maxTokens, emitted, pos, ctxCap int) int {
 	return width
 }
 
+// BreakEvenDrafter is a block drafter that names its own break-even: the tokens per round below which drafting with it costs
+// more than it saves. A drafter that does not say is held to BreakEvenTokensPerRound.
+type BreakEvenDrafter interface {
+	BreakEvenTokensPerRound() float64
+}
+
 // AcceptanceGuard disables a block drafter that is not paying for itself, per generation.
 type AcceptanceGuard struct {
-	rounds  int
-	tokens  int
-	stopped bool
-	trip    bool
+	rounds    int
+	tokens    int
+	stopped   bool
+	trip      bool
+	breakEven float64
 }
 
 // NewAcceptanceGuard constructs an AcceptanceGuard (tripForTest forces tripping at GuardWindow).
 func NewAcceptanceGuard(tripForTest bool) AcceptanceGuard {
-	return AcceptanceGuard{trip: tripForTest}
+	return AcceptanceGuard{trip: tripForTest, breakEven: BreakEvenTokensPerRound}
+}
+
+// guardFor is NewAcceptanceGuard at rd's own break-even, when it names one.
+func guardFor(rd resident.BlockDrafter, tripForTest bool) AcceptanceGuard {
+	g := NewAcceptanceGuard(tripForTest)
+	if b, ok := rd.(BreakEvenDrafter); ok {
+		g.breakEven = b.BreakEvenTokensPerRound()
+	}
+	return g
 }
 
 // Stopped reports whether the guard has tripped and fallen back to plain decode.
@@ -93,7 +109,7 @@ func (g *AcceptanceGuard) Observe(committed int) bool {
 	g.rounds++
 	g.tokens += committed
 	if g.rounds >= GuardWindow {
-		if g.trip || float64(g.tokens)/float64(g.rounds) < BreakEvenTokensPerRound {
+		if g.trip || float64(g.tokens)/float64(g.rounds) < g.breakEven {
 			g.stopped = true
 			return false
 		}
@@ -169,7 +185,7 @@ func RunBlockSpec(env BlockSpecEnv, prompt []int) (out []int, rounds int, pos in
 		return out, rounds, pos, false, false, nil
 	}
 
-	guard := NewAcceptanceGuard(env.GuardTrip)
+	guard := guardFor(rd, env.GuardTrip)
 	for env.MaxTokens <= 0 || len(out) < env.MaxTokens {
 		if env.EOS[anchor] {
 			break

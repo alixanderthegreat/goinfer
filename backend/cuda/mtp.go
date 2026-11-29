@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
+	dresident "github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 )
 
@@ -83,6 +85,16 @@ func (h *cudaMTP) Close() error { return h.r.Close() }
 // token (the target's token at pos+1, when the draft is right) and, when next is non-nil, writes the step's normed output there:
 // the hid of the next chained step.
 func (h *cudaMTP) step(emb, hid []float32, pos int, next []float32) (int, error) {
+	return h.run(emb, hid, pos, true, next)
+}
+
+// stepKV is step for a position whose draft nobody reads: it writes the head's K/V at pos and skips the LM head.
+func (h *cudaMTP) stepKV(emb, hid []float32, pos int) error {
+	_, err := h.run(emb, hid, pos, false, nil)
+	return err
+}
+
+func (h *cudaMTP) run(emb, hid []float32, pos int, head bool, next []float32) (int, error) {
 	r := h.r
 	n := r.hidden
 	if len(emb) != n || len(hid) != n {
@@ -95,7 +107,7 @@ func (h *cudaMTP) step(emb, hid []float32, pos int, next []float32) (int, error)
 	rmsScaledOff(in[:n], emb, h.mtp.ENorm, 0, h.eps)
 	rmsScaledOff(in[n:], hid, h.mtp.HNorm, 0, h.eps)
 
-	var id int
+	id := -1
 	err := r.do(func() error {
 		project := func() error {
 			if e := gpu.UploadPageableAsync(r.stream, h.in, in); e != nil {
@@ -106,14 +118,16 @@ func (h *cudaMTP) step(emb, hid []float32, pos int, next []float32) (int, error)
 			}
 			return r.doG(h.proj, h.q, h.sc, ArgNull(), r.x, 0)
 		}
-		if e := r.launchRow(project, pos, pos, true); e != nil {
+		if e := r.launchRow(project, pos, pos, head); e != nil {
 			return e
 		}
-		var e error
-		if id, e = r.argmaxPick(r.vocab); e != nil || next == nil {
-			return e
+		if head {
+			var e error
+			if id, e = r.argmaxPick(r.vocab); e != nil {
+				return e
+			}
 		}
-		if e := r.stream.Sync(); e != nil {
+		if e := r.stream.Sync(); e != nil || next == nil {
 			return e
 		}
 		return gpu.Download(r.x, h.x)
@@ -125,6 +139,201 @@ func (h *cudaMTP) step(emb, hid []float32, pos int, next []float32) (int, error)
 		rmsScaledOff(next, h.x, h.mtp.HeadNorm, 0, h.eps) // HeadNorm is stored as the factor itself (darch.MTPWeights)
 	}
 	return id, nil
+}
+
+// =============================================================================
+// The MTP head as the block-drafting loop's drafter (decoder/resident.MTPDrafter).
+
+// mtpHist is how many of the latest positions' hidden states the drafter keeps: how far back a TruncateContext can roll and still
+// pair the next row with its predecessor.
+const mtpHist = 64
+
+// mtpDrafter drives cudaMTP from the block-drafting loop (specdecode.RunBlockSpec). The loop's capture (resident.MTPDrafter.Taps)
+// hands it every row the target commits as [input embedding ‖ residual after the last layer]: FuseContext applies the target's
+// final norm to the residual, and ExtendContext pairs each row's embedding with the previous row's hidden state and runs one step
+// at the row's position, filling the head's K/V as the target's grows. A round chains its drafts from the last row's hidden state
+// and the round's first token (DraftBlock); DraftTokens hands them back. A chain writes the head's K/V past the committed rows,
+// and the rows the target then commits overwrite those positions.
+type mtpDrafter struct {
+	h   *cudaMTP
+	src *dresident.MTPDrafter
+
+	targetNorm []float32 // the target's final norm, as the architecture stores it
+	addOne     bool
+
+	ctxLen  int
+	hist    [mtpHist][]float32 // the target's final-normed hidden state at position histPos[i], i = position % mtpHist
+	histPos [mtpHist]int
+	drafted []int
+}
+
+var _ decoder.ResidentBlockDrafter = (*mtpDrafter)(nil)
+
+// attachMTP builds src's head on device dev, the one holding the target's LM head.
+func attachMTP(src *dresident.MTPDrafter, dev int) (*mtpDrafter, error) {
+	h, err := newCUDAMTP(src.W, dev)
+	if err != nil {
+		return nil, err
+	}
+	d := &mtpDrafter{h: h, src: src, targetNorm: src.W.FinalNorm, addOne: src.W.Arch.RMSAddOne}
+	for i := range d.histPos {
+		d.histPos[i] = -1
+	}
+	return d, nil
+}
+
+// FuseContext turns captured rows, [input embedding ‖ residual], into [input embedding ‖ final-normed hidden].
+func (d *mtpDrafter) FuseContext(rows [][]float32) ([][]float32, error) {
+	n := d.h.r.hidden
+	off := float32(0)
+	if d.addOne {
+		off = 1
+	}
+	out := make([][]float32, len(rows))
+	for i, row := range rows {
+		if len(row) != 2*n {
+			return nil, fmt.Errorf("cuda mtp: a captured row of %d floats, want %d (the input and last-layer taps, resident.MTPDrafter.Taps)", len(row), 2*n)
+		}
+		f := make([]float32, 2*n)
+		copy(f[:n], row[:n])
+		rmsScaledOff(f[n:], row[n:], d.targetNorm, off, d.h.eps)
+		out[i] = f
+	}
+	return out, nil
+}
+
+// ExtendContext appends fused rows at the context's end: each writes the head's K/V at its position, from its embedding and the
+// previous position's hidden state, and keeps its own hidden state for the next.
+func (d *mtpDrafter) ExtendContext(fused [][]float32) error {
+	n := d.h.r.hidden
+	for _, f := range fused {
+		p := d.ctxLen
+		if prev := d.hiddenAt(p - 1); prev != nil {
+			if err := d.h.stepKV(f[:n], prev, p); err != nil {
+				return err
+			}
+		}
+		d.hist[p%mtpHist], d.histPos[p%mtpHist] = f[n:], p
+		d.ctxLen++
+	}
+	return nil
+}
+
+// hiddenAt is the target's final-normed hidden state at position p, or nil when the drafter no longer holds it.
+func (d *mtpDrafter) hiddenAt(p int) []float32 {
+	if p < 0 || p >= d.ctxLen || d.histPos[p%mtpHist] != p {
+		return nil
+	}
+	return d.hist[p%mtpHist]
+}
+
+func (d *mtpDrafter) ContextLen() int { return d.ctxLen }
+
+func (d *mtpDrafter) TruncateContext(n int) { d.ctxLen = min(d.ctxLen, max(n, 0)) }
+
+// DraftBlock chains len(blockIn)-1 drafts from the round's first token (blockIn[0], at the context's end) and the hidden state
+// before it; the block's other rows are the loop's mask rows, which the head does not read. It drafts nothing when it no longer
+// holds that hidden state (a rollback past mtpHist), and the round verifies its first token alone.
+func (d *mtpDrafter) DraftBlock(blockIn [][]float32) ([][]float32, error) {
+	d.drafted = d.drafted[:0]
+	n := d.h.r.hidden
+	p := d.ctxLen
+	hid := d.hiddenAt(p - 1)
+	if hid == nil || len(blockIn) < 2 {
+		return make([][]float32, len(blockIn)), nil
+	}
+	emb, bufs := blockIn[0], [2][]float32{make([]float32, n), make([]float32, n)}
+	e := make([]float32, n)
+	for k := 0; k < len(blockIn)-1; k++ {
+		next := bufs[k%2]
+		if k == len(blockIn)-2 {
+			next = nil // the last draft's output feeds no further step
+		}
+		id, err := d.h.step(emb, hid, p+k, next)
+		if err != nil {
+			return nil, err
+		}
+		d.drafted = append(d.drafted, id)
+		d.src.Embed(id, e)
+		emb, hid = e, next
+	}
+	return make([][]float32, len(blockIn)), nil
+}
+
+// BreakEvenTokensPerRound is the acceptance guard's bar for the MTP head (specdecode.BreakEvenDrafter). A round costs one batched
+// verify of Depth+1 rows, near one decode on a model whose decode is bound by reading its weights, and Depth one-layer steps, a
+// fraction of one: a round that commits 1.5 tokens pays for itself there. DFlash's default (2.5) holds a costlier drafter.
+func (d *mtpDrafter) BreakEvenTokensPerRound() float64 { return 1.5 }
+
+// DraftTokens returns the last DraftBlock's drafts, one per trunk row after the first (the loop passes trunk[1:]).
+func (d *mtpDrafter) DraftTokens(trunk [][]float32) ([]int, error) {
+	return slices.Clone(d.drafted[:min(len(trunk), len(d.drafted))]), nil
+}
+
+// attachMTPTo attaches src's head on target's device and ties its lifetime to target.
+func attachMTPTo(target *cudaResident, src *dresident.MTPDrafter) (*mtpDrafter, error) {
+	d, err := attachMTP(src, target.part.dev)
+	if err != nil {
+		return nil, err
+	}
+	target.companions = append(target.companions, d.h.Close)
+	return d, nil
+}
+
+// =============================================================================
+// A layer split as a drafting host: the MTP head attaches beside the last range, and a capture tap lands in the range that holds
+// it (the input tap in the first).
+
+var _ decoder.ResidentDrafterHost = (*splitResident)(nil)
+
+// AttachBlockDrafter attaches an MTP head beside the last range. A block drafter of its own weights (DFlash, DSpark) reads taps
+// across ranges and is not split-aware.
+func (s *splitResident) AttachBlockDrafter(w decoder.BlockDrafterWeights) (decoder.ResidentBlockDrafter, error) {
+	m, ok := w.(*dresident.MTPDrafter)
+	if !ok {
+		return nil, errors.New("layer split: only a checkpoint's MTP head drafts through a split")
+	}
+	return attachMTPTo(s.last(), m)
+}
+
+// SetBatchedCapture arms each tap in the range that holds its layer, the input tap in the first range.
+func (s *splitResident) SetBatchedCapture(taps []int) error {
+	per := make([][]int, len(s.parts))
+	s.capAt = s.capAt[:0]
+	for _, t := range taps {
+		i, local := 0, t
+		if t != dresident.TapInput {
+			i = slices.IndexFunc(s.parts, func(p *cudaResident) bool { return t >= p.part.lo && t < p.part.hi })
+			if i < 0 {
+				return fmt.Errorf("layer split: no range holds capture tap %d", t)
+			}
+			local = t - s.parts[i].part.lo
+		}
+		per[i] = append(per[i], local)
+		s.capAt = append(s.capAt, [2]int{i, len(per[i]) - 1})
+	}
+	for i, p := range s.parts {
+		if err := p.SetBatchedCapture(per[i]); err != nil {
+			return fmt.Errorf("layer split: range %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// BatchedCapture gathers the last batched forward's rows from the ranges, in the order the taps were armed.
+func (s *splitResident) BatchedCapture() [][]float32 {
+	out := make([][]float32, len(s.capAt))
+	for k, at := range s.capAt {
+		if c := s.parts[at[0]].BatchedCapture(); at[1] < len(c) {
+			out[k] = c[at[1]]
+		}
+	}
+	return out
+}
+
+func (r splitRuntimeSub) DrafterHostAvailable() bool { return true }
+func (r splitRuntimeSub) AttachBlockDrafter(w decoder.BlockDrafterWeights) (decoder.ResidentBlockDrafter, error) {
+	return r.s.AttachBlockDrafter(w)
 }
 
 // rmsScaledOff writes (w+off)·rms(x) to dst: x divided by its root mean square, times w+off elementwise.

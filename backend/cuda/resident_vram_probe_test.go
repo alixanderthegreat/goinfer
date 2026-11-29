@@ -11,8 +11,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
+	dresident "github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/runtime/cpuengine"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
@@ -439,7 +442,9 @@ func TestMTPResident_matchesCPU(t *testing.T) {
 	if path == "" {
 		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
 	}
-	tgt, err := decoder.Load(path, decoder.Options{Backend: "cpu", DirectLoad: true, Knobs: &decoder.Knobs{"GOINFER_MTP": "1"}})
+	// The target loads on the device, as it serves: a CPU load keeps no canonical int4 layout for the head's upload.
+	tgt, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &decoder.Knobs{"GOINFER_MTP": "1"},
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -541,5 +546,153 @@ func TestMTPResident_matchesCPU(t *testing.T) {
 	// rounding: a cosine near 0.98 at the worst step, above 0.99 on average. A wiring fault (a norm, the concat order) scores far lower.
 	if minCos < 0.97 || sumCos/float64(total) < 0.99 {
 		t.Errorf("the device's chained output drifts from the CPU's: cosine %.4f", minCos)
+	}
+}
+
+// TestMTPSpec_matchesGreedy drafts with the checkpoint's MTP head through the block-drafting loop (decoder.BlockSpec over
+// resident.MTPDrafter) and holds its output to plain greedy decoding, token for token, reporting acceptance and speed.
+// GOINFER_MTP_TEST_SPLIT runs the target as a layer split (GOINFER_CUDA_SPLIT), the head beside the last range.
+func TestMTPSpec_matchesGreedy(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+	knobs := decoder.Knobs{"GOINFER_MTP": "1"}
+	if sp := os.Getenv("GOINFER_MTP_TEST_SPLIT"); sp != "" {
+		knobs["GOINFER_CUDA_SPLIT"] = sp
+	}
+	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer m.Close()
+	t.Logf("resident: %T", m.ResidentForwardForTest())
+	tok, err := tokenizer.LoadGGUF(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	depth := 3
+	if v, err := strconv.Atoi(os.Getenv("GOINFER_MTP_TEST_DEPTH")); err == nil {
+		depth = v
+	}
+	d, err := dresident.NewMTPDrafter(m.Weights(), depth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs, err := m.NewBlockSpec(d, d.Taps())
+	if err != nil {
+		t.Fatalf("attach the MTP head: %v", err)
+	}
+
+	const n = 96
+	var plainT, specT time.Duration
+	var plainN, specN, rounds, accepted int
+	for _, text := range []string{
+		"The history of the printing press begins in",
+		"func reverse(s string) string {\n\trunes := []rune(s)\n",
+		"List three reasons to learn a second language:\n1.",
+		"Explain what a mutex is in two sentences.",
+	} {
+		prompt, err := tok.Encode(text, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		collect := func(ch <-chan int) []int {
+			var out []int
+			for id := range ch {
+				out = append(out, id)
+			}
+			return out
+		}
+		t0 := time.Now()
+		ch, g := m.Generate(t.Context(), prompt, n, decoder.SamplingParams{})
+		want := collect(ch)
+		if err := g.Err(); err != nil {
+			t.Fatal(err)
+		}
+		plainT += time.Since(t0)
+		plainN += len(want)
+
+		t0 = time.Now()
+		ch, g, err = bs.GenerateStream(t.Context(), prompt, n, decoder.SamplingParams{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := collect(ch)
+		if err := g.Err(); err != nil {
+			t.Fatalf("speculative: %v", err)
+		}
+		specT += time.Since(t0)
+		specN += len(got)
+		rounds += g.Spec.Rounds
+		accepted += g.Spec.Accepted
+
+		out, _ := tok.Decode(got)
+		if i := firstDiff(want, got); i >= 0 {
+			w, _ := tok.Decode(want)
+			t.Errorf("%.30q: speculative output differs from greedy at token %d of %d/%d\n  greedy %q\n  mtp    %q", text, i, len(want), len(got), w, out)
+			continue
+		}
+		t.Logf("%.30q: identical, %d tokens in %d rounds (%.2f per verify)", text, len(got), g.Spec.Rounds, float64(len(got))/float64(max(g.Spec.Rounds, 1)))
+	}
+	t.Logf("greedy %.1f tok/s, MTP depth %d %.1f tok/s (%.2fx); %d rounds, %d drafts accepted, %.2f tokens per verify",
+		float64(plainN)/plainT.Seconds(), depth, float64(specN)/specT.Seconds(), plainT.Seconds()/specT.Seconds()*float64(specN)/float64(plainN),
+		rounds, accepted, float64(specN)/float64(max(rounds, 1)))
+}
+
+// TestMTPProjection_matchesCPU holds the device's eh_proj (cudaMTP's projection into the block) to the CPU's on the same rows.
+func TestMTPProjection_matchesCPU(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+	tgt, err := decoder.Load(path, decoder.Options{Backend: "cpu", DirectLoad: true, Knobs: &decoder.Knobs{"GOINFER_MTP": "1"},
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer tgt.Close()
+	be, _ := decoder.NewBackend("cpu")
+	eng := cpuengine.Engine{W: tgt.Weights(), Be: be}
+	ref, err := cpuengine.NewMTPHead(&eng, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := newCUDAMTP(tgt.Weights(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	t.Logf("eh_proj kind %q [%d, %d], actG32 %v", h.proj.kind, h.proj.N, h.proj.K, h.r.actG32)
+	n := h.r.hidden
+	for _, id := range []int{1, 100, 5000} {
+		hid := eng.EmbedN([]int{id + 7}) // any row of the right scale
+		emb := eng.EmbedN([]int{id})
+		want := ref.Project(id, hid)
+		in := make([]float32, 2*n)
+		rmsScaledOff(in[:n], emb, h.mtp.ENorm, 0, h.eps)
+		rmsScaledOff(in[n:], hid, h.mtp.HNorm, 0, h.eps)
+		got := make([]float32, n)
+		r := h.r
+		err := r.do(func() error {
+			if e := gpu.UploadPageableAsync(r.stream, h.in, in); e != nil {
+				return e
+			}
+			if e := r.launch(r.fQ, r.actCfg(256, 256*4, 2*n), Arg(h.in), gpu.ArgValue(int32(2*n)), Arg(h.q), Arg(h.sc)); e != nil {
+				return e
+			}
+			if e := r.doG(h.proj, h.q, h.sc, ArgNull(), r.x, 0); e != nil {
+				return e
+			}
+			if e := r.stream.Sync(); e != nil {
+				return e
+			}
+			return gpu.Download(r.x, got)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("token %d: cosine %.4f", id, cosine64(got, want))
 	}
 }
