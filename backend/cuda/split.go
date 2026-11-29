@@ -475,7 +475,25 @@ func (s *splitResident) eachRecurrent(f func(p *cudaResident) error) error {
 
 // PrefillLastNArgmax runs every row through every range and returns each row's argmax: the ordinary batched verify.
 func (s *splitResident) PrefillLastNArgmax(embeddings [][]float32, startPos int) ([]int, error) {
-	rows := embeddings
+	rows, err := s.residualsBeforeLast(embeddings, startPos)
+	if err != nil {
+		return nil, err
+	}
+	return s.last().PrefillLastNArgmax(rows, startPos)
+}
+
+// PrefillSeedArgmax runs a prompt through every range and returns its last row's argmax: the head runs over that row alone, where
+// PrefillLastNArgmax runs it over every row.
+func (s *splitResident) PrefillSeedArgmax(embeddings [][]float32, startPos int) (int, error) {
+	rows, err := s.residualsBeforeLast(embeddings, startPos)
+	if err != nil {
+		return 0, err
+	}
+	return s.last().PrefillSeedArgmax(rows, startPos)
+}
+
+// residualsBeforeLast runs rows through every range but the last, in batched passes, returning the residual rows the last takes.
+func (s *splitResident) residualsBeforeLast(rows [][]float32, startPos int) ([][]float32, error) {
 	for i, p := range s.parts[:len(s.parts)-1] {
 		out, err := p.ResidualAll(context.Background(), rows, startPos)
 		if err != nil {
@@ -483,7 +501,7 @@ func (s *splitResident) PrefillLastNArgmax(embeddings [][]float32, startPos int)
 		}
 		rows = out
 	}
-	return s.last().PrefillLastNArgmax(rows, startPos)
+	return rows, nil
 }
 
 // RecurrentSpecAvailable: every recurrent range has the fold path (one without recurrent state needs none).
@@ -523,6 +541,11 @@ func (r splitRuntimeSub) FlushFold() error {
 // DropFold forgets the marked and verified rows in every recurrent range.
 func (r splitRuntimeSub) DropFold() {
 	_ = r.s.eachRecurrent(func(p *cudaResident) error { p.DropFold(); return nil })
+}
+
+func (r splitRuntimeSub) SeedArgmaxAvailable() bool { return true }
+func (r splitRuntimeSub) PrefillSeedArgmax(embeddings [][]float32, startPos int) (int, error) {
+	return r.s.PrefillSeedArgmax(embeddings, startPos)
 }
 
 func (r splitRuntimeSub) LastNArgmaxAvailable() bool { return true }

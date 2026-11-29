@@ -38,8 +38,10 @@ type cudaMTP struct {
 	bCap               int
 }
 
-// newCUDAMTP builds w's MTP head on device dev: the head's block as a one-layer resident, and eh_proj beside it.
-func newCUDAMTP(w *darch.Weights, dev int) (*cudaMTP, error) {
+// newCUDAMTP builds w's MTP head beside target, the resident holding the target's LM head: the head's block as a one-layer resident
+// on target's device that shares target's LM head, and eh_proj beside it. The head must close before target.
+func newCUDAMTP(w *darch.Weights, target *cudaResident) (*cudaMTP, error) {
+	dev := target.part.dev
 	one := w.MTPModel()
 	if one == nil {
 		return nil, errors.New("cuda mtp: the model was loaded without an MTP head (GOINFER_MTP)")
@@ -49,7 +51,7 @@ func newCUDAMTP(w *darch.Weights, dev int) (*cudaMTP, error) {
 		return nil, fmt.Errorf("cuda mtp: %w", err)
 	}
 	// The one-layer model is built as a split range so it lands on dev: a range opens its own device and takes the requested context.
-	s := &buildState{m: om, part: layerPart{lo: 0, hi: 1, dev: dev, head: true}}
+	s := &buildState{m: om, part: layerPart{lo: 0, hi: 1, dev: dev, head: true}, headOf: target}
 	r, err := s.build(false, nil)
 	_ = s.kq.Close()
 	if err != nil {
@@ -233,9 +235,9 @@ type mtpDrafter struct {
 
 var _ decoder.ResidentBlockDrafter = (*mtpDrafter)(nil)
 
-// attachMTP builds src's head on device dev, the one holding the target's LM head.
-func attachMTP(src *dresident.MTPDrafter, dev int) (*mtpDrafter, error) {
-	h, err := newCUDAMTP(src.W, dev)
+// attachMTP builds src's head beside target, the resident holding the target's LM head.
+func attachMTP(src *dresident.MTPDrafter, target *cudaResident) (*mtpDrafter, error) {
+	h, err := newCUDAMTP(src.W, target)
 	if err != nil {
 		return nil, err
 	}
@@ -362,7 +364,7 @@ func (d *mtpDrafter) DraftTokens(trunk [][]float32) ([]int, error) {
 
 // attachMTPTo attaches src's head on target's device and ties its lifetime to target.
 func attachMTPTo(target *cudaResident, src *dresident.MTPDrafter) (*mtpDrafter, error) {
-	d, err := attachMTP(src, target.part.dev)
+	d, err := attachMTP(src, target)
 	if err != nil {
 		return nil, err
 	}

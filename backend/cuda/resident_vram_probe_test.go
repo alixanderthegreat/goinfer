@@ -458,7 +458,11 @@ func TestMTPResident_matchesCPU(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng := cpuengine.Engine{W: tgt.Weights(), Be: be}
-	head, err := newCUDAMTP(tgt.Weights(), 0)
+	tr, ok := tgt.ResidentForwardForTest().(*cudaResident)
+	if !ok {
+		t.Fatalf("the target isn't CUDA-resident: %s", tgt.ResidentDecline())
+	}
+	head, err := newCUDAMTP(tgt.Weights(), tr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -580,10 +584,25 @@ func TestMTPSpec_matchesGreedy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	headDev := 0
+	if sr, ok := m.ResidentForwardForTest().(*splitResident); ok {
+		headDev = sr.last().part.dev
+	}
+	freeOn := func() int64 {
+		d, err := CreateDevice(headDev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.ReleaseObjects()
+		free, _, _ := d.Context().MemInfo()
+		return int64(free)
+	}
+	before := freeOn()
 	bs, err := m.NewBlockSpec(d, d.Taps())
 	if err != nil {
 		t.Fatalf("attach the MTP head: %v", err)
 	}
+	t.Logf("attaching the head took %.0f MiB on device %d", float64(before-freeOn())/(1<<20), headDev)
 
 	const n = 96
 	var plainT, specT time.Duration
@@ -656,19 +675,23 @@ func TestMTPProjection_matchesCPU(t *testing.T) {
 	if path == "" {
 		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
 	}
-	tgt, err := decoder.Load(path, decoder.Options{Backend: "cpu", DirectLoad: true, Knobs: &decoder.Knobs{"GOINFER_MTP": "1"},
+	tgt, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &decoder.Knobs{"GOINFER_MTP": "1"},
 		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
 	defer tgt.Close()
+	tr, ok := tgt.ResidentForwardForTest().(*cudaResident)
+	if !ok {
+		t.Fatalf("the target isn't CUDA-resident: %s", tgt.ResidentDecline())
+	}
 	be, _ := decoder.NewBackend("cpu")
 	eng := cpuengine.Engine{W: tgt.Weights(), Be: be}
 	ref, err := cpuengine.NewMTPHead(&eng, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := newCUDAMTP(tgt.Weights(), 0)
+	h, err := newCUDAMTP(tgt.Weights(), tr)
 	if err != nil {
 		t.Fatal(err)
 	}

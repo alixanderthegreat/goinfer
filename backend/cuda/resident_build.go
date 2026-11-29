@@ -67,6 +67,10 @@ type buildState struct {
 	hls       []hlayer // each layer's planned weights, filled by planLayers
 	hlm       hostW    // the head's
 	loadAbort <-chan struct{}
+
+	// headOf is a resident on the same device whose LM head this build shares rather than uploading its own (the MTP head's block,
+	// mtp.go): the device's primary context makes its buffers this build's too. It must outlive this build's resident.
+	headOf *cudaResident
 }
 
 // planProj plans a projection or the head: the file's own Q5_K or Q6_K blocks where the q4k lane uploads them natively
@@ -301,9 +305,12 @@ func (s *buildState) planLayers() error {
 	if w.LMHead.Rows() == 0 {
 		lmSrc = &w.Embed // tied embeddings
 	}
-	hlm, e := planProj(lmSrc)
-	if e != nil {
-		return decline(e)
+	var hlm hostW
+	if s.headOf == nil {
+		var e error
+		if hlm, e = planProj(lmSrc); e != nil {
+			return decline(e)
+		}
 	}
 	if planCompleteForTest != nil && !plans {
 		planCompleteForTest()
@@ -723,7 +730,11 @@ func (s *buildState) uploadLayers(r *cudaResident) error {
 			return e
 		}
 	}
-	r.lmW = r.upW(hlm)
+	if s.headOf != nil {
+		r.lmW = s.headOf.lmW
+	} else {
+		r.lmW = r.upW(hlm)
+	}
 	r.closeWeightArena() // the final norm is not in the walk that sized it
 	r.finalNorm = r.up32(hFinal)
 	endWeights()
