@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/townsendmerino/goinfer/decoder"
+	dresident "github.com/townsendmerino/goinfer/decoder/resident"
 )
 
 // TestSplitResident_pipelinedMatchesWhole holds the pipelined split prefill to the whole model on one device: the last row's logits,
@@ -94,6 +95,55 @@ func TestSplitResident_pipelinedMatchesWhole(t *testing.T) {
 			t.Errorf("n=%d: the decode step after the pipelined prefill differs from the whole model's", n)
 		}
 		t.Logf("n=%d: chunks %v, pipelined %d: prefill and next-step logits identical to one device", n, pipelineBounds(n, 128), piped)
+	}
+
+	// With an MTP head's taps armed (the input rows and the last layer's), the pipelined prefill captures every row of the prompt, in
+	// order, as the whole model does.
+	taps := []int{dresident.TapInput, whole.nLayers - 1}
+	if err := whole.SetBatchedCapture(taps); err != nil {
+		t.Fatal(err)
+	}
+	if err := split.SetBatchedCapture(taps); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{645, 130} {
+		before := split.pipelinedPrefills.Load()
+		wl, _ := run(whole, n)
+		wc := slices.Clone(whole.BatchedCapture())
+		sl, _ := run(split, n)
+		sc := split.BatchedCapture()
+		if split.pipelinedPrefills.Load() == before {
+			t.Errorf("n=%d: a capturing prefill did not pipeline", n)
+		}
+		if !slices.Equal(sl, wl) {
+			t.Errorf("n=%d with capture: the logits differ from the whole model's", n)
+		}
+		for k := range taps {
+			// the decode step after the prefill captures nothing batched, so these are the prefill's rows
+			if len(sc[k]) != len(wc[k]) || !slices.Equal(sc[k], wc[k]) {
+				t.Errorf("n=%d tap %d: the split captured %d floats, the whole model %d, or they differ", n, taps[k], len(sc[k]), len(wc[k]))
+			}
+		}
+		t.Logf("n=%d with the MTP taps armed: pipelined, logits and %d captured rows per tap identical to one device", n, len(wc[0])/whole.hidden)
+
+		// The block-spec seed an MTP head takes: PrefillSeedArgmax, pipelined, with the same capture.
+		whole.Reset()
+		wid, err := whole.PrefillSeedArgmax(emb[:n], 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		split.Reset()
+		before = split.pipelinedPrefills.Load()
+		sid, err := split.PrefillSeedArgmax(emb[:n], 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if split.pipelinedPrefills.Load() == before {
+			t.Errorf("n=%d: the seed did not pipeline", n)
+		}
+		if sid != wid || !slices.Equal(split.BatchedCapture()[1], whole.BatchedCapture()[1]) {
+			t.Errorf("n=%d: the seed's argmax (%d vs %d) or capture differs from the whole model's", n, sid, wid)
+		}
 	}
 }
 

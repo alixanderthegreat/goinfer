@@ -15,21 +15,22 @@ import (
 //
 // It runs only where the chunking cannot show. Every range must take the exact kernels on every pass (a recurrent model always
 // does, choosePassKernels), whose rows do not depend on where their pass starts (TestB35SplitPrefill), and every range must pass
-// the same width, so a chunk is one pass in each. The chunks are cut as one device's PrefillLast cuts its passes (pipelineBounds),
+// the same width, so a chunk is one pass in each. A range capturing rows for a drafter (an MTP head's taps) records each chunk's,
+// and its capture holds the prompt's rows in order when the prefill returns, as prefillChunkedRows joins its passes'. The chunks are cut as one device's PrefillLast cuts its passes (pipelineBounds),
 // tail cut included, so every range takes the passes the whole model on one device would.
 
 // splitPipelineOffForTest, when set (tests only), runs every split prefill range after range, as before the pipeline.
 var splitPipelineOffForTest bool
 
 // pipelineWidth is the pass width a pipelined prefill chunks the prompt at, or 0 when the split does not pipeline: a range on the
-// fast kernels, a range capturing hidden rows for a drafter, or ranges of different widths.
+// fast kernels, or ranges of different widths.
 func (s *splitResident) pipelineWidth() int {
 	if splitPipelineOffForTest || len(s.parts) < 2 {
 		return 0
 	}
 	w := 0
 	for i, p := range s.parts {
-		if !p.recurrent() || len(p.capBTaps) > 0 {
+		if !p.recurrent() {
 			return 0
 		}
 		pw := p.prefillPassRows()
@@ -87,6 +88,21 @@ func (s *splitResident) prefillPipelined(ctx context.Context, embeddings [][]flo
 			if out != nil {
 				defer close(out)
 			}
+			// capt joins this range's captured rows chunk by chunk; the range's capture holds them once every chunk ran.
+			var capt [][]float32
+			if len(p.capBTaps) > 0 {
+				capt = make([][]float32, len(p.capBTaps))
+				defer func() {
+					if errs[i] == nil {
+						p.capBOut = capt
+					}
+				}()
+			}
+			keep := func() {
+				for slot := range capt {
+					capt[slot] = append(capt[slot], p.capBOut[slot]...)
+				}
+			}
 			for c := range in {
 				if errs[i] != nil {
 					continue // drain: the chunks after a failure are not run
@@ -98,6 +114,7 @@ func (s *splitResident) prefillPipelined(ctx context.Context, embeddings [][]flo
 						errs[i], failedAt[i] = e, c.k
 						continue
 					}
+					keep()
 					out <- chunk{c.k, rows}
 					continue
 				}
@@ -111,6 +128,7 @@ func (s *splitResident) prefillPipelined(ctx context.Context, embeddings [][]flo
 					errs[i], failedAt[i] = e, c.k
 					continue
 				}
+				keep()
 				if c.k == nc-1 {
 					logits = outs[len(outs)-1]
 				}

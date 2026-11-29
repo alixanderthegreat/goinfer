@@ -520,13 +520,21 @@ func (s *splitResident) PrefillLastNArgmax(embeddings [][]float32, startPos int)
 }
 
 // PrefillSeedArgmax runs a prompt through every range and returns its last row's argmax: the head runs over that row alone, where
-// PrefillLastNArgmax runs it over every row.
+// PrefillLastNArgmax runs it over every row. It is PrefillLast and an argmax, as one device's is, so a block-spec seed (an MTP
+// head's, its taps armed) takes the pipelined prefill.
 func (s *splitResident) PrefillSeedArgmax(embeddings [][]float32, startPos int) (int, error) {
-	rows, err := s.residualsBeforeLast(embeddings, startPos)
+	// No context, as one device's PrefillSeedArgmax: decoder.ResidentRuntimeSubsystem carries none.
+	row, err := s.PrefillLast(context.Background(), embeddings, startPos)
 	if err != nil {
 		return 0, err
 	}
-	return s.last().PrefillSeedArgmax(rows, startPos)
+	best := 0
+	for i, v := range row {
+		if v > row[best] {
+			best = i
+		}
+	}
+	return best, nil
 }
 
 // residualsBeforeLast runs rows through every range but the last, in batched passes, returning the residual rows the last takes.
