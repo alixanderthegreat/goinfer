@@ -3,10 +3,12 @@
 package cuda
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/fitdecide"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
@@ -158,6 +160,10 @@ func boolInt(b bool) int {
 // returns the logits. It offers only the base contract; the decoder runs prefill and verify through it token by token.
 type splitResident struct {
 	parts []*cudaResident
+
+	// batchedPrefills counts PrefillLast calls that ran batched through every range, so a test can tell the batched path from
+	// the decoder's sequential fallback.
+	batchedPrefills atomic.Int64
 }
 
 var _ decoder.ResidentForward = (*splitResident)(nil)
@@ -290,4 +296,104 @@ func (s *buildState) resolveContext(r *cudaResident, kvSlotsReq int, kvRound int
 	}
 	r.ctxCap, r.ctxMarginBytes = resolveCtxCapFitFree(m, m.ResidentContextRequest(), m.Config().MaxPositions, kvSlotsReq,
 		func(ctx int) int64 { r.ctxMarginCtx = ctx; return r.ctxMarginFor(ctx) }, kvRound, readFree)
+}
+
+// =============================================================================
+// The split's subsystems: batched prefill through every range, the greedy and KV-only decode fast paths, and the context cap.
+
+var _ decoder.ResidentSubsystemProvider = (*splitResident)(nil)
+
+// ResidentSubsystems is decoder.ResidentSubsystemProvider's: what the split offers beyond the base Forward.
+func (s *splitResident) ResidentSubsystems() decoder.ResidentSubsystems {
+	return decoder.ResidentSubsystems{
+		Decode:  splitDecodeSub{s: s},
+		Prefill: splitPrefillSub{s: s},
+		KV:      decoder.NoopResidentKV{},
+		Runtime: splitRuntimeSub{s: s},
+	}
+}
+
+// PrefillLast ingests a prompt in batched passes through every range: each range but the last returns every row's residual
+// stream after its layers (ResidualAll), which the next range takes as its rows, and the last returns the final row's logits.
+// Each range writes its own layers' K/V and, from position 0, restarts its own recurrence, as a whole-model prefill does.
+//
+// A range that declines statically is found before any range runs, so a decline commits nothing and the decoder's sequential
+// fallback starts clean. A failure after an earlier range has committed rows is returned as a hard error, not a decline:
+// re-running those rows sequentially would advance a recurrent layer's state twice.
+func (s *splitResident) PrefillLast(ctx context.Context, embeddings [][]float32, startPos int) ([]float32, error) {
+	for i, p := range s.parts {
+		if err := p.prefillStaticDecline(); err != nil {
+			return nil, fmt.Errorf("layer split: range %d: %w", i, err)
+		}
+		if err := p.checkCap(startPos, len(embeddings)); err != nil {
+			return nil, err
+		}
+	}
+
+	rows := embeddings
+	for i, p := range s.parts[:len(s.parts)-1] {
+		out, err := p.ResidualAll(ctx, rows, startPos)
+		if err != nil {
+			if i == 0 && errors.Is(err, errPrefillDeclined) {
+				return nil, err // nothing committed yet: the sequential fallback is safe
+			}
+			return nil, fmt.Errorf("layer split: range %d (layers %d-%d) prefill: %v", i, p.part.lo, p.part.hi-1, err)
+		}
+		rows = out
+	}
+
+	logits, err := s.last().PrefillLast(ctx, rows, startPos)
+	if err != nil {
+		return nil, fmt.Errorf("layer split: last range prefill: %v", err)
+	}
+	s.batchedPrefills.Add(1)
+	return logits, nil
+}
+
+type splitPrefillSub struct {
+	decoder.NoopResidentPrefill
+	s *splitResident
+}
+
+func (p splitPrefillSub) PrefillAvailable() bool { return true }
+func (p splitPrefillSub) PrefillLast(ctx context.Context, embeddings [][]float32, startPos int) ([]float32, error) {
+	return p.s.PrefillLast(ctx, embeddings, startPos)
+}
+func (p splitPrefillSub) PrefillPathInfo() (bool, string, bool) {
+	return true, "layer split: batched passes per range, residual rows handed between devices", true
+}
+
+type splitDecodeSub struct {
+	decoder.NoopResidentDecode
+	s *splitResident
+}
+
+// GreedyAvailable: the last range reduces the argmax on its device, so a greedy token reads back 4 bytes, not the logits.
+func (d splitDecodeSub) GreedyAvailable() bool { return true }
+func (d splitDecodeSub) ForwardArgmax(embedding []float32, pos int) (int, error) {
+	row, err := d.s.through(embedding, pos)
+	if err != nil {
+		return 0, err
+	}
+	return d.s.last().ForwardArgmax(row, pos)
+}
+
+// NoLogitsAvailable: a prompt token whose logits nobody reads writes its K/V in every range and skips the head.
+func (d splitDecodeSub) NoLogitsAvailable() bool { return true }
+func (d splitDecodeSub) ForwardNoLogits(embedding []float32, pos int) error {
+	row, err := d.s.through(embedding, pos)
+	if err != nil {
+		return err
+	}
+	return d.s.last().ForwardNoLogits(row, pos)
+}
+
+type splitRuntimeSub struct {
+	decoder.NoopResidentRuntime
+	s *splitResident
+}
+
+// ResidentCaps reports the smallest range's context cap: a position every range can hold.
+func (r splitRuntimeSub) ResidentCaps() decoder.ResidentCaps {
+	return decoder.ResidentCaps{ContextCap: r.s.ContextCap()}
 }

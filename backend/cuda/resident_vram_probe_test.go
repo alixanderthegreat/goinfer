@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/townsendmerino/goinfer/decoder"
@@ -212,12 +213,14 @@ func TestSplitResident_matchesSingleDevice(t *testing.T) {
 		return m
 	}
 
-	whole := load(nil)
+	// The exact prefill kernels on both: above 512 rows the fast ones are not bit-identical by design, and a split range's
+	// residual handoff (ResidualAll) always takes the exact ones.
+	whole := load(&decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"})
 	if _, ok := whole.ResidentForwardForTest().(*cudaResident); !ok {
 		t.Fatalf("the whole model isn't CUDA-resident: %s", whole.ResidentDecline())
 	}
 
-	split := load(&decoder.Knobs{"GOINFER_CUDA_SPLIT": "even"})
+	split := load(&decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_CUDA_FAST_PREFILL": "0"})
 	sr, ok := split.ResidentForwardForTest().(*splitResident)
 	if !ok {
 		t.Fatalf("GOINFER_CUDA_SPLIT=even didn't build a split resident (%T): %s", split.ResidentForwardForTest(), split.ResidentDecline())
@@ -234,9 +237,11 @@ func TestSplitResident_matchesSingleDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	long := strings.Repeat("The library opens at nine and closes at six, except on Sundays, when it stays closed all day. ", 30) + "On Sunday the library"
 	for _, text := range []string{
 		"The quick brown fox jumps over the lazy dog. Then it",
 		"In 1969, the first humans to walk on the Moon were",
+		long, // ~600 tokens: several prefill passes
 	} {
 		ids, err := tok.Encode(text, false)
 		if err != nil {
@@ -270,10 +275,38 @@ func TestSplitResident_matchesSingleDevice(t *testing.T) {
 			}
 		}
 		out, _ := tok.Decode(sampledIDs(got))
-		t.Logf("%q -> %q (max |logprob diff| %g)", text, out, maxDiff)
+		t.Logf("%d prompt tokens %.40q... -> %q (max |logprob diff| %g)", len(ids), text, out, maxDiff)
 		if maxDiff != 0 {
 			t.Errorf("%q: log-probabilities differ between the split and the whole model by up to %g", text, maxDiff)
 		}
+	}
+
+	if n := sr.batchedPrefills.Load(); n == 0 {
+		t.Error("the split never took its batched prefill: every prompt went token by token")
+	} else {
+		t.Logf("batched prefills through the split: %d", n)
+	}
+
+	// Greedy with no logprobs takes the decode's argmax fast path (ForwardArgmax) instead of reading the logits.
+	ids, err := tok.Encode("Write a haiku about rivers:", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	greedy := func(m *decoder.Model) []int {
+		var out []int
+		ch, gen := m.Generate(t.Context(), ids, 32, decoder.SamplingParams{})
+		for id := range ch {
+			out = append(out, id)
+		}
+		if err := gen.Err(); err != nil {
+			t.Fatalf("generate: %v", err)
+		}
+		return out
+	}
+	if w, g := greedy(whole), greedy(split); !slices.Equal(w, g) {
+		t.Errorf("greedy fast path: split %v, whole %v", g, w)
+	} else {
+		t.Logf("greedy fast path: %d identical tokens", len(g))
 	}
 }
 
