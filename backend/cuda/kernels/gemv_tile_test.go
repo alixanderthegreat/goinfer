@@ -14,6 +14,7 @@ import (
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/launchgeom"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/wpack"
+	"github.com/townsendmerino/goinfer/internal/testgate"
 )
 
 // tileCfg is gemv_w4a8_tile's launch, from the geometry production launches it with (launchgeom).
@@ -204,9 +205,7 @@ func TestGemvTile_bitIdentical(t *testing.T) {
 // TestGemvTile_speed times gemv_w4a8_rn, gemv_w4a8_tile and the tensor-core gemm_w4a8_mma (not exact: for scale) at a 27B
 // hybrid model's projection shapes, one prefill pass of GOINFER_TILE_BENCH_M rows (default 256).
 func TestGemvTile_speed(t *testing.T) {
-	if os.Getenv("GOINFER_HEAVY_TESTS") == "" {
-		t.Skip("set GOINFER_HEAVY_TESTS=1")
-	}
+	testgate.RequireMeasure(t)
 	if err := gc.Init(); err != nil {
 		t.Skipf("cuInit: %v", err)
 	}
