@@ -164,6 +164,8 @@ type splitResident struct {
 	// batchedPrefills counts PrefillLast calls that ran batched through every range, so a test can tell the batched path from
 	// the decoder's sequential fallback.
 	batchedPrefills atomic.Int64
+	// pipelinedPrefills counts the batched prefills that ran the ranges at once (prefillPipelined).
+	pipelinedPrefills atomic.Int64
 
 	// capAt places each armed capture tap: its range and its slot among that range's taps (SetBatchedCapture, mtp.go).
 	capAt [][2]int
@@ -331,6 +333,19 @@ func (s *splitResident) PrefillLast(ctx context.Context, embeddings [][]float32,
 		if err := p.checkCap(startPos, len(embeddings)); err != nil {
 			return nil, err
 		}
+	}
+
+	if w := s.pipelineWidth(); w > 0 && len(embeddings) > w {
+		logits, committed, err := s.prefillPipelined(ctx, embeddings, startPos, w)
+		if committed {
+			if err == nil {
+				s.batchedPrefills.Add(1)
+				s.pipelinedPrefills.Add(1)
+			}
+			return logits, err
+		}
+		// Range 0 failed on the first chunk and nothing is written anywhere: the prompt runs range after range below, which retries
+		// a pass that ran out of memory at half the width and reports a decline as one.
 	}
 
 	rows := embeddings
