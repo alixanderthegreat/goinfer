@@ -460,6 +460,23 @@ func (s *splitResident) VerifyLastNArgmax(embeddings [][]float32, startPos int) 
 	return last.VerifyLastNArgmax(rows, startPos)
 }
 
+// VerifyLastNLogits is VerifyLastNArgmax returning every row's logits from the last range (specdecode.LogitsVerifier).
+func (s *splitResident) VerifyLastNLogits(embeddings [][]float32, startPos int) ([][]float32, error) {
+	rows := embeddings
+	for i, p := range s.parts[:len(s.parts)-1] {
+		out, err := p.verifyResiduals(rows, startPos)
+		if err != nil {
+			return nil, fmt.Errorf("layer split: range %d verify: %w", i, err)
+		}
+		rows = out
+	}
+	last := s.last()
+	if last.dnet == nil {
+		return last.PrefillLastN(rows, startPos)
+	}
+	return last.VerifyLastNLogits(rows, startPos)
+}
+
 // eachRecurrent runs f on every range that keeps recurrent state.
 func (s *splitResident) eachRecurrent(f func(p *cudaResident) error) error {
 	for i, p := range s.parts {
@@ -526,6 +543,10 @@ func (r splitRuntimeSub) RecurrentSpecRows() int {
 
 func (r splitRuntimeSub) VerifyLastNArgmax(embeddings [][]float32, startPos int) ([]int, error) {
 	return r.s.VerifyLastNArgmax(embeddings, startPos)
+}
+
+func (r splitRuntimeSub) VerifyLastNLogits(embeddings [][]float32, startPos int) ([][]float32, error) {
+	return r.s.VerifyLastNLogits(embeddings, startPos)
 }
 
 // FoldVerified marks the last verify's first n rows committed in every recurrent range.

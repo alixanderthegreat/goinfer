@@ -53,6 +53,7 @@ type BlockSpecOptions struct {
 	StopIDs     []int
 	OnRound     func(width, committed int)
 	scope       KVScope
+	sampler     specdecode.NgramSampler // nil for greedy
 }
 
 // BlockSpec is an attached block drafter, ready to serve many generations.
@@ -263,6 +264,7 @@ func (s *BlockSpec) generate(prompt []int, opt BlockSpecOptions, emit func([]int
 		CtxCap:  m.ResidentContextCap,
 		OnRound: opt.OnRound,
 		Emit:    emit,
+		Sampler: opt.sampler,
 	}
 	out, rounds, pos, seamOff, completed, err := specdecode.RunBlockSpec(env, prompt)
 	if err != nil || !completed {
@@ -295,11 +297,8 @@ func blockSpecStopSet(m *Model, opt BlockSpecOptions) map[int]bool {
 // GenerateStream is the serving-shaped entry point for greedy block-drafting speculation.
 func (s *BlockSpec) GenerateStream(ctx context.Context, prompt []int, maxTokens int,
 	sp SamplingParams) (<-chan int, *Generation, error) {
-	if sp.Temperature != 0 || sp.LogitProcessor != nil {
-		return nil, nil, fmt.Errorf("decoder.BlockSpec.GenerateStream: greedy only (no temperature/LogitProcessor)")
-	}
-	if sp.HistoryDependent() {
-		return nil, nil, fmt.Errorf("decoder.BlockSpec.GenerateStream: repetition penalties / logit bias not supported in greedy speculative decoding; use Generate")
+	if sp.LogitProcessor != nil || sp.Temperature <= 0 && sp.HistoryDependent() {
+		return nil, nil, fmt.Errorf("decoder.BlockSpec.GenerateStream: no LogitProcessor, nor penalties or logit bias without temperature; use Generate")
 	}
 	if w := s.verifyWidth(BlockSpecOptions{}); !s.m.specRollbackSafeVia(s.recurrentFold(w), w) {
 		return nil, nil, fmt.Errorf("decoder.BlockSpec.GenerateStream: recurrent family without the resident's fold path, or staged sliding-window, unsupported (rollback cannot restore)")
@@ -324,7 +323,12 @@ func (s *BlockSpec) GenerateStream(ctx context.Context, prompt []int, maxTokens 
 			return true
 		}
 		var drafted, evaluated int
+		var samp specdecode.NgramSampler
+		if sp.Temperature > 0 {
+			samp = ngramSamplerAdapter{NewSampler(sp)}
+		}
 		opt := BlockSpecOptions{
+			sampler:   samp,
 			MaxTokens: maxTokens,
 			StopIDs:   sp.StopIDs,
 			scope:     kvScopeOf(ctx),
@@ -334,13 +338,8 @@ func (s *BlockSpec) GenerateStream(ctx context.Context, prompt []int, maxTokens 
 			},
 		}
 		toks, rounds, err := s.generate(prompt, opt, emit)
-		stats.Rounds = rounds
-		stats.Emitted = len(toks)
-		stats.Drafted = drafted
-		stats.Evaluated = evaluated
-		if a := len(toks) - rounds - 1; a > 0 {
-			stats.Accepted = a
-		}
+		stats.Rounds, stats.Emitted, stats.Drafted, stats.Evaluated = rounds, len(toks), drafted, evaluated
+		stats.Accepted = max(len(toks)-rounds-1, 0)
 		if err != nil {
 			g.err = err
 		} else if ctx.Err() != nil {

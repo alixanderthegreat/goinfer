@@ -166,24 +166,46 @@ func (r *cudaResident) RecurrentSpecBytes() int64 {
 // last verify marked fold into the window and state first, then this pass's rows scan without writing them. Its rows wait in the
 // other bank for FoldVerified. On an error the committed state is unknown, and the caller treats the sequence as lost.
 func (r *cudaResident) VerifyLastNArgmax(embeddings [][]float32, startPos int) ([]int, error) {
+	var ids []int
+	err := r.verifyKept(embeddings, startPos, func() (e error) {
+		ids, e = r.PrefillLastNArgmax(embeddings, startPos)
+		return e
+	})
+	return ids, err
+}
+
+// VerifyLastNLogits is VerifyLastNArgmax returning every row's logits rather than its argmax: what a sampled verify reads
+// (specdecode.LogitsVerifier).
+func (r *cudaResident) VerifyLastNLogits(embeddings [][]float32, startPos int) ([][]float32, error) {
+	var rows [][]float32
+	err := r.verifyKept(embeddings, startPos, func() (e error) {
+		rows, e = r.PrefillLastN(embeddings, startPos)
+		return e
+	})
+	return rows, err
+}
+
+// verifyKept runs pass, a batched forward over embeddings, with this load's DeltaNet layers scanning the rows without writing their
+// state: the rows wait in the arena for FoldVerified.
+func (r *cudaResident) verifyKept(embeddings [][]float32, startPos int, pass func() error) error {
 	a := r.dnSpec
 	switch {
 	case a == nil:
-		return nil, fmt.Errorf("cuda: no speculative recurrent rows kept on this load")
+		return fmt.Errorf("cuda: no speculative recurrent rows kept on this load")
 	case len(embeddings) < 1 || len(embeddings) > a.rows:
-		return nil, fmt.Errorf("cuda: a verify of %d rows; the arena holds 1 to %d", len(embeddings), a.rows)
+		return fmt.Errorf("cuda: a verify of %d rows; the arena holds 1 to %d", len(embeddings), a.rows)
 	case startPos < 1:
 		// A pass from position 0 restarts the recurrence (prefillCore's resetState): there is no committed state to keep.
-		return nil, fmt.Errorf("cuda: a speculative verify at position 0")
+		return fmt.Errorf("cuda: a speculative verify at position 0")
 	}
 	r.dnSpecOn = r.dnSpecPlantForTest != dnSpecPlantVerifyWritesState
 	defer func() { r.dnSpecOn = false }()
-	ids, err := r.PrefillLastNArgmax(embeddings, startPos)
+	err := pass()
 	a.bank, a.avail, a.pend = a.bank^1, 0, 0
 	if err == nil {
 		a.avail = len(embeddings)
 	}
-	return ids, err
+	return err
 }
 
 // FoldVerified (decoder.ResidentRuntimeSubsystem) marks the last verify's first n rows committed. They fold at the next verify, or at

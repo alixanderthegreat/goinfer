@@ -728,3 +728,174 @@ func TestMTPProjection_matchesCPU(t *testing.T) {
 		t.Logf("token %d: cosine %.4f", id, cosine64(got, want))
 	}
 }
+
+// TestMTPSpec_sampledMatchesDistribution samples short continuations many times with plain decoding and with the MTP head's
+// sampled verify, and holds the per-position token frequencies of the two to each other: speculative sampling changes how the
+// randomness is spent, never the distribution the tokens follow.
+func TestMTPSpec_sampledMatchesDistribution(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+	knobs := decoder.Knobs{"GOINFER_MTP": "1"}
+	if sp := os.Getenv("GOINFER_MTP_TEST_SPLIT"); sp != "" {
+		knobs["GOINFER_CUDA_SPLIT"] = sp
+	}
+	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer m.Close()
+	tok, err := tokenizer.LoadGGUF(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := dresident.NewMTPDrafter(m.Weights(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs, err := m.NewBlockSpec(d, d.Taps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := tok.Encode("My favourite animal is the", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const trials, n = 400, 4
+	count := func(spec bool, seed0 int64) ([n]map[int]int, int) {
+		var freq [n]map[int]int
+		for i := range freq {
+			freq[i] = map[int]int{}
+		}
+		rounds := 0
+		for s := range trials {
+			sp := decoder.SamplingParams{Temperature: 1, TopK: 5, Seed: seed0 + int64(s)}
+			var ch <-chan int
+			var g *decoder.Generation
+			if spec {
+				if ch, g, err = bs.GenerateStream(t.Context(), prompt, n, sp); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				ch, g = m.Generate(t.Context(), prompt, n, sp)
+			}
+			i := 0
+			for id := range ch {
+				if i < n {
+					freq[i][id]++
+				}
+				i++
+			}
+			if err := g.Err(); err != nil {
+				t.Fatalf("spec=%v trial %d: %v", spec, s, err)
+			}
+			if spec {
+				rounds += g.Spec.Rounds
+			}
+		}
+		return freq, rounds
+	}
+	tvOf := func(a, b map[int]int) float64 {
+		tv := 0.0
+		for id, c := range a {
+			tv += math.Abs(float64(c - b[id]))
+		}
+		for id, c := range b {
+			if _, ok := a[id]; !ok {
+				tv += float64(c)
+			}
+		}
+		return tv / (2 * trials)
+	}
+	plain, _ := count(false, 1000)
+	again, _ := count(false, 50000) // a second plain sample: how far apart two samples of one distribution fall by chance
+	spec, rounds := count(true, 1000)
+	t.Logf("%d sampled continuations of %d tokens each way; the speculative ones took %.2f tokens per verify", trials, n,
+		float64(trials*n)/float64(max(rounds, 1)))
+	for i := range n {
+		chance, got := tvOf(plain[i], again[i]), tvOf(plain[i], spec[i])
+		t.Logf("token %d: %d distinct; total variation, plain to plain %.3f, plain to speculative %.3f", i, len(plain[i]), chance, got)
+		// A verify that skews the distribution (greedy acceptance, a resample from the wrong residual) lands well past chance.
+		if got > chance+0.1 {
+			t.Errorf("token %d: the speculative tokens' distribution is %.3f from plain sampling's, against %.3f by chance", i, got, chance)
+		}
+	}
+}
+
+// TestMTPSpec_sampledSpeed measures the MTP head's sampled verify against plain sampling, at a chat request's settings
+// (temperature 0.7, top-p 0.9), on the same prompts and seeds.
+func TestMTPSpec_sampledSpeed(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+	knobs := decoder.Knobs{"GOINFER_MTP": "1"}
+	if sp := os.Getenv("GOINFER_MTP_TEST_SPLIT"); sp != "" {
+		knobs["GOINFER_CUDA_SPLIT"] = sp
+	}
+	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer m.Close()
+	tok, err := tokenizer.LoadGGUF(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := dresident.NewMTPDrafter(m.Weights(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs, err := m.NewBlockSpec(d, d.Taps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 96
+	var plainT, specT time.Duration
+	var plainN, specN, rounds int
+	for i, text := range []string{
+		"The history of the printing press begins in",
+		"func reverse(s string) string {\n\trunes := []rune(s)\n",
+		"List three reasons to learn a second language:\n1.",
+		"Explain what a mutex is in two sentences.",
+	} {
+		prompt, err := tok.Encode(text, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp := decoder.SamplingParams{Temperature: 0.7, TopP: 0.9, Seed: int64(7 + i)}
+		t0 := time.Now()
+		ch, g := m.Generate(t.Context(), prompt, n, sp)
+		for range ch {
+			plainN++
+		}
+		if err := g.Err(); err != nil {
+			t.Fatal(err)
+		}
+		plainT += time.Since(t0)
+
+		t0 = time.Now()
+		ch, g, err = bs.GenerateStream(t.Context(), prompt, n, sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := 0
+		for range ch {
+			k++
+		}
+		if err := g.Err(); err != nil {
+			t.Fatalf("speculative: %v", err)
+		}
+		specT += time.Since(t0)
+		specN += k
+		rounds += g.Spec.Rounds
+		t.Logf("%.30q: %d tokens in %d rounds (%.2f per verify)", text, k, g.Spec.Rounds, float64(k)/float64(max(g.Spec.Rounds, 1)))
+	}
+	t.Logf("sampled (temperature 0.7, top-p 0.9): plain %.1f tok/s, MTP depth 3 %.1f tok/s (%.2fx); %.2f tokens per verify",
+		float64(plainN)/plainT.Seconds(), float64(specN)/specT.Seconds(),
+		float64(specN)/specT.Seconds()/(float64(plainN)/plainT.Seconds()), float64(specN)/float64(max(rounds, 1)))
+}

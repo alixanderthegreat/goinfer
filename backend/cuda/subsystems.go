@@ -195,7 +195,13 @@ func (s cudaRuntimeSub) VerifyPathInfo() (bool, string, bool) {
 }
 func (s cudaRuntimeSub) DecodeVerifyDivergence() error { return s.r.DecodeVerifyDivergence() }
 func (s cudaRuntimeSub) EnterExactAttention() func()   { return s.r.EnterExactAttention() }
-func (s cudaRuntimeSub) SeedArgmaxAvailable() bool     { return true }
+
+// VerifyLastNLogits is the sampled verify (specdecode.LogitsVerifier).
+func (s cudaRuntimeSub) VerifyLastNLogits(embeddings [][]float32, startPos int) ([][]float32, error) {
+	return s.r.VerifyLastNLogits(embeddings, startPos)
+}
+
+func (s cudaRuntimeSub) SeedArgmaxAvailable() bool { return true }
 func (s cudaRuntimeSub) PrefillSeedArgmax(embeddings [][]float32, startPos int) (int, error) {
 	return s.r.PrefillSeedArgmax(embeddings, startPos)
 }
