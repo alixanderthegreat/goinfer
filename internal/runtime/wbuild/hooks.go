@@ -54,6 +54,14 @@ type Hooks struct {
 	SplitHalfRepacked      *atomic.Int64
 	SplitHalfSkipped       *atomic.Int64
 	SplitHalfBytes         *atomic.Int64
+	// LoadMTP keeps a checkpoint's NextN/MTP draft head (Weights.MTP) instead of skipping it. Direct loads only.
+	LoadMTP bool
+}
+
+// WithMTP is h with LoadMTP set to load.
+func (h Hooks) WithMTP(load bool) Hooks {
+	h.LoadMTP = load
+	return h
 }
 
 func (h *Hooks) streamTableBlockBytes() int {

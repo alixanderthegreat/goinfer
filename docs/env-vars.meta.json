@@ -297,6 +297,16 @@
         },
         {
           "vars": [
+            "GOINFER_MTP"
+          ],
+          "cells": [
+            "off",
+            "`=1`",
+            "Keeps a checkpoint's NextN/MTP draft head when it has one (Qwen3.5/3.6/3.8 GGUFs that kept the block: `nextn_predict_layers` 1 and the `blk.<N>.nextn.*` tensors), as `Weights.MTP`, instead of skipping it. A direct GGUF load only. The main forward never reads it; it is the draft head for speculative decoding. A checkpoint without the head loads as before."
+          ]
+        },
+        {
+          "vars": [
             "GOINFER_NO_OPTFWD"
           ],
           "cells": [

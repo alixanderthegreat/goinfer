@@ -51,9 +51,9 @@ func (b *ggufBuild) loadQwen35(q *archparts.Qwen35Params) (*darch.Weights, error
 	wrapQ := func(f []float32, out, in int) linalg.WeightMat {
 		return b.h.QuantizeLayerWM(linalg.WrapF32(f, out, in), quant, needCanonical, skipRow4)
 	}
-	loadQ35 := func(i int) error {
-		l := &w.Layers[i]
-		p := fmt.Sprintf("blk.%d.", i)
+	// loadQ35Into loads the block whose tensors are prefixed p into l: a Gated DeltaNet block when linear, else a gated
+	// full-attention one, with the family's FFN either way.
+	loadQ35Into := func(l *darch.LayerWeights, p string, linear bool, i int) error {
 		var e error
 		// attn_norm = input_layernorm (pre-attn); post_attention_norm =
 		// post_attention_layernorm (pre-MLP, Pre2). Both (1+w)'d → vnorm subtracts.
@@ -63,7 +63,7 @@ func (b *ggufBuild) loadQwen35(q *archparts.Qwen35Params) (*darch.Weights, error
 		if l.PreMLPNorm, e = vnorm(p+"post_attention_norm.weight", hidden); e != nil {
 			return e
 		}
-		if arch.IsLinearLayer(i) {
+		if linear {
 			d := &archparts.DeltaNetWeights{}
 			// in_proj_qkv (attn_qkv): only the V output rows are tiled; q/k untouched.
 			qkv, err := f32mat(p+"attn_qkv.weight", convDim, hidden)
@@ -196,6 +196,9 @@ func (b *ggufBuild) loadQwen35(q *archparts.Qwen35Params) (*darch.Weights, error
 		l.SharedGate = linalg.WrapF32(sg, 1, hidden)
 		return nil
 	}
+	loadQ35 := func(i int) error {
+		return loadQ35Into(&w.Layers[i], fmt.Sprintf("blk.%d.", i), arch.IsLinearLayer(i), i)
+	}
 	// Streaming (sink != nil, e.g. cmd/prequant): loadQ35 builds one layer's data independently of every other layer
 	// (parallelLayers's concurrency is a speed choice, not a correctness dependency), so streamLayers' build, write and
 	// release, a window of layers at a time, writes bit-identical per-layer output while bounding peak RSS to about one
@@ -209,5 +212,51 @@ func (b *ggufBuild) loadQwen35(q *archparts.Qwen35Params) (*darch.Weights, error
 	if err := ParallelLayers(arch.NumLayers, abort, loadQ35); err != nil {
 		return nil, err
 	}
-	return w, nil
+	var err error
+	w.MTP, err = b.loadQwen35MTP(loadQ35Into, wmQ)
+	return w, err
+}
+
+// loadQwen35MTP loads the NextN/MTP block the converter appends after the decoder's layers: blk.<NumLayers>, a gated
+// full-attention block of the target's shape, plus its nextn.* projection and norms. It returns nil, and no error, for a
+// checkpoint with no such block (nextn_predict_layers 0, or a converter that dropped it). Only one MTP block is supported.
+func (b *ggufBuild) loadQwen35MTP(loadInto func(l *darch.LayerWeights, p string, linear bool, i int) error,
+	wmQ func(name string, out, in int) (linalg.WeightMat, error)) (*darch.MTPWeights, error) {
+	if !b.h.LoadMTP {
+		return nil, nil
+	}
+	nextn := 0
+	for _, key := range []string{"qwen35.nextn_predict_layers", "qwen35moe.nextn_predict_layers"} {
+		if v, ok := b.g.Uint(key); ok {
+			nextn = int(v)
+		}
+	}
+	if nextn == 0 {
+		return nil, nil
+	}
+	if nextn != 1 {
+		return nil, fmt.Errorf("decoder(gguf-qwen35): %d MTP blocks; one is supported", nextn)
+	}
+	i := b.arch.NumLayers
+	p := fmt.Sprintf("blk.%d.", i)
+	if _, _, err := b.g.Tensor(p + "nextn.eh_proj.weight"); err != nil {
+		return nil, nil // the converter dropped the head's tensors
+	}
+	m := &darch.MTPWeights{}
+	if err := loadInto(&m.Layer, p, false, i); err != nil {
+		return nil, fmt.Errorf("decoder(gguf-qwen35): MTP block: %w", err)
+	}
+	var err error
+	if m.EHProj, err = wmQ(p+"nextn.eh_proj.weight", b.hidden, 2*b.hidden); err != nil {
+		return nil, fmt.Errorf("decoder(gguf-qwen35): MTP eh_proj: %w", err)
+	}
+	for _, n := range []struct {
+		name string
+		dst  *[]float32
+	}{{"nextn.enorm.weight", &m.ENorm}, {"nextn.hnorm.weight", &m.HNorm}, {"nextn.shared_head_norm.weight", &m.HeadNorm}} {
+		if *n.dst, err = b.vec(p+n.name, b.hidden); err != nil {
+			return nil, fmt.Errorf("decoder(gguf-qwen35): MTP %s: %w", n.name, err)
+		}
+	}
+	return m, nil
 }

@@ -155,6 +155,24 @@ type Weights struct {
 	KQuant     map[*int8]archparts.KQuantSrc
 	GGUFPath   string
 	KQuantFile *embed.GGUFFile
+
+	// MTP is the checkpoint's multi-token-prediction (NextN) draft head, loaded only when the load asks for it (GOINFER_MTP)
+	// and the checkpoint carries one; nil otherwise. The main forward never reads it.
+	MTP *MTPWeights
+}
+
+// MTPWeights is a NextN/MTP draft head: one decoder block the target was trained with, predicting the token after next from the
+// target's own normed hidden state at a position paired with the embedding of the token at the next one. A draft step is
+// eh_proj(concat(ENorm·rms(embed(token)), HNorm·rms(h))), then Layer (a full-attention block of the target's shape, with its own
+// K/V), then HeadNorm·rms(·) and the target's LM head. Its output after HeadNorm is the h the next chained step takes.
+//
+// The three norms hold the factor each multiplies the RMS-normed row by, as stored, with no offset applied: a Qwen3.5 GGUF stores
+// HeadNorm as 1+w like the target's own norms but ENorm and HNorm as w, and the reference implementation multiplies by the stored
+// values in all three cases.
+type MTPWeights struct {
+	Layer                  LayerWeights
+	EHProj                 linalg.WeightMat // [HiddenDim, 2*HiddenDim]: the concatenated, normed (embedding, hidden) pair down to HiddenDim
+	ENorm, HNorm, HeadNorm []float32        // [HiddenDim] each
 }
 
 // MatmulWeights returns every quantizable matrix in the bundle (the projections,

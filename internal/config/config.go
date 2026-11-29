@@ -216,6 +216,7 @@ var Settings = []Setting{
 	{Name: "GOINFER_CUDA_FAST_PREFILL_FLOOR", Env: "GOINFER_CUDA_FAST_PREFILL_FLOOR", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_CUDA_FLASH_DECODE", Env: "GOINFER_CUDA_FLASH_DECODE", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_CUDA_SPLIT", Env: "GOINFER_CUDA_SPLIT", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
+	{Name: "GOINFER_MTP", Env: "GOINFER_MTP", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_CUDA_FLASH_DECODE_MIN_KEYS", Env: "GOINFER_CUDA_FLASH_DECODE_MIN_KEYS", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_CUDA_FLASH_DECODE_VERIFY", Env: "GOINFER_CUDA_FLASH_DECODE_VERIFY", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_CUDA_MOE_EXPERT_MAJOR", Env: "GOINFER_CUDA_MOE_EXPERT_MAJOR", EnvRole: EnvKnob, Class: Diagnostic, Doc: "docs/env-vars.md"},

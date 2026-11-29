@@ -36,6 +36,7 @@ const (
 	knobNoResidency     = "GOINFER_NO_RESIDENCY"
 	knobNoResidentReuse = "GOINFER_NO_RESIDENT_REUSE"
 	knobSSMResident     = "GOINFER_SSM_RESIDENT"
+	knobMTP             = "GOINFER_MTP" // keep a checkpoint's NextN/MTP draft head at load (Weights.MTP)
 
 	// A rollback switch.
 	knobMoEPreadCPU = "GOINFER_MOE_PREAD_CPU"
@@ -63,7 +64,7 @@ var cpuKnobs = []string{
 	knobBatchedPrefill, knobNoKVOnlyPrefill, knobNoGreedyFastpath, knobNoOptFwd, knobNoSampleFastpath,
 	knobNoTopKFastpath, knobOptFwdMaxTemp, knobCPUFastAttention,
 	knobMoECacheExperts, knobMoECacheSlots, knobNoFitDefault, knobNoFitGuard, knobNoResidency,
-	knobNoResidentReuse, knobSSMResident, knobMoEPreadCPU, knobSpecAdaptiveNeverYield,
+	knobNoResidentReuse, knobSSMResident, knobMoEPreadCPU, knobSpecAdaptiveNeverYield, knobMTP,
 }
 
 // metalKnobs are the Metal backend's operator knobs, same arrangement as cudaKnobs (read through Model.Knob by the Metal
