@@ -397,3 +397,137 @@ type splitRuntimeSub struct {
 func (r splitRuntimeSub) ResidentCaps() decoder.ResidentCaps {
 	return decoder.ResidentCaps{ContextCap: r.s.ContextCap()}
 }
+
+// =============================================================================
+// Speculative verify through a split. A recurrent (Gated DeltaNet) model verifies drafts without writing its state: every range
+// runs its rows through the scan twins that never store and keeps them in its own arena, and the rows the loop accepts fold in
+// later (FoldVerified, then the next verify or FlushFold), in every range alike. A non-recurrent model verifies with the ordinary
+// batched pass, its K/V positional.
+
+// verifyResiduals is ResidualAll in verify mode: this range's DeltaNet layers scan the rows without writing their state, the rows
+// wait in its arena for FoldVerified, and the residual stream after its layers comes back for the next range. A range with no
+// recurrent layer has nothing to keep and runs ResidualAll.
+func (r *cudaResident) verifyResiduals(rows [][]float32, startPos int) ([][]float32, error) {
+	a := r.dnSpec
+	if r.dnet == nil {
+		return r.ResidualAll(context.Background(), rows, startPos)
+	}
+	switch {
+	case a == nil:
+		return nil, errors.New("cuda: no speculative recurrent rows kept on this range")
+	case len(rows) < 1 || len(rows) > a.rows:
+		return nil, fmt.Errorf("cuda: a verify of %d rows; the arena holds 1 to %d", len(rows), a.rows)
+	case startPos < 1:
+		return nil, errors.New("cuda: a speculative verify at position 0")
+	}
+	r.dnSpecOn = true
+	defer func() { r.dnSpecOn = false }()
+	out, err := r.ResidualAll(context.Background(), rows, startPos)
+	a.bank, a.avail, a.pend = a.bank^1, 0, 0
+	if err == nil {
+		a.avail = len(rows)
+	}
+	return out, err
+}
+
+// recurrent reports whether any range keeps recurrent state, the case the fold path exists for.
+func (s *splitResident) recurrent() bool {
+	for _, p := range s.parts {
+		if p.dnet != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// VerifyLastNArgmax verifies drafted rows through every range and returns each row's argmax from the last.
+func (s *splitResident) VerifyLastNArgmax(embeddings [][]float32, startPos int) ([]int, error) {
+	rows := embeddings
+	for i, p := range s.parts[:len(s.parts)-1] {
+		out, err := p.verifyResiduals(rows, startPos)
+		if err != nil {
+			return nil, fmt.Errorf("layer split: range %d verify: %w", i, err)
+		}
+		rows = out
+	}
+	last := s.last()
+	if last.dnet == nil {
+		return last.PrefillLastNArgmax(rows, startPos)
+	}
+	return last.VerifyLastNArgmax(rows, startPos)
+}
+
+// eachRecurrent runs f on every range that keeps recurrent state.
+func (s *splitResident) eachRecurrent(f func(p *cudaResident) error) error {
+	for i, p := range s.parts {
+		if p.dnet == nil {
+			continue
+		}
+		if err := f(p); err != nil {
+			return fmt.Errorf("layer split: range %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// PrefillLastNArgmax runs every row through every range and returns each row's argmax: the ordinary batched verify.
+func (s *splitResident) PrefillLastNArgmax(embeddings [][]float32, startPos int) ([]int, error) {
+	rows := embeddings
+	for i, p := range s.parts[:len(s.parts)-1] {
+		out, err := p.ResidualAll(context.Background(), rows, startPos)
+		if err != nil {
+			return nil, fmt.Errorf("layer split: range %d: %w", i, err)
+		}
+		rows = out
+	}
+	return s.last().PrefillLastNArgmax(rows, startPos)
+}
+
+// RecurrentSpecAvailable: every recurrent range has the fold path (one without recurrent state needs none).
+func (r splitRuntimeSub) RecurrentSpecAvailable() bool { return r.s.recurrent() }
+
+// PrepareRecurrentSpec allocates every recurrent range's arena for verifies of up to rows rows.
+func (r splitRuntimeSub) PrepareRecurrentSpec(rows int) error {
+	return r.s.eachRecurrent(func(p *cudaResident) error { return p.PrepareRecurrentSpec(rows) })
+}
+
+// RecurrentSpecRows is the widest verify every recurrent range's arena holds.
+func (r splitRuntimeSub) RecurrentSpecRows() int {
+	rows := -1
+	_ = r.s.eachRecurrent(func(p *cudaResident) error {
+		if n := p.RecurrentSpecRows(); rows < 0 || n < rows {
+			rows = n
+		}
+		return nil
+	})
+	return max(rows, 0)
+}
+
+func (r splitRuntimeSub) VerifyLastNArgmax(embeddings [][]float32, startPos int) ([]int, error) {
+	return r.s.VerifyLastNArgmax(embeddings, startPos)
+}
+
+// FoldVerified marks the last verify's first n rows committed in every recurrent range.
+func (r splitRuntimeSub) FoldVerified(n int) error {
+	return r.s.eachRecurrent(func(p *cudaResident) error { return p.FoldVerified(n) })
+}
+
+// FlushFold folds the marked rows now in every recurrent range.
+func (r splitRuntimeSub) FlushFold() error {
+	return r.s.eachRecurrent(func(p *cudaResident) error { return p.FlushFold() })
+}
+
+// DropFold forgets the marked and verified rows in every recurrent range.
+func (r splitRuntimeSub) DropFold() {
+	_ = r.s.eachRecurrent(func(p *cudaResident) error { p.DropFold(); return nil })
+}
+
+func (r splitRuntimeSub) LastNArgmaxAvailable() bool { return true }
+func (r splitRuntimeSub) PrefillLastNArgmax(embeddings [][]float32, startPos int) ([]int, error) {
+	return r.s.PrefillLastNArgmax(embeddings, startPos)
+}
+
+// VerifyPathInfo: a verify runs batched through every range.
+func (r splitRuntimeSub) VerifyPathInfo() (bool, string, bool) {
+	return true, "layer split: batched verify per range", true
+}

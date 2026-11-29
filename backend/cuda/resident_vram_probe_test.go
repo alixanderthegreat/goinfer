@@ -317,3 +317,115 @@ func sampledIDs(s []decoder.SampleInfo) []int {
 	}
 	return ids
 }
+
+// TestSplitResident_verifyMatchesSingleDevice drives the speculative verify of a Gated DeltaNet model whole on device 0 and split
+// over every device through the same rounds: a verify of drafted rows (which must leave the state alone), a fold of some prefix of
+// them, the next verify scanning from the folded state, then a flush and a plain decode step. Every argmax and the decode step's
+// logits must be identical. Needs a recurrent model that fits on device 0:
+//
+//	GOINFER_SPLIT_TEST_MODEL=qwen35.gguf [GOINFER_SPLIT_TEST_QUANT=int4] go test -tags 'cuda goinfer_testhooks' -run SplitResident_verify .
+func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
+	path := os.Getenv("GOINFER_SPLIT_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_SPLIT_TEST_MODEL is not set")
+	}
+	if n, err := DeviceCount(); err != nil || n < 2 {
+		t.Skipf("a split needs two CUDA devices: %d visible (%v)", n, err)
+	}
+	quant := os.Getenv("GOINFER_SPLIT_TEST_QUANT")
+	load := func(knobs *decoder.Knobs) *decoder.Model {
+		t.Helper()
+		m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: quant, RequireBackend: true, DirectLoad: true, Knobs: knobs})
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		t.Cleanup(func() { m.Close() })
+		return m
+	}
+
+	whole := load(&decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"})
+	wr, ok := whole.ResidentForwardForTest().(*cudaResident)
+	if !ok {
+		t.Fatalf("the whole model isn't CUDA-resident: %s", whole.ResidentDecline())
+	}
+	if wr.dnet == nil {
+		t.Skip("not a Gated DeltaNet model: the fold path is for recurrent state")
+	}
+	split := load(&decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_CUDA_FAST_PREFILL": "0"})
+	sr, ok := split.ResidentForwardForTest().(*splitResident)
+	if !ok {
+		t.Fatalf("no split resident (%T): %s", split.ResidentForwardForTest(), split.ResidentDecline())
+	}
+
+	wrt, srt := cudaRuntimeSub{r: wr}, splitRuntimeSub{s: sr}
+	if !srt.RecurrentSpecAvailable() {
+		t.Fatal("the split doesn't report the recurrent verify")
+	}
+	const width = 8
+	if err := wrt.PrepareRecurrentSpec(width); err != nil {
+		t.Fatal(err)
+	}
+	if err := srt.PrepareRecurrentSpec(width); err != nil {
+		t.Fatal(err)
+	}
+	if got := srt.RecurrentSpecRows(); got < width {
+		t.Fatalf("split RecurrentSpecRows %d, want at least %d", got, width)
+	}
+
+	vocab := whole.Config().VocabSize
+	prompt := idsFor(40, 7, vocab)
+	if _, err := wr.PrefillLast(t.Context(), embsOf(whole, prompt), 0); err != nil {
+		t.Fatalf("whole prefill: %v", err)
+	}
+	if _, err := sr.PrefillLast(t.Context(), embsOf(whole, prompt), 0); err != nil {
+		t.Fatalf("split prefill: %v", err)
+	}
+
+	pos := len(prompt)
+	for round, accept := range []int{3, width, 1, 5, 2} {
+		draft := idsFor(width, 100+round, vocab)
+		want, err := wrt.VerifyLastNArgmax(embsOf(whole, draft), pos)
+		if err != nil {
+			t.Fatalf("round %d: whole verify: %v", round, err)
+		}
+		got, err := srt.VerifyLastNArgmax(embsOf(whole, draft), pos)
+		if err != nil {
+			t.Fatalf("round %d: split verify: %v", round, err)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("round %d: verify argmax split %v, whole %v", round, got, want)
+		}
+		if err := wrt.FoldVerified(accept); err != nil {
+			t.Fatalf("round %d: whole fold: %v", round, err)
+		}
+		if err := srt.FoldVerified(accept); err != nil {
+			t.Fatalf("round %d: split fold: %v", round, err)
+		}
+		pos += accept
+	}
+
+	if err := wrt.FlushFold(); err != nil {
+		t.Fatal(err)
+	}
+	if err := srt.FlushFold(); err != nil {
+		t.Fatal(err)
+	}
+	emb := embsOf(whole, idsFor(1, 999, vocab))[0]
+	wantLogits, err := wr.Forward(emb, pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLogits = slices.Clone(wantLogits)
+	gotLogits, err := sr.Forward(emb, pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxDiff := 0.0
+	for i := range wantLogits {
+		maxDiff = max(maxDiff, math.Abs(float64(gotLogits[i]-wantLogits[i])))
+	}
+	t.Logf("5 verify rounds (accepting 3, %d, 1, 5, 2 of %d), then a decode step at position %d: max |logit diff| %g", width, width, pos, maxDiff)
+	if maxDiff != 0 {
+		t.Errorf("after the verify rounds the split's logits differ from the whole model's by up to %g", maxDiff)
+	}
+}
