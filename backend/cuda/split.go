@@ -311,7 +311,7 @@ func (s *splitResident) ResidentSubsystems() decoder.ResidentSubsystems {
 	return decoder.ResidentSubsystems{
 		Decode:  splitDecodeSub{s: s},
 		Prefill: splitPrefillSub{s: s},
-		KV:      decoder.NoopResidentKV{},
+		KV:      splitKVSub{s: s},
 		Runtime: splitRuntimeSub{s: s},
 	}
 }
@@ -361,6 +361,11 @@ type splitPrefillSub struct {
 func (p splitPrefillSub) PrefillAvailable() bool { return true }
 func (p splitPrefillSub) PrefillLast(ctx context.Context, embeddings [][]float32, startPos int) ([]float32, error) {
 	return p.s.PrefillLast(ctx, embeddings, startPos)
+}
+func (p splitPrefillSub) PrefillMarkedAvailable() bool { return p.s.recurrent() }
+func (p splitPrefillSub) PrefillMarkAlign() int        { return p.s.prefillMarkAlign() }
+func (p splitPrefillSub) PrefillLastMarked(ctx context.Context, embeddings [][]float32, startPos, mark int, at func(pos int)) ([]float32, error) {
+	return p.s.PrefillLastMarked(ctx, embeddings, startPos, mark, at)
 }
 func (p splitPrefillSub) PrefillPathInfo() (bool, string, bool) {
 	return true, "layer split: batched passes per range, residual rows handed between devices", true
