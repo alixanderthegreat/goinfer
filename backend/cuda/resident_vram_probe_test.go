@@ -1033,6 +1033,52 @@ func TestSplitResident_snapshotsAndMarks(t *testing.T) {
 	if !slices.Equal(prefill(emb[mark:], mark), want) {
 		t.Error("the prompt continued from the restored snapshot differs from a cold prefill")
 	}
+
+	// The conversation's next turn: a tail restore of the snapshot its slot came from, the prompt on to a later mark, and a snapshot
+	// there. The slot's rows below the first mark are still the first snapshot's, so each device's part shares them and copies only the
+	// rows past the mark and the state.
+	if err := tr.RestoreKVTail(snap, 0, mark, mark); err != nil {
+		t.Fatalf("tail restore: %v", err)
+	}
+	const mark2 = 4 * chunk
+	prefill(emb[mark:mark2], mark)
+	t0 = time.Now()
+	snap2, err := kv.SnapshotKV(0, mark2)
+	if err != nil {
+		t.Fatalf("snapshot at %d: %v", mark2, err)
+	}
+	defer snap2.Release()
+	took2 := time.Since(t0)
+	for i, p := range snap2.(*splitKVSnapshot).parts {
+		a, b := snap.(*splitKVSnapshot).parts[i].(*cudaKVSnapshot), p.(*cudaKVSnapshot)
+		if len(b.segs) != 2 || b.segs[0] != a.segs[0] || b.segs[1].a != mark || b.segs[1].b != mark2 {
+			t.Errorf("device %d: the snapshot to %d holds segments %v, want the first snapshot's then [%d, %d)", i, mark2, segRanges(b.segs), mark, mark2)
+		}
+	}
+	t.Logf("snapshot to %d sharing the first %d rows: %v", mark2, mark, took2.Round(time.Microsecond))
+	if !slices.Equal(prefill(emb[mark2:], mark2), want) {
+		t.Error("the prompt continued past the second mark differs from a cold prefill")
+	}
+
+	// The shared snapshot, restored after another conversation and with the first one released: its rows are the cold prefill's.
+	snap.Release()
+	s.Reset()
+	prefill(emb[300:], 0)
+	if err := kv.RestoreKV(snap2, 0, mark2); err != nil {
+		t.Fatalf("restore of the shared snapshot: %v", err)
+	}
+	if !slices.Equal(prefill(emb[mark2:], mark2), want) {
+		t.Error("the prompt continued from the shared snapshot differs from a cold prefill")
+	}
+}
+
+// segRanges is each segment's rows, for a failure message.
+func segRanges(segs []*snapSeg) [][2]int {
+	var out [][2]int
+	for _, g := range segs {
+		out = append(out, [2]int{g.a, g.b})
+	}
+	return out
 }
 
 // TestSplitResident_pipelinedMatchesWhole holds the pipelined split prefill to the whole model on one device: the last row's logits,

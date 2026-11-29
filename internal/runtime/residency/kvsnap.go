@@ -316,11 +316,14 @@ func (h *Host) SnapshotRows(slot int, prompt []int, b int, adapterID uint64, sc 
 		st.Decline("budget")
 		return
 	}
+	// replaced stays until the new snapshot is in: a backend may share its rows (cudaKVSnapshot's segments). Its bytes are already
+	// charged, so the reservation is what the new one adds; should the reservation drop it to make room, Add finds it gone. A backend
+	// that shares nothing holds both for the length of the copy.
+	reserve := need
 	if replaced != nil {
-		st.Drop(replaced)
-		replaced = nil
+		reserve = max(0, need-replaced.Bytes())
 	}
-	if !h.KVSnapReserve(st, need) {
+	if !h.KVSnapReserve(st, reserve) {
 		st.Decline("budget")
 		return
 	}
@@ -328,7 +331,7 @@ func (h *Host) SnapshotRows(slot int, prompt []int, b int, adapterID uint64, sc 
 	snap, err := sn.SnapshotKV(slot, b)
 	d := time.Since(t0)
 	if err != nil {
-		st.Release(need)
+		st.Release(reserve)
 		if dec, ok := errors.AsType[*KVCopyDecline](err); ok {
 			st.DeclineDetail("backend", dec.Reason)
 		} else {
@@ -343,7 +346,7 @@ func (h *Host) SnapshotRows(slot int, prompt []int, b int, adapterID uint64, sc 
 		Handle:   snap,
 		Preamble: recurrent && acq.PreambleRows == b && b > 0,
 	}
-	st.Add(x, replaced, d, need)
+	st.Add(x, replaced, d, reserve)
 	used := st.Stats().Used
 	fmt.Fprintf(h.stderr(), "kv snapshot: took %d rows (%.0f MiB host) from slot %d in %.1f ms; %.0f of %.0f MiB held\n",
 		b, float64(snap.Bytes())/(1<<20), slot, float64(d.Microseconds())/1000, float64(used)/(1<<20), float64(st.Budget())/(1<<20))

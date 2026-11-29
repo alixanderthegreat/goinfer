@@ -617,6 +617,7 @@ func (r *cudaResident) kvTryAllocPools(slots int) (ok bool, err error) {
 	}
 	r.kvSlotBusy, r.kvEvicted, r.kvStopped, r.kvSlotUse = make([]bool, slots), make([]bool, slots), make([]bool, slots), make([]uint64, slots)
 	r.kvValid, r.kvFloor, r.kvCopySrc = make([]int, slots), make([]int, slots), -1
+	r.kvSnapSrc = make([]snapSrc, slots)
 	for s := range r.kvDemoted {
 		r.kvDropDemoted(s)
 	}
@@ -762,6 +763,7 @@ type kvState struct {
 	kvDemoted   []*cudaKVSnapshot
 	kvHost      decoder.KVHostBudget
 	kvValid     []int
+	kvSnapSrc   []snapSrc     // per slot, the snapshot segments its rows still are (kvsnapseg.go)
 	kvFloor     []int         // per slot, the shortest prefix it answers for: a wrapped upload holds no sliding-layer rows below its base, so a shorter prefix's window has none (0: any)
 	kvCopySrc   int           // the slot a copy is reading, out of a reclaim's reach and its host copy not droppable; -1 when none
 	kvUpload    *kvUploadPass // the upload in progress, nil when none

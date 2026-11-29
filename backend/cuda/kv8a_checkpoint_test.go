@@ -514,7 +514,7 @@ func TestKV8Mamba_snapshotRestoreEqualsColdAndPlantsAreRed(t *testing.T) {
 		kv8aPrefill(t, m, r, other, 0) // another conversation takes the slot
 		switch plant {
 		case "the conv window zeroed":
-			buf := s.hostRows()
+			buf := s.recRows()
 			for _, d := range s.rec {
 				clear(buf[d.winOff : d.winOff+d.winWords])
 			}
@@ -554,14 +554,14 @@ func TestKVSnapHost_aSnapshotPinsNothing(t *testing.T) {
 				t.Errorf("taking a snapshot left %d page-locked host buffers, %d before", n, before)
 			}
 			s := snap.(*cudaKVSnapshot)
-			if got := int64(len(s.hostRows())) * 4; got != s.Bytes() || got != r.KVSnapshotBytes(128) {
+			if got := s.heldBytes(); got != s.Bytes() || got != r.KVSnapshotBytes(128) {
 				t.Errorf("the snapshot holds %d host bytes, Bytes() %d, KVSnapshotBytes %d", got, s.Bytes(), r.KVSnapshotBytes(128))
 			}
 			if !snap.Serves(128) {
 				t.Fatal("a fresh snapshot does not serve its own end")
 			}
 			snap.Release()
-			if s.hostRows() != nil || snap.Serves(128) {
+			if s.heldBytes() != 0 || snap.Serves(128) {
 				t.Errorf("a released snapshot still holds its rows or serves a restore")
 			}
 			if err := r.RestoreKV(snap, 0, 128); err == nil {
