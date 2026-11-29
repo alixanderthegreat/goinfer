@@ -48,6 +48,7 @@ func (a ngramSamplerAdapter) DistVector(logits []float32) []float64 {
 func (a ngramSamplerAdapter) DistVectorHist(logits []float32, hist []int) []float64 {
 	return a.s.distVectorHist(logits, hist)
 }
+func (a ngramSamplerAdapter) NeedsHistory() bool { return a.s.needsHistory() }
 func (a ngramSamplerAdapter) SpecStep(p []float64, draftTok int) (int, bool) {
 	return a.s.specStep(p, draftTok)
 }

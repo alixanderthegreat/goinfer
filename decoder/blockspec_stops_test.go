@@ -1,6 +1,10 @@
 package decoder
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/townsendmerino/goinfer/internal/runtime/specdecode"
+)
 
 // The block-spec loop's stop set must equal the one plain decoding uses. Every other speculative loop calls
 // target.isStop(tok, sp); this one must not rebuild the set from Cfg.EOSIDs() alone, which misses
@@ -15,7 +19,7 @@ func TestBlockSpec_stopSetAgreesWithPlainDecoding(t *testing.T) {
 	sp := SamplingParams{StopIDs: []int{151668}}
 	opt := BlockSpecOptions{StopIDs: sp.StopIDs}
 
-	got := blockSpecStopSet(m, opt)
+	got := specdecode.StopSet(m.eosIDs, opt.StopIDs) // as BlockSpec.generate builds it
 	for id := range 151700 {
 		if got[id] != m.isStop(id, sp) {
 			t.Fatalf("token %d: block-spec stop=%v, plain decoding stop=%v — the two paths would "+

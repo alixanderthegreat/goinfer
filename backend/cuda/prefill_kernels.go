@@ -255,7 +255,7 @@ func (r *cudaResident) FastPrefillFloor() int {
 	if r.actG32 {
 		return 0 // choosePassKernels keeps every per-32 pass on the exact kernels
 	}
-	attn := r.fastAttn && (r.bAttnFused64 != (Pipeline{}) || r.bAttnFused128 != (Pipeline{}))
+	attn := r.fastAttn && (r.bAttnFused64 != (Pipeline{}) || r.bAttnFused128 != (Pipeline{}) || r.bAttnFused256 != (Pipeline{}))
 	gemm := r.fastGemm && r.bGemmMMA != (Pipeline{})
 	if !attn && !gemm {
 		return 0
@@ -266,9 +266,18 @@ func (r *cudaResident) FastPrefillFloor() int {
 // attnFusedShmem is the dynamic shared memory attn_fused needs: Ksh[BN][hd+KPAD] plus Vtsh[hd][BN+KPAD], in halves. It
 // is constant in K, unlike the exact path's (maxNWin+128)*4 scratch, so a layer it serves is not held to
 // singleBlockAttnShmemLimit's span bound (checkPrefillShmem).
+//
+// hd 256 runs 32-key tiles (attn_fused_hd256, BNT = 32 in attn_fused.cu): ~37 KB, inside the default limit.
 func attnFusedShmem(hd int) uint32 {
-	return uint32(2 * (attnFusedBM*(hd+attnFusedKPAD) + hd*(attnFusedBM+attnFusedKPAD)))
+	bn := attnFusedBM
+	if hd == 256 {
+		bn = attnFusedHD256BN
+	}
+	return uint32(2 * (bn*(hd+attnFusedKPAD) + hd*(bn+attnFusedKPAD)))
 }
+
+// attnFusedHD256BN is attn_fused_hd256's key tile (its BNT).
+const attnFusedHD256BN = 32
 
 // attnFusedFor returns the fused pipeline serving this head dim, or the zero Pipeline. hd 64 and 128 are the two
 // instantiations attn_fused.cu emits; any other hd, or a build where the module did not load, is served by attn_batched,
@@ -279,6 +288,8 @@ func (r *cudaResident) attnFusedFor(hd int) (Pipeline, uint32) {
 		return r.bAttnFused64, attnFusedShmem(64)
 	case 128:
 		return r.bAttnFused128, attnFusedShmem(128)
+	case 256:
+		return r.bAttnFused256, attnFusedShmem(256)
 	}
 	return Pipeline{}, 0
 }
@@ -294,7 +305,7 @@ func (r *cudaResident) attnFusedFor(hd int) (Pipeline, uint32) {
 // including TestPipelineLint_boundKernelsAreLaunched, which flags a field bound at every model load and launched by
 // nothing.
 func (r *cudaResident) useAttnFused(hd, M int) (uint32, bool) {
-	if r.forceExactKernels || !r.fastAttn || r.attnCap != 0 || M < attnFusedMinRows || !r.aboveFastPrefillFloor() {
+	if r.forceExactKernels || !r.fastAttn || r.attnCap != 0 || M < r.attnFusedRowFloor() || !r.aboveFastPrefillFloor() {
 		return 0, false
 	}
 	p, sh := r.attnFusedFor(hd)
@@ -304,9 +315,29 @@ func (r *cudaResident) useAttnFused(hd, M int) (uint32, bool) {
 	return sh, true
 }
 
+// attnFusedRowFloor is the fewest rows a pass takes the fused attention at: attnFusedMinRows (a shorter pass does not fill a
+// 64-row query tile), except on a Gated-DeltaNet model whose attention layers have no sliding window, where it is one. Without a
+// window a row's fused result depends only on its own keys and the key tiles counted from position 0, not on the pass it lands in,
+// so taking every row keeps it row-free, as gemm_w4a8_tc80 is (gemmRowFree): a recurrent prompt continued from a snapshot must
+// equal the same prompt prefilled cold, and a tail pass under the floor would otherwise give its rows the exact kernel.
+func (r *cudaResident) attnFusedRowFloor() int {
+	if r.dnet == nil {
+		return attnFusedMinRows
+	}
+	for l := range r.layers {
+		if r.layers[l].window > 0 {
+			return attnFusedMinRows
+		}
+	}
+	return 1
+}
+
 // gemmMMAMinRows: tensor cores lose below a warp's worth of rows, so M<16 takes gemv_w4a8_rn, the exact path. 16 is two
 // m8n8k16 M-tiles. The kernel's tile geometry is launchgeom's GemmMMA*.
 const gemmMMAMinRows = 16
+
+// gemvTileMinRows: below a token tile of rows gemv_w4a8_tile computes mostly padding, and gemv_w4a8_rn, the same result, serves.
+const gemvTileMinRows = launchgeom.GemvTileTokens
 
 // useGemmMMA is the ONE place the L3 kernel is chosen. Every "no" means gemv_w4a8_rn, the exact path, bit-identical to
 // the M=1 decode GEMV and what the parity gates run. forceExactKernels makes that unconditional for any prefillCore tail
@@ -315,14 +346,18 @@ const gemmMMAMinRows = 16
 // The K constraint is not defensive padding: the kernel contracts 32 elements per group scale and 8 per packed weight
 // word, so a K that is not a multiple of 32 would misalign the group-scale fold. The exact path serves such a shape
 // correctly.
+//
+// gemm_w4a8_tc80 (sm_80+) has no M floor: it tiles down to one row, and taking every row of a fast pass keeps a row's result
+// independent of the pass it lands in (gemmRowFree), which a recurrent prompt continued from a snapshot relies on.
 func (r *cudaResident) useGemmMMA(kind string, K, M int) bool {
-	return !r.forceExactKernels && r.fastGemm && kind == "int4" && M >= gemmMMAMinRows &&
-		r.aboveFastPrefillFloor() && r.bGemmMMA != (Pipeline{}) && K%32 == 0
+	tc := r.bGemmTC64 != (Pipeline{})
+	return !r.forceExactKernels && r.fastGemm && kind == "int4" && (tc || M >= gemmMMAMinRows && r.bGemmMMA != (Pipeline{})) &&
+		r.aboveFastPrefillFloor() && K%32 == 0
 }
 
-// bGemvB launches the batched GEMV for a projection. int4 uses gemm_w4a8_mma when useGemmMMA selects it, else the
-// register-blocked gemv_w4a8_rn (RN rows per warp), bit-identical to the M=1 GEMV because each row keeps its own
-// accumulator across all K. int8 uses gemv_w8a8_batched, bit-identical to gemv_w8a8_fwd by construction (exact int32
+// bGemvB launches the batched GEMV for a projection. int4 uses gemm_w4a8_mma when useGemmMMA selects it, else the exact
+// path: gemv_w4a8_tile from gemvTileMinRows rows, the register-blocked gemv_w4a8_rn (RN rows per warp) below, both
+// bit-identical to the M=1 GEMV because each row keeps its own per-lane accumulators across all K. int8 uses gemv_w8a8_batched, bit-identical to gemv_w8a8_fwd by construction (exact int32
 // accumulation, so tiling M changes no element).
 func (r *cudaResident) bGemvB(wt cudaWQ, a, as Buffer, bias KernelArg, dst Buffer, M int, accum int32) error {
 	if c := r.stepChunk; c.split && c.rows > 0 {
@@ -347,6 +382,25 @@ func (r *cudaResident) bGemvRows(wt cudaWQ, a, as Buffer, bias KernelArg, dst Bu
 	}
 	switch wt.kind {
 	case "int4":
+		if r.useGemmMMA(wt.kind, wt.K, M) && r.bGemmTC64 != (Pipeline{}) {
+			// L3 on sm_80+: gemm_w4a8_tc80 at the token tile this pass's width takes (launchgeom.GemmTC80Tile).
+			bm := launchgeom.GemmTC80Tile(M)
+			gx, gy := launchgeom.GemmTC80Grid(wt.N, M, bm)
+			cfg := LaunchConfig{GridX: gx, GridY: gy, GridZ: 1, BlockX: launchgeom.GemmTC80Threads, BlockY: 1, BlockZ: 1}
+			args := []KernelArg{Arg(wt.W), Arg(a), Arg(wt.ws16), Arg(as), bias,
+				gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K / 8)), gpu.ArgValue(int32(wt.K / 32)),
+				gpu.ArgValue(int32(M)), Arg(dst), gpu.ArgValue(accum)}
+			r.fastGemmLaunches++
+			switch bm {
+			case 16:
+				return r.launch(r.bGemmTC16, cfg, args...)
+			case 32:
+				return r.launch(r.bGemmTC32, cfg, args...)
+			case 48:
+				return r.launch(r.bGemmTC48, cfg, args...)
+			}
+			return r.launch(r.bGemmTC64, cfg, args...)
+		}
 		if r.useGemmMMA(wt.kind, wt.K, M) {
 			// L3: block tile 64(M) x 64(N), 4 warps, activation panel staged in shared.
 			gx, gy := launchgeom.GemmMMAGrid(wt.N, M)
@@ -354,6 +408,14 @@ func (r *cudaResident) bGemvRows(wt cudaWQ, a, as Buffer, bias KernelArg, dst Bu
 				BlockX: launchgeom.GemmMMAThreads, BlockY: 1, BlockZ: 1, SharedMemBytes: launchgeom.GemmMMAShmem()}
 			r.fastGemmLaunches++
 			return r.launch(r.bGemmMMA, cfg, Arg(wt.W), Arg(a), Arg(wt.ws16), Arg(as), bias,
+				gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/8)), gpu.ArgValue(int32(wt.K/32)),
+				gpu.ArgValue(int32(M)), Arg(dst), gpu.ArgValue(accum))
+		}
+		if M >= gemvTileMinRows && r.bGemvTile != (Pipeline{}) {
+			// The exact path, tiled: bit-identical to gemv_w4a8_rn, so the exact class, forceExactKernels included, takes it.
+			gx, gy := launchgeom.GemvTileGrid(wt.N, M)
+			cfg := LaunchConfig{GridX: gx, GridY: gy, GridZ: 1, BlockX: launchgeom.GemvTileWarps * 32, BlockY: 1, BlockZ: 1}
+			return r.launch(r.bGemvTile, cfg, Arg(wt.W), Arg(a), Arg(wt.ws16), Arg(as), bias,
 				gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/8)), gpu.ArgValue(int32(wt.K/32)),
 				gpu.ArgValue(int32(M)), Arg(dst), gpu.ArgValue(accum))
 		}

@@ -292,7 +292,17 @@
           "cells": [
             "off",
             "`=33,32` (layers per device, in device order) or `=even`",
-            "CUDA layer split: run a model too large for one device across several, each holding a contiguous range of layers on its own device (the first range on device 0), the residual stream copied between them once per token through host memory. Each range is the single-device resident restricted to its layers; only the last holds the final norm and LM head. Prefill and speculative verify run token by token through it. Declines Gemma 4 per-layer embeddings, KV-shared layers and the MoE expert cache, which would need state across a boundary."
+            "CUDA layer split: run a model too large for one device across several, each holding a contiguous range of layers on its own device (the first range on device 0), the residual stream copied between them once per token through host memory. Each range is the single-device resident restricted to its layers; only the last holds the final norm and LM head. Prefill and speculative verify run in batched passes, each range handing every row's residual stream to the next; a recurrent model's prefill runs the ranges at once over pass-sized chunks, each range a chunk behind the one before, bit-identical to range after range; prefix snapshots, the recurrent checkpoint and a recurrent model's marked prefill are taken on every range together, so a conversation is reused as on one device. Declines Gemma 4 per-layer embeddings, KV-shared layers and the MoE expert cache, which would need state across a boundary."
+          ]
+        },
+        {
+          "vars": [
+            "GOINFER_MTP"
+          ],
+          "cells": [
+            "off",
+            "`=1`",
+            "Keeps a checkpoint's NextN/MTP draft head when it has one (Qwen3.5/3.6/3.8 GGUFs that kept the block: `nextn_predict_layers` 1 and the `blk.<N>.nextn.*` tensors), as `Weights.MTP`, instead of skipping it. A direct GGUF load only. The main forward never reads it; it is the draft head for speculative decoding. A checkpoint without the head loads as before."
           ]
         },
         {
@@ -434,6 +444,14 @@
           ],
           "cells": [
             "CUDA split-KV attention rollback knob (sibling of `GOINFER_SPLITKV_MIN_KEYS`)."
+          ]
+        },
+        {
+          "vars": [
+            "GOINFER_CUDA_DELTANET_EXACT_PREFILL"
+          ],
+          "cells": [
+            "`1` keeps a Gated-DeltaNet model's CUDA prefill on the exact kernels, bit-identical to decode, as it ran before the fast levers were allowed on it (unset = DeltaNet takes them above the floor; their drift from the exact path stays inside the band a one-ulp nudge of the input makes, `docs/code-notes/cuda.md`). Mamba models stay exact either way."
           ]
         },
         {

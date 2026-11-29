@@ -240,7 +240,7 @@ func kv7DemoteAndPromote(t *testing.T, kv string) {
 			t.Fatalf("stats after the release: demoted %d, used %d; the copy is %d bytes", st.Demoted, st.Used, held)
 		}
 		if plant {
-			clear(r.kvDemoted[1].hostRows())
+			r.kvDemoted[1].clearHost()
 		}
 		blocks, err := r.PromoteKV(1, conv)
 		if err != nil {
@@ -609,7 +609,7 @@ func TestKV7_copyFromDemotedIsBitExact(t *testing.T) {
 		m, r := kv7Load(t, 4, 1<<30)
 		conv, ids := kv7Release(t, m, r)
 		if plant {
-			clear(r.kvDemoted[1].hostRows())
+			r.kvDemoted[1].clearHost()
 		}
 		r.SetKVSlotBusy(2, true) // the continuations below take blocks from slot 0, the borrower, and not from this
 		t.Cleanup(func() { r.SetKVSlotBusy(2, false) })
@@ -2243,4 +2243,21 @@ func TestKV4_batchedStepEvictsTheLeastRecentlyWrittenIdleSlot(t *testing.T) {
 	if want := before[0] - 2; free != want {
 		t.Errorf("%d blocks free after the step, want %d (slot 0's %d less the two the rows took)", free, want, before[0])
 	}
+}
+
+// clearHost zeroes every row and state word s holds in host memory.
+func (s *cudaKVSnapshot) clearHost() {
+	for _, g := range s.segs {
+		clear(g.rows())
+	}
+	clear(s.recRows())
+}
+
+// heldBytes is the host memory s's segments and state hold.
+func (s *cudaKVSnapshot) heldBytes() int64 {
+	n := int64(len(s.recRows()))
+	for _, g := range s.segs {
+		n += int64(len(g.rows()))
+	}
+	return n * 4
 }

@@ -195,6 +195,12 @@ func (s *buildState) bindPrefillKernels(r *cudaResident, bv decoder.BackendModel
 			} else {
 				ok = false
 			}
+			// The tiled exact GEMV: a load failure leaves bGemvTile zero and every pass on gemv_w4a8_rn, the same result.
+			if tmod, e := r.dev.CompileLibrary(gemvTilePTX); e == nil {
+				if r.bGemvTile, e = r.dev.NewComputePipeline(tmod, "gemv_w4a8_tile"); e != nil {
+					r.bGemvTile = Pipeline{}
+				}
+			}
 			// int8 batched GEMV: own module, own file; the audited PTX is untouched.
 			if w8mod, e5 := r.dev.CompileLibrary(gemvW8BatchedPTX); e5 == nil {
 				load(&r.bW8, w8mod, "gemv_w8a8_batched")
@@ -319,6 +325,8 @@ func (s *buildState) bindFastPrefill(r *cudaResident, m *decoder.Model) {
 	// GOINFER_CUDA_FAST_PREFILL=0 or Options.ExactPrefill keeps the exact path. Own module, prefill_batched.ptx untouched. A
 	// load failure is not fatal: bAttnFused* stay zero and every selection site falls back to attn_batched, the exact path.
 	r.fastAttn, r.fastGemm = fastPrefillEnabled(r.knobValue("GOINFER_CUDA_FAST_PREFILL"))
+	r.dnetExactPrefill = r.knobValue("GOINFER_CUDA_DELTANET_EXACT_PREFILL") == "1"
+	r.gemmRowFree = false // set below if gemm_w4a8_tc80 loads
 	if m.ExactPrefill() { // Options.ExactPrefill: this model's prefill stays on the exact path
 		r.fastAttn, r.fastGemm = false, false
 	}
@@ -333,6 +341,7 @@ func (s *buildState) bindFastPrefill(r *cudaResident, m *decoder.Model) {
 			}
 			loadF(&r.bAttnFused64, "attn_fused_hd64")
 			loadF(&r.bAttnFused128, "attn_fused_hd128")
+			loadF(&r.bAttnFused256, "attn_fused_hd256")
 			if bmod, eb := r.compileKV(r.kvPTX8(attnFusedBMPTX, attnFusedBMKV16PTX, attnFusedBMKV8PTX)); eb == nil {
 				loadF2 := func(dst *Pipeline, name string) {
 					if pl, pe := r.dev.NewComputePipeline(bmod, name); pe == nil {
@@ -366,6 +375,25 @@ func (s *buildState) bindFastPrefill(r *cudaResident, m *decoder.Model) {
 				}
 			}
 			loadG(&r.bGemmMMA, "gemm_w4a8_mma")
+		}
+		// Its sm_80 successor, own module: compute_80 PTX, which the driver refuses to JIT for an older device, leaving the four
+		// pipelines zero and gemm_w4a8_mma in charge. All four or none: a pass of any width must find its tile.
+		if tmod, e8 := r.dev.CompileLibrary(gemmTC80PTX); r.fastGemm && e8 == nil {
+			var tiles [4]Pipeline
+			ok := true
+			for i, name := range []string{"gemm_w4a8_tc80_bm16", "gemm_w4a8_tc80_bm32", "gemm_w4a8_tc80_bm48", "gemm_w4a8_tc80_bm64"} {
+				pl, pe := r.dev.NewComputePipeline(tmod, name)
+				ok = ok && pe == nil
+				tiles[i] = pl
+			}
+			if ok {
+				loadT := func(dst *Pipeline, pl Pipeline) { *dst = pl }
+				r.gemmRowFree = true
+				loadT(&r.bGemmTC16, tiles[0])
+				loadT(&r.bGemmTC32, tiles[1])
+				loadT(&r.bGemmTC48, tiles[2])
+				loadT(&r.bGemmTC64, tiles[3])
+			}
 		}
 	}
 }

@@ -79,6 +79,7 @@ func (r *cudaResident) kvWriteBegin(s, from int) kvSlotWrite {
 	if w.fresh {
 		w.from = 0
 	}
+	r.kvSnapWritten(s, w.from)
 	return w
 }
 

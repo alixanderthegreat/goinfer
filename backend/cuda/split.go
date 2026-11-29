@@ -160,10 +160,20 @@ func boolInt(b bool) int {
 // returns the logits. It offers only the base contract; the decoder runs prefill and verify through it token by token.
 type splitResident struct {
 	parts []*cudaResident
+	// promptEnd is the whole prompt's end while PrefillLastMarked runs its two prefills, so both halves judge the fast-prefill floor on
+	// it; zero otherwise.
+	promptEnd int
 
 	// batchedPrefills counts PrefillLast calls that ran batched through every range, so a test can tell the batched path from
 	// the decoder's sequential fallback.
 	batchedPrefills atomic.Int64
+	// pipelinedPrefills counts the batched prefills that ran the ranges at once (prefillPipelined).
+	pipelinedPrefills atomic.Int64
+	// pipelineOff runs every prefill range after range, as before the pipeline: a test's comparison.
+	pipelineOff bool
+
+	// capAt places each armed capture tap: its range and its slot among that range's taps (SetBatchedCapture, mtp.go).
+	capAt [][2]int
 }
 
 var _ decoder.ResidentForward = (*splitResident)(nil)
@@ -308,7 +318,7 @@ func (s *splitResident) ResidentSubsystems() decoder.ResidentSubsystems {
 	return decoder.ResidentSubsystems{
 		Decode:  splitDecodeSub{s: s},
 		Prefill: splitPrefillSub{s: s},
-		KV:      decoder.NoopResidentKV{},
+		KV:      splitKVSub{s: s},
 		Runtime: splitRuntimeSub{s: s},
 	}
 }
@@ -328,6 +338,34 @@ func (s *splitResident) PrefillLast(ctx context.Context, embeddings [][]float32,
 		if err := p.checkCap(startPos, len(embeddings)); err != nil {
 			return nil, err
 		}
+	}
+
+	// Every range's passes belong to this one prompt prefill, whose floor is the whole prompt's (a marked prefill's halves included).
+	end := max(startPos+len(embeddings), s.promptEnd)
+	for _, p := range s.parts {
+		p.splitOrdinary, p.splitPromptLen = true, end
+	}
+	defer func() {
+		for _, p := range s.parts {
+			p.splitOrdinary, p.splitPromptLen = false, 0
+		}
+	}()
+
+	w := s.pipelineWidth()
+	if w > 0 {
+		w = pipelineChunk(len(embeddings), w, len(s.parts))
+	}
+	if w > 0 && len(embeddings) > w {
+		logits, committed, err := s.prefillPipelined(ctx, embeddings, startPos, w)
+		if committed {
+			if err == nil {
+				s.batchedPrefills.Add(1)
+				s.pipelinedPrefills.Add(1)
+			}
+			return logits, err
+		}
+		// Range 0 failed on the first chunk and nothing is written anywhere: the prompt runs range after range below, which retries
+		// a pass that ran out of memory at half the width and reports a decline as one.
 	}
 
 	rows := embeddings
@@ -358,6 +396,11 @@ type splitPrefillSub struct {
 func (p splitPrefillSub) PrefillAvailable() bool { return true }
 func (p splitPrefillSub) PrefillLast(ctx context.Context, embeddings [][]float32, startPos int) ([]float32, error) {
 	return p.s.PrefillLast(ctx, embeddings, startPos)
+}
+func (p splitPrefillSub) PrefillMarkedAvailable() bool { return p.s.recurrent() }
+func (p splitPrefillSub) PrefillMarkAlign() int        { return p.s.prefillMarkAlign() }
+func (p splitPrefillSub) PrefillLastMarked(ctx context.Context, embeddings [][]float32, startPos, mark int, at func(pos int)) ([]float32, error) {
+	return p.s.PrefillLastMarked(ctx, embeddings, startPos, mark, at)
 }
 func (p splitPrefillSub) PrefillPathInfo() (bool, string, bool) {
 	return true, "layer split: batched passes per range, residual rows handed between devices", true
@@ -408,6 +451,8 @@ func (r splitRuntimeSub) ResidentCaps() decoder.ResidentCaps {
 // wait in its arena for FoldVerified, and the residual stream after its layers comes back for the next range. A range with no
 // recurrent layer has nothing to keep and runs ResidualAll.
 func (r *cudaResident) verifyResiduals(rows [][]float32, startPos int) ([][]float32, error) {
+	r.faVerifyResidual = true // its rows attend on the lane, as the last range's verify and every range's decode do
+	defer func() { r.faVerifyResidual = false }()
 	a := r.dnSpec
 	if r.dnet == nil {
 		return r.ResidualAll(context.Background(), rows, startPos)
@@ -457,6 +502,23 @@ func (s *splitResident) VerifyLastNArgmax(embeddings [][]float32, startPos int) 
 	return last.VerifyLastNArgmax(rows, startPos)
 }
 
+// VerifyLastNLogits is VerifyLastNArgmax returning every row's logits from the last range (specdecode.LogitsVerifier).
+func (s *splitResident) VerifyLastNLogits(embeddings [][]float32, startPos int) ([][]float32, error) {
+	rows := embeddings
+	for i, p := range s.parts[:len(s.parts)-1] {
+		out, err := p.verifyResiduals(rows, startPos)
+		if err != nil {
+			return nil, fmt.Errorf("layer split: range %d verify: %w", i, err)
+		}
+		rows = out
+	}
+	last := s.last()
+	if last.dnet == nil {
+		return last.PrefillLastN(rows, startPos)
+	}
+	return last.VerifyLastNLogits(rows, startPos)
+}
+
 // eachRecurrent runs f on every range that keeps recurrent state.
 func (s *splitResident) eachRecurrent(f func(p *cudaResident) error) error {
 	for i, p := range s.parts {
@@ -472,7 +534,33 @@ func (s *splitResident) eachRecurrent(f func(p *cudaResident) error) error {
 
 // PrefillLastNArgmax runs every row through every range and returns each row's argmax: the ordinary batched verify.
 func (s *splitResident) PrefillLastNArgmax(embeddings [][]float32, startPos int) ([]int, error) {
-	rows := embeddings
+	rows, err := s.residualsBeforeLast(embeddings, startPos)
+	if err != nil {
+		return nil, err
+	}
+	return s.last().PrefillLastNArgmax(rows, startPos)
+}
+
+// PrefillSeedArgmax runs a prompt through every range and returns its last row's argmax: the head runs over that row alone, where
+// PrefillLastNArgmax runs it over every row. It is PrefillLast and an argmax, as one device's is, so a block-spec seed (an MTP
+// head's, its taps armed) takes the pipelined prefill.
+func (s *splitResident) PrefillSeedArgmax(embeddings [][]float32, startPos int) (int, error) {
+	// No context, as one device's PrefillSeedArgmax: decoder.ResidentRuntimeSubsystem carries none.
+	row, err := s.PrefillLast(context.Background(), embeddings, startPos)
+	if err != nil {
+		return 0, err
+	}
+	best := 0
+	for i, v := range row {
+		if v > row[best] {
+			best = i
+		}
+	}
+	return best, nil
+}
+
+// residualsBeforeLast runs rows through every range but the last, in batched passes, returning the residual rows the last takes.
+func (s *splitResident) residualsBeforeLast(rows [][]float32, startPos int) ([][]float32, error) {
 	for i, p := range s.parts[:len(s.parts)-1] {
 		out, err := p.ResidualAll(context.Background(), rows, startPos)
 		if err != nil {
@@ -480,7 +568,7 @@ func (s *splitResident) PrefillLastNArgmax(embeddings [][]float32, startPos int)
 		}
 		rows = out
 	}
-	return s.last().PrefillLastNArgmax(rows, startPos)
+	return rows, nil
 }
 
 // RecurrentSpecAvailable: every recurrent range has the fold path (one without recurrent state needs none).
@@ -507,6 +595,10 @@ func (r splitRuntimeSub) VerifyLastNArgmax(embeddings [][]float32, startPos int)
 	return r.s.VerifyLastNArgmax(embeddings, startPos)
 }
 
+func (r splitRuntimeSub) VerifyLastNLogits(embeddings [][]float32, startPos int) ([][]float32, error) {
+	return r.s.VerifyLastNLogits(embeddings, startPos)
+}
+
 // FoldVerified marks the last verify's first n rows committed in every recurrent range.
 func (r splitRuntimeSub) FoldVerified(n int) error {
 	return r.s.eachRecurrent(func(p *cudaResident) error { return p.FoldVerified(n) })
@@ -520,6 +612,11 @@ func (r splitRuntimeSub) FlushFold() error {
 // DropFold forgets the marked and verified rows in every recurrent range.
 func (r splitRuntimeSub) DropFold() {
 	_ = r.s.eachRecurrent(func(p *cudaResident) error { p.DropFold(); return nil })
+}
+
+func (r splitRuntimeSub) SeedArgmaxAvailable() bool { return true }
+func (r splitRuntimeSub) PrefillSeedArgmax(embeddings [][]float32, startPos int) (int, error) {
+	return r.s.PrefillSeedArgmax(embeddings, startPos)
 }
 
 func (r splitRuntimeSub) LastNArgmaxAvailable() bool { return true }

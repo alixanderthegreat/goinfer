@@ -91,6 +91,13 @@ var prefillG32PTX []byte
 //go:embed testdata/gemv_w4a8_rn.ptx
 var gemvRNPTX []byte
 
+// gemvTilePTX: gemv_w4a8_tile, the exact batched int4 GEMV tiled over tokens: a block stages each K slice of its tokens'
+// activations in shared memory once for all its warps. Bit-identical to gemv_w4a8_rn (the same per-lane word order, fold and
+// reduce); the prefill's int4 projection at M >= gemvTileMinRows.
+//
+//go:embed testdata/gemv_w4a8_tile.ptx
+var gemvTilePTX []byte
+
 // gluePTX: the per-token elementwise/attention glue: rmsnorm_quant, quant_vec, rope, attention (GQA online softmax),
 // swiglu_quant, residual. The audited trio is pinned at NVRTC 12.6.85 by cuda/testdata/REGEN.md's procedure, which also
 // records the per-kernel hash audit.
@@ -250,6 +257,12 @@ var towerBasePTX []byte
 //
 //go:embed testdata/gemm_w4a8_mma.ptx
 var gemmMMAPTX []byte
+
+// gemmTC80PTX: gemm_w4a8_tc80, gemm_w4a8_mma's sm_80 successor (m16n8k32, staged weights, ldmatrix), in token tiles of 16, 32,
+// 48 and 64 rows. compute_80 PTX, unlike the rest of this directory: an older device fails to load it and keeps gemm_w4a8_mma.
+//
+//go:embed testdata/gemm_w4a8_tc80.ptx
+var gemmTC80PTX []byte
 
 // moePTX: sparse mixture-of-experts — moe_route (on-GPU router), gemv_f32_a8 (the f32 router
 // projection), gemv_w4a8_moe / _wacc (indexed stacked-expert GEMVs), shared_gate_combine.

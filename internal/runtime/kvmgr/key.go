@@ -14,6 +14,7 @@ package kvmgr
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"slices"
 )
 
 // BlockRows is B: the positions in one logical block. A multiple of 64 is what every kernel's key tile allows
@@ -215,6 +216,9 @@ func classAt(classes []ClassRun, p int) Class {
 	}
 	return ClassUnknown
 }
+
+// ClassesAgree reports whether two class runs say the same producer class for each of the first n rows.
+func ClassesAgree(a, b []ClassRun, n int) bool { return slices.Equal(clipClasses(a, n), clipClasses(b, n)) }
 
 // clipClasses is classes restricted to rows [0, n), with adjacent runs of one class merged.
 func clipClasses(classes []ClassRun, n int) []ClassRun {

@@ -254,6 +254,9 @@ func (r *cudaResident) knobValue(name string) string { v, _ := r.lookupKnob(name
 // round-trip per token. BuildResident decides which families it takes (dense, MoE, MLA, Gated-DeltaNet, ...), with
 // mixed int4/int8/f32 weights as the real q4_k_m checkpoint stores them.
 type cudaResident struct {
+	// companions close with this resident, first: what was attached to it on a device context of its own (the MTP head, mtp.go).
+	companions []func() error
+
 	// prog is the model's program (decoder.Model.Program), shared and read-only, decoded into each layer's walk.
 	prog *program.Program
 	line string // the plan line (a mem line) the allocation helpers lease on: onLine sets it
@@ -841,6 +844,10 @@ func (r *cudaResident) resetState() error {
 // Returns error to satisfy io.Closer (see the assertion in backend.go); the native releases are best-effort and
 // cannot meaningfully fail, so it always returns nil.
 func (r *cudaResident) Close() error {
+	for _, c := range r.companions {
+		_ = c() // a companion (the MTP head's resident) runs on its own executor: close it before this one's
+	}
+	r.companions = nil
 	if r.reqCh == nil {
 		return nil
 	}
@@ -1185,6 +1192,17 @@ func (r *cudaResident) sharedExpert(Ly *cudaLayer, mq, mSc, x Buffer) error {
 // (non-m-RoPE) call; only Qwen2.5-VL decode past an image block needs them to differ (see
 // gemv_fwd.cu's rope_kv doc comment). pos alone still drives KV storage/attention range.
 func (r *cudaResident) launchToken(emb []float32, pos, ropePos int, head bool) error {
+	if r.pleP > 0 && len(emb) != r.embLen {
+		// An E-model row is [hidden ‖ nLayers*P]. A short row would leave the PLE tail stale from the previous token, and a plain hidden-sized
+		// row (what every other model passes) would silently read the previous token's inputs: refuse by length, here, for every entry point.
+		return fmt.Errorf("cuda: Gemma 4 E-model embedding row has %d floats, want %d (hidden %d + %d layers x PLE width %d)", len(emb), r.embLen, r.hidden, r.nLayers, r.pleP)
+	}
+	return r.launchRow(func() error { return r.uploadEmb(emb) }, pos, ropePos, head)
+}
+
+// launchRow is launchToken with the token's input row written into r.x by put, queued on r.stream before the layers: an upload
+// for a token, or a projection on the device (the MTP head's eh_proj).
+func (r *cudaResident) launchRow(put func() error, pos, ropePos int, head bool) error {
 	r.launchErr = nil // reset the sticky launch-error accumulator for this token
 	nullBias := ArgNull()
 	// qTempScale (Ministral 3, FeatAttnTemp): computed ONCE per token (the same
@@ -1195,12 +1213,7 @@ func (r *cudaResident) launchToken(emb []float32, pos, ropePos int, head bool) e
 	if e := r.kvEnsure(pos, 1); e != nil {
 		return e
 	}
-	if r.pleP > 0 && len(emb) != r.embLen {
-		// An E-model row is [hidden ‖ nLayers*P]. A short row would leave the PLE tail stale from the previous token, and a plain hidden-sized
-		// row (what every other model passes) would silently read the previous token's inputs: refuse by length, here, for every entry point.
-		return fmt.Errorf("cuda: Gemma 4 E-model embedding row has %d floats, want %d (hidden %d + %d layers x PLE width %d)", len(emb), r.embLen, r.hidden, r.nLayers, r.pleP)
-	}
-	if e := r.uploadEmb(emb); e != nil {
+	if e := put(); e != nil {
 		return e
 	}
 	if r.cacheProf {

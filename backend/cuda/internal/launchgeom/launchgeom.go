@@ -101,6 +101,21 @@ func GemvRNGridX(n int) int {
 	return (warps + perBlock - 1) / perBlock
 }
 
+// GemvTileRows, GemvTileTokens and GemvTileWarps equal TRN, TTM and TWARPS in gemv_w4a8_tile.cu: a block of GemvTileWarps
+// warps computes GemvTileWarps*GemvTileRows output rows over GemvTileTokens tokens, staging their activations in shared memory
+// once for every warp. Results are bit-identical for any tile. TestGemvTile_matchesCuDefines holds them to the .cu.
+const (
+	GemvTileRows   = 2
+	GemvTileTokens = 16
+	GemvTileWarps  = 16
+)
+
+// GemvTileGrid is gemv_w4a8_tile's grid for n output rows and m tokens: x over token tiles, so the blocks that share a slice of
+// weight rows run together and read it from L2, y over row tiles.
+func GemvTileGrid(n, m int) (x, y uint32) {
+	return uint32((m + GemvTileTokens - 1) / GemvTileTokens), uint32((n + GemvTileWarps*GemvTileRows - 1) / (GemvTileWarps * GemvTileRows))
+}
+
 // KQuantGemvRows equals KQ_ROWS in actgroup.cu: the rows a warp of the standalone native Q5_K and Q6_K GEMVs (gemv_q5k_g32,
 // gemv_q6k_g32), A1-G0's pick. TestKQuantGemv_matchesCuDefine
 // holds the two together.
@@ -144,6 +159,33 @@ func GemmMMAShmem() uint32 {
 // GemmMMAGrid is gemm_w4a8_mma's grid for an n-column, m-row output: one block a GemmMMABN x GemmMMABM tile.
 func GemmMMAGrid(n, m int) (x, y uint32) {
 	return uint32((n + GemmMMABN - 1) / GemmMMABN), uint32((m + GemmMMABM - 1) / GemmMMABM)
+}
+
+// GemmTC80Threads is TC_WARPS*32 in gemm_w4a8_tc80.cu, and GemmTC80BN its 16*TC_WARPS weight rows a block. The kernel comes in
+// token tiles of 16, 32, 48 and 64 rows (gemm_w4a8_tc80_bm16 .. _bm64); TestGemmTC80_matchesCuDefines holds both to the .cu.
+const (
+	GemmTC80Threads = 128
+	GemmTC80BN      = 64
+)
+
+// GemmTC80Tile is the token tile gemm_w4a8_tc80 runs an m-row pass at: the smallest of 16, 32 and 48 that holds it, else 64,
+// with a pass wider than 64 rows run as several 64-row tiles: a 96- or 128-row tile needs ~150 registers a thread, which leaves
+// room for one block on an SM (docs/task-prefill-gemm-mmq.md measures both).
+func GemmTC80Tile(m int) int {
+	switch {
+	case m <= 16:
+		return 16
+	case m <= 32:
+		return 32
+	case m <= 48:
+		return 48
+	}
+	return 64
+}
+
+// GemmTC80Grid is gemm_w4a8_tc80's grid for an n-column, m-row output at token tile bm: x over weight rows, y over tokens.
+func GemmTC80Grid(n, m, bm int) (x, y uint32) {
+	return uint32((n + GemmTC80BN - 1) / GemmTC80BN), uint32((m + bm - 1) / bm)
 }
 
 // GumbelThreads is GB_THREADS in gumbel.cu, the block size of gumbel_stage1 and gumbel_stage2; each stage-1 thread covers 4

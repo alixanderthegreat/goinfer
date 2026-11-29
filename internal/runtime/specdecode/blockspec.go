@@ -2,6 +2,8 @@ package specdecode
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/decoder/resident"
@@ -69,17 +71,33 @@ func BlockSpecRoundWidth(width, maxTokens, emitted, pos, ctxCap int) int {
 	return width
 }
 
+// BreakEvenDrafter is a block drafter that names its own break-even: the tokens per round below which drafting with it costs
+// more than it saves. A drafter that does not say is held to BreakEvenTokensPerRound.
+type BreakEvenDrafter interface {
+	BreakEvenTokensPerRound() float64
+}
+
 // AcceptanceGuard disables a block drafter that is not paying for itself, per generation.
 type AcceptanceGuard struct {
-	rounds  int
-	tokens  int
-	stopped bool
-	trip    bool
+	rounds    int
+	tokens    int
+	stopped   bool
+	trip      bool
+	breakEven float64
 }
 
 // NewAcceptanceGuard constructs an AcceptanceGuard (tripForTest forces tripping at GuardWindow).
 func NewAcceptanceGuard(tripForTest bool) AcceptanceGuard {
-	return AcceptanceGuard{trip: tripForTest}
+	return AcceptanceGuard{trip: tripForTest, breakEven: BreakEvenTokensPerRound}
+}
+
+// guardFor is NewAcceptanceGuard at rd's own break-even, when it names one.
+func guardFor(rd resident.BlockDrafter, tripForTest bool) AcceptanceGuard {
+	g := NewAcceptanceGuard(tripForTest)
+	if b, ok := rd.(BreakEvenDrafter); ok {
+		g.breakEven = b.BreakEvenTokensPerRound()
+	}
+	return g
 }
 
 // Stopped reports whether the guard has tripped and fallen back to plain decode.
@@ -93,7 +111,7 @@ func (g *AcceptanceGuard) Observe(committed int) bool {
 	g.rounds++
 	g.tokens += committed
 	if g.rounds >= GuardWindow {
-		if g.trip || float64(g.tokens)/float64(g.rounds) < BreakEvenTokensPerRound {
+		if g.trip || float64(g.tokens)/float64(g.rounds) < g.breakEven {
 			g.stopped = true
 			return false
 		}
@@ -120,6 +138,61 @@ type BlockSpecEnv struct {
 	CtxCap        func() int
 	OnRound       func(width, committed int)
 	Emit          func([]int) bool
+
+	// Sampler, when set, verifies by sampling rather than argmax (runBlockSpecSampled): a draft is accepted with the probability the
+	// sampler gives it, and a rejected one is resampled from what remains, as the n-gram loop verifies (verifyNgramPositions), so
+	// the output follows the sampler's distribution exactly. It needs Fold to return logits (LogitsVerifier). A sampler that reads
+	// the sequence so far says so (HistorySampler).
+	Sampler NgramSampler
+	// Cuts, in ascending order past ReuseFrom, split the prompt's prefill: the rows before each Q run as a pass of their own and At(Q)
+	// keeps the state there (residency.Host.AcquireSpec), before the rest is seeded.
+	Cuts []Cut
+}
+
+// Cut is a prefill mark (residency.SpecCut is the same type).
+type Cut = struct {
+	Q  int
+	At func(pos int)
+}
+
+// StopSet is the set of ids that end a block-drafting generation: the model's end-of-generation ids and the request's stop ids.
+func StopSet(eosIDs, stopIDs []int) map[int]bool {
+	eos := make(map[int]bool, len(eosIDs)+len(stopIDs))
+	for _, e := range slices.Concat(eosIDs, stopIDs) {
+		eos[e] = true
+	}
+	return eos
+}
+
+// seedCuts prefills the prompt up to each cut as a pass of its own, hands its captured rows to the drafter, calls the cut, and moves
+// ReuseFrom to it, so the seed that follows starts there.
+func seedCuts(env *BlockSpecEnv, prompt []int) error {
+	for _, c := range env.Cuts {
+		seg := prompt[env.ReuseFrom:c.Q]
+		embs := make([][]float32, len(seg))
+		for i, id := range seg {
+			embs[i] = env.Embed(id)
+		}
+		if _, err := env.SeedAnchor(embs, env.ReuseFrom); err != nil {
+			return err
+		}
+		if err := fuseCaptures(env.RD, env.HiddenDim, env.Host.BatchedCapture(), len(seg)); err != nil {
+			return err
+		}
+		c.At(c.Q)
+		env.ReuseFrom = c.Q
+	}
+	return nil
+}
+
+// HistorySampler is a sampler that reports whether it reads the sequence so far (repetition penalties, logit bias).
+type HistorySampler interface {
+	NeedsHistory() bool
+}
+
+// LogitsVerifier is a recurrent-safe verify (resident.RuntimeSubsystem.VerifyLastNArgmax) that returns every row's logits.
+type LogitsVerifier interface {
+	VerifyLastNLogits(embeddings [][]float32, startPos int) ([][]float32, error)
 }
 
 func fuseCaptures(rd resident.BlockDrafter, hidden int, capt [][]float32, n int) error {
@@ -147,6 +220,12 @@ func fuseCaptures(rd resident.BlockDrafter, hidden int, capt [][]float32, n int)
 // RunBlockSpec executes the core block-drafting speculative generation loop (after capture setup and resident claim).
 // completed is true only when the generation ran to completion (not stopped early by emit returning false or immediate seed EOS).
 func RunBlockSpec(env BlockSpecEnv, prompt []int) (out []int, rounds int, pos int, seamOff bool, completed bool, err error) {
+	if err := seedCuts(&env, prompt); err != nil {
+		return nil, 0, 0, false, false, err
+	}
+	if env.Sampler != nil {
+		return runBlockSpecSampled(env, prompt)
+	}
 	host, rd, fold := env.Host, env.RD, env.Fold
 	suffix := prompt[env.ReuseFrom:]
 	embs := make([][]float32, len(suffix))
@@ -169,7 +248,7 @@ func RunBlockSpec(env BlockSpecEnv, prompt []int) (out []int, rounds int, pos in
 		return out, rounds, pos, false, false, nil
 	}
 
-	guard := NewAcceptanceGuard(env.GuardTrip)
+	guard := guardFor(rd, env.GuardTrip)
 	for env.MaxTokens <= 0 || len(out) < env.MaxTokens {
 		if env.EOS[anchor] {
 			break
@@ -288,6 +367,111 @@ func RunBlockSpec(env BlockSpecEnv, prompt []int) (out []int, rounds int, pos in
 		guard.Observe(1 + accepted)
 	}
 	return out, rounds, pos, seamOff, true, nil
+}
+
+// runBlockSpecSampled is RunBlockSpec verifying by sampling (BlockSpecEnv.Sampler). The first generated token is sampled too, so
+// the seed prefills the prompt but its last token, and the first round verifies from that token: its first row's logits are the
+// first token's distribution. Each round's rows commit as in RunBlockSpec, and pos and the trailing token keep its meaning. A
+// guard that trips leaves rounds of one row, a sampled decode through the verify, rather than a greedy fallback.
+func runBlockSpecSampled(env BlockSpecEnv, prompt []int) (out []int, rounds int, pos int, seamOff bool, completed bool, err error) {
+	host, rd, fold := env.Host, env.RD, env.Fold
+	lv, ok := fold.(LogitsVerifier)
+	switch {
+	case fold == nil || !ok:
+		return nil, 0, 0, false, false, fmt.Errorf("%w: a sampled verify needs the resident's recurrent-safe verify with logits", ErrUnsupported)
+	case len(prompt) < 2 || env.ReuseFrom > len(prompt)-1:
+		return nil, 0, 0, false, false, fmt.Errorf("%w: a sampled verify starts from the prompt's last token, which a prompt of %d (%d reused) leaves none of",
+			ErrUnsupported, len(prompt), env.ReuseFrom)
+	}
+	if suffix := prompt[env.ReuseFrom : len(prompt)-1]; len(suffix) > 0 {
+		embs := make([][]float32, len(suffix))
+		for i, id := range suffix {
+			embs[i] = env.Embed(id)
+		}
+		if _, err := env.SeedAnchor(embs, env.ReuseFrom); err != nil {
+			return nil, 0, 0, false, false, err
+		}
+		if err := fuseCaptures(rd, env.HiddenDim, host.BatchedCapture(), len(suffix)); err != nil {
+			return nil, 0, 0, false, false, err
+		}
+	}
+	pos = len(prompt) - 1
+	anchor := prompt[pos]
+	hs, _ := env.Sampler.(HistorySampler)
+	needHist := hs != nil && hs.NeedsHistory()
+	var hist []int
+	if needHist {
+		hist = slices.Clone(prompt)
+	}
+
+	guard := guardFor(rd, env.GuardTrip)
+	for env.MaxTokens <= 0 || len(out) < env.MaxTokens {
+		w := BlockSpecRoundWidth(env.Width, env.MaxTokens, len(out), pos, env.CtxCap())
+		if w < 1 {
+			break
+		}
+		if guard.Stopped() {
+			w = 1
+		}
+		blockIn := make([][]float32, w)
+		blockIn[0] = env.Embed(anchor)
+		for i := 1; i < w; i++ {
+			blockIn[i] = env.Embed(env.MaskID)
+		}
+		trunk, e := rd.DraftBlock(blockIn)
+		if e != nil {
+			return out, rounds, pos, false, false, e
+		}
+		drafted, e := rd.DraftTokens(trunk[1:])
+		if e != nil {
+			return out, rounds, pos, false, false, e
+		}
+		vin := make([][]float32, 0, 1+len(drafted))
+		vin = append(vin, env.Embed(anchor))
+		for _, id := range drafted {
+			vin = append(vin, env.Embed(id))
+		}
+		logits, e := lv.VerifyLastNLogits(vin, pos)
+		if e != nil {
+			return out, rounds, pos, false, false, e
+		}
+		capt := host.BatchedCapture()
+		rounds++
+
+		accepted, _, next := verifyNgramPositions(drafted, logits, nil, true, needHist, env.Sampler, hist, nil, rounds, 0)
+		burst := append(slices.Clone(drafted[:accepted]), next)
+		stop := false
+		for i, id := range burst {
+			if env.EOS[id] {
+				burst, stop = burst[:i], true
+				break
+			}
+		}
+		rows := 1 + min(accepted, len(burst))
+		if e := fold.FoldVerified(rows); e != nil {
+			return out, rounds, pos, false, false, e
+		}
+		out = append(out, burst...)
+		if needHist {
+			hist = append(hist[:len(prompt)+len(out)-len(burst)], burst...)
+		}
+		if env.Emit != nil && len(burst) > 0 && !env.Emit(burst) {
+			return out, rounds, pos, false, false, nil
+		}
+		pos += rows
+		if e := fuseCaptures(rd, env.HiddenDim, capt, rows); e != nil {
+			return out, rounds, pos, false, false, e
+		}
+		if stop {
+			break
+		}
+		anchor = next
+		if env.OnRound != nil {
+			env.OnRound(w, 1+accepted)
+		}
+		guard.Observe(1 + accepted)
+	}
+	return out, rounds, pos, false, true, nil
 }
 
 // FinishBlockSpecTrailing forwards the single trailing emitted token if room permits, returning how many tokens of out are committed.

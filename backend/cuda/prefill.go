@@ -54,6 +54,17 @@ func prefillTailCut(n, rem int) int {
 	return 0
 }
 
+// recurrentExact reports whether this model's recurrent layers keep its prefill on the exact kernels. Mamba does: the fast levers
+// have no fidelity evidence on a selective-scan state. Gated DeltaNet does not by default: its drift from the exact path stays inside
+// the band a one-ulp nudge of the exact path's own input makes, across a 9B, two 27B splits and a dense control (docs/code-notes/cuda.md,
+// "prefillCore: forceExactKernels, DeltaNet"). GOINFER_CUDA_DELTANET_EXACT_PREFILL=1 puts it back on the exact kernels, bit-identical to
+// decode, as it ran before. So does any DeltaNet model whose fast GEMM is not row-free (gemmRowFree): a recurrent prompt continued
+// from a snapshot must equal the same prompt prefilled cold, and on gemm_w4a8_mma a row in a pass under gemmMMAMinRows rows takes
+// the exact kernel while the cold prefill gave it the fast one.
+func (r *cudaResident) recurrentExact() bool {
+	return r.mamba != nil || (r.dnet != nil && (r.dnetExactPrefill || !r.gemmRowFree))
+}
+
 // prefillProf accumulates PrefillLast's per-category GPU time (test-only). The boundaries are stream
 // syncs, so the category sum slightly exceeds the pipelined wall time (lost launch overlap) — it
 // attributes where the time goes, not the fully-overlapped total.
@@ -377,17 +388,17 @@ const (
 func (r *cudaResident) choosePassKernels(startPos, M, tail int, rows []stepRow) {
 	// The fast-prefill floor is judged on the WHOLE prompt, so record it once here rather than
 	// letting each selector see only this chunk's M (prefillChunked passes <=512 rows at a time).
-	r.passPromptLen = max(r.chunkPromptLen,
+	r.passPromptLen = max(r.chunkPromptLen, r.splitPromptLen,
 		// a chunk of a longer prompt: the floor is the prompt's, not this pass's
 		startPos+M)
 	// Every tail except tailLastLogits (an ordinary single-row prefill) needs decode-identical numerics (HiddenLast's
 	// bit-identity contract, speculative verify's "verify == sequential greedy"), so the fast L2/L3 levers, cosine-close but
 	// not proven bit-identical, must not engage. forceExactKernels is a field, not a parameter, to avoid threading it
 	// through bGemvB's call sites (see its comment in resident.go).
-	r.forceExactKernels = tail != tailLastLogits && !(tail == tailKVOnly && r.chunkOrdinary) ||
-		// Gated-DeltaNet: the fast levers' projection error feeds the recurrent state and compounds token after token, so they
-		// stay off.
-		r.recurrent() ||
+	r.forceExactKernels = tail != tailLastLogits && !(tail == tailKVOnly && (r.chunkOrdinary || r.splitOrdinary)) &&
+		!(tail == tailResidualAll && r.splitOrdinary) ||
+		// A recurrent state the levers have no evidence for (recurrentExact): Mamba, and Gated DeltaNet when its knob asks.
+		r.recurrentExact() ||
 		// Gemma 4 E-model: the fast levers have no fidelity evidence on this family, and a real E2B prompt above the floor
 		// diverged from the sequential path. It batches on the exact kernels, bit-identical to decode at every length, until the
 		// levers pass a fidelity gate of their own.
@@ -405,7 +416,7 @@ func (r *cudaResident) choosePassKernels(startPos, M, tail int, rows []stepRow) 
 		// A step's prefill chunk: the floor is its prompt's, and its class is the one its own pass takes as a pass of an ordinary
 		// prompt (chunkOrdinary), so only the model-wide reasons above make it exact. The step's other rows stay exact.
 		r.passPromptLen = c.promptLen
-		c.exact = c.exact || r.recurrent() || r.eModel || r.deepPlan != nil || r.actG32 || r.prefillPastBoundExact(r.passPromptLen)
+		c.exact = c.exact || r.recurrentExact() || r.eModel || r.deepPlan != nil || r.actG32 || r.prefillPastBoundExact(r.passPromptLen)
 	}
 }
 
@@ -448,6 +459,7 @@ func (r *cudaResident) prefillCore(ctx context.Context, embeddings [][]float32, 
 	if e := r.prefillRoomDecline(startPos, M, tail, blocks, mropePos, rows); e != nil {
 		return nil, nil, e
 	}
+	r.captureInputs(embeddings)
 	// Image-block prefill (decoder.ResidentPrefillSubsystem); empty blocks is the "no block" case. checkPrefillShmemImgBlocks is
 	// a separate call from checkPrefillShmem above, not a replacement: TestPrefillCoreAndDraftBlockCallTheShmemGuards pins
 	// prefillCore's call to checkPrefillShmem by name (see the header of cuda/attn_img_prefill.cu).

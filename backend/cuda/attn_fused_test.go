@@ -35,6 +35,9 @@ const (
 	attnFusedMaxDeltaVsV = 1e-3
 	attnFusedMinCosine   = 0.9999
 	attnFusedCondFloor   = 0.01
+	// attnFusedF16MaxDeltaVsV is TestAttnFused_vsF16Reference's absolute bar, set before its first run at a tenth of
+	// attnFusedMaxDeltaVsV: that reference rounds the operands the kernel rounds, so only accumulation order and exp separate them.
+	attnFusedF16MaxDeltaVsV = 1e-4
 )
 
 // TestAttnFused_vsExact is the L2 correctness gate: every seam attn_batched handles, handled by
@@ -85,7 +88,7 @@ func TestAttnFused_vsExact(t *testing.T) {
 	// M ∈ {1, 7, 64, 65, 512} crosses the 64-row tile boundary from both sides; startPos ∈ {0, 5,
 	// large} covers the fresh pass and the chunked pass (prefillChunked calls with startPos > 0).
 	var cases []seam
-	for _, hd := range []int{64, 128} {
+	for _, hd := range []int{64, 128, 256} {
 		for _, M := range []int{1, 7, 64, 65, 512} {
 			for _, sp := range []int{0, 5, 1024} {
 				cases = append(cases,
@@ -101,6 +104,9 @@ func TestAttnFused_vsExact(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			if p, _ := r.attnFusedFor(c.hd); p == (Pipeline{}) {
+				t.Skipf("attn_fused_hd%d not loaded", c.hd)
+			}
 			qDim, kvDim := c.nH*c.hd, c.nKV*c.hd
 			nKeys := c.startPos + c.M
 			q := make([]float32, c.M*qDim)
@@ -433,8 +439,11 @@ func TestAttnFused_vsF16Reference(t *testing.T) {
 		{"hd128/gqa/window", 8, 2, 128, 40, 200, 96, false},
 		{"hd128/gqa/sinks", 8, 2, 128, 40, 200, 0, true},
 		{"hd64/window+sinks", 4, 2, 64, 70, 150, 96, true},
+		{"hd256/mha/1tile", 4, 4, 256, 32, 0, 0, false},
+		{"hd256/gqa/multitile", 24, 4, 256, 70, 200, 0, false},
+		{"hd256/gqa/window+sinks", 8, 2, 256, 70, 150, 96, true},
 	}
-	const scale = 0.125
+	const baseScale = 0.125 // 1/sqrt(64)
 	// R5 phase 1 (attn-fused-tile-PREREGISTERED.md): every arm is held to the same logic bar. arm 0 is the shipped 64x64;
 	// 1 = 32x64 and 2 = 32x32 (query rows x keys per tile). The reference walks the ARM'S tiles, as it must (see below).
 	arms := []struct {
@@ -445,6 +454,24 @@ func TestAttnFused_vsF16Reference(t *testing.T) {
 		bmT, bnT := arm.bm, arm.bn
 		for _, c := range cases {
 			t.Run(arm.name+"/"+c.name, func(t *testing.T) {
+				bnT := bnT
+				if c.hd == 256 {
+					// attn_fused_hd256 is the one shape: 64 query rows by attnFusedHD256BN keys, no query-tile arms.
+					if ai != 0 {
+						t.Skip("hd256 has no query-tile arms")
+					}
+					if p, _ := r.attnFusedFor(256); p == (Pipeline{}) {
+						t.Skip("attn_fused_hd256 not loaded")
+					}
+					bnT = attnFusedHD256BN
+				}
+				// The score scale a model of this head dim uses: 1/sqrt(hd) puts hd 256's logits where hd 64's sit at 0.125. At 0.125,
+				// hd 256's would be twice any real model's, and __expf's error grows with its argument: the bar below would be
+				// reading exp's precision at a scale no layer runs, not the kernel's logic.
+				scale := baseScale
+				if c.hd == 256 {
+					scale = 1.0 / 16
+				}
 				qDim, kvDim := c.nH*c.hd, c.nKV*c.hd
 				nKeys := c.startPos + c.M
 				q := make([]float32, c.M*qDim)
@@ -591,7 +618,17 @@ func TestAttnFused_vsF16Reference(t *testing.T) {
 					t.Fatalf("launch: %v", err)
 				}
 
-				worst, worstAt := 1.0, ""
+				// Two bars. Every row: the largest |fused - ref| within attnFusedF16MaxDeltaVsV of |V|'s rms (TestAttnFused_vsExact's
+				// statistic, ten times tighter: the reference rounds the operands the kernel rounds). Well-conditioned rows (output at
+				// least attnFusedCondFloor of |V|): the per-row cosine bar. A row whose output nearly cancels (a sink taking almost all
+				// the mass, or this test's sin/cos values averaging out over many keys) has a cosine that reads rounding, not logic;
+				// its absolute error is still held to the first bar.
+				var vsq float64
+				for _, v := range vc {
+					vsq += float64(f16rne(v)) * float64(f16rne(v))
+				}
+				vrms := math.Sqrt(vsq / float64(len(vc)))
+				worst, worstAt, skipped, worstDelta := 1.0, "", 0, 0.0
 				for m := 0; m < c.M; m++ {
 					for h := 0; h < c.nH; h++ {
 						off := m*qDim + h*c.hd
@@ -601,8 +638,13 @@ func TestAttnFused_vsF16Reference(t *testing.T) {
 							dot += x * y
 							na += x * x
 							nb += y * y
+							worstDelta = math.Max(worstDelta, math.Abs(x-y)/vrms)
 						}
 						if na == 0 || nb == 0 {
+							continue
+						}
+						if math.Sqrt(nb/float64(c.hd))/vrms < attnFusedCondFloor {
+							skipped++
 							continue
 						}
 						if cos := dot / (math.Sqrt(na) * math.Sqrt(nb)); cos < worst {
@@ -610,7 +652,12 @@ func TestAttnFused_vsF16Reference(t *testing.T) {
 						}
 					}
 				}
-				t.Logf("%s: worst per-row cosine vs f16-input f64 reference = %.8f (%s)", c.name, worst, worstAt)
+				t.Logf("%s: worst |fused-ref|/|V| = %.2e; worst per-row cosine vs f16-input f64 reference = %.8f (%s) over %d of %d rows "+
+					"(the rest ill-conditioned, |out| < %.0e |V|)", c.name, worstDelta, worst, worstAt, c.M*c.nH-skipped, c.M*c.nH, attnFusedCondFloor)
+				if worstDelta > attnFusedF16MaxDeltaVsV {
+					t.Errorf("%s: |fused - ref| reaches %.2e of |V|, over the %.0e bar against the f16-input reference: a kernel logic defect",
+						c.name, worstDelta, attnFusedF16MaxDeltaVsV)
+				}
 				// The kernel reproduces its own inputs' arithmetic; anything below this is LOGIC.
 				if worst < 0.99999 {
 					t.Errorf("%s: worst cosine %.8f at %s vs the f16-input reference — this is a kernel "+

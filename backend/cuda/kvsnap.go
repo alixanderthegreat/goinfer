@@ -34,16 +34,19 @@ import (
 // (docs/measurements/kv8-overlap-2026-11/README.md). Every device copy is an executor job that synchronises the stream, so a snapshot read after the prefill that
 // wrote the rows and before the decode that would move the ring, and a restore is complete before the prefill that continues from it.
 
-// cudaKVSnapshot is one prefix's KV in host memory.
+// cudaKVSnapshot is one prefix's KV in host memory: its rows in segments (snapSeg), each rows [a, b) of every held layer, and a recurrent
+// model's state in a buffer of its own. A snapshot taken from a slot whose rows are still those of an earlier snapshot's segments shares them
+// (kvsnapseg.go) and copies only the rows past them and the state.
 type cudaKVSnapshot struct {
-	r      *cudaResident
-	rows   int                       // positions [0, rows) are held; for a windowed layer only [lo, rows)
-	lo     int                       // the first row a windowed layer holds, 0 with none
-	host   atomic.Pointer[[]float32] // nil once released
-	free   func()                    // returns the host buffer to the system
-	layers []snapLayer
-	rec    []snapRecurrent // a recurrent model's per-layer state, empty otherwise
-	bytes  int64
+	r        *cudaResident
+	rows     int // positions [0, rows) are held; for a windowed layer only [lo, rows)
+	lo       int // the first row a windowed layer holds, 0 with none
+	segs     []*snapSeg
+	rec      []snapRecurrent           // a recurrent model's per-layer state, offsets in recHost; empty otherwise
+	recHost  atomic.Pointer[[]float32] // nil once released
+	recFree  func()
+	released atomic.Bool
+	bytes    int64
 	// the geometry the rows were laid out for: a restore into another one is refused
 	ctxCap, window, slack int
 	win, half, i8         bool
@@ -68,9 +71,9 @@ type snapRecurrent struct {
 	winOff, winWords, stOff, stW int
 }
 
-// hostRows is the snapshot's host buffer, nil once it is released.
-func (s *cudaKVSnapshot) hostRows() []float32 {
-	if p := s.host.Load(); p != nil {
+// recRows is the snapshot's recurrent state buffer, nil once it is released or with no recurrent layer.
+func (s *cudaKVSnapshot) recRows() []float32 {
+	if p := s.recHost.Load(); p != nil {
 		return *p
 	}
 	return nil
@@ -82,7 +85,7 @@ func (s *cudaKVSnapshot) Bytes() int64 { return s.bytes }
 // Serves implements decoder.ResidentKVSnapshot.
 func (s *cudaKVSnapshot) Serves(end int) bool {
 	r := s.r
-	if end <= 0 || end > s.rows || end%decoder.KVBlockRows != 0 || s.hostRows() == nil {
+	if end <= 0 || end > s.rows || end%decoder.KVBlockRows != 0 || s.released.Load() {
 		return false
 	}
 	if len(s.rec) > 0 && end != s.rows {
@@ -97,9 +100,13 @@ func (s *cudaKVSnapshot) Serves(end int) bool {
 // Release implements decoder.ResidentKVSnapshot.
 func (s *cudaKVSnapshot) Release() {
 	s.once.Do(func() {
-		s.host.Store(nil)
-		if s.free != nil {
-			s.free()
+		s.released.Store(true)
+		s.recHost.Store(nil)
+		if s.recFree != nil {
+			s.recFree()
+		}
+		for _, g := range s.segs {
+			g.unref()
 		}
 	})
 }
@@ -139,7 +146,10 @@ func (r *cudaResident) snapshotRecurrentLayout(words int) ([]snapRecurrent, int)
 
 // snapshotLayout lays the held rows out in the host buffer for a snapshot to end whose windowed layers start at lo, and returns the
 // layers and the words in all.
-func (r *cudaResident) snapshotLayout(end, lo int) ([]snapLayer, int) {
+func (r *cudaResident) snapshotLayout(end, lo int) ([]snapLayer, int) { return r.segLayout(0, end, lo) }
+
+// segLayout lays out a segment's rows [a, b), a windowed layer's from max(a, lo), and returns the layers and the words in all.
+func (r *cudaResident) segLayout(a, b, lo int) ([]snapLayer, int) {
 	out := make([]snapLayer, len(r.layers))
 	words := 0
 	for l := range r.layers {
@@ -148,9 +158,9 @@ func (r *cudaResident) snapshotLayout(end, lo int) ([]snapLayer, int) {
 			continue // an alias holds its source's rows; a recurrent or feed-forward-only layer has no K/V (snapshotRecurrentLayout holds a recurrent layer's state)
 		}
 		sl := snapLayer{held: true, win: Ly.kvWin, rowWords: Ly.kvDim * r.kvElem(l) / 4, hasV: r.vc[l].Len() != 0}
-		rows := end
+		rows := b - a
 		if Ly.kvWin {
-			rows = end - lo
+			rows = b - max(a, lo)
 		}
 		sl.kOff = words
 		words += rows * sl.rowWords
@@ -220,7 +230,8 @@ func (r *cudaResident) SnapshotKV(slot, end int) (decoder.ResidentKVSnapshot, er
 	return s, nil
 }
 
-// snapshotKV is SnapshotKV's job. Executor thread only.
+// snapshotKV is SnapshotKV's job: the rows the slot still holds as an earlier snapshot's segments are shared (kvSnapShareable), the rest
+// and any recurrent state are copied down. Executor thread only.
 func (r *cudaResident) snapshotKV(slot, end int) (*cudaKVSnapshot, error) {
 	lo := 0
 	if r.kvWin {
@@ -230,26 +241,55 @@ func (r *cudaResident) snapshotKV(slot, end int) (*cudaKVSnapshot, error) {
 		}
 		lo = max(0, r.kvBases[slot], end-(r.kvWindow-1)-r.kvRollback())
 	}
-	layers, words := r.snapshotLayout(end, lo)
-	rec, words := r.snapshotRecurrentLayout(words)
+	_, words := r.snapshotLayout(end, lo)
+	rec, recWords := r.snapshotRecurrentLayout(0)
 	if err := r.stream.Sync(); err != nil { // the prefill that wrote the rows has finished
 		return nil, err
 	}
-	buf, free := allocHostRows(words)
-	s := &cudaKVSnapshot{r: r, rows: end, lo: lo, layers: layers, rec: rec, bytes: int64(words) * 4, free: free,
+	s := &cudaKVSnapshot{r: r, rows: end, lo: lo, rec: rec, bytes: int64(words+recWords) * 4,
 		ctxCap: r.ctxCap, window: r.kvWindow, slack: r.kvSlack, win: r.kvWin, half: r.kvF16, i8: r.kvI8}
-	s.host.Store(&buf)
+	s.segs = r.kvSnapShareable(slot, end)
 	runtime.SetFinalizer(s, (*cudaKVSnapshot).Release) // a backstop: the store releases every snapshot it drops
+	if k := segsEnd(s.segs); k < end {
+		g, err := r.downloadSeg(slot, k, end, lo)
+		if err != nil {
+			s.Release()
+			return nil, err
+		}
+		s.segs = append(s.segs, g)
+	}
+	if recWords > 0 {
+		buf, free := allocHostRows(recWords)
+		s.recHost.Store(&buf)
+		s.recFree = free
+		for _, d := range rec {
+			pair := r.layers[d.layer].recurrentOf(slot)
+			if err := gpu.Download(pair.win, buf[d.winOff:d.winOff+d.winWords]); err != nil {
+				s.Release()
+				return nil, err
+			}
+			if err := gpu.Download(pair.state, buf[d.stOff:d.stOff+d.stW]); err != nil {
+				s.Release()
+				return nil, err
+			}
+		}
+	}
+	r.kvSnapHeld(slot, s.segs, end)
+	return s, nil
+}
+
+// downloadSeg copies slot's rows [a, b) (a windowed layer's from max(a, lo)) into a new segment. Executor thread only.
+func (r *cudaResident) downloadSeg(slot, a, b, lo int) (*snapSeg, error) {
+	layers, words := r.segLayout(a, b, lo)
+	g := newSnapSeg(a, b, lo, layers, words)
+	buf := g.rows()
 	for l := range r.layers {
 		sl := layers[l]
 		if !sl.held {
 			continue
 		}
-		from := 0
-		if sl.win {
-			from = lo
-		}
-		err := r.kvRowRuns(slot, r.kvGroupOf(l), from, end, func(p, n, row int) error {
+		from := g.first(sl)
+		err := r.kvRowRuns(slot, r.kvGroupOf(l), from, b, func(p, n, row int) error {
 			h, words := (p-from)*sl.rowWords, n*sl.rowWords
 			if err := gpu.Download(r.kc[l].At(row*sl.rowWords*4), buf[sl.kOff+h:sl.kOff+h+words]); err != nil {
 				return err
@@ -271,29 +311,25 @@ func (r *cudaResident) snapshotKV(slot, end int) (*cudaKVSnapshot, error) {
 			return gpu.Download(r.vc[l].At(row*sl.rowWords*4), buf[sl.vOff+h:sl.vOff+h+words])
 		})
 		if err != nil {
-			s.Release()
+			g.unref()
 			return nil, err
 		}
 	}
-	for _, d := range rec {
-		Ly := &r.layers[d.layer]
-		pair := Ly.recurrentOf(slot)
-		if err := gpu.Download(pair.win, buf[d.winOff:d.winOff+d.winWords]); err != nil {
-			s.Release()
-			return nil, err
-		}
-		if err := gpu.Download(pair.state, buf[d.stOff:d.stOff+d.stW]); err != nil {
-			s.Release()
-			return nil, err
-		}
-	}
-	return s, nil
+	return g, nil
 }
 
 // RestoreKV implements decoder.ResidentKVSubsystem.
 func (r *cudaResident) RestoreKV(h decoder.ResidentKVSnapshot, slot, end int) error {
+	return r.RestoreKVTail(h, slot, 0, end)
+}
+
+// RestoreKVTail implements resident.KVTailRestorer: RestoreKV for a slot that holds the snapshot's rows [0, start) already. The rows
+// below start stay when the slot answers for them, as CopyDemotedKV keeps its destination's: a live slot that wrote at least that far.
+func (r *cudaResident) RestoreKVTail(h decoder.ResidentKVSnapshot, slot, start, end int) error {
 	s, ok := h.(*cudaKVSnapshot)
 	switch {
+	case start < 0 || start > end || start%kvBlock != 0:
+		return fmt.Errorf("cuda: RestoreKVTail from row %d to %d is not a whole number of %d-row blocks below the end", start, end, kvBlock)
 	case !ok || s == nil || s.r != r:
 		return fmt.Errorf("cuda: RestoreKV of a snapshot another resident took")
 	case slot < 0 || slot >= r.KVSlots():
@@ -303,7 +339,13 @@ func (r *cudaResident) RestoreKV(h decoder.ResidentKVSnapshot, slot, end int) er
 	case !s.Serves(end):
 		return &decoder.KVCopyDecline{Reason: fmt.Sprintf("the snapshot's %d rows (windowed layers from %d) cannot serve a restore to %d, or the geometry changed", s.rows, s.lo, end)}
 	}
-	return r.do(func() error { return r.restoreKV(s, slot, 0, end) })
+	return r.do(func() error {
+		from := min(start, r.kvValid[slot]/kvBlock*kvBlock)
+		if r.kvReleased(slot) || r.kvStopped[slot] || r.kvFloor[slot] > 0 {
+			from = 0
+		}
+		return r.restoreKV(s, slot, from, end)
+	})
 }
 
 // restoreKV is RestoreKV's job, for rows [from, end): rows below from are the slot's own, and stay. A failure on a released or stopped slot leaves it
@@ -334,6 +376,7 @@ func (r *cudaResident) restoreKV(s *cudaKVSnapshot, slot, from, end int) error {
 	r.kvUseTick++
 	r.kvSlotUse[slot] = r.kvUseTick
 	r.kvWriteDone(w, end)
+	r.kvSnapRestored(slot, s, w.from, end)
 	return nil
 }
 
@@ -358,43 +401,60 @@ func (r *cudaResident) restoreKVRows(s *cudaKVSnapshot, slot, from, end int) (ma
 	if err := r.kvFlushTabs(slot); err != nil {
 		return false, err
 	}
-	buf := s.hostRows()
-	if buf == nil {
+	if s.released.Load() {
 		return false, fmt.Errorf("cuda: RestoreKV of a released snapshot")
 	}
-	for l := range r.layers {
-		sl := s.layers[l]
-		if !sl.held {
-			continue
+	for _, g := range s.segs {
+		if g.a >= end {
+			break
 		}
-		start, first := from, 0 // the first position written, and the first the snapshot holds
-		if sl.win {
-			start, first = lo, s.lo
+		buf := g.rows()
+		if buf == nil {
+			return false, fmt.Errorf("cuda: RestoreKV of a released snapshot")
 		}
-		err := r.kvRowRuns(slot, r.kvGroupOf(l), start, end, func(p, n, row int) error {
-			h, words := (p-first)*sl.rowWords, n*sl.rowWords
-			if err := gpu.Upload(r.kc[l].At(row*sl.rowWords*4), buf[sl.kOff+h:sl.kOff+h+words]); err != nil {
-				return err
+		for l := range r.layers {
+			sl := g.layers[l]
+			if !sl.held {
+				continue
 			}
-			if sl.scaleWords > 0 {
-				hs, sw := (p-first)*sl.scaleWords, n*sl.scaleWords
-				if err := gpu.Upload(r.ksc[l].At(row*sl.scaleWords*4), buf[sl.ksOff+hs:sl.ksOff+hs+sw]); err != nil {
+			first := g.first(sl) // the first position the segment holds
+			start := max(from, first)
+			if sl.win {
+				start = max(lo, first)
+			}
+			stop := min(end, g.b)
+			if start >= stop {
+				continue
+			}
+			err := r.kvRowRuns(slot, r.kvGroupOf(l), start, stop, func(p, n, row int) error {
+				h, words := (p-first)*sl.rowWords, n*sl.rowWords
+				if err := gpu.Upload(r.kc[l].At(row*sl.rowWords*4), buf[sl.kOff+h:sl.kOff+h+words]); err != nil {
 					return err
 				}
-				if sl.hasV {
-					if err := gpu.Upload(r.vsc[l].At(row*sl.scaleWords*4), buf[sl.vsOff+hs:sl.vsOff+hs+sw]); err != nil {
+				if sl.scaleWords > 0 {
+					hs, sw := (p-first)*sl.scaleWords, n*sl.scaleWords
+					if err := gpu.Upload(r.ksc[l].At(row*sl.scaleWords*4), buf[sl.ksOff+hs:sl.ksOff+hs+sw]); err != nil {
 						return err
 					}
+					if sl.hasV {
+						if err := gpu.Upload(r.vsc[l].At(row*sl.scaleWords*4), buf[sl.vsOff+hs:sl.vsOff+hs+sw]); err != nil {
+							return err
+						}
+					}
 				}
+				if !sl.hasV {
+					return nil
+				}
+				return gpu.Upload(r.vc[l].At(row*sl.rowWords*4), buf[sl.vOff+h:sl.vOff+h+words])
+			})
+			if err != nil {
+				return true, err
 			}
-			if !sl.hasV {
-				return nil
-			}
-			return gpu.Upload(r.vc[l].At(row*sl.rowWords*4), buf[sl.vOff+h:sl.vOff+h+words])
-		})
-		if err != nil {
-			return true, err
 		}
+	}
+	buf := s.recRows()
+	if len(s.rec) > 0 && buf == nil {
+		return true, fmt.Errorf("cuda: RestoreKV of a released snapshot")
 	}
 	for _, d := range s.rec {
 		Ly := &r.layers[d.layer]

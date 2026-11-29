@@ -6,6 +6,7 @@ import (
 	"context"
 
 	"github.com/townsendmerino/goinfer/decoder"
+	dresident "github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/cost"
 )
 
@@ -16,6 +17,8 @@ var (
 	_ decoder.ResidentDecodeSubsystem   = cudaDecodeSub{}
 	_ decoder.ResidentPrefillSubsystem  = cudaPrefillSub{}
 	_ decoder.ResidentKVSubsystem       = cudaKVSub{}
+	_ dresident.KVTailRestorer          = cudaKVSub{}
+	_ dresident.KVTailRestorer          = splitKVSub{}
 	_ decoder.ResidentRuntimeSubsystem  = cudaRuntimeSub{}
 )
 
@@ -149,6 +152,9 @@ func (s cudaKVSub) SnapshotKV(slot, end int) (decoder.ResidentKVSnapshot, error)
 func (s cudaKVSub) RestoreKV(snap decoder.ResidentKVSnapshot, slot, end int) error {
 	return s.r.RestoreKV(snap, slot, end)
 }
+func (s cudaKVSub) RestoreKVTail(snap decoder.ResidentKVSnapshot, slot, start, end int) error {
+	return s.r.RestoreKVTail(snap, slot, start, end)
+}
 func (s cudaKVSub) KVSnapshotBytes(end int) int64          { return s.r.KVSnapshotBytes(end) }
 func (s cudaKVSub) KVSnapshotRollback() int                { return s.r.KVSnapshotRollback() }
 func (s cudaKVSub) KVSnapshotRecurrent() bool              { return s.r.KVSnapshotRecurrent() }
@@ -195,7 +201,13 @@ func (s cudaRuntimeSub) VerifyPathInfo() (bool, string, bool) {
 }
 func (s cudaRuntimeSub) DecodeVerifyDivergence() error { return s.r.DecodeVerifyDivergence() }
 func (s cudaRuntimeSub) EnterExactAttention() func()   { return s.r.EnterExactAttention() }
-func (s cudaRuntimeSub) SeedArgmaxAvailable() bool     { return true }
+
+// VerifyLastNLogits is the sampled verify (specdecode.LogitsVerifier).
+func (s cudaRuntimeSub) VerifyLastNLogits(embeddings [][]float32, startPos int) ([][]float32, error) {
+	return s.r.VerifyLastNLogits(embeddings, startPos)
+}
+
+func (s cudaRuntimeSub) SeedArgmaxAvailable() bool { return true }
 func (s cudaRuntimeSub) PrefillSeedArgmax(embeddings [][]float32, startPos int) (int, error) {
 	return s.r.PrefillSeedArgmax(embeddings, startPos)
 }

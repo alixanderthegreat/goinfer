@@ -11,8 +11,13 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/decoder/mtp"
+	dresident "github.com/townsendmerino/goinfer/decoder/resident"
+	"github.com/townsendmerino/goinfer/internal/runtime/cpuengine"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
 
@@ -321,7 +326,10 @@ func sampledIDs(s []decoder.SampleInfo) []int {
 // TestSplitResident_verifyMatchesSingleDevice drives the speculative verify of a Gated DeltaNet model whole on device 0 and split
 // over every device through the same rounds: a verify of drafted rows (which must leave the state alone), a fold of some prefix of
 // them, the next verify scanning from the folded state, then a flush and a plain decode step. Every argmax and the decode step's
-// logits must be identical. Needs a recurrent model that fits on device 0:
+// logits must be identical, and so must every verified row's logits. Both load with the flash-decode lane on, as production runs
+// them, and the test runs at the lane's own floor, which the prompt stays under (the exact attention throughout), and with the floor
+// at 16 keys, where every verified row attends on the lane: a split range's verify must take the lane just as the whole model's
+// does. Needs a recurrent model that fits on device 0:
 //
 //	GOINFER_SPLIT_TEST_MODEL=qwen35.gguf [GOINFER_SPLIT_TEST_QUANT=int4] go test -tags 'cuda goinfer_testhooks' -run SplitResident_verify .
 func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
@@ -332,10 +340,24 @@ func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
 	if n, err := DeviceCount(); err != nil || n < 2 {
 		t.Skipf("a split needs two CUDA devices: %d visible (%v)", n, err)
 	}
+	for _, floor := range []string{"", "16"} {
+		name := "lane floor default"
+		if floor != "" {
+			name = "lane floor " + floor
+		}
+		t.Run(name, func(t *testing.T) { splitVerifyMatchesSingleDevice(t, path, floor) })
+	}
+}
+
+func splitVerifyMatchesSingleDevice(t *testing.T, path, floor string) {
 	quant := os.Getenv("GOINFER_SPLIT_TEST_QUANT")
-	load := func(knobs *decoder.Knobs) *decoder.Model {
+	load := func(knobs decoder.Knobs) *decoder.Model {
 		t.Helper()
-		m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: quant, RequireBackend: true, DirectLoad: true, Knobs: knobs})
+		knobs["GOINFER_CUDA_FLASH_DECODE"] = "16" // production's lane; the suite pins it off (TestMain)
+		if floor != "" {
+			knobs["GOINFER_CUDA_FLASH_DECODE_MIN_KEYS"] = floor
+		}
+		m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: quant, RequireBackend: true, DirectLoad: true, Knobs: &knobs})
 		if err != nil {
 			t.Fatalf("load: %v", err)
 		}
@@ -343,7 +365,7 @@ func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
 		return m
 	}
 
-	whole := load(&decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"})
+	whole := load(decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"})
 	wr, ok := whole.ResidentForwardForTest().(*cudaResident)
 	if !ok {
 		t.Fatalf("the whole model isn't CUDA-resident: %s", whole.ResidentDecline())
@@ -351,7 +373,7 @@ func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
 	if wr.dnet == nil {
 		t.Skip("not a Gated DeltaNet model: the fold path is for recurrent state")
 	}
-	split := load(&decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_CUDA_FAST_PREFILL": "0"})
+	split := load(decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_CUDA_FAST_PREFILL": "0"})
 	sr, ok := split.ResidentForwardForTest().(*splitResident)
 	if !ok {
 		t.Fatalf("no split resident (%T): %s", split.ResidentForwardForTest(), split.ResidentDecline())
@@ -384,16 +406,22 @@ func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
 	pos := len(prompt)
 	for round, accept := range []int{3, width, 1, 5, 2} {
 		draft := idsFor(width, 100+round, vocab)
-		want, err := wrt.VerifyLastNArgmax(embsOf(whole, draft), pos)
+		want, err := wrt.VerifyLastNLogits(embsOf(whole, draft), pos)
 		if err != nil {
 			t.Fatalf("round %d: whole verify: %v", round, err)
 		}
-		got, err := srt.VerifyLastNArgmax(embsOf(whole, draft), pos)
+		got, err := srt.VerifyLastNLogits(embsOf(whole, draft), pos)
 		if err != nil {
 			t.Fatalf("round %d: split verify: %v", round, err)
 		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("round %d: verify argmax split %v, whole %v", round, got, want)
+		for i := range want {
+			if !slices.Equal(got[i], want[i]) {
+				d := 0.0
+				for j := range want[i] {
+					d = max(d, math.Abs(float64(got[i][j]-want[i][j])))
+				}
+				t.Fatalf("round %d: verified row %d's logits differ between split and whole by up to %g", round, i, d)
+			}
 		}
 		if err := wrt.FoldVerified(accept); err != nil {
 			t.Fatalf("round %d: whole fold: %v", round, err)
@@ -402,6 +430,15 @@ func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
 			t.Fatalf("round %d: split fold: %v", round, err)
 		}
 		pos += accept
+	}
+
+	lanes := []int{wr.faRowLaunches}
+	for _, p := range sr.parts {
+		lanes = append(lanes, p.faRowLaunches)
+	}
+	t.Logf("verify lane launches: whole %d, split ranges %v", lanes[0], lanes[1:])
+	if floor != "" && slices.Contains(lanes, 0) {
+		t.Errorf("with the lane floor at %s keys every verify attends on the lane, but the whole model and the split's ranges launched it %d and %v times", floor, lanes[0], lanes[1:])
 	}
 
 	if err := wrt.FlushFold(); err != nil {
@@ -427,5 +464,789 @@ func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
 	t.Logf("5 verify rounds (accepting 3, %d, 1, 5, 2 of %d), then a decode step at position %d: max |logit diff| %g", width, width, pos, maxDiff)
 	if maxDiff != 0 {
 		t.Errorf("after the verify rounds the split's logits differ from the whole model's by up to %g", maxDiff)
+	}
+}
+
+// TestMTPResident_matchesCPU runs a checkpoint's MTP draft head on the device (cudaMTP) and holds it to the CPU reference
+// (cpuengine.MTPHead): each step takes the same token and hidden state on both, and the device's draft and chained output must
+// agree with the CPU's. It also drafts three chained steps from every position and reports how many the target would accept.
+func TestMTPResident_matchesCPU(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+	// The target loads on the device, as it serves: a CPU load keeps no canonical int4 layout for the head's upload.
+	tgt, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &decoder.Knobs{"GOINFER_MTP": "1"},
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer tgt.Close()
+	tok, err := tokenizer.LoadGGUF(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	be, err := decoder.NewBackend("cpu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := cpuengine.Engine{W: tgt.Weights(), Be: be}
+	tr, ok := tgt.ResidentForwardForTest().(*cudaResident)
+	if !ok {
+		t.Fatalf("the target isn't CUDA-resident: %s", tgt.ResidentDecline())
+	}
+	head, err := newCUDAMTP(tgt.Weights(), tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer head.Close()
+	emb := func(id int) []float32 { return eng.EmbedN([]int{id}) }
+
+	const depth = 3
+	var agree, total, gpuHits, cpuHits, rounds, accepted int
+	minCos, sumCos := 1.0, 0.0
+	for _, text := range []string{
+		"The history of the printing press begins in",
+		"func reverse(s string) string {\n\trunes := []rune(s)\n",
+		"List three reasons to learn a second language:\n1.",
+	} {
+		prompt, err := tok.Encode(text, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gen []int
+		ch, g := tgt.Generate(t.Context(), prompt, 40, decoder.SamplingParams{})
+		for id := range ch {
+			gen = append(gen, id)
+		}
+		if err := g.Err(); err != nil {
+			t.Fatal(err)
+		}
+		seq := slices.Concat(prompt, gen)
+		hs, err := tgt.PromptHiddenAll(t.Context(), seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref, err := cpuengine.NewMTPHead(&eng, len(seq))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		next := make([]float32, len(hs[0]))
+		for p := 0; p+2 < len(seq); p++ {
+			// The real step at position p+1: the target's hidden at p and the token at p+1.
+			cNext, cLogits, err := ref.Step(seq[p+1], hs[p])
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := head.step(emb(seq[p+1]), hs[p], p+1, next)
+			if err != nil {
+				t.Fatalf("step at %d: %v", p+1, err)
+			}
+			if p+2 < len(prompt) {
+				continue // the prompt only fills the head's K/V; the continuation is scored
+			}
+			c := argmaxF32(cLogits)
+			total++
+			agree += boolInt(id == c)
+			gpuHits += boolInt(id == seq[p+2])
+			cpuHits += boolInt(c == seq[p+2])
+			cs := cosine64(next, cNext)
+			minCos, sumCos = min(minCos, cs), sumCos+cs
+
+			// A round from here: chain depth drafts, then count the prefix the target agrees with. The chain writes the head's K/V
+			// past p+1, which the next real step overwrites.
+			if p+2+depth > len(seq) {
+				continue
+			}
+			rounds++
+			d, h := id, slices.Clone(next)
+			for k := 0; k < depth && d == seq[p+2+k]; k++ {
+				accepted++
+				if k+1 == depth {
+					break
+				}
+				if d, err = head.step(emb(d), h, p+2+k, h); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	t.Logf("%d steps: device and CPU drafts agree on %d (%.1f%%); cosine of the chained output to the CPU's: mean %.4f, min %.4f; against the target, device %d, CPU %d",
+		total, agree, 100*float64(agree)/float64(total), sumCos/float64(total), minCos, gpuHits, cpuHits)
+	t.Logf("%d rounds of %d chained drafts: %.2f accepted per round, %.2f tokens per verify", rounds, depth,
+		float64(accepted)/float64(rounds), 1+float64(accepted)/float64(rounds))
+	if float64(agree) < 0.95*float64(total) {
+		t.Errorf("the device's drafts agree with the CPU reference on only %d of %d steps", agree, total)
+	}
+	// The device quantizes the block's activations to int8 and the CPU reference does not, so the chained output differs by
+	// rounding: a cosine near 0.98 at the worst step, above 0.99 on average. A wiring fault (a norm, the concat order) scores far lower.
+	if minCos < 0.97 || sumCos/float64(total) < 0.99 {
+		t.Errorf("the device's chained output drifts from the CPU's: cosine %.4f", minCos)
+	}
+}
+
+// TestMTPSpec_matchesGreedy drafts with the checkpoint's MTP head through the block-drafting loop (decoder.BlockSpec over
+// mtp.Drafter) and holds its output to plain greedy decoding, token for token, reporting acceptance and speed.
+// GOINFER_MTP_TEST_SPLIT runs the target as a layer split (GOINFER_CUDA_SPLIT), the head beside the last range.
+func TestMTPSpec_matchesGreedy(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+	knobs := decoder.Knobs{"GOINFER_MTP": "1"}
+	if sp := os.Getenv("GOINFER_MTP_TEST_SPLIT"); sp != "" {
+		knobs["GOINFER_CUDA_SPLIT"] = sp
+	}
+	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer m.Close()
+	t.Logf("resident: %T", m.ResidentForwardForTest())
+	tok, err := tokenizer.LoadGGUF(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	depth := 3
+	if v, err := strconv.Atoi(os.Getenv("GOINFER_MTP_TEST_DEPTH")); err == nil {
+		depth = v
+	}
+	d, err := mtp.NewDrafter(m.Weights(), depth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headDev := 0
+	if sr, ok := m.ResidentForwardForTest().(*splitResident); ok {
+		headDev = sr.last().part.dev
+	}
+	freeOn := func() int64 {
+		d, err := CreateDevice(headDev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.ReleaseObjects()
+		free, _, _ := d.Context().MemInfo()
+		return int64(free)
+	}
+	before := freeOn()
+	bs, err := m.NewBlockSpec(d, d.Taps())
+	if err != nil {
+		t.Fatalf("attach the MTP head: %v", err)
+	}
+	t.Logf("attaching the head took %.0f MiB on device %d", float64(before-freeOn())/(1<<20), headDev)
+
+	const n = 96
+	var plainT, specT time.Duration
+	var plainN, specN, rounds, accepted int
+	for _, text := range []string{
+		"The history of the printing press begins in",
+		"func reverse(s string) string {\n\trunes := []rune(s)\n",
+		"List three reasons to learn a second language:\n1.",
+		"Explain what a mutex is in two sentences.",
+		strings.Repeat("The library opens at nine and closes at six, except on Sundays, when it stays closed all day. ", 30) +
+			"Summarize the library's hours in one sentence:",
+	} {
+		prompt, err := tok.Encode(text, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var first time.Duration
+		collect := func(ch <-chan int, t0 time.Time) []int {
+			var out []int
+			for id := range ch {
+				if out == nil {
+					first = time.Since(t0)
+				}
+				out = append(out, id)
+			}
+			return out
+		}
+		t0 := time.Now()
+		ch, g := m.Generate(t.Context(), prompt, n, decoder.SamplingParams{})
+		want := collect(ch, t0)
+		plainFirst := first
+		if err := g.Err(); err != nil {
+			t.Fatal(err)
+		}
+		plainT += time.Since(t0)
+		plainN += len(want)
+
+		t0 = time.Now()
+		ch, g, err = bs.GenerateStream(t.Context(), prompt, n, decoder.SamplingParams{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := collect(ch, t0)
+		if err := g.Err(); err != nil {
+			t.Fatalf("speculative: %v", err)
+		}
+		specT += time.Since(t0)
+		specN += len(got)
+		rounds += g.Spec.Rounds
+		accepted += g.Spec.Accepted
+
+		out, _ := tok.Decode(got)
+		if i := firstDiff(want, got); i >= 0 {
+			w, _ := tok.Decode(want)
+			t.Errorf("%.30q: speculative output differs from greedy at token %d of %d/%d\n  greedy %q\n  mtp    %q", text, i, len(want), len(got), w, out)
+			continue
+		}
+		t.Logf("%.30q (%d prompt tokens): identical, %d tokens in %d rounds (%.2f per verify); first token %.0f ms (greedy %.0f ms)",
+			text, len(prompt), len(got), g.Spec.Rounds, float64(len(got))/float64(max(g.Spec.Rounds, 1)),
+			first.Seconds()*1000, plainFirst.Seconds()*1000)
+	}
+	t.Logf("greedy %.1f tok/s, MTP depth %d %.1f tok/s (%.2fx); %d rounds, %d drafts accepted, %.2f tokens per verify",
+		float64(plainN)/plainT.Seconds(), depth, float64(specN)/specT.Seconds(), plainT.Seconds()/specT.Seconds()*float64(specN)/float64(plainN),
+		rounds, accepted, float64(specN)/float64(max(rounds, 1)))
+}
+
+// TestMTPProjection_matchesCPU holds the device's eh_proj (cudaMTP's projection into the block) to the CPU's on the same rows.
+func TestMTPProjection_matchesCPU(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+	tgt, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &decoder.Knobs{"GOINFER_MTP": "1"},
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer tgt.Close()
+	tr, ok := tgt.ResidentForwardForTest().(*cudaResident)
+	if !ok {
+		t.Fatalf("the target isn't CUDA-resident: %s", tgt.ResidentDecline())
+	}
+	be, _ := decoder.NewBackend("cpu")
+	eng := cpuengine.Engine{W: tgt.Weights(), Be: be}
+	ref, err := cpuengine.NewMTPHead(&eng, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := newCUDAMTP(tgt.Weights(), tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	t.Logf("eh_proj kind %q [%d, %d], actG32 %v", h.proj.kind, h.proj.N, h.proj.K, h.r.actG32)
+	n := h.r.hidden
+	for _, id := range []int{1, 100, 5000} {
+		hid := eng.EmbedN([]int{id + 7}) // any row of the right scale
+		emb := eng.EmbedN([]int{id})
+		want := ref.Project(id, hid)
+		in := make([]float32, 2*n)
+		rmsScaledOff(in[:n], emb, h.mtp.ENorm, 0, h.eps)
+		rmsScaledOff(in[n:], hid, h.mtp.HNorm, 0, h.eps)
+		got := make([]float32, n)
+		r := h.r
+		err := r.do(func() error {
+			if e := gpu.UploadPageableAsync(r.stream, h.in, in); e != nil {
+				return e
+			}
+			if e := r.launch(r.fQ, r.actCfg(256, 256*4, 2*n), Arg(h.in), gpu.ArgValue(int32(2*n)), Arg(h.q), Arg(h.sc)); e != nil {
+				return e
+			}
+			if e := r.doG(h.proj, h.q, h.sc, ArgNull(), r.x, 0); e != nil {
+				return e
+			}
+			if e := r.stream.Sync(); e != nil {
+				return e
+			}
+			return gpu.Download(r.x, got)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("token %d: cosine %.4f", id, cosine64(got, want))
+	}
+}
+
+// TestMTPSpec_sampledMatchesDistribution samples short continuations many times with plain decoding and with the MTP head's
+// sampled verify, and holds the per-position token frequencies of the two to each other: speculative sampling changes how the
+// randomness is spent, never the distribution the tokens follow.
+func TestMTPSpec_sampledMatchesDistribution(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+	knobs := decoder.Knobs{"GOINFER_MTP": "1"}
+	if sp := os.Getenv("GOINFER_MTP_TEST_SPLIT"); sp != "" {
+		knobs["GOINFER_CUDA_SPLIT"] = sp
+	}
+	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer m.Close()
+	tok, err := tokenizer.LoadGGUF(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := mtp.NewDrafter(m.Weights(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs, err := m.NewBlockSpec(d, d.Taps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := tok.Encode("My favourite animal is the", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const trials, n = 400, 4
+	count := func(spec bool, seed0 int64) ([n]map[int]int, int) {
+		var freq [n]map[int]int
+		for i := range freq {
+			freq[i] = map[int]int{}
+		}
+		rounds := 0
+		for s := range trials {
+			sp := decoder.SamplingParams{Temperature: 1, TopK: 5, Seed: seed0 + int64(s)}
+			var ch <-chan int
+			var g *decoder.Generation
+			if spec {
+				if ch, g, err = bs.GenerateStream(t.Context(), prompt, n, sp); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				ch, g = m.Generate(t.Context(), prompt, n, sp)
+			}
+			i := 0
+			for id := range ch {
+				if i < n {
+					freq[i][id]++
+				}
+				i++
+			}
+			if err := g.Err(); err != nil {
+				t.Fatalf("spec=%v trial %d: %v", spec, s, err)
+			}
+			if spec {
+				rounds += g.Spec.Rounds
+			}
+		}
+		return freq, rounds
+	}
+	tvOf := func(a, b map[int]int) float64 {
+		tv := 0.0
+		for id, c := range a {
+			tv += math.Abs(float64(c - b[id]))
+		}
+		for id, c := range b {
+			if _, ok := a[id]; !ok {
+				tv += float64(c)
+			}
+		}
+		return tv / (2 * trials)
+	}
+	plain, _ := count(false, 1000)
+	again, _ := count(false, 50000) // a second plain sample: how far apart two samples of one distribution fall by chance
+	spec, rounds := count(true, 1000)
+	t.Logf("%d sampled continuations of %d tokens each way; the speculative ones took %.2f tokens per verify", trials, n,
+		float64(trials*n)/float64(max(rounds, 1)))
+	for i := range n {
+		chance, got := tvOf(plain[i], again[i]), tvOf(plain[i], spec[i])
+		t.Logf("token %d: %d distinct; total variation, plain to plain %.3f, plain to speculative %.3f", i, len(plain[i]), chance, got)
+		// A verify that skews the distribution (greedy acceptance, a resample from the wrong residual) lands well past chance.
+		if got > chance+0.1 {
+			t.Errorf("token %d: the speculative tokens' distribution is %.3f from plain sampling's, against %.3f by chance", i, got, chance)
+		}
+	}
+}
+
+// TestMTPSpec_sampledSpeed measures the MTP head's sampled verify against plain sampling, at a chat request's settings
+// (temperature 0.7, top-p 0.9), on the same prompts and seeds.
+func TestMTPSpec_sampledSpeed(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+	knobs := decoder.Knobs{"GOINFER_MTP": "1"}
+	if sp := os.Getenv("GOINFER_MTP_TEST_SPLIT"); sp != "" {
+		knobs["GOINFER_CUDA_SPLIT"] = sp
+	}
+	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer m.Close()
+	tok, err := tokenizer.LoadGGUF(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := mtp.NewDrafter(m.Weights(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs, err := m.NewBlockSpec(d, d.Taps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 96
+	var plainT, specT time.Duration
+	var plainN, specN, rounds int
+	for i, text := range []string{
+		"The history of the printing press begins in",
+		"func reverse(s string) string {\n\trunes := []rune(s)\n",
+		"List three reasons to learn a second language:\n1.",
+		"Explain what a mutex is in two sentences.",
+	} {
+		prompt, err := tok.Encode(text, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp := decoder.SamplingParams{Temperature: 0.7, TopP: 0.9, Seed: int64(7 + i)}
+		t0 := time.Now()
+		ch, g := m.Generate(t.Context(), prompt, n, sp)
+		for range ch {
+			plainN++
+		}
+		if err := g.Err(); err != nil {
+			t.Fatal(err)
+		}
+		plainT += time.Since(t0)
+
+		t0 = time.Now()
+		ch, g, err = bs.GenerateStream(t.Context(), prompt, n, sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := 0
+		for range ch {
+			k++
+		}
+		if err := g.Err(); err != nil {
+			t.Fatalf("speculative: %v", err)
+		}
+		specT += time.Since(t0)
+		specN += k
+		rounds += g.Spec.Rounds
+		t.Logf("%.30q: %d tokens in %d rounds (%.2f per verify)", text, k, g.Spec.Rounds, float64(k)/float64(max(g.Spec.Rounds, 1)))
+	}
+	t.Logf("sampled (temperature 0.7, top-p 0.9): plain %.1f tok/s, MTP depth 3 %.1f tok/s (%.2fx); %.2f tokens per verify",
+		float64(plainN)/plainT.Seconds(), float64(specN)/specT.Seconds(),
+		float64(specN)/specT.Seconds()/(float64(plainN)/plainT.Seconds()), float64(specN)/float64(max(rounds, 1)))
+}
+
+// TestSplitResident_snapshotsAndMarks checks what lets a recurrent model split over devices reuse a conversation: a prompt prefilled
+// with a mark leaves the logits an unmarked prefill leaves, and the rest of the prompt continued from the snapshot taken at the mark,
+// or from the recurrent checkpoint saved there, leaves them too, bit for bit. Needs a recurrent (Gated DeltaNet) model and two devices:
+//
+//	GOINFER_SPLIT_TEST_MODEL=qwen35.gguf [GOINFER_SPLIT_TEST_QUANT=int4] go test -tags 'cuda goinfer_testhooks' -run SplitResident_snap .
+func TestSplitResident_snapshotsAndMarks(t *testing.T) {
+	path := os.Getenv("GOINFER_SPLIT_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_SPLIT_TEST_MODEL is not set")
+	}
+	if n, err := DeviceCount(); err != nil || n < 2 {
+		t.Skipf("a split needs two CUDA devices: %d visible (%v)", n, err)
+	}
+	const chunk, n = 128, 600
+	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: os.Getenv("GOINFER_SPLIT_TEST_QUANT"), RequireBackend: true, DirectLoad: true,
+		Knobs: &decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_PREFILL_CHUNK": "128"}})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer m.Close()
+	s, ok := m.ResidentForwardForTest().(*splitResident)
+	if !ok {
+		t.Fatalf("GOINFER_CUDA_SPLIT=even didn't build a split resident (%T): %s", m.ResidentForwardForTest(), m.ResidentDecline())
+	}
+	if !s.recurrent() {
+		t.Skip("the model has no recurrent layer: its split takes no marks")
+	}
+	sub := s.ResidentSubsystems()
+	kv, pf := sub.KV, sub.Prefill
+	if !kv.KVSnapshotterAvailable() || !kv.KVSnapshotRecurrent() || !pf.PrefillMarkedAvailable() {
+		t.Fatal("the split offers no recurrent snapshots or marks")
+	}
+	if a := pf.PrefillMarkAlign(); a != chunk {
+		t.Fatalf("mark alignment %d, want the %d-row pass", a, chunk)
+	}
+
+	_, _, _, _, _, _, vocab := m.Dims()
+	emb := make([][]float32, n)
+	for i := range emb {
+		emb[i] = slices.Clone(m.EmbedResidentForTest((i*37 + 5) % vocab))
+	}
+	ctx := context.Background()
+	prefill := func(rows [][]float32, start int) []float32 {
+		t.Helper()
+		lg, err := s.PrefillLast(ctx, rows, start)
+		if err != nil {
+			t.Fatalf("prefill at %d: %v", start, err)
+		}
+		return lg
+	}
+
+	s.Reset()
+	want := prefill(emb, 0)
+
+	const mark = 2 * chunk
+	s.Reset()
+	var snap decoder.ResidentKVSnapshot
+	fired := 0
+	got, err := s.PrefillLastMarked(ctx, emb, 0, mark, func(pos int) {
+		fired++
+		if pos != mark {
+			t.Errorf("mark fired at %d, want %d", pos, mark)
+		}
+		var e error
+		if snap, e = kv.SnapshotKV(0, pos); e != nil {
+			t.Fatalf("snapshot at the mark: %v", e)
+		}
+		if e := kv.SaveRecurrentCheckpoint(); e != nil && kv.RecurrentCheckpointBytes() > 0 {
+			t.Fatalf("checkpoint at the mark: %v", e)
+		}
+	})
+	if err != nil {
+		t.Fatalf("marked prefill: %v", err)
+	}
+	if fired != 1 {
+		t.Fatalf("mark fired %d times", fired)
+	}
+	defer snap.Release()
+	if !slices.Equal(got, want) {
+		t.Error("the marked prefill's logits differ from an unmarked one's")
+	}
+	if !snap.Serves(mark) || snap.Serves(mark-chunk) {
+		t.Errorf("a recurrent snapshot to %d serves exactly %d: Serves(%d)=%v Serves(%d)=%v", mark, mark, mark, snap.Serves(mark), mark-chunk, snap.Serves(mark-chunk))
+	}
+	t.Logf("snapshot of %d rows: %.1f MiB host", snap.Rows(), float64(snap.Bytes())/(1<<20))
+
+	// The checkpoint saved at the mark, restored on the same slot: its attention rows below the mark are the prompt's, and those past it
+	// are overwritten by the next prefill, as the decoder's checkpoint reuse relies on. A reset gives the checkpoint up, so this comes
+	// before the next conversation.
+	if kv.RecurrentCheckpointBytes() <= 0 {
+		t.Error("the split kept no recurrent checkpoint")
+	} else {
+		if !kv.RecurrentCheckpointHeld(0) {
+			t.Fatal("slot 0 holds no checkpoint after a save")
+		}
+		if err := kv.RestoreRecurrentCheckpoint(); err != nil {
+			t.Fatalf("checkpoint restore: %v", err)
+		}
+		s.TruncateTo(mark)
+		if !slices.Equal(prefill(emb[mark:], mark), want) {
+			t.Error("the prompt continued from the recurrent checkpoint differs from a cold prefill")
+		}
+	}
+
+	// The same conversation going on: the slot still holds the prompt's rows, its state is past the mark, and a tail restore from the
+	// mark writes the state and none of the rows. The prompt continued from there is the cold one.
+	tr, ok := kv.(dresident.KVTailRestorer)
+	if !ok {
+		t.Fatal("the split's KV offers no tail restore")
+	}
+	s.Reset()
+	prefill(emb, 0)
+	t0 := time.Now()
+	if err := tr.RestoreKVTail(snap, 0, mark, mark); err != nil {
+		t.Fatalf("tail restore: %v", err)
+	}
+	tailTook := time.Since(t0)
+	if !slices.Equal(prefill(emb[mark:], mark), want) {
+		t.Error("the prompt continued from a tail restore differs from a cold prefill")
+	}
+
+	// A different conversation runs in between, then the snapshot is restored and the prompt continues from the mark.
+	s.Reset()
+	prefill(emb[300:], 0)
+	t0 = time.Now()
+	if err := kv.RestoreKV(snap, 0, mark); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	t.Logf("restore to %d: whole %v, the tail only %v", mark, time.Since(t0).Round(time.Microsecond), tailTook.Round(time.Microsecond))
+	if !slices.Equal(prefill(emb[mark:], mark), want) {
+		t.Error("the prompt continued from the restored snapshot differs from a cold prefill")
+	}
+
+	// The conversation's next turn: a tail restore of the snapshot its slot came from, the prompt on to a later mark, and a snapshot
+	// there. The slot's rows below the first mark are still the first snapshot's, so each device's part shares them and copies only the
+	// rows past the mark and the state.
+	if err := tr.RestoreKVTail(snap, 0, mark, mark); err != nil {
+		t.Fatalf("tail restore: %v", err)
+	}
+	const mark2 = 4 * chunk
+	prefill(emb[mark:mark2], mark)
+	t0 = time.Now()
+	snap2, err := kv.SnapshotKV(0, mark2)
+	if err != nil {
+		t.Fatalf("snapshot at %d: %v", mark2, err)
+	}
+	defer snap2.Release()
+	took2 := time.Since(t0)
+	for i, p := range snap2.(*splitKVSnapshot).parts {
+		a, b := snap.(*splitKVSnapshot).parts[i].(*cudaKVSnapshot), p.(*cudaKVSnapshot)
+		if len(b.segs) != 2 || b.segs[0] != a.segs[0] || b.segs[1].a != mark || b.segs[1].b != mark2 {
+			t.Errorf("device %d: the snapshot to %d holds segments %v, want the first snapshot's then [%d, %d)", i, mark2, segRanges(b.segs), mark, mark2)
+		}
+	}
+	t.Logf("snapshot to %d sharing the first %d rows: %v", mark2, mark, took2.Round(time.Microsecond))
+	if !slices.Equal(prefill(emb[mark2:], mark2), want) {
+		t.Error("the prompt continued past the second mark differs from a cold prefill")
+	}
+
+	// The shared snapshot, restored after another conversation and with the first one released: its rows are the cold prefill's.
+	snap.Release()
+	s.Reset()
+	prefill(emb[300:], 0)
+	if err := kv.RestoreKV(snap2, 0, mark2); err != nil {
+		t.Fatalf("restore of the shared snapshot: %v", err)
+	}
+	if !slices.Equal(prefill(emb[mark2:], mark2), want) {
+		t.Error("the prompt continued from the shared snapshot differs from a cold prefill")
+	}
+}
+
+// segRanges is each segment's rows, for a failure message.
+func segRanges(segs []*snapSeg) [][2]int {
+	var out [][2]int
+	for _, g := range segs {
+		out = append(out, [2]int{g.a, g.b})
+	}
+	return out
+}
+
+// TestSplitResident_pipelinedMatchesWhole holds the pipelined split prefill to the whole model on one device: the last row's logits,
+// and the logits of the decode step after it (which read every range's K/V and recurrent state), bit for bit. The prompts cover
+// several chunk sizes (pipelineChunk cuts shorter prompts finer: 64 rows for 645, 16 for 100 and 50), final chunks the tail cut
+// shortens, and a prompt of one chunk, which does not pipeline. Needs a recurrent (Gated DeltaNet) model that fits on device 0 alone, and two devices:
+//
+//	GOINFER_SPLIT_TEST_MODEL=qwen35.gguf [GOINFER_SPLIT_TEST_QUANT=int4] go test -tags 'cuda goinfer_testhooks' -run SplitResident_pipe .
+func TestSplitResident_pipelinedMatchesWhole(t *testing.T) {
+	path := os.Getenv("GOINFER_SPLIT_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_SPLIT_TEST_MODEL is not set")
+	}
+	if n, err := DeviceCount(); err != nil || n < 2 {
+		t.Skipf("a split needs two CUDA devices: %d visible (%v)", n, err)
+	}
+	load := func(knobs decoder.Knobs) *decoder.Model {
+		t.Helper()
+		m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: os.Getenv("GOINFER_SPLIT_TEST_QUANT"), RequireBackend: true,
+			DirectLoad: true, Knobs: &knobs})
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		t.Cleanup(func() { m.Close() })
+		return m
+	}
+	wm := load(decoder.Knobs{"GOINFER_PREFILL_CHUNK": "128"})
+	whole, ok := wm.ResidentForwardForTest().(*cudaResident)
+	if !ok {
+		t.Fatalf("the whole model isn't CUDA-resident: %s", wm.ResidentDecline())
+	}
+	sm := load(decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_PREFILL_CHUNK": "128"})
+	split, ok := sm.ResidentForwardForTest().(*splitResident)
+	if !ok {
+		t.Fatalf("GOINFER_CUDA_SPLIT=even didn't build a split resident: %s", sm.ResidentDecline())
+	}
+	if !split.recurrent() {
+		t.Skip("the model has no recurrent layer: its split does not pipeline")
+	}
+	if w := split.pipelineWidth(); w != 128 {
+		t.Fatalf("pipeline width %d, want the 128-row pass", w)
+	}
+
+	_, _, _, _, _, _, vocab := wm.Dims()
+	emb := make([][]float32, 700)
+	for i := range emb {
+		emb[i] = slices.Clone(wm.EmbedResidentForTest((i*37 + 5) % vocab))
+	}
+	type resident interface {
+		Reset()
+		PrefillLast(context.Context, [][]float32, int) ([]float32, error)
+		Forward([]float32, int) ([]float32, error)
+	}
+	run := func(r resident, n int) (last, next []float32) {
+		t.Helper()
+		r.Reset()
+		last, err := r.PrefillLast(t.Context(), emb[:n], 0)
+		if err != nil {
+			t.Fatalf("prefill %d: %v", n, err)
+		}
+		if next, err = r.Forward(emb[n], n); err != nil {
+			t.Fatalf("decode at %d: %v", n, err)
+		}
+		return last, next
+	}
+	// The split cuts at pipelineChunk, finer than the whole model's 128-row passes (48 rows for 600, 16 for 100 and 50, whose last
+	// chunks are 4 and 2 rows): the rows do not depend on where a pass starts.
+	for _, n := range []int{600, 645, 130, 100, 50, 12} {
+		before := split.pipelinedPrefills.Load()
+		wl, wn := run(whole, n)
+		sl, sn := run(split, n)
+		piped := split.pipelinedPrefills.Load() - before
+		c := pipelineChunk(n, 128, 2)
+		if want := int64(0); n > c {
+			want = 1
+			if piped != want {
+				t.Errorf("n=%d: %d pipelined prefills, want %d", n, piped, want)
+			}
+		} else if piped != 0 {
+			t.Errorf("n=%d: a one-chunk prompt pipelined", n)
+		}
+		if !slices.Equal(sl, wl) {
+			t.Errorf("n=%d: the pipelined split's prefill logits differ from the whole model's", n)
+		}
+		if !slices.Equal(sn, wn) {
+			t.Errorf("n=%d: the decode step after the pipelined prefill differs from the whole model's", n)
+		}
+		t.Logf("n=%d: chunks %v, pipelined %d: prefill and next-step logits identical to one device", n, pipelineBounds(n, c), piped)
+	}
+
+	// With an MTP head's taps armed (the input rows and the last layer's), the pipelined prefill captures every row of the prompt, in
+	// order, as the whole model does.
+	taps := []int{dresident.TapInput, whole.nLayers - 1}
+	if err := whole.SetBatchedCapture(taps); err != nil {
+		t.Fatal(err)
+	}
+	if err := split.SetBatchedCapture(taps); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{645, 130} {
+		before := split.pipelinedPrefills.Load()
+		wl, _ := run(whole, n)
+		wc := slices.Clone(whole.BatchedCapture())
+		sl, _ := run(split, n)
+		sc := split.BatchedCapture()
+		if split.pipelinedPrefills.Load() == before {
+			t.Errorf("n=%d: a capturing prefill did not pipeline", n)
+		}
+		if !slices.Equal(sl, wl) {
+			t.Errorf("n=%d with capture: the logits differ from the whole model's", n)
+		}
+		for k := range taps {
+			// the decode step after the prefill captures nothing batched, so these are the prefill's rows
+			if len(sc[k]) != len(wc[k]) || !slices.Equal(sc[k], wc[k]) {
+				t.Errorf("n=%d tap %d: the split captured %d floats, the whole model %d, or they differ", n, taps[k], len(sc[k]), len(wc[k]))
+			}
+		}
+		t.Logf("n=%d with the MTP taps armed: pipelined, logits and %d captured rows per tap identical to one device", n, len(wc[0])/whole.hidden)
+
+		// The block-spec seed an MTP head takes: PrefillSeedArgmax, pipelined, with the same capture.
+		whole.Reset()
+		wid, err := whole.PrefillSeedArgmax(emb[:n], 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		split.Reset()
+		before = split.pipelinedPrefills.Load()
+		sid, err := split.PrefillSeedArgmax(emb[:n], 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if split.pipelinedPrefills.Load() == before {
+			t.Errorf("n=%d: the seed did not pipeline", n)
+		}
+		if sid != wid || !slices.Equal(split.BatchedCapture()[1], whole.BatchedCapture()[1]) {
+			t.Errorf("n=%d: the seed's argmax (%d vs %d) or capture differs from the whole model's", n, sid, wid)
+		}
 	}
 }

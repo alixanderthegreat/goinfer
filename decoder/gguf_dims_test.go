@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"os"
 	"testing"
 
 	"github.com/townsendmerino/aikit/embed"
@@ -135,9 +136,65 @@ func TestGGUF_hostileDims_typedError(t *testing.T) {
 					t.Fatalf("loader panicked on hostile block_count: %v", r)
 				}
 			}()
-			if _, err := buildGGUFWeights(g, quantNone, false, true, false, nil); err == nil {
+			if _, err := buildGGUFWeights(g, quantNone, false, true, false, nil, false); err == nil {
 				t.Fatalf("expected a typed error for %s block_count", tc.name)
 			}
 		})
 	}
+}
+
+// TestGGUFQwen35MTP_loadsWhenAsked loads a Qwen3.5 GGUF that kept its NextN/MTP block (nextn_predict_layers 1 and the
+// blk.<N>.nextn.* tensors) with and without GOINFER_MTP: asked, Weights.MTP carries the block, its eh_proj and its three norms
+// at the target's width, the norms as stored; not asked, the load is unchanged and Weights.MTP is nil.
+//
+//	GOINFER_MTP_TEST_MODEL=qwen3.5-0.8b-q8_0.gguf go test -run GGUFQwen35MTP ./decoder
+func TestGGUFQwen35MTP_loadsWhenAsked(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+
+	plain, err := Load(path, Options{Quant: "int8", DirectLoad: true})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if plain.BackendView().Weights().MTP != nil {
+		t.Error("loaded the MTP head without GOINFER_MTP")
+	}
+	plain.Close()
+
+	m, err := Load(path, Options{Quant: "int8", DirectLoad: true, Knobs: &Knobs{knobMTP: "1"}})
+	if err != nil {
+		t.Fatalf("load with GOINFER_MTP: %v", err)
+	}
+	defer m.Close()
+	w := m.BackendView().Weights()
+	h := w.Cfg.HiddenDim
+	mtp := w.MTP
+	if mtp == nil {
+		t.Fatal("GOINFER_MTP set and the checkpoint has a head, but Weights.MTP is nil")
+	}
+	if r, c := mtp.EHProj.Rows(), mtp.EHProj.Cols(); r != h || c != 2*h {
+		t.Errorf("eh_proj is %dx%d, want %dx%d", r, c, h, 2*h)
+	}
+	for name, v := range map[string][]float32{"enorm": mtp.ENorm, "hnorm": mtp.HNorm, "shared_head_norm": mtp.HeadNorm} {
+		if len(v) != h {
+			t.Errorf("%s has %d values, want %d", name, len(v), h)
+		}
+	}
+	if mtp.Layer.QAttn == nil || mtp.Layer.Delta != nil {
+		t.Errorf("the MTP block should be a full-attention block: QAttn %v, Delta %v", mtp.Layer.QAttn != nil, mtp.Layer.Delta != nil)
+	}
+	if mtp.Layer.GateProj.Rows() == 0 {
+		t.Error("the MTP block has no FFN")
+	}
+	mean := func(v []float32) float64 {
+		s := 0.0
+		for _, x := range v {
+			s += float64(x)
+		}
+		return s / float64(len(v))
+	}
+	// As stored: the head norm carries 1+w like the target's final norm; enorm and hnorm carry w.
+	t.Logf("hidden %d; mean enorm %.3f, hnorm %.3f, shared_head_norm %.3f", h, mean(mtp.ENorm), mean(mtp.HNorm), mean(mtp.HeadNorm))
 }

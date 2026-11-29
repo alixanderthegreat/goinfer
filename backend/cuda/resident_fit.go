@@ -266,7 +266,7 @@ var memReadSeenForTest func(site string, free int64, ok bool)
 // margins and companion bytes priced into every free-VRAM check, the dense weights' arena, and the planning flags.
 type planState struct {
 	// planning is set while BuildResident prices the margin on the planned geometry, before any module loads: the span routing then
-	// assumes the row-batched kernels and, under fastAttn, the fused attention for head dims 64 and 128 (fusedLoadedFor).
+	// assumes the row-batched kernels and, under fastAttn, the fused attention for head dims 64, 128 and 256 (fusedLoadedFor).
 	planning bool
 	// openedForPlan is set when a MoE build opened its device and stream before the plan (openForPlan); the setup job keeps them.
 	openedForPlan   bool
