@@ -160,6 +160,9 @@ func boolInt(b bool) int {
 // returns the logits. It offers only the base contract; the decoder runs prefill and verify through it token by token.
 type splitResident struct {
 	parts []*cudaResident
+	// promptEnd is the whole prompt's end while PrefillLastMarked runs its two prefills, so both halves judge the fast-prefill floor on
+	// it; zero otherwise.
+	promptEnd int
 
 	// batchedPrefills counts PrefillLast calls that ran batched through every range, so a test can tell the batched path from
 	// the decoder's sequential fallback.
@@ -336,6 +339,17 @@ func (s *splitResident) PrefillLast(ctx context.Context, embeddings [][]float32,
 			return nil, err
 		}
 	}
+
+	// Every range's passes belong to this one prompt prefill, whose floor is the whole prompt's (a marked prefill's halves included).
+	end := max(startPos+len(embeddings), s.promptEnd)
+	for _, p := range s.parts {
+		p.splitOrdinary, p.splitPromptLen = true, end
+	}
+	defer func() {
+		for _, p := range s.parts {
+			p.splitOrdinary, p.splitPromptLen = false, 0
+		}
+	}()
 
 	w := s.pipelineWidth()
 	if w > 0 {

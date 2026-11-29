@@ -356,6 +356,28 @@ token — measured on Qwen3.5-9B, 561 tokens: cosine 0.994 and different greedy 
 bit-identical to decode without (docs/completed/task-cuda-deltanet-prefill-2026-09.md).
 ```
 
+Lifted 2026-11-29: Gated DeltaNet now takes the fast levers above the floor. The 0.994 above measured the int8 pipeline's own
+sensitivity, not the kernels' error. Last-token logits on real text (this file), exact path against two arms:
+
+| model, prompt | 1-ulp nudge of the exact path's input (cos / KL) | fast levers (cos / KL) | top-1 |
+|---|---|---|---|
+| Qwen3.8-27B split, 600 | 0.9937 / 0.107, 0.9940 / 0.095 | 0.9976 / 0.018 | same |
+| Qwen3.8-27B split, 2000 | 0.9837 / 0.0048, 0.9920 / 0.0056 | 0.9944 / 0.0030 | same |
+| Qwen3.8-27B split, 3000 | 0.9818 / 0.151, 0.9792 / 0.091 | 0.9938 / 0.018 | same |
+| Qwen3.5-9B, 600 | 0.9900 / 0.199, 0.9907 / 0.170 | 0.9884 / 0.132 | same (one nudge flips it) |
+| Qwen3.5-9B, 2000 | 0.9777 / 0.130, 0.9808 / 0.100 | 0.9739 / 0.0076 | same |
+
+The fast path drifts inside the band a one-ulp change of the input makes, so the recurrent state compounds input noise and kernel
+noise alike, and exactness against decode bought nothing a served prompt can tell apart. What it costs: a recurrent prefill is no
+longer bit-identical to decode. A layer split sets splitOrdinary for its prefill so every range takes the same class (a split
+judges the floor on the whole prompt, PrefillLastMarked's two halves included). Mamba (selective scan) stays exact: no evidence.
+
+Two conditions keep it honest (recurrentExact, prefill.go). The fast GEMM must be row-free (gemmRowFree): a recurrent prompt continued
+from a snapshot has to equal the same prompt prefilled cold, and on gemm_w4a8_mma a pass under 16 rows fell to the exact kernel while
+the cold prefill's wider pass took the fast one (TestSplitResident_snapshotsAndMarks caught it: an 88-row continuation ends in an 8-row
+pass). gemm_w4a8_tc80 (sm_80+) tiles down to one row and takes every row of a fast-class pass, so DeltaNet takes the levers only where it
+loaded; an older device keeps DeltaNet exact. And GOINFER_CUDA_DELTANET_EXACT_PREFILL=1 puts it back on the exact kernels, as before.
+
 ## prefillCore: forceExactKernels, E-model
 
 Moved from `backend/cuda/prefill.go` (the comment in the `forceExactKernels` expression of `prefillCore`) on 2026-10-09.

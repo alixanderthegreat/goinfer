@@ -208,9 +208,9 @@ func (s *splitResident) prefillMarkAlign() int {
 // the prompt runs through the split in two prefills, [startPos, mark) and [mark, end). A mark not inside the prompt, or not at a pass
 // boundary of every range, calls nothing.
 //
-// Two prefills leave what one leaves only where a row's result does not depend on where its pass starts, which holds for the exact
-// kernels a recurrent model always takes (TestB35SplitPrefill). A model on the fast kernels has no marks here: its snapshots are taken at
-// the end of the prompt, as before.
+// Two prefills leave what one leaves only where a row's result does not depend on where its pass starts. That holds for the exact kernels
+// and for the tensor-core GEMM, whose rows are independent of each other (TestB35SplitPrefill), provided both halves take the same class:
+// promptEnd has them judge the fast-prefill floor on the whole prompt.
 func (s *splitResident) PrefillLastMarked(ctx context.Context, embeddings [][]float32, startPos, mark int, at func(pos int)) ([]float32, error) {
 	cut := mark - startPos
 	if cut <= 0 || cut >= len(embeddings) || at == nil || !s.recurrent() {
@@ -221,6 +221,8 @@ func (s *splitResident) PrefillLastMarked(ctx context.Context, embeddings [][]fl
 			return s.PrefillLast(ctx, embeddings, startPos)
 		}
 	}
+	s.promptEnd = startPos + len(embeddings)
+	defer func() { s.promptEnd = 0 }()
 	if _, err := s.PrefillLast(ctx, embeddings[:cut], startPos); err != nil {
 		return nil, err
 	}

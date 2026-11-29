@@ -131,7 +131,7 @@ func (r *cudaResident) prefillSpanScratchPass(rows, keys int) int64 {
 		return 0
 	}
 	fused := func(hd int) bool {
-		if r.dnet != nil || r.eModel || r.deepPlan != nil || !r.fastAttn || rows < attnFusedMinRows || r.prefillPastBoundExact(keys) ||
+		if r.recurrentExact() || r.eModel || r.deepPlan != nil || !r.fastAttn || rows < attnFusedMinRows || r.prefillPastBoundExact(keys) ||
 			keys < fastPrefillFloorFor(r.knobValue("GOINFER_CUDA_FAST_PREFILL_FLOOR")) {
 			return false
 		}

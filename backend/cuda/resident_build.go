@@ -465,6 +465,8 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 		r.eModel = r.eModel || r.layers[l].kvShared
 	}
 	r.fastAttn, r.fastGemm = fastPrefillEnabled(r.knobValue("GOINFER_CUDA_FAST_PREFILL"))
+	r.dnetExactPrefill = r.knobValue("GOINFER_CUDA_DELTANET_EXACT_PREFILL") == "1"
+	r.gemmRowFree = r.fastGemm // planning: as a build whose gemm_w4a8_tc80 loads; bindFastPrefill corrects it
 	if m.ExactPrefill() {
 		r.fastAttn, r.fastGemm = false, false
 	}

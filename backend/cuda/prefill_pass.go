@@ -986,6 +986,12 @@ type prefillRun struct {
 	// the prompt-so-far: passPromptLen is startPos+M of THIS pass, so a first chunk narrower than the floor (the OOM-halving path, or GOINFER_PREFILL_CHUNK) would run the exact kernels and
 	// its later chunks the fast ones, mixing numerics inside one prompt (TestPrefillChunked_bitIdentical, chunk=300). Zero outside a chunked prefill.
 	chunkPromptLen int
+	// splitOrdinary / splitPromptLen are chunkOrdinary / chunkPromptLen for a range of a layer split, set by the split's PrefillLast for its
+	// duration: every pass a range runs then is part of one ordinary prompt prefill, so the residual passes (tailResidualAll) and the last
+	// range's non-final passes (tailKVOnly) take the class its final pass takes, judged on the whole prompt. A verify's tailResidualAll runs
+	// outside a prefill, where both are zero, and stays exact.
+	splitOrdinary  bool
+	splitPromptLen int
 	// fastAttnLaunches / fastGemmLaunches count attn_fused and gemm_w4a8_mma launches, so a test can prove WHICH kernels a prefill pass used rather than infer it from timing.
 	fastAttnLaunches, fastGemmLaunches int
 	// raggedAttnLaunches counts attn_ragged launches, so a test can prove a step's rows took the one launch; headRows counts the
@@ -1035,9 +1041,19 @@ type prefillKernels struct {
 	// L3: the tensor-core int4 GEMM. Zero-valued unless selected AND loaded; bGemvB
 	// treats the zero Pipeline as "use gemv_w4a8_rn", which is the exact path.
 	bGemmMMA Pipeline
+	// gemm_w4a8_tc80's token tiles (launchgeom.GemmTC80Tile): sm_80 and newer only, the module does not compile below. Zero
+	// unless fastGemm and loaded; when they are, they take useGemmMMA's passes in place of bGemmMMA.
+	bGemmTC16, bGemmTC32, bGemmTC48, bGemmTC64 Pipeline
 	// Per-lever selection: fastAttn drives L2, fastGemm drives L3.
 	fastAttn, fastGemm bool
-	prefillReady       bool // batched kernels loaded; PrefillLast usable
+	// dnetExactPrefill is GOINFER_CUDA_DELTANET_EXACT_PREFILL=1: a Gated-DeltaNet model's prefill stays on the exact kernels
+	// (recurrentExact).
+	dnetExactPrefill bool
+	// gemmRowFree: the fast GEMM serves a fast pass of ANY width (gemm_w4a8_tc80 loaded, token tiles from 16 down to one row), so a
+	// row's fast result does not depend on the pass it lands in. While planning, before any module loads, it answers as a build
+	// whose modules load (as fusedLoadedFor does); bindFastPrefill sets it from what loaded.
+	gemmRowFree  bool
+	prefillReady bool // batched kernels loaded; PrefillLast usable
 	// bRopeKVRagged and bAttnRagged are rope_kv_batched's and attn_batched's ragged twins (prefill_batched.cu); zero when not
 	// loaded, when a step's rows take decode's own gap.
 	bRopeKVRagged, bAttnRagged Pipeline

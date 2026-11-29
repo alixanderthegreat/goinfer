@@ -177,3 +177,80 @@ func TestGemmMMA_vsExact(t *testing.T) {
 		})
 	}
 }
+
+// TestGemmTC80_vsExact gates gemm_w4a8_tc80, gemm_w4a8_mma's sm_80 successor, against gemv_w4a8_rn at TestGemmMMA_vsExact's
+// bar, at every token tile launchgeom.GemmTC80Tile picks, at pass widths that fill a tile, leave one ragged (17, 49, 100) and
+// span several (130), and at an N that is not a multiple of the 64-row block. Skipped below sm_80, where the module does not load.
+func TestGemmTC80_vsExact(t *testing.T) {
+	if err := gc.Init(); err != nil {
+		t.Skipf("cuInit: %v", err)
+	}
+	dev, err := gc.GetDevice(0)
+	if err != nil {
+		t.Skipf("no device: %v", err)
+	}
+	cx, err := dev.Primary()
+	if err != nil {
+		t.Skipf("primary ctx: %v", err)
+	}
+	defer cx.Close()
+	bg := context.Background()
+	mod, err := cx.LoadModule(gemmTC80PTX)
+	if err != nil {
+		t.Skipf("gemm_w4a8_tc80 does not load on this device (compute_80 PTX): %v", err)
+	}
+	fnRN := loadFn(t, cx, gemvRNPTX, "gemv_w4a8_rn")
+	fnMMA := loadFn(t, cx, gemmMMAPTX, "gemm_w4a8_mma")
+	st := mustStream(t, cx)
+	for _, sh := range []struct {
+		name string
+		N, K int
+	}{
+		{"gate-up", 17408, 5120},
+		{"down", 5120, 17408},
+		{"odd-N", 1543, 1536},
+	} {
+		for _, M := range []int{1, 16, 17, 32, 48, 49, 64, 100, 130} {
+			bm := launchgeom.GemmTC80Tile(M)
+			fn, err := mod.Function("gemm_w4a8_tc80_bm" + itoa(bm))
+			if err != nil {
+				t.Fatalf("bm%d: %v", bm, err)
+			}
+			gx, gy := launchgeom.GemmTC80Grid(sh.N, M, bm)
+			cfg := gc.LaunchConfig{GridX: gx, GridY: gy, GridZ: 1, BlockX: launchgeom.GemmTC80Threads, BlockY: 1, BlockZ: 1}
+			c := newW4A8Case(t, cx, sh.N, sh.K, M, 11, true)
+			checkAgainstRN(t, bg, cx, c, fnRN, fn, st, cfg, sh.name)
+			if M >= 16 {
+				// The same int32 group dots folded by the same fmas in the same order as gemm_w4a8_mma: bit for bit, so the
+				// fidelity evidence the old fast path has (docs/code-notes/cuda.md) is this kernel's too.
+				dOld, dNew := mustAlloc[float32](t, cx, M*sh.N), mustAlloc[float32](t, cx, M*sh.N)
+				mx, my := launchgeom.GemmMMAGrid(sh.N, M)
+				oldCfg := gc.LaunchConfig{GridX: mx, GridY: my, GridZ: 1, BlockX: launchgeom.GemmMMAThreads, BlockY: 1, BlockZ: 1,
+					SharedMemBytes: launchgeom.GemmMMAShmem()}
+				if e := c.launchRows(bg, fnMMA, st, oldCfg, dOld, 0); e != nil {
+					t.Fatal(e)
+				}
+				if e := c.launchRows(bg, fn, st, cfg, dNew, 0); e != nil {
+					t.Fatal(e)
+				}
+				_ = st.Synchronize(bg)
+				a, b := make([]float32, M*sh.N), make([]float32, M*sh.N)
+				_ = gc.CopyDtoH(bg, a, dOld)
+				_ = gc.CopyDtoH(bg, b, dNew)
+				diff := 0
+				for i := range a {
+					if math.Float32bits(a[i]) != math.Float32bits(b[i]) {
+						diff++
+					}
+				}
+				if diff != 0 {
+					t.Errorf("%s M=%d: %d of %d outputs differ from gemm_w4a8_mma's bits", sh.name, M, diff, len(a))
+				}
+				dOld.Close()
+				dNew.Close()
+			}
+			c.closeBuffers()
+		}
+		t.Logf("%s N=%d K=%d: gemm_w4a8_tc80 within %.0e of gemv_w4a8_rn at every tile, and gemm_w4a8_mma's bits", sh.name, sh.N, sh.K, gemmMMAMaxRelDelta)
+	}
+}

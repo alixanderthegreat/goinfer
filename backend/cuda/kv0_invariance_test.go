@@ -35,9 +35,16 @@ const kv0Ctx = 2048
 // kv0FastPass reports whether a pass of m rows starting at start runs the fast (non-exact) kernels. promptLen is the
 // whole prompt's length when the pass is one chunk of a multi-chunk prefill, 0 otherwise (prefillCore's passPromptLen =
 // max(chunkPromptLen, start+m)). Both levers decline below 16 rows (attnFusedMinRows, gemmMMAMinRows) and below the
-// floor.
+// floor. On a device where the GEMM is row-free (gemm_w4a8_tc80, cudaResident.gemmRowFree) the weight lever takes a shorter pass
+// of a fast-class prompt too (kv0GemmPass); such a pass is still not a fast pass here, its attention being the exact kernel.
 func kv0FastPass(floor, promptLen, start, m int) bool {
 	return m >= attnFusedMinRows && max(promptLen, start+m) >= floor
+}
+
+// kv0GemmPass reports whether a pass launches the fast GEMM: kv0FastPass's floor, and its 16-row bound only where the GEMM is not
+// row-free.
+func kv0GemmPass(rowFree bool, floor, promptLen, start, m int) bool {
+	return (rowFree || m >= gemmMMAMinRows) && max(promptLen, start+m) >= floor
 }
 
 // kv0Pass is one batched pass of a prefill.
@@ -433,8 +440,11 @@ func kv0Invariance(t *testing.T, g *kv0Rig) {
 		got := g.snapshot(N)
 		d := kv0Compare(W, got, 0)
 		ld, worst := kv0LogitsDiff(lgW, lg)
-		fast, firstExact := 0, -1
+		fast, gemmFast, firstExact := 0, 0, -1
 		for _, p := range passes {
+			if kv0GemmPass(g.r.gemmRowFree, floor, p.promptLen, p.start, p.m) {
+				gemmFast++
+			}
 			if kv0FastPass(floor, p.promptLen, p.start, p.m) {
 				fast++
 			} else if firstExact < 0 {
@@ -459,8 +469,9 @@ func kv0Invariance(t *testing.T, g *kv0Rig) {
 		if !wantInvariant && d.firstPos != firstExact {
 			log("%-28s   first differing position %d is %d rows after the first exact-class row %d", name, d.firstPos, d.firstPos-firstExact, firstExact)
 		}
-		if da, dg := a1-a0, g1-g0; da != fast*perPassAttn || dg != fast*perPassGemm {
-			t.Errorf("%s: %d attn_fused and %d gemm_w4a8_mma launches, the class map predicts %d and %d (%d fast passes)", name, da, dg, fast*perPassAttn, fast*perPassGemm, fast)
+		if da, dg := a1-a0, g1-g0; da != fast*perPassAttn || dg != gemmFast*perPassGemm {
+			t.Errorf("%s: %d attn_fused and %d fast GEMM launches, the class map predicts %d and %d (%d fast passes, %d with the fast GEMM)", name, da, dg,
+				fast*perPassAttn, gemmFast*perPassGemm, fast, gemmFast)
 		}
 		// An exact-class prefix is the one case where rows can be compared with the exact reference: every row of it read only
 		// exact-class history.

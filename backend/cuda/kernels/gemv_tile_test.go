@@ -5,7 +5,9 @@ package kernels
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -203,7 +205,13 @@ func TestGemvTile_bitIdentical(t *testing.T) {
 }
 
 // TestGemvTile_speed times gemv_w4a8_rn, gemv_w4a8_tile and the tensor-core gemm_w4a8_mma (not exact: for scale) at a 27B
-// hybrid model's projection shapes, one prefill pass of GOINFER_TILE_BENCH_M rows (default 256).
+// hybrid model's projection shapes, one prefill pass of GOINFER_TILE_BENCH_M rows (default 256, a comma list for several),
+// and reports each kernel's int8 TOPS (2 ops a MAC), the unit llama.cpp's test-backend-ops reports MUL_MAT in.
+//
+// GOINFER_MMA_PTX swaps in a scratch build of a candidate tensor-core GEMM with gemm_w4a8_mma's argument list, launched at
+// GOINFER_MMA_BM x GOINFER_MMA_BN output tiles of GOINFER_MMA_THREADS threads and GOINFER_MMA_SHMEM bytes of dynamic shared
+// memory (grid x over N, y over M, as gemm_w4a8_mma). Its output is checked against gemv_w4a8_rn at the
+// TestGemmMMA_vsExact bar before it is timed, so a fast wrong kernel does not report a speed.
 func TestGemvTile_speed(t *testing.T) {
 	testgate.RequireMeasure(t)
 	if err := gc.Init(); err != nil {
@@ -237,52 +245,122 @@ func TestGemvTile_speed(t *testing.T) {
 			GridZ: 1, BlockX: uint32(warps * 32), BlockY: 1, BlockZ: 1}
 	}
 	fnTile := loadFn(t, cx, tilePTX, "gemv_w4a8_tile")
-	fnMMA := loadFn(t, cx, gemmMMAPTX, "gemm_w4a8_mma")
-	st := mustStream(t, cx)
-	M := 256
-	if v := os.Getenv("GOINFER_TILE_BENCH_M"); v != "" {
-		if _, err := fmt.Sscan(v, &M); err != nil {
-			t.Fatalf("GOINFER_TILE_BENCH_M=%q", v)
+	mmaPTX, mmaName := gemmMMAPTX, "gemm_w4a8_mma"
+	mmaBM, mmaBN, mmaThreads, mmaShmem := launchgeom.GemmMMABM, launchgeom.GemmMMABN, launchgeom.GemmMMAThreads, int(launchgeom.GemmMMAShmem())
+	candidate := os.Getenv("GOINFER_MMA_PTX") != ""
+	if candidate {
+		b, err := os.ReadFile(os.Getenv("GOINFER_MMA_PTX"))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	var totRN, totTile, totMMA time.Duration
-	for _, sh := range []struct {
-		name string
-		N, K int
-	}{
-		{"ffn gate/up", 17408, 5120},
-		{"ffn down", 5120, 17408},
-		{"deltanet qkv", 10240, 5120},
-		{"deltanet z / attn q", 6144, 5120},
-		{"out", 5120, 6144},
-	} {
-		c := newW4A8Case(t, cx, sh.N, sh.K, M, 7, false)
-		dOut := mustAlloc[float32](t, cx, M*sh.N)
-		gx, gy := launchgeom.GemmMMAGrid(sh.N, M)
-		mmaCfg := gc.LaunchConfig{GridX: gx, GridY: gy, GridZ: 1, BlockX: launchgeom.GemmMMAThreads, BlockY: 1, BlockZ: 1,
-			SharedMemBytes: uint32(launchgeom.GemmMMAShmem())}
-		time1 := func(fn *gc.Function, cfg gc.LaunchConfig) time.Duration {
-			for range 3 {
-				_ = c.launchRows(bg, fn, st, cfg, dOut, 0)
-			}
-			_ = st.Synchronize(bg)
-			const reps = 20
-			t0 := time.Now()
-			for range reps {
-				if e := c.launchRows(bg, fn, st, cfg, dOut, 0); e != nil {
-					t.Fatalf("launch: %v", e)
+		mmaPTX = b
+		if n := os.Getenv("GOINFER_MMA_NAME"); n != "" {
+			mmaName = n
+		}
+		for k, p := range map[string]*int{"GOINFER_MMA_BM": &mmaBM, "GOINFER_MMA_BN": &mmaBN, "GOINFER_MMA_THREADS": &mmaThreads,
+			"GOINFER_MMA_SHMEM": &mmaShmem} {
+			if v := os.Getenv(k); v != "" {
+				if _, err := fmt.Sscan(v, p); err != nil {
+					t.Fatalf("%s=%q", k, v)
 				}
 			}
-			_ = st.Synchronize(bg)
-			return time.Since(t0) / reps
 		}
-		rn, tile, mma := time1(fnRN, rnCfg(sh.N)), time1(fnTile, sweepCfg(sh.N, M)), time1(fnMMA, mmaCfg)
-		totRN, totTile, totMMA = totRN+rn, totTile+tile, totMMA+mma
-		macs := float64(sh.N) * float64(sh.K) * float64(M)
-		t.Logf("%-20s N=%5d K=%5d M=%d: rn %8v  tile %8v (%.1fx, %.1f TMAC/s)  mma %8v", sh.name, sh.N, sh.K, M, rn, tile,
-			float64(rn)/float64(tile), macs/tile.Seconds()/1e12, mma)
-		dOut.Close()
-		c.closeBuffers()
 	}
-	t.Logf("all five (TRN=%d TTM=%d): rn %v  tile %v (%.1fx)  mma %v", trn, ttm, totRN, totTile, float64(totRN)/float64(totTile), totMMA)
+	fnMMA := loadFn(t, cx, mmaPTX, mmaName)
+	if mmaShmem > 48*1024 {
+		if err := fnMMA.SetMaxDynamicSharedMemory(mmaShmem); err != nil {
+			t.Fatalf("opt in to %d bytes of shared memory: %v", mmaShmem, err)
+		}
+	}
+	st := mustStream(t, cx)
+	Ms := []int{256}
+	if v := os.Getenv("GOINFER_TILE_BENCH_M"); v != "" {
+		Ms = Ms[:0]
+		for _, f := range strings.Split(v, ",") {
+			var m int
+			if _, err := fmt.Sscan(f, &m); err != nil {
+				t.Fatalf("GOINFER_TILE_BENCH_M=%q", v)
+			}
+			Ms = append(Ms, m)
+		}
+	}
+	for _, M := range Ms {
+		var totRN, totTile, totMMA time.Duration
+		var totOps float64
+		for _, sh := range []struct {
+			name string
+			N, K int
+		}{
+			{"ffn gate/up", 17408, 5120},
+			{"ffn down", 5120, 17408},
+			{"deltanet qkv", 10240, 5120},
+			{"deltanet z / attn q", 6144, 5120},
+			{"out", 5120, 6144},
+			{"attn q+gate", 12288, 5120},
+			{"attn k / v", 1024, 5120},
+		} {
+			c := newW4A8Case(t, cx, sh.N, sh.K, M, 7, false)
+			dOut := mustAlloc[float32](t, cx, M*sh.N)
+			mmaCfg := gc.LaunchConfig{GridX: uint32((sh.N + mmaBN - 1) / mmaBN), GridY: uint32((M + mmaBM - 1) / mmaBM), GridZ: 1,
+				BlockX: uint32(mmaThreads), BlockY: 1, BlockZ: 1, SharedMemBytes: uint32(mmaShmem)}
+			if candidate {
+				checkAgainstRN(t, bg, cx, c, fnRN, fnMMA, st, mmaCfg, sh.name)
+			}
+			time1 := func(fn *gc.Function, cfg gc.LaunchConfig) time.Duration {
+				for range 3 {
+					_ = c.launchRows(bg, fn, st, cfg, dOut, 0)
+				}
+				_ = st.Synchronize(bg)
+				const reps = 20
+				t0 := time.Now()
+				for range reps {
+					if e := c.launchRows(bg, fn, st, cfg, dOut, 0); e != nil {
+						t.Fatalf("launch: %v", e)
+					}
+				}
+				_ = st.Synchronize(bg)
+				return time.Since(t0) / reps
+			}
+			rn, tile, mma := time1(fnRN, rnCfg(sh.N)), time1(fnTile, sweepCfg(sh.N, M)), time1(fnMMA, mmaCfg)
+			totRN, totTile, totMMA = totRN+rn, totTile+tile, totMMA+mma
+			ops := 2 * float64(sh.N) * float64(sh.K) * float64(M)
+			totOps += ops
+			t.Logf("%-20s N=%5d K=%5d M=%d: rn %8v  tile %8v (%5.1f TOPS)  %s %8v (%5.1f TOPS)", sh.name, sh.N, sh.K, M, rn,
+				tile, ops/tile.Seconds()/1e12, mmaName, mma, ops/mma.Seconds()/1e12)
+			dOut.Close()
+			c.closeBuffers()
+		}
+		t.Logf("all seven, M=%d (TRN=%d TTM=%d): rn %v  tile %v (%.1f TOPS)  %s %v (%.1f TOPS)", M, trn, ttm, totRN, totTile,
+			totOps/totTile.Seconds()/1e12, mmaName, totMMA, totOps/totMMA.Seconds()/1e12)
+	}
+}
+
+// checkAgainstRN holds a candidate GEMM's output to gemv_w4a8_rn's at TestGemmMMA_vsExact's bar (relative to the output scale).
+func checkAgainstRN(t *testing.T, bg context.Context, cx *gc.Context, c *w4a8Case, fnRN, fnMMA *gc.Function, st *gc.Stream, cfg gc.LaunchConfig, name string) {
+	t.Helper()
+	dRef := mustAlloc[float32](t, cx, c.M*c.N)
+	dGot := mustAlloc[float32](t, cx, c.M*c.N)
+	defer dRef.Close()
+	defer dGot.Close()
+	if e := c.launchRows(bg, fnRN, st, rnCfg(c.N), dRef, 0); e != nil {
+		t.Fatalf("rn: %v", e)
+	}
+	if e := c.launchRows(bg, fnMMA, st, cfg, dGot, 0); e != nil {
+		t.Fatalf("candidate: %v", e)
+	}
+	if e := st.Synchronize(bg); e != nil {
+		t.Fatalf("sync: %v", e)
+	}
+	ref, got := make([]float32, c.M*c.N), make([]float32, c.M*c.N)
+	_ = gc.CopyDtoH(bg, ref, dRef)
+	_ = gc.CopyDtoH(bg, got, dGot)
+	var maxAbs, maxDiff float64
+	for i := range ref {
+		maxAbs = math.Max(maxAbs, math.Abs(float64(ref[i])))
+		maxDiff = math.Max(maxDiff, math.Abs(float64(ref[i])-float64(got[i])))
+	}
+	if rel := maxDiff / maxAbs; rel > gemmMMAMaxRelDelta {
+		t.Fatalf("%s M=%d: candidate differs from gemv_w4a8_rn by %.3e of the output scale (bar %.0e): not timing a wrong kernel",
+			name, c.M, rel, gemmMMAMaxRelDelta)
+	}
 }

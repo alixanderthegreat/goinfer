@@ -448,6 +448,14 @@
         },
         {
           "vars": [
+            "GOINFER_CUDA_DELTANET_EXACT_PREFILL"
+          ],
+          "cells": [
+            "`1` keeps a Gated-DeltaNet model's CUDA prefill on the exact kernels, bit-identical to decode, as it ran before the fast levers were allowed on it (unset = DeltaNet takes them above the floor; their drift from the exact path stays inside the band a one-ulp nudge of the input makes, `docs/code-notes/cuda.md`). Mamba models stay exact either way."
+          ]
+        },
+        {
+          "vars": [
             "GOINFER_CUDA_FAST_PREFILL_FLOOR"
           ],
           "cells": [

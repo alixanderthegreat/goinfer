@@ -29,13 +29,13 @@ enforces the first.
 ## Read once per model, at Load (since 2026-09-24)
 
 <!-- generated: knobs -->
-These 54 knobs are snapshotted when a model is loaded, not read on every forward: `GOINFER_MOE_CACHE_EXPERTS`,
+These 55 knobs are snapshotted when a model is loaded, not read on every forward: `GOINFER_MOE_CACHE_EXPERTS`,
 `GOINFER_MOE_CACHE_SLOTS`, `GOINFER_ATTN_GROUPED`, `GOINFER_ATTN_ROW_TILE`, `GOINFER_BATCHED_PREFILL`,
 `GOINFER_CPU_FAST_ATTENTION`, `GOINFER_CUDA_ATTN_FUSED_TILE`, `GOINFER_CUDA_FAST_PREFILL`,
-`GOINFER_CUDA_FAST_PREFILL_FLOOR`, `GOINFER_CUDA_FLASH_DECODE`, `GOINFER_CUDA_SPLIT`, `GOINFER_MTP`,
-`GOINFER_CUDA_FLASH_DECODE_MIN_KEYS`, `GOINFER_CUDA_FLASH_DECODE_VERIFY`, `GOINFER_CUDA_MOE_EXPERT_MAJOR`,
-`GOINFER_CUDA_NO_FUSE`, `GOINFER_FUSED_ATTENTION`, `GOINFER_METAL_ALIAS`, `GOINFER_METAL_ATTN_FA`,
-`GOINFER_METAL_BATCHED_PREFILL`, `GOINFER_METAL_DECODE_LANE`, `GOINFER_METAL_FAST_PREFILL`,
+`GOINFER_CUDA_FAST_PREFILL_FLOOR`, `GOINFER_CUDA_DELTANET_EXACT_PREFILL`, `GOINFER_CUDA_FLASH_DECODE`,
+`GOINFER_CUDA_SPLIT`, `GOINFER_MTP`, `GOINFER_CUDA_FLASH_DECODE_MIN_KEYS`, `GOINFER_CUDA_FLASH_DECODE_VERIFY`,
+`GOINFER_CUDA_MOE_EXPERT_MAJOR`, `GOINFER_CUDA_NO_FUSE`, `GOINFER_FUSED_ATTENTION`, `GOINFER_METAL_ALIAS`,
+`GOINFER_METAL_ATTN_FA`, `GOINFER_METAL_BATCHED_PREFILL`, `GOINFER_METAL_DECODE_LANE`, `GOINFER_METAL_FAST_PREFILL`,
 `GOINFER_METAL_FAST_PREFILL_FLOOR`, `GOINFER_METAL_FUSED_ATTENTION`, `GOINFER_METAL_MOE_SLOTS`, `GOINFER_MLA_NAIVE`,
 `GOINFER_MOE_DMA_OVERLAP`, `GOINFER_MOE_EXPERT_MAJOR`, `GOINFER_MOE_NOCACHE`, `GOINFER_MOE_PIN_REGISTER`,
 `GOINFER_MOE_PREAD`, `GOINFER_MOE_PREAD_CPU`, `GOINFER_MOE_RESIDENCY`, `GOINFER_MOE_RESIDENCY_SCOPE`,
@@ -140,6 +140,7 @@ after upgrading needs one place to look.
 | `GOINFER_NO_FIT_DEFAULT` | Precursor to `--fit=false` (`decoder.Options.DisableFit`, `decoder/model.go`'s `Model.FitDisabled()`): restores ONE of the two "fit by default" behaviors — CUDA's unpinned resident context — to its pre-Phase-2 exact default. N-98 (docs/audit-2026-09-10.md): it does NOT also restore the CPU auto-retry into weight streaming (`internal/app/serveapp/main.go`'s `!opts.DisableFit` check ahead of that retry) — that check reads `opts.DisableFit` directly, which only `--fit=off` sets; the env var alone reaches `Model.FitDisabled()`'s CUDA-side check but never reaches this earlier, flag-only check. On `goinfer-serve`, use `--fit=off` for the full pre-Phase-2 default on both paths; this var is kept working only for anything driving `decoder.Load` directly without going through serve's own `--fit` flag at all. |
 | `GOINFER_SSM_RESIDENT` | Opt Granite/Nemotron SSM layers into the resident path. |
 | `GOINFER_SPLITKV_ATTN` | CUDA split-KV attention rollback knob (sibling of `GOINFER_SPLITKV_MIN_KEYS`). |
+| `GOINFER_CUDA_DELTANET_EXACT_PREFILL` | `1` keeps a Gated-DeltaNet model's CUDA prefill on the exact kernels, bit-identical to decode, as it ran before the fast levers were allowed on it (unset = DeltaNet takes them above the floor; their drift from the exact path stays inside the band a one-ulp nudge of the input makes, `docs/code-notes/cuda.md`). Mamba models stay exact either way. |
 | `GOINFER_CUDA_FAST_PREFILL_FLOOR` | Move the CUDA fast-prefill prompt-length floor (default **512**). `0` disables the floor entirely, which is how the §3 gate measures cells the floor excludes. **Lowering it is not free**: 512 is the shallowest depth with a PASSING fidelity cell, and the gate FAILS at 256 — moving it down needs a passing cell at the new depth, not a smooth-looking curve. |
 | `GOINFER_MODELS` / `GOINFER_MODEL_TMP` | Model asset root / temp dir for downloads. |
 | `GOINFER_PREFILL_ATTN_WORKERS` / `GOINFER_ATTN_ROW_TILE` | Prefill attention fan-out, row tile. |
