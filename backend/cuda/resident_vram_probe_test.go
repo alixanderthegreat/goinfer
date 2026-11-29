@@ -1250,3 +1250,116 @@ func TestSplitResident_pipelinedMatchesWhole(t *testing.T) {
 		}
 	}
 }
+
+// TestSplitResident_mropeMatchesWhole holds a layer split's image path to one device's: an m-RoPE prefill whose prompt carries an
+// image block (rows whose rotation positions are a 2-D grid, not their KV positions), then decode steps past the block, where
+// ForwardMRoPE rotates by a position behind the KV one. A Gated-DeltaNet split claims the hybrid m-RoPE prefill, as one device does.
+// The ranges run their passes at one device's width, and every kernel a row takes is row-independent, so the logits are the
+// whole model's bit for bit.
+func TestSplitResident_mropeMatchesWhole(t *testing.T) {
+	path := os.Getenv("GOINFER_SPLIT_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_SPLIT_TEST_MODEL is not set")
+	}
+	if n, err := DeviceCount(); err != nil || n < 2 {
+		t.Skipf("a split needs two CUDA devices: %d visible (%v)", n, err)
+	}
+	load := func(knobs decoder.Knobs) *decoder.Model {
+		t.Helper()
+		m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: os.Getenv("GOINFER_SPLIT_TEST_QUANT"), RequireBackend: true,
+			DirectLoad: true, Knobs: &knobs})
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		t.Cleanup(func() { m.Close() })
+		return m
+	}
+	wm := load(decoder.Knobs{"GOINFER_PREFILL_CHUNK": "128"})
+	whole, ok := wm.ResidentForwardForTest().(*cudaResident)
+	if !ok {
+		t.Fatalf("the whole model isn't CUDA-resident: %s", wm.ResidentDecline())
+	}
+	sm := load(decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_PREFILL_CHUNK": "128"})
+	split, ok := sm.ResidentForwardForTest().(*splitResident)
+	if !ok {
+		t.Fatalf("GOINFER_CUDA_SPLIT=even didn't build a split resident: %s", sm.ResidentDecline())
+	}
+	if !whole.mropePrefillReady || !split.mropePrefillReady() {
+		t.Skip("the m-RoPE batched kernels are not loaded")
+	}
+	if got, want := split.hybridMRoPEPrefill(), whole.HybridMRoPEPrefill(); got != want {
+		t.Errorf("the split's HybridMRoPEPrefill is %v, one device's %v", got, want)
+	}
+
+	// 100 text rows, a 16x16 image block, then text: the image rows rotate by (t, row, col) on a grid that starts at the block,
+	// and the text after it resumes one past the grid's largest coordinate, so its rotation positions run behind its KV positions.
+	const before, side, after = 100, 16, 300
+	n := before + side*side + after
+	mpos := make([][3]int, n)
+	for i := range before {
+		mpos[i] = [3]int{i, i, i}
+	}
+	for r := range side {
+		for c := range side {
+			mpos[before+r*side+c] = [3]int{before, before + r, before + c}
+		}
+	}
+	next := before + side
+	for i := range after {
+		p := next + i
+		mpos[before+side*side+i] = [3]int{p, p, p}
+	}
+	ropeAfter := next + after // the decode steps' rotation position, KV position n and on
+	_, _, _, _, _, _, vocab := wm.Dims()
+	emb := make([][]float32, n+3)
+	for i := range emb {
+		emb[i] = slices.Clone(wm.EmbedResidentForTest((i*53 + 11) % vocab))
+	}
+	type mropeRes interface {
+		Reset()
+		PrefillMRoPELast(context.Context, [][]float32, int, [][3]int) ([]float32, error)
+		ForwardMRoPE([]float32, int, int) ([]float32, error)
+	}
+	run := func(r mropeRes) (prefill []float32, steps [][]float32) {
+		t.Helper()
+		r.Reset()
+		lg, err := r.PrefillMRoPELast(t.Context(), emb[:n], 0, mpos)
+		if err != nil {
+			t.Fatalf("m-RoPE prefill: %v", err)
+		}
+		prefill = slices.Clone(lg)
+		for k := range 3 {
+			lg, err := r.ForwardMRoPE(emb[n+k], n+k, ropeAfter+k)
+			if err != nil {
+				t.Fatalf("m-RoPE decode at %d: %v", n+k, err)
+			}
+			steps = append(steps, slices.Clone(lg))
+		}
+		return prefill, steps
+	}
+	wp, ws := run(whole)
+	sp, ss := run(split)
+	if !slices.Equal(sp, wp) {
+		t.Errorf("the split's m-RoPE prefill logits differ from the whole model's")
+	}
+	for k := range ws {
+		if !slices.Equal(ss[k], ws[k]) {
+			t.Errorf("decode step %d past the image block: the split's logits differ from the whole model's", k)
+		}
+	}
+	// The table matters: the same prompt rotated by its KV positions gives other logits, so equal logits above are not the m-RoPE
+	// table being ignored on both sides.
+	plain := make([][3]int, n)
+	for i := range plain {
+		plain[i] = [3]int{i, i, i}
+	}
+	split.Reset()
+	pl, err := split.PrefillMRoPELast(t.Context(), emb[:n], 0, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Equal(pl, sp) {
+		t.Errorf("the image block's m-RoPE positions changed nothing: the table is not reaching the ranges")
+	}
+	t.Logf("n=%d (a %dx%d image block at %d): m-RoPE prefill and %d decode steps identical to one device; hybrid %v", n, side, side, before, len(ws), split.hybridMRoPEPrefill())
+}

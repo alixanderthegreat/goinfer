@@ -154,6 +154,13 @@ func (r *cudaResident) HiddenLast(ctx context.Context, embeddings [][]float32, s
 // model). The rows are the f32 residual the pass already downloads, so nothing is quantized and the decoder's f32 final
 // norm finishes the job.
 func (r *cudaResident) ResidualAll(ctx context.Context, embeddings [][]float32, startPos int) ([][]float32, error) {
+	return r.residualAll(ctx, embeddings, startPos, nil)
+}
+
+// residualAll is ResidualAll with an m-RoPE table: mropePos is nil, or one (t,h,w) triple per absolute position over the whole
+// prompt (PrefillMRoPELast's contract), which prefillCore slices per pass; with it a row's rotation is its m-RoPE position, not its
+// KV position. A layer split's range that is not the last runs an image prompt's passes through it (splitResident.PrefillMRoPELast).
+func (r *cudaResident) residualAll(ctx context.Context, embeddings [][]float32, startPos int, mropePos [][3]int) ([][]float32, error) {
 	M := len(embeddings)
 	if M == 0 {
 		return nil, fmt.Errorf("cuda prefill: empty prompt")
@@ -166,7 +173,7 @@ func (r *cudaResident) ResidualAll(ctx context.Context, embeddings [][]float32, 
 		return nil, e
 	}
 	if M <= chunk || len(r.capBTaps) > 0 {
-		outs, _, err := r.prefillCore(ctx, embeddings, startPos, tailResidualAll, nil, nil, nil)
+		outs, _, err := r.prefillCore(ctx, embeddings, startPos, tailResidualAll, nil, mropePos, nil)
 		return outs, err
 	}
 	r.chunkOrdinary, r.chunkPromptLen = false, startPos+M
@@ -177,7 +184,7 @@ func (r *cudaResident) ResidualAll(ctx context.Context, embeddings [][]float32, 
 			return nil, e
 		}
 		n := min(chunk, M-i)
-		outs, _, err := r.prefillCore(ctx, embeddings[i:i+n], startPos+i, tailResidualAll, nil, nil, nil)
+		outs, _, err := r.prefillCore(ctx, embeddings[i:i+n], startPos+i, tailResidualAll, nil, mropePos, nil)
 		if err != nil {
 			if errors.Is(err, errPrefillOOM) && chunk > prefillMinChunk {
 				chunk = max(chunk/2, prefillMinChunk)
