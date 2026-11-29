@@ -46,7 +46,8 @@ func newCUDAMTP(w *darch.Weights, target *cudaResident) (*cudaMTP, error) {
 	if one == nil {
 		return nil, errors.New("cuda mtp: the model was loaded without an MTP head (GOINFER_MTP)")
 	}
-	om, err := decoder.NewModelWithOptions(one, decoder.Options{Backend: "cpu"})
+	// The head's K/V runs alongside the target's, position for position, so it takes the target's context.
+	om, err := decoder.NewModelWithOptions(one, decoder.Options{Backend: "cpu", ResidentContext: target.ctxCap})
 	if err != nil {
 		return nil, fmt.Errorf("cuda mtp: %w", err)
 	}
