@@ -144,6 +144,45 @@ type BlockSpecEnv struct {
 	// the output follows the sampler's distribution exactly. It needs Fold to return logits (LogitsVerifier). A sampler that reads
 	// the sequence so far says so (HistorySampler).
 	Sampler NgramSampler
+	// Cuts, in ascending order past ReuseFrom, split the prompt's prefill: the rows before each Q run as a pass of their own and At(Q)
+	// keeps the state there (residency.Host.AcquireSpec), before the rest is seeded.
+	Cuts []Cut
+}
+
+// Cut is a prefill mark (residency.SpecCut is the same type).
+type Cut = struct {
+	Q  int
+	At func(pos int)
+}
+
+// StopSet is the set of ids that end a block-drafting generation: the model's end-of-generation ids and the request's stop ids.
+func StopSet(eosIDs, stopIDs []int) map[int]bool {
+	eos := make(map[int]bool, len(eosIDs)+len(stopIDs))
+	for _, e := range slices.Concat(eosIDs, stopIDs) {
+		eos[e] = true
+	}
+	return eos
+}
+
+// seedCuts prefills the prompt up to each cut as a pass of its own, hands its captured rows to the drafter, calls the cut, and moves
+// ReuseFrom to it, so the seed that follows starts there.
+func seedCuts(env *BlockSpecEnv, prompt []int) error {
+	for _, c := range env.Cuts {
+		seg := prompt[env.ReuseFrom:c.Q]
+		embs := make([][]float32, len(seg))
+		for i, id := range seg {
+			embs[i] = env.Embed(id)
+		}
+		if _, err := env.SeedAnchor(embs, env.ReuseFrom); err != nil {
+			return err
+		}
+		if err := fuseCaptures(env.RD, env.HiddenDim, env.Host.BatchedCapture(), len(seg)); err != nil {
+			return err
+		}
+		c.At(c.Q)
+		env.ReuseFrom = c.Q
+	}
+	return nil
 }
 
 // HistorySampler is a sampler that reports whether it reads the sequence so far (repetition penalties, logit bias).
@@ -181,6 +220,9 @@ func fuseCaptures(rd resident.BlockDrafter, hidden int, capt [][]float32, n int)
 // RunBlockSpec executes the core block-drafting speculative generation loop (after capture setup and resident claim).
 // completed is true only when the generation ran to completion (not stopped early by emit returning false or immediate seed EOS).
 func RunBlockSpec(env BlockSpecEnv, prompt []int) (out []int, rounds int, pos int, seamOff bool, completed bool, err error) {
+	if err := seedCuts(&env, prompt); err != nil {
+		return nil, 0, 0, false, false, err
+	}
 	if env.Sampler != nil {
 		return runBlockSpecSampled(env, prompt)
 	}

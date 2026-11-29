@@ -64,6 +64,9 @@ type BlockSpec struct {
 	dw    BlockDrafterWeights
 	taps  []int
 	width int
+	held  []int // the sequence the drafter's context holds after the last generation
+	// reused is how many leading prompt tokens the last generation skipped (Generation.PrefillReused).
+	reused int
 }
 
 // VerifyWidthInUse is the verify width GenerateStream and default Generate run at.
@@ -222,18 +225,14 @@ func (s *BlockSpec) generate(prompt []int, opt BlockSpecOptions, emit func([]int
 		defer fold.DropFold()
 	}
 	var reuseFrom int
+	var cuts []specdecode.Cut
 	if m.resident != nil {
 		if !m.tryClaimResident() {
 			return nil, 0, errBlockSpecResidentBusy
 		}
 		defer atomic.StoreInt32(&m.resBusy, 0)
-		sc := opt.scope
-		sc.Off = true
-		reuseFrom = m.resHost().AcquireIn(prompt, nil, 0, nil, sc).Reuse
-		if m.resDrafterSynced != s {
-			reuseFrom = 0
-		}
-		m.resHost().ForgetIDs()
+		reuseFrom, cuts = m.resHost().AcquireSpec(prompt, opt.scope, m.resDrafterSynced == s, s.held)
+		s.reused = reuseFrom
 	}
 	if err := host.SetBatchedCapture(s.taps); err != nil {
 		return nil, 0, err
@@ -251,7 +250,7 @@ func (s *BlockSpec) generate(prompt []int, opt BlockSpecOptions, emit func([]int
 		Width:         width,
 		MaxTokens:     opt.MaxTokens,
 		ReuseFrom:     reuseFrom,
-		EOS:           blockSpecStopSet(m, opt),
+		EOS:           specdecode.StopSet(m.eosIDs, opt.StopIDs),
 		GuardTrip:     blockSpecGuardTripForTest,
 		Embed:         m.embedResident,
 		SeedAnchor:    s.seedAnchor,
@@ -265,6 +264,7 @@ func (s *BlockSpec) generate(prompt []int, opt BlockSpecOptions, emit func([]int
 		OnRound: opt.OnRound,
 		Emit:    emit,
 		Sampler: opt.sampler,
+		Cuts:    cuts,
 	}
 	out, rounds, pos, seamOff, completed, err := specdecode.RunBlockSpec(env, prompt)
 	if err != nil || !completed {
@@ -278,20 +278,9 @@ func (s *BlockSpec) generate(prompt []int, opt BlockSpecOptions, emit func([]int
 	if m.resident != nil {
 		keep := specdecode.FinishBlockSpecTrailing(env, prompt, out, pos, seamOff)
 		m.resHost().CommitIDs(prompt, out[:keep], nil, 0)
-		m.resDrafterSynced = s
+		m.resDrafterSynced, s.held = s, append(prompt[:len(prompt):len(prompt)], out[:keep]...)
 	}
 	return out, rounds, nil
-}
-
-func blockSpecStopSet(m *Model, opt BlockSpecOptions) map[int]bool {
-	eos := make(map[int]bool, len(m.eosIDs)+len(opt.StopIDs))
-	for _, e := range m.eosIDs {
-		eos[e] = true
-	}
-	for _, e := range opt.StopIDs {
-		eos[e] = true
-	}
-	return eos
 }
 
 // GenerateStream is the serving-shaped entry point for greedy block-drafting speculation.
@@ -339,7 +328,7 @@ func (s *BlockSpec) GenerateStream(ctx context.Context, prompt []int, maxTokens 
 		}
 		toks, rounds, err := s.generate(prompt, opt, emit)
 		stats.Rounds, stats.Emitted, stats.Drafted, stats.Evaluated = rounds, len(toks), drafted, evaluated
-		stats.Accepted = max(len(toks)-rounds-1, 0)
+		stats.Accepted, g.PrefillReused = max(len(toks)-rounds-1, 0), s.reused
 		if err != nil {
 			g.err = err
 		} else if ctx.Err() != nil {
