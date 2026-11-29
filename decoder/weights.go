@@ -238,25 +238,23 @@ func buildWeightsFromSafetensors(cfg *Config, arch *darch.Architecture, s *archp
 // whether the embedding goes int4, whether the canonical int4 layout is kept beside a repacked one (needCanonical) or
 // the row4 fallback skipped (skipRow4), the LoRA adapter to merge, and the load's abort channel.
 type weightLoadOpts struct {
-	quant                              quantMode
-	embedInt4, needCanonical, skipRow4 bool
-	lora                               *loraAdapter
-	abort                              <-chan struct{}
-	loadMTP                            bool // keep the checkpoint's NextN/MTP draft head (GOINFER_MTP); GGUF only
+	quant                                       quantMode
+	embedInt4, needCanonical, skipRow4, loadMTP bool // loadMTP: keep a GGUF's NextN/MTP draft head (GOINFER_MTP)
+	lora                                        *loraAdapter
+	abort                                       <-chan struct{}
 }
 
-// errLoadAborted aliases wbuild.ErrLoadAborted so errors.Is(err, ErrLoadAborted) matches across packages.
-var errLoadAborted = wbuild.ErrLoadAborted
-
-// fusedExpertsTransposedForTest, when set, reads every fused expert tensor in the row layout whatever its shape.
-var fusedExpertsTransposedForTest bool
-
-// streamTablesOn routes a streaming transcode's embedding-shaped tables through streamedTable. Tests turn it off to compare
-// against the whole-table write.
-var streamTablesOn = true
-
-// streamTableBlockBytes bounds pass two's code buffer.
-var streamTableBlockBytes = 32 << 20
+var (
+	// errLoadAborted aliases wbuild.ErrLoadAborted so errors.Is(err, ErrLoadAborted) matches across packages.
+	errLoadAborted = wbuild.ErrLoadAborted
+	// fusedExpertsTransposedForTest, when set, reads every fused expert tensor in the row layout whatever its shape.
+	fusedExpertsTransposedForTest bool
+	// streamTablesOn routes a streaming transcode's embedding-shaped tables through streamedTable. Tests turn it off to compare
+	// against the whole-table write.
+	streamTablesOn = true
+	// streamTableBlockBytes bounds pass two's code buffer.
+	streamTableBlockBytes = 32 << 20
+)
 
 // IsDirNoStream reports whether err is StreamTranscodeDir declining a family whose loader does not stream.
 func IsDirNoStream(err error) bool {
