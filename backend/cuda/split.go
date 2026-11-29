@@ -337,7 +337,11 @@ func (s *splitResident) PrefillLast(ctx context.Context, embeddings [][]float32,
 		}
 	}
 
-	if w := s.pipelineWidth(); w > 0 && len(embeddings) > w {
+	w := s.pipelineWidth()
+	if w > 0 {
+		w = pipelineChunk(len(embeddings), w, len(s.parts))
+	}
+	if w > 0 && len(embeddings) > w {
 		logits, committed, err := s.prefillPipelined(ctx, embeddings, startPos, w)
 		if committed {
 			if err == nil {

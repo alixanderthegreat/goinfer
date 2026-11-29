@@ -1083,8 +1083,8 @@ func segRanges(segs []*snapSeg) [][2]int {
 
 // TestSplitResident_pipelinedMatchesWhole holds the pipelined split prefill to the whole model on one device: the last row's logits,
 // and the logits of the decode step after it (which read every range's K/V and recurrent state), bit for bit. The prompts cover
-// several chunks, a final chunk the tail cut shortens the one before (645 = 5*128 + 5, and 130 = 128 + 2), and one chunk, which does
-// not pipeline. Needs a recurrent (Gated DeltaNet) model that fits on device 0 alone, and two devices:
+// several chunk sizes (pipelineChunk cuts shorter prompts finer: 64 rows for 645, 16 for 100 and 50), final chunks the tail cut
+// shortens, and a prompt of one chunk, which does not pipeline. Needs a recurrent (Gated DeltaNet) model that fits on device 0 alone, and two devices:
 //
 //	GOINFER_SPLIT_TEST_MODEL=qwen35.gguf [GOINFER_SPLIT_TEST_QUANT=int4] go test -tags 'cuda goinfer_testhooks' -run SplitResident_pipe .
 func TestSplitResident_pipelinedMatchesWhole(t *testing.T) {
@@ -1144,12 +1144,15 @@ func TestSplitResident_pipelinedMatchesWhole(t *testing.T) {
 		}
 		return last, next
 	}
-	for _, n := range []int{600, 645, 130, 100} {
+	// The split cuts at pipelineChunk, finer than the whole model's 128-row passes (48 rows for 600, 16 for 100 and 50, whose last
+	// chunks are 4 and 2 rows): the rows do not depend on where a pass starts.
+	for _, n := range []int{600, 645, 130, 100, 50, 12} {
 		before := split.pipelinedPrefills.Load()
 		wl, wn := run(whole, n)
 		sl, sn := run(split, n)
 		piped := split.pipelinedPrefills.Load() - before
-		if want := int64(0); n > 128 {
+		c := pipelineChunk(n, 128, 2)
+		if want := int64(0); n > c {
 			want = 1
 			if piped != want {
 				t.Errorf("n=%d: %d pipelined prefills, want %d", n, piped, want)
@@ -1163,7 +1166,7 @@ func TestSplitResident_pipelinedMatchesWhole(t *testing.T) {
 		if !slices.Equal(sn, wn) {
 			t.Errorf("n=%d: the decode step after the pipelined prefill differs from the whole model's", n)
 		}
-		t.Logf("n=%d: chunks %v, pipelined %d: prefill and next-step logits identical to one device", n, pipelineBounds(n, 128), piped)
+		t.Logf("n=%d: chunks %v, pipelined %d: prefill and next-step logits identical to one device", n, pipelineBounds(n, c), piped)
 	}
 
 	// With an MTP head's taps armed (the input rows and the last layer's), the pipelined prefill captures every row of the prompt, in

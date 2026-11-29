@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 )
 
@@ -16,8 +17,9 @@ import (
 // It runs only where the chunking cannot show. Every range must take the exact kernels on every pass (a recurrent model always
 // does, choosePassKernels), whose rows do not depend on where their pass starts (TestB35SplitPrefill), and every range must pass
 // the same width, so a chunk is one pass in each. A range capturing rows for a drafter (an MTP head's taps) records each chunk's,
-// and its capture holds the prompt's rows in order when the prefill returns, as prefillChunkedRows joins its passes'. The chunks are cut as one device's PrefillLast cuts its passes (pipelineBounds),
-// tail cut included, so every range takes the passes the whole model on one device would.
+// and its capture holds the prompt's rows in order when the prefill returns, as prefillChunkedRows joins its passes'. The chunks are
+// cut at pipelineChunk, finer than the pass width for a short prompt so that the ranges overlap on it too, with the tail cut
+// prefillChunkedRows makes (pipelineBounds).
 
 // pipelineWidth is the pass width a pipelined prefill chunks the prompt at, or 0 when the split does not pipeline: a range on the
 // fast kernels, or ranges of different widths.
@@ -37,6 +39,29 @@ func (s *splitResident) pipelineWidth() int {
 		w = pw
 	}
 	return w
+}
+
+// pipelinePassRows is about what a chunk's pass costs a range on top of its rows, in rows: launches, syncs, the hand-off and the
+// attention's fixed share. On a 27B split over two devices a warm turn's 128 rows took 643 ms as one pass, 507 ms in chunks of 64,
+// 450 ms in chunks of 32 and 468 ms in chunks of 16, about (chunks + 1) * (5 + rows a chunk) row-times.
+const pipelinePassRows = 5
+
+// pipelineChunk is the chunk a pipelined prefill of n rows through np ranges cuts at, at most the pass width w. Through np ranges k
+// chunks of c rows take about (k + np - 1) passes of a + c row-times (a = pipelinePassRows): the ranges fill and drain once, and a
+// short prompt in one pass leaves every range but one idle. That is least at c = sqrt(a * n / (np - 1)), taken on a 16-row grid
+// (attnFusedMinRows), or the 64-row one a pass start keeps (prefillAlignRows) once it is that wide. A row's result does not depend on
+// where its pass starts on the exact kernels a pipelined split takes, so the chunking does not show.
+func pipelineChunk(n, w, np int) int {
+	if np < 2 {
+		return w
+	}
+	c := int(math.Sqrt(float64(pipelinePassRows*n) / float64(np-1)))
+	grid := attnFusedMinRows
+	if c >= prefillAlignRows {
+		grid = prefillAlignRows
+	}
+	c = (c + grid/2) / grid * grid
+	return min(max(c, attnFusedMinRows), w)
 }
 
 // pipelineBounds is prefillChunkedRows' pass plan for m rows at width w: passes of w, except that a prompt never ends in a pass under

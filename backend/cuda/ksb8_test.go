@@ -429,6 +429,16 @@ func TestPipelineBounds(t *testing.T) {
 			t.Errorf("pipelineBounds(%d, %d) = %v, want %v", tc.m, tc.w, got, tc.want)
 		}
 	}
+	// The chunk a pipelined prefill cuts at: about sqrt(5n) rows through two ranges, on a 16-row grid below 64 and a 64-row one above,
+	// within [attnFusedMinRows, w]; one range keeps its pass width.
+	for _, tc := range []struct{ n, w, np, want int }{
+		{48, 256, 2, 16}, {64, 256, 2, 16}, {128, 256, 2, 32}, {250, 256, 2, 32}, {600, 128, 2, 48},
+		{2304, 256, 2, 128}, {20000, 256, 2, 256}, {10, 256, 2, 16}, {2304, 256, 1, 256}, {1000, 256, 3, 48},
+	} {
+		if got := pipelineChunk(tc.n, tc.w, tc.np); got != tc.want {
+			t.Errorf("pipelineChunk(%d, %d, %d) = %d, want %d", tc.n, tc.w, tc.np, got, tc.want)
+		}
+	}
 	// A short tail: the last chunk has at least attnFusedMinRows rows, every chunk at most w, and they cover the prompt in order.
 	for _, m := range []int{129, 130, 143, 645, 2049} {
 		b := pipelineBounds(m, 128)
