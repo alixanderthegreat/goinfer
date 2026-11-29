@@ -175,6 +175,32 @@ type MTPWeights struct {
 	ENorm, HNorm, HeadNorm []float32        // [HiddenDim] each
 }
 
+// MTPModel is the MTP block as a model of its own: one full-attention layer, the target's embedding and LM head shared, and
+// HeadNorm as its final norm (in the architecture's convention, so stored-1 under RMSAddOne). A forward over it from the
+// eh_proj output (MTPWeights) is the draft step after the projection. It returns nil when w carries no MTP head.
+func (w *Weights) MTPModel() *Weights {
+	if w.MTP == nil {
+		return nil
+	}
+	a := *w.Arch
+	a.NumLayers = 1
+	a.LayerIsLinear = func(int) bool { return false }
+
+	one := *w
+	one.Arch = &a
+	one.Cfg.NumLayers = 1
+	one.Layers = []LayerWeights{w.MTP.Layer}
+	one.MTP = nil
+	one.FinalNorm = w.MTP.HeadNorm
+	if a.RMSAddOne {
+		one.FinalNorm = make([]float32, len(w.MTP.HeadNorm))
+		for i, v := range w.MTP.HeadNorm {
+			one.FinalNorm[i] = v - 1
+		}
+	}
+	return &one
+}
+
 // MatmulWeights returns every quantizable matrix in the bundle (the projections,
 // the embedding, and the untied head if present); norms stay f32.
 func (w *Weights) MatmulWeights() []*linalg.WeightMat {

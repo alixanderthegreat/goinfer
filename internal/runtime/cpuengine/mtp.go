@@ -17,70 +17,53 @@ import (
 //	h' = HeadNorm·rms(x)            // returned: the h a chained step takes
 //	logits = lm_head(h')            // the target's own LM head
 //
-// The block runs as a one-layer model: an Engine over weights that share the target's embedding and head and hold the MTP block
-// as their only layer, forced to full attention, so it walks the target's own per-layer program for such a layer. The three norms
-// multiply by their stored values (darch.MTPWeights).
+// The block runs as a one-layer model (darch.Weights.MTPModel): an Engine over weights that share the target's embedding and
+// head, hold the MTP block as their only layer, forced to full attention, and take HeadNorm as their final norm, so it walks the
+// target's own per-layer program for such a layer. The three norms multiply by their stored values (darch.MTPWeights).
 type MTPHead struct {
 	target *Engine
 	head   Engine
 	mtp    *darch.MTPWeights
 	cache  *Cache
-	finalW []float32 // HeadNorm in the head program's convention (stored-1 when its norm adds one)
 }
 
 // NewMTPHead builds the draft head over target's loaded MTP block. capHint pre-sizes its K/V.
 func NewMTPHead(target *Engine, capHint int) (*MTPHead, error) {
-	w := target.W
-	if w.MTP == nil {
+	one := target.W.MTPModel()
+	if one == nil {
 		return nil, errors.New("cpuengine: the model was loaded without an MTP head (GOINFER_MTP)")
 	}
-
-	arch := *w.Arch
-	arch.NumLayers = 1
-	arch.LayerIsLinear = func(int) bool { return false }
-
-	one := *w // shares the target's embedding and LM head
-	one.Arch = &arch
-	one.Cfg.NumLayers = 1
-	one.Layers = []darch.LayerWeights{w.MTP.Layer}
-	one.MTP = nil
-
-	h := MTPHead{target: target, head: *target, mtp: w.MTP}
-	h.head.W, h.head.Prog, h.head.Pager, h.head.LayerPager = &one, nil, nil, nil
-	h.cache = NewCacheForArch(&arch, capHint, false, false, target.Knobs)
-	h.cache.Knobs, h.cache.Scr = target.Knobs, NewDecodeScratch(&arch, target.Knobs)
-
-	h.finalW = w.MTP.HeadNorm
-	if h.head.Program().Head.Norm.AddOne {
-		h.finalW = make([]float32, len(w.MTP.HeadNorm))
-		for i, v := range w.MTP.HeadNorm {
-			h.finalW[i] = v - 1
-		}
-	}
+	h := MTPHead{target: target, head: *target, mtp: target.W.MTP}
+	h.head.W, h.head.Prog, h.head.Pager, h.head.LayerPager = one, nil, nil, nil
+	h.cache = NewCacheForArch(one.Arch, capHint, false, false, target.Knobs)
+	h.cache.Knobs, h.cache.Scr = target.Knobs, NewDecodeScratch(one.Arch, target.Knobs)
 	return &h, nil
 }
 
 // Pos is the number of steps the head's K/V holds.
 func (h *MTPHead) Pos() int { return h.cache.Pos() }
 
-// Step runs one draft step at the head's next position and returns its normed output (the next chained step's h) and logits.
-// Both are fresh slices the caller keeps.
-func (h *MTPHead) Step(token int, hidden []float32) (next, logits []float32, err error) {
+// Project is a step's input row: eh_proj(concat(ENorm·rms(embed(token)), HNorm·rms(hidden))), what the block takes.
+func (h *MTPHead) Project(token int, hidden []float32) []float32 {
 	n := len(hidden)
 	eps := h.head.Program().Head.Norm.Eps
 	in := make([]float32, 2*n)
 	rmsScaled(in[:n], h.target.EmbedN([]int{token}), h.mtp.ENorm, eps)
 	rmsScaled(in[n:], hidden, h.mtp.HNorm, eps)
+	return MatvecWM(h.target.Be, &h.mtp.EHProj, in)
+}
 
-	x := MatvecWM(h.target.Be, &h.mtp.EHProj, in)
-	x, err = h.head.WalkToken(h.head.Program(), x, -1, h.cache)
+// Step runs one draft step at the head's next position and returns its normed output (the next chained step's h) and logits.
+// Both are fresh slices the caller keeps.
+func (h *MTPHead) Step(token int, hidden []float32) (next, logits []float32, err error) {
+	x, err := h.head.WalkToken(h.head.Program(), h.Project(token, hidden), -1, h.cache)
 	if err != nil {
 		return nil, nil, err
 	}
 	h.cache.Advance()
 
-	next = make([]float32, n)
-	ApplyNorm(h.head.Program().Head.Norm, next, x, h.finalW, nil, n)
+	next = make([]float32, len(hidden))
+	ApplyNorm(h.head.Program().Head.Norm, next, x, h.head.W.FinalNorm, nil, len(hidden))
 	logits = append([]float32(nil), h.head.LogitsFromNormed(next, h.cache)...)
 	return next, logits, nil
 }

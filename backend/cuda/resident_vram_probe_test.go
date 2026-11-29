@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/runtime/cpuengine"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
 
@@ -427,5 +428,118 @@ func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
 	t.Logf("5 verify rounds (accepting 3, %d, 1, 5, 2 of %d), then a decode step at position %d: max |logit diff| %g", width, width, pos, maxDiff)
 	if maxDiff != 0 {
 		t.Errorf("after the verify rounds the split's logits differ from the whole model's by up to %g", maxDiff)
+	}
+}
+
+// TestMTPResident_matchesCPU runs a checkpoint's MTP draft head on the device (cudaMTP) and holds it to the CPU reference
+// (cpuengine.MTPHead): each step takes the same token and hidden state on both, and the device's draft and chained output must
+// agree with the CPU's. It also drafts three chained steps from every position and reports how many the target would accept.
+func TestMTPResident_matchesCPU(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+	tgt, err := decoder.Load(path, decoder.Options{Backend: "cpu", DirectLoad: true, Knobs: &decoder.Knobs{"GOINFER_MTP": "1"}})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer tgt.Close()
+	tok, err := tokenizer.LoadGGUF(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	be, err := decoder.NewBackend("cpu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := cpuengine.Engine{W: tgt.Weights(), Be: be}
+	head, err := newCUDAMTP(tgt.Weights(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer head.Close()
+	emb := func(id int) []float32 { return eng.EmbedN([]int{id}) }
+
+	const depth = 3
+	var agree, total, gpuHits, cpuHits, rounds, accepted int
+	minCos, sumCos := 1.0, 0.0
+	for _, text := range []string{
+		"The history of the printing press begins in",
+		"func reverse(s string) string {\n\trunes := []rune(s)\n",
+		"List three reasons to learn a second language:\n1.",
+	} {
+		prompt, err := tok.Encode(text, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gen []int
+		ch, g := tgt.Generate(t.Context(), prompt, 40, decoder.SamplingParams{})
+		for id := range ch {
+			gen = append(gen, id)
+		}
+		if err := g.Err(); err != nil {
+			t.Fatal(err)
+		}
+		seq := slices.Concat(prompt, gen)
+		hs, err := tgt.PromptHiddenAll(t.Context(), seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref, err := cpuengine.NewMTPHead(&eng, len(seq))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		next := make([]float32, len(hs[0]))
+		for p := 0; p+2 < len(seq); p++ {
+			// The real step at position p+1: the target's hidden at p and the token at p+1.
+			cNext, cLogits, err := ref.Step(seq[p+1], hs[p])
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := head.step(emb(seq[p+1]), hs[p], p+1, next)
+			if err != nil {
+				t.Fatalf("step at %d: %v", p+1, err)
+			}
+			if p+2 < len(prompt) {
+				continue // the prompt only fills the head's K/V; the continuation is scored
+			}
+			c := argmaxF32(cLogits)
+			total++
+			agree += boolInt(id == c)
+			gpuHits += boolInt(id == seq[p+2])
+			cpuHits += boolInt(c == seq[p+2])
+			cs := cosine64(next, cNext)
+			minCos, sumCos = min(minCos, cs), sumCos+cs
+
+			// A round from here: chain depth drafts, then count the prefix the target agrees with. The chain writes the head's K/V
+			// past p+1, which the next real step overwrites.
+			if p+2+depth > len(seq) {
+				continue
+			}
+			rounds++
+			d, h := id, slices.Clone(next)
+			for k := 0; k < depth && d == seq[p+2+k]; k++ {
+				accepted++
+				if k+1 == depth {
+					break
+				}
+				if d, err = head.step(emb(d), h, p+2+k, h); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	t.Logf("%d steps: device and CPU drafts agree on %d (%.1f%%); cosine of the chained output to the CPU's: mean %.4f, min %.4f; against the target, device %d, CPU %d",
+		total, agree, 100*float64(agree)/float64(total), sumCos/float64(total), minCos, gpuHits, cpuHits)
+	t.Logf("%d rounds of %d chained drafts: %.2f accepted per round, %.2f tokens per verify", rounds, depth,
+		float64(accepted)/float64(rounds), 1+float64(accepted)/float64(rounds))
+	if float64(agree) < 0.95*float64(total) {
+		t.Errorf("the device's drafts agree with the CPU reference on only %d of %d steps", agree, total)
+	}
+	// The device quantizes the block's activations to int8 and the CPU reference does not, so the chained output differs by
+	// rounding: a cosine near 0.98 at the worst step, above 0.99 on average. A wiring fault (a norm, the concat order) scores far lower.
+	if minCos < 0.97 || sumCos/float64(total) < 0.99 {
+		t.Errorf("the device's chained output drifts from the CPU's: cosine %.4f", minCos)
 	}
 }
