@@ -233,6 +233,38 @@ crash:
 - **Backend not built in** (`--backend cuda` on a binary without `-tags cuda`) → falls back
   to CPU with a note telling you to rebuild with `-tags cuda`.
 
+## Layer split (more than one GPU)
+
+A model too large for one device can run across several with `GOINFER_CUDA_SPLIT`: the layer count for
+each device in device order (`=32,32`), or `=even` for an equal share over every visible device. Each
+device holds a contiguous range of layers, built and run by the single-device resident restricted to
+that range; the residual stream is copied to the next device through host memory once per token, and
+the last range's head produces the logits. Every range still uploads the LM head, though only the last
+runs it.
+
+A prompt is ingested in batched passes through every range: each range but the last returns every
+row's residual stream (`ResidualAll`, the exact kernels), which the next range takes as its rows, and
+the last returns the final row's logits; each range resets its own recurrence at position 0. A static
+decline is checked on every range before any runs, so the decoder's sequential fallback starts clean;
+a failure after an earlier range has committed rows is an error, since re-running them would advance a
+recurrent layer twice. Greedy decode reduces the argmax on the last range's device.
+
+What it does not do yet: speculative verify runs token by token through it, the fast (tensor-core)
+prefill kernels are not used (the handoff takes the exact ones), its context is the request (or the
+4096 default) rather than a planned one, and the plan-only and memory-plan modes still price the whole
+model on one device. It declines Gemma 4 per-layer embeddings, KV-shared layers and the MoE expert
+cache, which would need state across a range boundary. Off by default.
+
+Measured on two RTX 5060 Ti (16 GB each), 2026-11-28, with the split's device test
+(`TestSplitResident_matchesSingleDevice`, `-tags 'cuda goinfer_testhooks'`): Qwen2.5-0.5B-Instruct
+(Q8_0 file, int4) and Qwen3.5-9B (Q6_K file, int4, the Gated DeltaNet hybrid), each split evenly over
+both devices, produce greedy tokens and log-probabilities identical to the same model on one device
+(maximum difference 0 over 24 tokens on two prompts). A Qwen3.8-27B (Q6_K file, int4), which needs
+~19.2 GiB resident and fits neither device alone, loads split 32/32 and decodes at 20–23 tok/s; with
+the batched prefill its first token on a 30–45-token chat prompt takes 163–273 ms, against 1.0–1.8 s
+token by token. The device test also covers a 634-token prompt (several passes per range) and greedy
+decode, both identical to one device.
+
 ## Correctness
 
 The CUDA decode is gated **token-equivalent to the CPU decode** on a real q4_k_m checkpoint

@@ -36,6 +36,10 @@ type buildState struct {
 
 	shape program.Shape
 
+	// part is the layer range this build holds, for one runner of a layer split (split.go); the zero value is the whole model
+	// on device 0. nLayers is then the range's length, and every read of the model's per-layer data goes through ml.
+	part layerPart
+
 	H, nLayers, nH, I, vocab int
 	pleP                     int
 
@@ -250,6 +254,12 @@ func (s *buildState) admit() error {
 	}
 
 	s.w, s.shape = w, shape
+	if s.part.split() {
+		if e := s.part.admit(m, nLayers, pleP); e != nil {
+			return decline(e)
+		}
+		nLayers = s.part.hi - s.part.lo
+	}
 	s.H, s.nLayers, s.nH, s.I, s.vocab, s.pleP = H, nLayers, nH, I, vocab, pleP
 	s.nE, s.topK, s.moeInter, s.sharedInter, s.nGroup, s.topkGroup = nE, topK, moeInter, sharedInter, nGroup, topkGroup
 	s.moeSig, s.moeNorm, s.sharedUngated, s.isMoE, s.moeScale = moeSig, moeNorm, sharedUngated, isMoE, moeScale
@@ -347,7 +357,8 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 		kvF16:     m.KVCacheF16(),
 		kvI8:      m.KVDeliveredFor("cuda") == mem.KVI8,
 		hidden:    H, nLayers: nLayers, nH: nH, inter: I, vocab: vocab,
-		eps: bv.NormEps(), attnScale: bv.AttnScale(), finalSoftcap: bv.FinalLogitSoftcap(), attnCap: attnCap, faSoftcap: m.FlashDecodeSoftcap(), faHD96: m.FlashDecodeHD96(), faHD96Default: m.FlashDecodeHD96Default(),
+		part: s.part,
+		eps:  bv.NormEps(), attnScale: bv.AttnScale(), finalSoftcap: bv.FinalLogitSoftcap(), attnCap: attnCap, faSoftcap: m.FlashDecodeSoftcap(), faHD96: m.FlashDecodeHD96(), faHD96Default: m.FlashDecodeHD96Default(),
 		attnTempBeta: attnTempBeta, attnTempOrigMaxPos: attnTempOrigMaxPos,
 		qkNorm: shape.QKNorm, qkNormWhole: qkNormWhole, rmsAddOne: bv.RMSAddOne(),
 		act: int32(bv.GatedAct()), sandwich: sandwich, postOnly: postOnly,
@@ -456,7 +467,7 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 	// nothing else has paid it. It checks the weights
 	// first, against the margin at the floor, so a model that does not fit gets checkWeightsFit's decline rather than a warm-up's
 	// failure. The setup job keeps this device and stream, and checks the weights again against the margin it plans.
-	if _, floor, plans := ctxPlanRange(m, m.ResidentContextRequest(), m.Config().MaxPositions); r.moe && plans {
+	if _, floor, plans := ctxPlanRange(m, m.ResidentContextRequest(), m.Config().MaxPositions); r.moe && plans && !s.part.split() {
 		r.ctxMarginBytes = r.ctxMarginFor(floor)
 		if mp != nil {
 			mp.out.Margin, mp.out.ExtraBytes, mp.out.KVSlotsReq = r.ctxMargin(), m.ExtraResidentBytes(), r.kvSlotsReq
@@ -490,9 +501,7 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 	if recurrentStatePlannedForTest != nil && mp == nil {
 		recurrentStatePlannedForTest(m.Plan("cuda", 1<<40, fit.PlanRequest{Ctx: 1}).StateBytes) // the state does not grow with the context
 	}
-	r.ctxCap, r.ctxMarginBytes = resolveCtxCapFitFree(m, m.ResidentContextRequest(), m.Config().MaxPositions, kvSlotsReq,
-		func(ctx int) int64 { r.ctxMarginCtx = ctx; return r.ctxMarginFor(ctx) },
-		kvRoundingBound(owners, mlaPools), readFree)
+	s.resolveContext(r, kvSlotsReq, kvRoundingBound(owners, mlaPools), readFree)
 	planned := r.layers
 	r.planning, r.layers = false, nil
 	r.ctxPlanned = r.ctxCap
@@ -515,7 +524,7 @@ func (s *buildState) bindKernels(r *cudaResident) error {
 	bv := m.BackendView()
 	var e error
 	if r.dev == nil { // a MoE build opened it before the plan (openForPlan)
-		if r.dev, e = CreateSystemDefaultDevice(); e != nil {
+		if r.dev, e = r.createDevice(); e != nil {
 			return e
 		}
 	}
@@ -526,7 +535,7 @@ func (s *buildState) bindKernels(r *cudaResident) error {
 	// checkWeightsFit runs first, right after the device exists and before the kernel compiles and uploads, and before this
 	// backend's other declines, so a model whose fixed (non-expert) weights exceed free VRAM gets a clean decline naming
 	// that rather than whichever raw driver error the first oversized allocation produced.
-	if e := r.checkWeightsFit(m); e != nil {
+	if e := s.checkRangeWeightsFit(r); e != nil {
 		return e
 	}
 	// The module and pipeline handles cached here do not survive device exhaustion. Once the device has been drained to
@@ -584,7 +593,7 @@ func (s *buildState) bindFamilyState(r *cudaResident) error {
 		}
 		r.gptOssSinks = make([]Buffer, nLayers)
 		for l := range nLayers {
-			if sk := bv.Layer(l).AttnSinks(); len(sk) > 0 {
+			if sk := bv.Layer(s.ml(l)).AttnSinks(); len(sk) > 0 {
 				r.gptOssSinks[l] = r.upOn(mem.LineDense, sk)
 			}
 		}
@@ -593,12 +602,12 @@ func (s *buildState) bindFamilyState(r *cudaResident) error {
 		r.gptOssExpBias = make([]Buffer, nLayers)
 		r.gptOssDownBias = make([]Buffer, nLayers)
 		for l := range nLayers {
-			if gb := bv.Layer(l).GptOssExpertBias(); len(gb) > 0 {
+			if gb := bv.Layer(s.ml(l)).GptOssExpertBias(); len(gb) > 0 {
 				r.gptOssExpBias[l] = r.upOn(mem.LineDense, gb)
 			}
 			// The per-expert DOWN bias, consumed by gemv_w4a8_moe_wacc_bias inside the router-weight product; omitting it costs min
 			// cosine 0.75 against 0.997.
-			if db := bv.Layer(l).GptOssExpertDownBias(); len(db) > 0 {
+			if db := bv.Layer(s.ml(l)).GptOssExpertDownBias(); len(db) > 0 {
 				r.gptOssDownBias[l] = r.upOn(mem.LineDense, db)
 			}
 		}
@@ -727,8 +736,8 @@ func (s *buildState) uploadLayer(r *cudaResident, l int) error {
 	m, pleP, hls := s.m, s.pleP, s.hls
 	bv := m.BackendView()
 	h := &hls[l]
-	lw, _ := program.DecodeLayerWalk(m.Program().Layers[l], "CUDA")
-	L := cudaLayer{idx: l, mixer: h.mixer, ffn: h.ffn, steps: h.steps, prefillSteps: cudaPrefillStepsOf(m.Program().Layers[l]), walk: lw}
+	lw, _ := program.DecodeLayerWalk(m.Program().Layers[s.ml(l)], "CUDA")
+	L := cudaLayer{idx: l, mixer: h.mixer, ffn: h.ffn, steps: h.steps, prefillSteps: cudaPrefillStepsOf(m.Program().Layers[s.ml(l)]), walk: lw}
 	if l == prefillStepsEmptyLayerForTest {
 		L.prefillSteps = nil
 	}
@@ -780,14 +789,14 @@ func (s *buildState) uploadLayer(r *cudaResident, l int) error {
 		L.mlaWUV = r.up32(h.mlaWUV)
 		L.o = r.upW(h.o)
 		L.invF = r.up32(h.invFreq)
-		L.mscale = float32(m.BackendView().Layer(l).RopeMscale())
+		L.mscale = float32(m.BackendView().Layer(s.ml(l)).RopeMscale())
 	} else {
 		L.q, L.o = r.upW(h.q), r.upW(h.o)
-		if bv.Layer(l).KVSrc() == l {
+		if bv.Layer(s.ml(l)).KVSrc() == s.ml(l) {
 			L.k = r.upW(h.k) // a KV-shared layer has no k_proj; v below (K=V layers have none)
 		}
 		L.invF = r.up32(h.invFreq)
-		L.mscale = float32(m.BackendView().Layer(l).RopeMscale()) // YaRN attention_factor; 1.0 for every family without it
+		L.mscale = float32(m.BackendView().Layer(s.ml(l)).RopeMscale()) // YaRN attention_factor; 1.0 for every family without it
 		L.qGate = h.qGate
 	}
 	if h.mixer == decoder.MixerNone {
@@ -807,7 +816,7 @@ func (s *buildState) uploadLayer(r *cudaResident, l int) error {
 		// Gemma 4's per-layer output scalar (out = h*layerScalar after the dense MLP residual add): present on every dense
 		// gemma4 layer (1 when the checkpoint's tensor is absent, decoder/weights.go); g4moe layers override it below with their
 		// bundle's value. Zero, the skip sentinel segB's dense tail checks, for every non-gemma4 family.
-		L.layerScalar = bv.Layer(l).Gemma4DenseScalar()
+		L.layerScalar = bv.Layer(s.ml(l)).Gemma4DenseScalar()
 	}
 	if (r.sandwich || r.postOnly) && h.mixer != decoder.MixerDeltaNet {
 		// h.mixer == decoder.MixerDeltaNet: postOnly is model-level, but Olmo Hybrid's DeltaNet layers use NormPre2 and were never given
@@ -868,7 +877,7 @@ func (s *buildState) layerGeometry(r *cudaResident, l int, h *hlayer, L *cudaLay
 	// the *Resident wrappers), never a recomputed interleave, so the runner cannot drift from the Gemma 4 program walk. Uniform
 	// families collapse to the model-level fields; Gemma 4's global layers report the wide head, fewer KV heads and partial
 	// rotary.
-	L.hd, L.nKV, L.rhalf = bv.Layer(l).HeadDim(), bv.Layer(l).KVHeads(), bv.Layer(l).RotaryDim()/2
+	L.hd, L.nKV, L.rhalf = bv.Layer(s.ml(l)).HeadDim(), bv.Layer(s.ml(l)).KVHeads(), bv.Layer(s.ml(l)).RotaryDim()/2
 	L.qDim, L.kvDim = nH*L.hd, L.nKV*L.hd
 	if h.mixer == decoder.MixerDeltaNet || h.mixer == decoder.MixerMamba || h.mixer == decoder.MixerNone {
 		// A recurrent mixer or a feed-forward-only block has no attention geometry to validate or rope table to bind. A non-zero kvDim would
@@ -884,7 +893,7 @@ func (s *buildState) layerGeometry(r *cudaResident, l int, h *hlayer, L *cudaLay
 		L.kvDim = r.mlaLatDim
 		return nil
 	}
-	if src := bv.Layer(l).KVSrc(); src != l {
+	if src := bv.Layer(s.ml(l)).KVSrc(); src != s.ml(l) {
 		if g4KVSrcOffForTest {
 			// Test defect: the source one OWNING layer of the same attention type earlier (when there is one).
 			for j := src - 1; j >= 0; j-- {
@@ -903,7 +912,7 @@ func (s *buildState) layerGeometry(r *cudaResident, l int, h *hlayer, L *cudaLay
 		}
 		L.kvShared, L.kvSrc = true, src
 	}
-	L.kEqV = bv.Layer(l).VFromK() && !L.kvShared
+	L.kEqV = bv.Layer(s.ml(l)).VFromK() && !L.kvShared
 	// Gemma 4 applies v_norm on every layer that owns its K/V; K=V layers always did. g4DropVNormForTest re-drops it on the
 	// non-K=V layers so a test can reproduce the pre-fix numbers.
 	L.vNorm = L.walk.Attn.G4VNorm && (L.kEqV || !g4DropVNormForTest)
@@ -929,12 +938,12 @@ func (s *buildState) checkSublayers(r *cudaResident) error {
 		if legacyLayerForTest != nil {
 			break
 		}
-		prog, progParallel, err := cudaSublayersOf(m.Program().Layers[l])
+		prog, progParallel, err := cudaSublayersOf(m.Program().Layers[s.ml(l)])
 		if err == nil {
 			err = checkLoadedSublayers(prog, progParallel, loadedSublayers(&r.layers[l]), r.parallelBlock)
 		}
 		if err == nil {
-			err = r.checkCUDALayerWalk(&r.layers[l], m.Program().Layers[l])
+			err = r.checkCUDALayerWalk(&r.layers[l], m.Program().Layers[s.ml(l)])
 		}
 		// The batched prefill's steps, where it has any, must be the blocks the layer's kind chose before (OP4cu-d1).
 		if ps := r.layers[l].prefillSteps; err == nil && !prefillStepsBuildChecksOffForTest && len(ps) > 0 && !slices.Equal(ps, prefillStepsFromFlags(&r.layers[l])) {
@@ -965,7 +974,7 @@ func (s *buildState) sizeAttnScratch(r *cudaResident) error {
 		if k := r.layers[l].kvDim; k > maxKVDim {
 			maxKVDim = k
 		}
-		if d := bv.Layer(l).HeadDim(); d > maxHd {
+		if d := bv.Layer(s.ml(l)).HeadDim(); d > maxHd {
 			maxHd = d
 		}
 	}
@@ -989,7 +998,7 @@ func (s *buildState) sizeAttnScratch(r *cudaResident) error {
 			if k := r.layers[l].kvDim; k > maxKVDim {
 				maxKVDim = k
 			}
-			if d := bv.Layer(l).HeadDim(); d > maxHd {
+			if d := bv.Layer(s.ml(l)).HeadDim(); d > maxHd {
 				maxHd = d
 			}
 		}
@@ -1026,7 +1035,7 @@ func (s *buildState) sizeAttnScratch(r *cudaResident) error {
 	for l := range r.layers {
 		r.layers[l].kvHalf = r.kvF16 && !r.layers[l].noKV() && !r.layers[l].kvShared
 		r.layers[l].kvI8 = r.kvI8 && !r.layers[l].noKV() && !r.layers[l].kvShared
-		if e := kvCheckDeclared(l, m.LayerBuffers(l), &r.layers[l]); e != nil {
+		if e := kvCheckDeclared(l, m.LayerBuffers(s.ml(l)), &r.layers[l]); e != nil {
 			return e
 		}
 	}
@@ -1070,7 +1079,7 @@ func (s *buildState) allocKV(r *cudaResident) error {
 			}
 			continue
 		}
-		if want := bv.Layer(l).KVHeads() * bv.Layer(l).HeadDim(); r.layers[l].kvDim != want {
+		if want := bv.Layer(s.ml(l)).KVHeads() * bv.Layer(s.ml(l)).HeadDim(); r.layers[l].kvDim != want {
 			return fmt.Errorf("cuda: layer %d KV cache kvDim=%d != nKV*hd=%d (accessor-derived) — geometry/cache-size mismatch", l, r.layers[l].kvDim, want)
 		}
 	}

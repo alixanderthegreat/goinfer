@@ -432,7 +432,7 @@ func (s *buildState) bindSplitKV(r *cudaResident, bv decoder.BackendModelView, n
 					// head_dim is 256 where hidden/heads is not.
 					maxHd := 0
 					for l := range nLayers {
-						if h := bv.Layer(l).HeadDim(); h > maxHd {
+						if h := bv.Layer(s.ml(l)).HeadDim(); h > maxHd {
 							maxHd = h
 						}
 					}

@@ -176,12 +176,25 @@ type closer interface{ Close() error }
 // so consumer code is platform-agnostic. Returns an error (not a panic) when there
 // is no libcuda, no device, or no context: callers degrade to the CPU path.
 func CreateSystemDefaultDevice() (*Device, error) {
+	return CreateDevice(0)
+}
+
+// DeviceCount is the number of CUDA devices the driver sees (after CUDA_VISIBLE_DEVICES), or an error when there is no libcuda.
+func DeviceCount() (int, error) {
+	if err := gc.Init(); err != nil {
+		return 0, fmt.Errorf("cuda: driver init: %w", err)
+	}
+	return gc.DeviceCount()
+}
+
+// CreateDevice is CreateSystemDefaultDevice for the device at ordinal: a layer-split resident opens one device per range.
+func CreateDevice(ordinal int) (*Device, error) {
 	if err := gc.Init(); err != nil {
 		return nil, fmt.Errorf("cuda: driver init: %w", err)
 	}
-	dev, err := gc.GetDevice(0)
+	dev, err := gc.GetDevice(ordinal)
 	if err != nil {
-		return nil, fmt.Errorf("cuda: GetDevice(0): %w", err)
+		return nil, fmt.Errorf("cuda: GetDevice(%d): %w", ordinal, err)
 	}
 	cx, err := dev.Primary()
 	if err != nil {

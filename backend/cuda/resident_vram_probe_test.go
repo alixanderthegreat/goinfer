@@ -4,10 +4,12 @@ package cuda
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/townsendmerino/goinfer/decoder"
@@ -183,4 +185,247 @@ func TestResidentSlotConsumption(t *testing.T) {
 	t.Logf("  cap: inline chose %d, capSlots would choose %d (predInline %d, predCapSlots %d)",
 		r.dbgSlotsInline, r.dbgSlotsCapSlots, r.dbgPredInline, r.dbgPredCapSlots)
 	t.Logf("  free before first launch %d B", r.dbgFreeBeforeLaunch)
+}
+
+// TestSplitResident_matchesSingleDevice loads one model whole on device 0 and split over every visible device, and requires the
+// split's greedy tokens and log-probabilities to be identical: each range runs the single-device kernels on its own layers in the
+// same order, and the residual row crosses between devices exactly, so nothing may differ. Needs two or more devices and a model
+// that fits on device 0 alone:
+//
+//	GOINFER_SPLIT_TEST_MODEL=model.gguf [GOINFER_SPLIT_TEST_QUANT=int4] go test -tags cuda -run SplitResident .
+func TestSplitResident_matchesSingleDevice(t *testing.T) {
+	path := os.Getenv("GOINFER_SPLIT_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_SPLIT_TEST_MODEL is not set")
+	}
+	if n, err := DeviceCount(); err != nil || n < 2 {
+		t.Skipf("a split needs two CUDA devices: %d visible (%v)", n, err)
+	}
+	quant := os.Getenv("GOINFER_SPLIT_TEST_QUANT")
+
+	load := func(knobs *decoder.Knobs) *decoder.Model {
+		t.Helper()
+		m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: quant, RequireBackend: true, DirectLoad: true, Knobs: knobs})
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		t.Cleanup(func() { m.Close() })
+		return m
+	}
+
+	// The exact prefill kernels on both: above 512 rows the fast ones are not bit-identical by design, and a split range's
+	// residual handoff (ResidualAll) always takes the exact ones.
+	whole := load(&decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"})
+	if _, ok := whole.ResidentForwardForTest().(*cudaResident); !ok {
+		t.Fatalf("the whole model isn't CUDA-resident: %s", whole.ResidentDecline())
+	}
+
+	split := load(&decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_CUDA_FAST_PREFILL": "0"})
+	sr, ok := split.ResidentForwardForTest().(*splitResident)
+	if !ok {
+		t.Fatalf("GOINFER_CUDA_SPLIT=even didn't build a split resident (%T): %s", split.ResidentForwardForTest(), split.ResidentDecline())
+	}
+	for i, p := range sr.parts {
+		t.Logf("range %d: layers %d-%d on device %d (%s), context %d", i, p.part.lo, p.part.hi-1, p.part.dev, p.dev.Name(), p.ContextCap())
+		if p.part.dev != i {
+			t.Errorf("range %d is on device %d", i, p.part.dev)
+		}
+	}
+
+	tok, err := tokenizer.LoadGGUF(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	long := strings.Repeat("The library opens at nine and closes at six, except on Sundays, when it stays closed all day. ", 30) + "On Sunday the library"
+	for _, text := range []string{
+		"The quick brown fox jumps over the lazy dog. Then it",
+		"In 1969, the first humans to walk on the Moon were",
+		long, // ~600 tokens: several prefill passes
+	} {
+		ids, err := tok.Encode(text, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp := decoder.SamplingParams{Logprobs: true, TopLogprobs: 5}
+
+		run := func(m *decoder.Model) []decoder.SampleInfo {
+			ch, gen := m.Generate(t.Context(), ids, 24, sp)
+			for range ch {
+			}
+			if err := gen.Err(); err != nil {
+				t.Fatalf("generate: %v", err)
+			}
+			return gen.Logprobs
+		}
+
+		want, got := run(whole), run(split)
+		if len(got) != len(want) {
+			t.Errorf("%q: split generated %d tokens, whole %d", text, len(got), len(want))
+		}
+		maxDiff := 0.0
+		for i := range min(len(got), len(want)) {
+			if got[i].ID != want[i].ID {
+				t.Errorf("%q: token %d is %d split, %d whole", text, i, got[i].ID, want[i].ID)
+				break
+			}
+			maxDiff = max(maxDiff, math.Abs(got[i].Logprob-want[i].Logprob))
+			for j := range min(len(got[i].Top), len(want[i].Top)) {
+				maxDiff = max(maxDiff, math.Abs(got[i].Top[j].Logprob-want[i].Top[j].Logprob))
+			}
+		}
+		out, _ := tok.Decode(sampledIDs(got))
+		t.Logf("%d prompt tokens %.40q... -> %q (max |logprob diff| %g)", len(ids), text, out, maxDiff)
+		if maxDiff != 0 {
+			t.Errorf("%q: log-probabilities differ between the split and the whole model by up to %g", text, maxDiff)
+		}
+	}
+
+	if n := sr.batchedPrefills.Load(); n == 0 {
+		t.Error("the split never took its batched prefill: every prompt went token by token")
+	} else {
+		t.Logf("batched prefills through the split: %d", n)
+	}
+
+	// Greedy with no logprobs takes the decode's argmax fast path (ForwardArgmax) instead of reading the logits.
+	ids, err := tok.Encode("Write a haiku about rivers:", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	greedy := func(m *decoder.Model) []int {
+		var out []int
+		ch, gen := m.Generate(t.Context(), ids, 32, decoder.SamplingParams{})
+		for id := range ch {
+			out = append(out, id)
+		}
+		if err := gen.Err(); err != nil {
+			t.Fatalf("generate: %v", err)
+		}
+		return out
+	}
+	if w, g := greedy(whole), greedy(split); !slices.Equal(w, g) {
+		t.Errorf("greedy fast path: split %v, whole %v", g, w)
+	} else {
+		t.Logf("greedy fast path: %d identical tokens", len(g))
+	}
+}
+
+func sampledIDs(s []decoder.SampleInfo) []int {
+	ids := make([]int, len(s))
+	for i := range s {
+		ids[i] = s[i].ID
+	}
+	return ids
+}
+
+// TestSplitResident_verifyMatchesSingleDevice drives the speculative verify of a Gated DeltaNet model whole on device 0 and split
+// over every device through the same rounds: a verify of drafted rows (which must leave the state alone), a fold of some prefix of
+// them, the next verify scanning from the folded state, then a flush and a plain decode step. Every argmax and the decode step's
+// logits must be identical. Needs a recurrent model that fits on device 0:
+//
+//	GOINFER_SPLIT_TEST_MODEL=qwen35.gguf [GOINFER_SPLIT_TEST_QUANT=int4] go test -tags 'cuda goinfer_testhooks' -run SplitResident_verify .
+func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
+	path := os.Getenv("GOINFER_SPLIT_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_SPLIT_TEST_MODEL is not set")
+	}
+	if n, err := DeviceCount(); err != nil || n < 2 {
+		t.Skipf("a split needs two CUDA devices: %d visible (%v)", n, err)
+	}
+	quant := os.Getenv("GOINFER_SPLIT_TEST_QUANT")
+	load := func(knobs *decoder.Knobs) *decoder.Model {
+		t.Helper()
+		m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: quant, RequireBackend: true, DirectLoad: true, Knobs: knobs})
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		t.Cleanup(func() { m.Close() })
+		return m
+	}
+
+	whole := load(&decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"})
+	wr, ok := whole.ResidentForwardForTest().(*cudaResident)
+	if !ok {
+		t.Fatalf("the whole model isn't CUDA-resident: %s", whole.ResidentDecline())
+	}
+	if wr.dnet == nil {
+		t.Skip("not a Gated DeltaNet model: the fold path is for recurrent state")
+	}
+	split := load(&decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_CUDA_FAST_PREFILL": "0"})
+	sr, ok := split.ResidentForwardForTest().(*splitResident)
+	if !ok {
+		t.Fatalf("no split resident (%T): %s", split.ResidentForwardForTest(), split.ResidentDecline())
+	}
+
+	wrt, srt := cudaRuntimeSub{r: wr}, splitRuntimeSub{s: sr}
+	if !srt.RecurrentSpecAvailable() {
+		t.Fatal("the split doesn't report the recurrent verify")
+	}
+	const width = 8
+	if err := wrt.PrepareRecurrentSpec(width); err != nil {
+		t.Fatal(err)
+	}
+	if err := srt.PrepareRecurrentSpec(width); err != nil {
+		t.Fatal(err)
+	}
+	if got := srt.RecurrentSpecRows(); got < width {
+		t.Fatalf("split RecurrentSpecRows %d, want at least %d", got, width)
+	}
+
+	vocab := whole.Config().VocabSize
+	prompt := idsFor(40, 7, vocab)
+	if _, err := wr.PrefillLast(t.Context(), embsOf(whole, prompt), 0); err != nil {
+		t.Fatalf("whole prefill: %v", err)
+	}
+	if _, err := sr.PrefillLast(t.Context(), embsOf(whole, prompt), 0); err != nil {
+		t.Fatalf("split prefill: %v", err)
+	}
+
+	pos := len(prompt)
+	for round, accept := range []int{3, width, 1, 5, 2} {
+		draft := idsFor(width, 100+round, vocab)
+		want, err := wrt.VerifyLastNArgmax(embsOf(whole, draft), pos)
+		if err != nil {
+			t.Fatalf("round %d: whole verify: %v", round, err)
+		}
+		got, err := srt.VerifyLastNArgmax(embsOf(whole, draft), pos)
+		if err != nil {
+			t.Fatalf("round %d: split verify: %v", round, err)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("round %d: verify argmax split %v, whole %v", round, got, want)
+		}
+		if err := wrt.FoldVerified(accept); err != nil {
+			t.Fatalf("round %d: whole fold: %v", round, err)
+		}
+		if err := srt.FoldVerified(accept); err != nil {
+			t.Fatalf("round %d: split fold: %v", round, err)
+		}
+		pos += accept
+	}
+
+	if err := wrt.FlushFold(); err != nil {
+		t.Fatal(err)
+	}
+	if err := srt.FlushFold(); err != nil {
+		t.Fatal(err)
+	}
+	emb := embsOf(whole, idsFor(1, 999, vocab))[0]
+	wantLogits, err := wr.Forward(emb, pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLogits = slices.Clone(wantLogits)
+	gotLogits, err := sr.Forward(emb, pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxDiff := 0.0
+	for i := range wantLogits {
+		maxDiff = max(maxDiff, math.Abs(float64(gotLogits[i]-wantLogits[i])))
+	}
+	t.Logf("5 verify rounds (accepting 3, %d, 1, 5, 2 of %d), then a decode step at position %d: max |logit diff| %g", width, width, pos, maxDiff)
+	if maxDiff != 0 {
+		t.Errorf("after the verify rounds the split's logits differ from the whole model's by up to %g", maxDiff)
+	}
 }
