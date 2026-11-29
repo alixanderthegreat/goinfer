@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/townsendmerino/goinfer/decoder"
 )
@@ -57,26 +58,48 @@ func (x *splitKVSnapshot) Release() {
 
 func (k splitKVSub) KVSnapshotterAvailable() bool { return true }
 
+// onEveryRange runs f on every range at once, each on its own device's executor, and returns each range's error: a snapshot's
+// copies are a range's own, so the ranges run side by side rather than one after the other.
+func (s *splitResident) onEveryRange(f func(i int, p *cudaResident) error) []error {
+	errs := make([]error, len(s.parts))
+	var wg sync.WaitGroup
+	for i, p := range s.parts {
+		wg.Go(func() { errs[i] = f(i, p) })
+	}
+	wg.Wait()
+	return errs
+}
+
 // SnapshotKV takes every range's snapshot to end; a range that refuses releases the others' and returns its refusal.
 func (k splitKVSub) SnapshotKV(slot, end int) (decoder.ResidentKVSnapshot, error) {
-	x := &splitKVSnapshot{s: k.s}
-	for i, p := range k.s.parts {
+	snaps := make([]decoder.ResidentKVSnapshot, len(k.s.parts))
+	errs := k.s.onEveryRange(func(i int, p *cudaResident) error {
 		snap, err := p.SnapshotKV(slot, end)
-		if err != nil {
-			x.Release()
-			if d, ok := errors.AsType[*decoder.KVCopyDecline](err); ok {
-				return nil, &decoder.KVCopyDecline{Reason: fmt.Sprintf("layer split: range %d: %s", i, d.Reason)}
-			}
-			return nil, fmt.Errorf("layer split: range %d: %w", i, err)
+		snaps[i] = snap
+		return err
+	})
+	x := &splitKVSnapshot{s: k.s}
+	for _, snap := range snaps {
+		if snap != nil {
+			x.parts = append(x.parts, snap)
 		}
-		x.parts = append(x.parts, snap)
+	}
+	for i, err := range errs {
+		if err == nil {
+			continue
+		}
+		x.Release()
+		if d, ok := errors.AsType[*decoder.KVCopyDecline](err); ok {
+			return nil, &decoder.KVCopyDecline{Reason: fmt.Sprintf("layer split: range %d: %s", i, d.Reason)}
+		}
+		return nil, fmt.Errorf("layer split: range %d: %w", i, err)
 	}
 	return x, nil
 }
 
-// RestoreKV restores every range's rows. Every range's snapshot is checked first, so a refusal before the first write is a
-// *KVCopyDecline that leaves the slot as it was. A range that fails after an earlier one has written leaves the ranges at different
-// positions, which no decline may claim: its error is a plain one, and the decoder starts the prompt over.
+// RestoreKV restores every range's rows, the ranges at once. A refusal from every range is a *KVCopyDecline that leaves the slot as
+// it was. A range that fails while another has written leaves the ranges at different positions, which no decline may claim: its
+// error is a plain one, and the decoder starts the prompt over.
 func (k splitKVSub) RestoreKV(h decoder.ResidentKVSnapshot, slot, end int) error {
 	return k.RestoreKVTail(h, slot, 0, end)
 }
@@ -90,11 +113,19 @@ func (k splitKVSub) RestoreKVTail(h decoder.ResidentKVSnapshot, slot, start, end
 	case !x.Serves(end):
 		return &decoder.KVCopyDecline{Reason: fmt.Sprintf("layer split: the snapshot's %d rows cannot serve a restore to %d", x.Rows(), end)}
 	}
-	for i, p := range k.s.parts {
-		if err := p.RestoreKVTail(x.parts[i], slot, start, end); err != nil {
-			if _, decline := errors.AsType[*decoder.KVCopyDecline](err); decline && i == 0 {
-				return &decoder.KVCopyDecline{Reason: "layer split: range 0: " + err.Error()}
-			}
+	errs := k.s.onEveryRange(func(i int, p *cudaResident) error { return p.RestoreKVTail(x.parts[i], slot, start, end) })
+	declined := 0
+	for _, err := range errs {
+		if _, ok := errors.AsType[*decoder.KVCopyDecline](err); ok {
+			declined++
+		}
+	}
+	for i, err := range errs {
+		switch {
+		case err == nil:
+		case declined == len(errs): // no range wrote: the slot is as it was
+			return &decoder.KVCopyDecline{Reason: fmt.Sprintf("layer split: range %d: %v", i, err)}
+		default:
 			return fmt.Errorf("layer split: range %d restore: %v", i, err)
 		}
 	}
