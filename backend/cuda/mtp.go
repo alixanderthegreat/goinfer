@@ -83,6 +83,7 @@ func newCUDAMTP(w *darch.Weights, target *cudaResident) (*cudaMTP, error) {
 		_ = r.Close()
 		return nil, err
 	}
+	h.logDraftHead(w, target)
 	return h, nil
 }
 
