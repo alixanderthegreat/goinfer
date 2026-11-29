@@ -437,6 +437,8 @@ func (r splitRuntimeSub) ResidentCaps() decoder.ResidentCaps {
 // wait in its arena for FoldVerified, and the residual stream after its layers comes back for the next range. A range with no
 // recurrent layer has nothing to keep and runs ResidualAll.
 func (r *cudaResident) verifyResiduals(rows [][]float32, startPos int) ([][]float32, error) {
+	r.faVerifyResidual = true // its rows attend on the lane, as the last range's verify and every range's decode do
+	defer func() { r.faVerifyResidual = false }()
 	a := r.dnSpec
 	if r.dnet == nil {
 		return r.ResidualAll(context.Background(), rows, startPos)

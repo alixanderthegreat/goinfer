@@ -244,10 +244,12 @@ func (r *cudaResident) flashDecodeRowsLaunch(q, kc, vc, kvt, ctx Buffer, hd, nKV
 // verifyLaneFrom returns the first row of an M-row batch (rows at positions startPos..startPos+M-1) that the multi-row lane serves;
 // rows below it take the exact attention, rows from it up take the lane; M means no lane rows. Per row it is EXACTLY the M=1 decode
 // rule: lane on, no exact-attention scope held, the layer eligible, and the row's attended span at or over the floor. The rule is
-// monotone in the row (the span never shrinks), so the lane rows are a suffix. Only all-rows verify tails qualify (a prompt prefill
-// is not decode-consistent-by-construction and keeps its exact/fused attention), and an image block never does.
+// monotone in the row (the span never shrinks), so the lane rows are a suffix. Only verify tails qualify: all rows' logits or argmax,
+// or a split range's residuals on their way to the last range (faVerifyResidual); a prompt prefill is not decode-consistent by
+// construction and keeps its exact/fused attention, and an image block never qualifies.
 func (r *cudaResident) verifyLaneFrom(l, startPos, m, tail int, hasImage bool) int {
-	if !r.faVerify || hasImage || (tail != tailAllLogits && tail != tailAllArgmax) || r.faExactScope.Load() != 0 || !r.faEligible(l) {
+	verify := tail == tailAllLogits || tail == tailAllArgmax || (tail == tailResidualAll && r.faVerifyResidual)
+	if !r.faVerify || hasImage || !verify || r.faExactScope.Load() != 0 || !r.faEligible(l) {
 		return m
 	}
 	win := int(r.layers[l].window)
@@ -300,7 +302,10 @@ type flashDecodeState struct {
 	faRows        [faHDs][9]Pipeline // fa_partial_rows_<hd>_g{1..8} (multi-row verify variant) for each of faHDList; zero when not loaded
 	faCombineRows Pipeline
 	faVerify      bool // the multi-row lane serves speculative verify rows (loaded, and not disabled by GOINFER_CUDA_FLASH_DECODE_VERIFY=0)
-	faRowLaunches int  // launches of fa_partial_rows, so a test can prove verify rows ran on the multi-row lane
+	// faVerifyResidual marks a split range's verify pass (verifyResiduals): its residual tail carries verify rows to the next
+	// range, so they take the lane as the last range's all-rows tail does. Set for the one pass, on the executor's caller.
+	faVerifyResidual bool
+	faRowLaunches    int // launches of fa_partial_rows, so a test can prove verify rows ran on the multi-row lane
 	// faRagged and faCombineRagged are the flash-decode lane's ragged twins (decode_fa.cu); zero when not loaded.
 	faRagged        [faHDs]Pipeline
 	faCombineRagged Pipeline

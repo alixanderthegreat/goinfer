@@ -326,7 +326,10 @@ func sampledIDs(s []decoder.SampleInfo) []int {
 // TestSplitResident_verifyMatchesSingleDevice drives the speculative verify of a Gated DeltaNet model whole on device 0 and split
 // over every device through the same rounds: a verify of drafted rows (which must leave the state alone), a fold of some prefix of
 // them, the next verify scanning from the folded state, then a flush and a plain decode step. Every argmax and the decode step's
-// logits must be identical. Needs a recurrent model that fits on device 0:
+// logits must be identical, and so must every verified row's logits. Both load with the flash-decode lane on, as production runs
+// them, and the test runs at the lane's own floor, which the prompt stays under (the exact attention throughout), and with the floor
+// at 16 keys, where every verified row attends on the lane: a split range's verify must take the lane just as the whole model's
+// does. Needs a recurrent model that fits on device 0:
 //
 //	GOINFER_SPLIT_TEST_MODEL=qwen35.gguf [GOINFER_SPLIT_TEST_QUANT=int4] go test -tags 'cuda goinfer_testhooks' -run SplitResident_verify .
 func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
@@ -337,10 +340,24 @@ func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
 	if n, err := DeviceCount(); err != nil || n < 2 {
 		t.Skipf("a split needs two CUDA devices: %d visible (%v)", n, err)
 	}
+	for _, floor := range []string{"", "16"} {
+		name := "lane floor default"
+		if floor != "" {
+			name = "lane floor " + floor
+		}
+		t.Run(name, func(t *testing.T) { splitVerifyMatchesSingleDevice(t, path, floor) })
+	}
+}
+
+func splitVerifyMatchesSingleDevice(t *testing.T, path, floor string) {
 	quant := os.Getenv("GOINFER_SPLIT_TEST_QUANT")
-	load := func(knobs *decoder.Knobs) *decoder.Model {
+	load := func(knobs decoder.Knobs) *decoder.Model {
 		t.Helper()
-		m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: quant, RequireBackend: true, DirectLoad: true, Knobs: knobs})
+		knobs["GOINFER_CUDA_FLASH_DECODE"] = "16" // production's lane; the suite pins it off (TestMain)
+		if floor != "" {
+			knobs["GOINFER_CUDA_FLASH_DECODE_MIN_KEYS"] = floor
+		}
+		m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: quant, RequireBackend: true, DirectLoad: true, Knobs: &knobs})
 		if err != nil {
 			t.Fatalf("load: %v", err)
 		}
@@ -348,7 +365,7 @@ func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
 		return m
 	}
 
-	whole := load(&decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"})
+	whole := load(decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"})
 	wr, ok := whole.ResidentForwardForTest().(*cudaResident)
 	if !ok {
 		t.Fatalf("the whole model isn't CUDA-resident: %s", whole.ResidentDecline())
@@ -356,7 +373,7 @@ func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
 	if wr.dnet == nil {
 		t.Skip("not a Gated DeltaNet model: the fold path is for recurrent state")
 	}
-	split := load(&decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_CUDA_FAST_PREFILL": "0"})
+	split := load(decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_CUDA_FAST_PREFILL": "0"})
 	sr, ok := split.ResidentForwardForTest().(*splitResident)
 	if !ok {
 		t.Fatalf("no split resident (%T): %s", split.ResidentForwardForTest(), split.ResidentDecline())
@@ -389,16 +406,22 @@ func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
 	pos := len(prompt)
 	for round, accept := range []int{3, width, 1, 5, 2} {
 		draft := idsFor(width, 100+round, vocab)
-		want, err := wrt.VerifyLastNArgmax(embsOf(whole, draft), pos)
+		want, err := wrt.VerifyLastNLogits(embsOf(whole, draft), pos)
 		if err != nil {
 			t.Fatalf("round %d: whole verify: %v", round, err)
 		}
-		got, err := srt.VerifyLastNArgmax(embsOf(whole, draft), pos)
+		got, err := srt.VerifyLastNLogits(embsOf(whole, draft), pos)
 		if err != nil {
 			t.Fatalf("round %d: split verify: %v", round, err)
 		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("round %d: verify argmax split %v, whole %v", round, got, want)
+		for i := range want {
+			if !slices.Equal(got[i], want[i]) {
+				d := 0.0
+				for j := range want[i] {
+					d = max(d, math.Abs(float64(got[i][j]-want[i][j])))
+				}
+				t.Fatalf("round %d: verified row %d's logits differ between split and whole by up to %g", round, i, d)
+			}
 		}
 		if err := wrt.FoldVerified(accept); err != nil {
 			t.Fatalf("round %d: whole fold: %v", round, err)
@@ -407,6 +430,15 @@ func TestSplitResident_verifyMatchesSingleDevice(t *testing.T) {
 			t.Fatalf("round %d: split fold: %v", round, err)
 		}
 		pos += accept
+	}
+
+	lanes := []int{wr.faRowLaunches}
+	for _, p := range sr.parts {
+		lanes = append(lanes, p.faRowLaunches)
+	}
+	t.Logf("verify lane launches: whole %d, split ranges %v", lanes[0], lanes[1:])
+	if floor != "" && slices.Contains(lanes, 0) {
+		t.Errorf("with the lane floor at %s keys every verify attends on the lane, but the whole model and the split's ranges launched it %d and %v times", floor, lanes[0], lanes[1:])
 	}
 
 	if err := wrt.FlushFold(); err != nil {
