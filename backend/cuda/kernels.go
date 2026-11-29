@@ -91,6 +91,13 @@ var prefillG32PTX []byte
 //go:embed testdata/gemv_w4a8_rn.ptx
 var gemvRNPTX []byte
 
+// gemvTilePTX: gemv_w4a8_tile, the exact batched int4 GEMV tiled over tokens: a block stages each K slice of its tokens'
+// activations in shared memory once for all its warps. Bit-identical to gemv_w4a8_rn (the same per-lane word order, fold and
+// reduce); the prefill's int4 projection at M >= gemvTileMinRows.
+//
+//go:embed testdata/gemv_w4a8_tile.ptx
+var gemvTilePTX []byte
+
 // gluePTX: the per-token elementwise/attention glue: rmsnorm_quant, quant_vec, rope, attention (GQA online softmax),
 // swiglu_quant, residual. The audited trio is pinned at NVRTC 12.6.85 by cuda/testdata/REGEN.md's procedure, which also
 // records the per-kernel hash audit.

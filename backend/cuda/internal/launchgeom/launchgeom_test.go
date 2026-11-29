@@ -108,3 +108,21 @@ func TestPTXSourceName_theFourForms(t *testing.T) {
 		}
 	}
 }
+
+// TestGemvTile_matchesCuDefines holds GemvTileRows, GemvTileTokens and GemvTileWarps to gemv_w4a8_tile.cu's defines, so a change
+// to one side alone fails here instead of launching a grid that skips or repeats rows or tokens.
+func TestGemvTile_matchesCuDefines(t *testing.T) {
+	b, err := os.ReadFile("../../gemv_w4a8_tile.cu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]int{"TRN": GemvTileRows, "TTM": GemvTileTokens, "TWARPS": GemvTileWarps} {
+		m := regexp.MustCompile(`(?m)^#define ` + name + ` (\d+)$`).FindSubmatch(b)
+		if m == nil {
+			t.Fatalf("gemv_w4a8_tile.cu has no #define %s", name)
+		}
+		if got, _ := strconv.Atoi(string(m[1])); got != want {
+			t.Errorf("gemv_w4a8_tile.cu defines %s %d; launchgeom has %d", name, got, want)
+		}
+	}
+}

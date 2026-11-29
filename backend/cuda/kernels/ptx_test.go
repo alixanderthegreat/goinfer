@@ -49,6 +49,7 @@ var (
 	gemmMMAPTX               = readPTX("gemm_w4a8_mma")
 	gemvFwdPTX               = readPTX("gemv_fwd")
 	gemvRNPTX                = readPTX("gemv_w4a8_rn")
+	gemvTilePTX              = readPTX("gemv_w4a8_tile")
 	gemvW4F32PTX             = readPTX("gemv_w4f32")
 	gemvW8BatchedPTX         = readPTX("gemv_w8a8_batched")
 	glueCapPTX               = readPTX("glue_cap")

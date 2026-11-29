@@ -195,6 +195,12 @@ func (s *buildState) bindPrefillKernels(r *cudaResident, bv decoder.BackendModel
 			} else {
 				ok = false
 			}
+			// The tiled exact GEMV: a load failure leaves bGemvTile zero and every pass on gemv_w4a8_rn, the same result.
+			if tmod, e := r.dev.CompileLibrary(gemvTilePTX); e == nil {
+				if r.bGemvTile, e = r.dev.NewComputePipeline(tmod, "gemv_w4a8_tile"); e != nil {
+					r.bGemvTile = Pipeline{}
+				}
+			}
 			// int8 batched GEMV: own module, own file; the audited PTX is untouched.
 			if w8mod, e5 := r.dev.CompileLibrary(gemvW8BatchedPTX); e5 == nil {
 				load(&r.bW8, w8mod, "gemv_w8a8_batched")

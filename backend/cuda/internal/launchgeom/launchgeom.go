@@ -101,6 +101,21 @@ func GemvRNGridX(n int) int {
 	return (warps + perBlock - 1) / perBlock
 }
 
+// GemvTileRows, GemvTileTokens and GemvTileWarps equal TRN, TTM and TWARPS in gemv_w4a8_tile.cu: a block of GemvTileWarps
+// warps computes GemvTileWarps*GemvTileRows output rows over GemvTileTokens tokens, staging their activations in shared memory
+// once for every warp. Results are bit-identical for any tile. TestGemvTile_matchesCuDefines holds them to the .cu.
+const (
+	GemvTileRows   = 2
+	GemvTileTokens = 16
+	GemvTileWarps  = 16
+)
+
+// GemvTileGrid is gemv_w4a8_tile's grid for n output rows and m tokens: x over token tiles, so the blocks that share a slice of
+// weight rows run together and read it from L2, y over row tiles.
+func GemvTileGrid(n, m int) (x, y uint32) {
+	return uint32((m + GemvTileTokens - 1) / GemvTileTokens), uint32((n + GemvTileWarps*GemvTileRows - 1) / (GemvTileWarps * GemvTileRows))
+}
+
 // KQuantGemvRows equals KQ_ROWS in actgroup.cu: the rows a warp of the standalone native Q5_K and Q6_K GEMVs (gemv_q5k_g32,
 // gemv_q6k_g32), A1-G0's pick. TestKQuantGemv_matchesCuDefine
 // holds the two together.

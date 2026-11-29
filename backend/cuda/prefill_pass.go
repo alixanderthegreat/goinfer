@@ -1010,6 +1010,9 @@ type prefillKernels struct {
 	// (small module).
 	bRN, bRms, bRopeKV, bAttn, bQuant, bSw, bRes Pipeline
 	bW8                                          Pipeline // batched W8A8 GEMV (int8 bundles); nil ⇒ int8 prefill declines
+	// bGemvTile is gemv_w4a8_tile, bit-identical to bRN and faster from gemvTileMinRows rows; zero when it did not load, when bRN
+	// serves every pass.
+	bGemvTile Pipeline
 	// The per-32 rows GEMVs (prefill_g32.cu), bound with the per-32 quantizers into bRms/bQuant/bSw under actG32;
 	// prefillG32Ready says all of them loaded, and without it a per-32 load's prefill declines.
 	bQ4KRows, bQ5KRows, bQ6KRows, bW8G32Rows Pipeline
