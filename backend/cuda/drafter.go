@@ -10,6 +10,7 @@ import (
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/decoder/mtp"
 	dresident "github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 	"math"
@@ -726,7 +727,7 @@ func (r *cudaResident) StreamsDrafterRows() {}
 var _ decoder.StreamingDrafterHost = (*cudaResident)(nil)
 
 func (r *cudaResident) AttachBlockDrafter(w decoder.BlockDrafterWeights) (decoder.ResidentBlockDrafter, error) {
-	if m, ok := w.(*dresident.MTPDrafter); ok {
+	if m, ok := w.(*mtp.Drafter); ok {
 		return attachMTPTo(r, m)
 	}
 	return r.AttachDrafter(w)

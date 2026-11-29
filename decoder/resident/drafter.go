@@ -83,6 +83,10 @@ type BlockDrafter interface {
 	DraftTokens(trunk [][]float32) ([]int, error)
 }
 
+// TapInput is the batched-capture tap (DrafterHost.SetBatchedCapture) that records each row's input embedding rather than a
+// layer's residual. It sorts before every layer tap.
+const TapInput = -1
+
 // DrafterHost is a resident target that can host a block drafter and hand back the
 // hidden states it needs. A backend implements this alongside Forward.
 type DrafterHost interface {

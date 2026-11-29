@@ -19,13 +19,10 @@ import (
 // and its capture holds the prompt's rows in order when the prefill returns, as prefillChunkedRows joins its passes'. The chunks are cut as one device's PrefillLast cuts its passes (pipelineBounds),
 // tail cut included, so every range takes the passes the whole model on one device would.
 
-// splitPipelineOffForTest, when set (tests only), runs every split prefill range after range, as before the pipeline.
-var splitPipelineOffForTest bool
-
 // pipelineWidth is the pass width a pipelined prefill chunks the prompt at, or 0 when the split does not pipeline: a range on the
 // fast kernels, or ranges of different widths.
 func (s *splitResident) pipelineWidth() int {
-	if splitPipelineOffForTest || len(s.parts) < 2 {
+	if s.pipelineOff || len(s.parts) < 2 {
 		return 0
 	}
 	w := 0

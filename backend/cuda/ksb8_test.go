@@ -413,3 +413,35 @@ func TestKSB8_admissionPricesTheChosenPass(t *testing.T) {
 		}
 	}
 }
+
+// TestPipelineBounds holds the pipeline's chunks to prefillChunkedRows' passes: widths of w, and a prompt that would end in a pass
+// under attnFusedMinRows rows takes the rows from the pass before.
+func TestPipelineBounds(t *testing.T) {
+	for _, tc := range []struct {
+		m, w int
+		want []int
+	}{
+		{600, 128, []int{0, 128, 256, 384, 512, 600}},
+		{512, 128, []int{0, 128, 256, 384, 512}},
+		{100, 128, []int{0, 100}},
+	} {
+		if got := pipelineBounds(tc.m, tc.w); !slices.Equal(got, tc.want) {
+			t.Errorf("pipelineBounds(%d, %d) = %v, want %v", tc.m, tc.w, got, tc.want)
+		}
+	}
+	// A short tail: the last chunk has at least attnFusedMinRows rows, every chunk at most w, and they cover the prompt in order.
+	for _, m := range []int{129, 130, 143, 645, 2049} {
+		b := pipelineBounds(m, 128)
+		if b[0] != 0 || b[len(b)-1] != m {
+			t.Fatalf("pipelineBounds(%d) = %v: does not cover the prompt", m, b)
+		}
+		for k := 1; k < len(b); k++ {
+			if n := b[k] - b[k-1]; n <= 0 || n > 128 {
+				t.Errorf("pipelineBounds(%d) = %v: chunk %d has %d rows", m, b, k-1, n)
+			}
+		}
+		if last := b[len(b)-1] - b[len(b)-2]; last < attnFusedMinRows {
+			t.Errorf("pipelineBounds(%d) = %v: last chunk of %d rows", m, b, last)
+		}
+	}
+}

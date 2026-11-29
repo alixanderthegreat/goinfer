@@ -1168,7 +1168,10 @@
       "backend/cuda/internal/towers",
       "backend/cuda/internal/wpack",
       "decoder",
+      "decoder/arch",
       "decoder/fit",
+      "decoder/mtp",
+      "decoder/resident",
       "internal/audio",
       "internal/cost",
       "internal/runtime/batchplan",
@@ -1351,6 +1354,10 @@
     ],
     "decoder/fit": [
       "internal/runtime/mem"
+    ],
+    "decoder/mtp": [
+      "decoder/arch",
+      "decoder/resident"
     ],
     "decoder/resident": [
       "internal/cost",
@@ -1838,6 +1845,8 @@
       "chat",
       "decoder",
       "decoder/fit",
+      "decoder/mtp",
+      "decoder/resident",
       "embeddinggemma2",
       "internal/app/fitcmd",
       "internal/app/loadflags",
@@ -1848,6 +1857,7 @@
       "internal/diag/towerid",
       "internal/fidelity",
       "internal/guard/memgate",
+      "internal/runtime/cpuengine",
       "internal/runtime/giw",
       "internal/runtime/mem",
       "internal/runtime/mem/probe",
@@ -1875,7 +1885,8 @@
       "internal/runtime/hybridattn",
       "internal/runtime/mamba2",
       "internal/runtime/mem",
-      "internal/runtime/sampling"
+      "internal/runtime/sampling",
+      "internal/testgate"
     ],
     "backend/metal": [
       "backend/metal/internal/gpudev",

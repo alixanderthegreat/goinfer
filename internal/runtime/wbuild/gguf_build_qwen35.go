@@ -239,7 +239,7 @@ func (b *ggufBuild) loadQwen35MTP(loadInto func(l *darch.LayerWeights, p string,
 	}
 	i := b.arch.NumLayers
 	p := fmt.Sprintf("blk.%d.", i)
-	if _, _, err := b.g.Tensor(p + "nextn.eh_proj.weight"); err != nil {
+	if !b.g.Has(p + "nextn.eh_proj.weight") {
 		return nil, nil // the converter dropped the head's tensors
 	}
 	m := &darch.MTPWeights{}

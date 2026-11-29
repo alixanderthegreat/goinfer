@@ -12,6 +12,7 @@ import (
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
+	"github.com/townsendmerino/goinfer/decoder/mtp"
 	dresident "github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 )
@@ -209,13 +210,13 @@ func (h *cudaMTP) extendRows(embs, hids [][]float32, pos int) error {
 var errMTPRowsUnbatched = errors.New("cuda mtp: per-32 activations: the rows step one at a time")
 
 // =============================================================================
-// The MTP head as the block-drafting loop's drafter (decoder/resident.MTPDrafter).
+// The MTP head as the block-drafting loop's drafter (decoder/mtp.Drafter).
 
 // mtpHist is how many of the latest positions' hidden states the drafter keeps: how far back a TruncateContext can roll and still
 // pair the next row with its predecessor.
 const mtpHist = 64
 
-// mtpDrafter drives cudaMTP from the block-drafting loop (specdecode.RunBlockSpec). The loop's capture (resident.MTPDrafter.Taps)
+// mtpDrafter drives cudaMTP from the block-drafting loop (specdecode.RunBlockSpec). The loop's capture (mtp.Drafter.Taps)
 // hands it every row the target commits as [input embedding ‖ residual after the last layer]: FuseContext applies the target's
 // final norm to the residual, and ExtendContext pairs each row's embedding with the previous row's hidden state and runs one step
 // at the row's position, filling the head's K/V as the target's grows. A round chains its drafts from the last row's hidden state
@@ -223,7 +224,7 @@ const mtpHist = 64
 // and the rows the target then commits overwrite those positions.
 type mtpDrafter struct {
 	h   *cudaMTP
-	src *dresident.MTPDrafter
+	src *mtp.Drafter
 
 	targetNorm []float32 // the target's final norm, as the architecture stores it
 	addOne     bool
@@ -237,7 +238,7 @@ type mtpDrafter struct {
 var _ decoder.ResidentBlockDrafter = (*mtpDrafter)(nil)
 
 // attachMTP builds src's head beside target, the resident holding the target's LM head.
-func attachMTP(src *dresident.MTPDrafter, target *cudaResident) (*mtpDrafter, error) {
+func attachMTP(src *mtp.Drafter, target *cudaResident) (*mtpDrafter, error) {
 	h, err := newCUDAMTP(src.W, target)
 	if err != nil {
 		return nil, err
@@ -259,7 +260,7 @@ func (d *mtpDrafter) FuseContext(rows [][]float32) ([][]float32, error) {
 	out := make([][]float32, len(rows))
 	for i, row := range rows {
 		if len(row) != 2*n {
-			return nil, fmt.Errorf("cuda mtp: a captured row of %d floats, want %d (the input and last-layer taps, resident.MTPDrafter.Taps)", len(row), 2*n)
+			return nil, fmt.Errorf("cuda mtp: a captured row of %d floats, want %d (the input and last-layer taps, mtp.Drafter.Taps)", len(row), 2*n)
 		}
 		f := make([]float32, 2*n)
 		copy(f[:n], row[:n])
@@ -364,7 +365,7 @@ func (d *mtpDrafter) DraftTokens(trunk [][]float32) ([]int, error) {
 }
 
 // attachMTPTo attaches src's head on target's device and ties its lifetime to target.
-func attachMTPTo(target *cudaResident, src *dresident.MTPDrafter) (*mtpDrafter, error) {
+func attachMTPTo(target *cudaResident, src *mtp.Drafter) (*mtpDrafter, error) {
 	d, err := attachMTP(src, target)
 	if err != nil {
 		return nil, err
@@ -382,7 +383,7 @@ var _ decoder.ResidentDrafterHost = (*splitResident)(nil)
 // AttachBlockDrafter attaches an MTP head beside the last range. A block drafter of its own weights (DFlash, DSpark) reads taps
 // across ranges and is not split-aware.
 func (s *splitResident) AttachBlockDrafter(w decoder.BlockDrafterWeights) (decoder.ResidentBlockDrafter, error) {
-	m, ok := w.(*dresident.MTPDrafter)
+	m, ok := w.(*mtp.Drafter)
 	if !ok {
 		return nil, errors.New("layer split: only a checkpoint's MTP head drafts through a split")
 	}

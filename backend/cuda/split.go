@@ -166,6 +166,8 @@ type splitResident struct {
 	batchedPrefills atomic.Int64
 	// pipelinedPrefills counts the batched prefills that ran the ranges at once (prefillPipelined).
 	pipelinedPrefills atomic.Int64
+	// pipelineOff runs every prefill range after range, as before the pipeline: a test's comparison.
+	pipelineOff bool
 
 	// capAt places each armed capture tap: its range and its slot among that range's taps (SetBatchedCapture, mtp.go).
 	capAt [][2]int
