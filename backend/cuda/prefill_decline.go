@@ -226,11 +226,11 @@ func (r *cudaResident) fusedAttnNote() string {
 		}
 		return "; weight term: " + gemm + "; attention: attn_batched (exact)"
 	}
-	if r.bAttnFused64 == (Pipeline{}) && r.bAttnFused128 == (Pipeline{}) {
+	if r.bAttnFused64 == (Pipeline{}) && r.bAttnFused128 == (Pipeline{}) && r.bAttnFused256 == (Pipeline{}) {
 		return "; fused attention REQUESTED but its module did not load — attn_batched (exact) throughout"
 	}
 	var served []string
-	for _, hd := range []int{64, 128} {
+	for _, hd := range []int{64, 128, 256} {
 		if p, _ := r.attnFusedFor(hd); p != (Pipeline{}) {
 			served = append(served, strconv.Itoa(hd))
 		}

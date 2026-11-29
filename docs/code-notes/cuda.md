@@ -378,6 +378,13 @@ the cold prefill's wider pass took the fast one (TestSplitResident_snapshotsAndM
 pass). gemm_w4a8_tc80 (sm_80+) tiles down to one row and takes every row of a fast-class pass, so DeltaNet takes the levers only where it
 loaded; an older device keeps DeltaNet exact. And GOINFER_CUDA_DELTANET_EXACT_PREFILL=1 puts it back on the exact kernels, as before.
 
+The fused attention has the same 16-row floor (attnFusedMinRows), and the same snapshot test failed on it once attn_fused_hd256 let these
+models' attention layers take the lever. Without a sliding window a row's fused result depends only on its own keys and the key tiles
+counted from 0, so on a DeltaNet model with no windowed layer the floor is one row (attnFusedRowFloor); a windowed one keeps 16.
+With both levers, the 27B split's last-token logits sit at the edge of the nudge band rather than inside it: 600 tokens cos 0.9925 /
+KL 0.129 against nudges 0.9937-0.9940 / 0.095-0.107 (and nudge-to-nudge 0.9932 / 0.146); 2000 tokens cos 0.9916 / KL 0.0143 against
+0.9837-0.9920 / 0.0048-0.0056. Top-1 the same throughout.
+
 ## prefillCore: forceExactKernels, E-model
 
 Moved from `backend/cuda/prefill.go` (the comment in the `forceExactKernels` expression of `prefillCore`) on 2026-10-09.

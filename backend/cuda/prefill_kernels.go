@@ -255,7 +255,7 @@ func (r *cudaResident) FastPrefillFloor() int {
 	if r.actG32 {
 		return 0 // choosePassKernels keeps every per-32 pass on the exact kernels
 	}
-	attn := r.fastAttn && (r.bAttnFused64 != (Pipeline{}) || r.bAttnFused128 != (Pipeline{}))
+	attn := r.fastAttn && (r.bAttnFused64 != (Pipeline{}) || r.bAttnFused128 != (Pipeline{}) || r.bAttnFused256 != (Pipeline{}))
 	gemm := r.fastGemm && r.bGemmMMA != (Pipeline{})
 	if !attn && !gemm {
 		return 0
@@ -266,9 +266,18 @@ func (r *cudaResident) FastPrefillFloor() int {
 // attnFusedShmem is the dynamic shared memory attn_fused needs: Ksh[BN][hd+KPAD] plus Vtsh[hd][BN+KPAD], in halves. It
 // is constant in K, unlike the exact path's (maxNWin+128)*4 scratch, so a layer it serves is not held to
 // singleBlockAttnShmemLimit's span bound (checkPrefillShmem).
+//
+// hd 256 runs 32-key tiles (attn_fused_hd256, BNT = 32 in attn_fused.cu): ~37 KB, inside the default limit.
 func attnFusedShmem(hd int) uint32 {
-	return uint32(2 * (attnFusedBM*(hd+attnFusedKPAD) + hd*(attnFusedBM+attnFusedKPAD)))
+	bn := attnFusedBM
+	if hd == 256 {
+		bn = attnFusedHD256BN
+	}
+	return uint32(2 * (bn*(hd+attnFusedKPAD) + hd*(bn+attnFusedKPAD)))
 }
+
+// attnFusedHD256BN is attn_fused_hd256's key tile (its BNT).
+const attnFusedHD256BN = 32
 
 // attnFusedFor returns the fused pipeline serving this head dim, or the zero Pipeline. hd 64 and 128 are the two
 // instantiations attn_fused.cu emits; any other hd, or a build where the module did not load, is served by attn_batched,
@@ -279,6 +288,8 @@ func (r *cudaResident) attnFusedFor(hd int) (Pipeline, uint32) {
 		return r.bAttnFused64, attnFusedShmem(64)
 	case 128:
 		return r.bAttnFused128, attnFusedShmem(128)
+	case 256:
+		return r.bAttnFused256, attnFusedShmem(256)
 	}
 	return Pipeline{}, 0
 }
@@ -294,7 +305,7 @@ func (r *cudaResident) attnFusedFor(hd int) (Pipeline, uint32) {
 // including TestPipelineLint_boundKernelsAreLaunched, which flags a field bound at every model load and launched by
 // nothing.
 func (r *cudaResident) useAttnFused(hd, M int) (uint32, bool) {
-	if r.forceExactKernels || !r.fastAttn || r.attnCap != 0 || M < attnFusedMinRows || !r.aboveFastPrefillFloor() {
+	if r.forceExactKernels || !r.fastAttn || r.attnCap != 0 || M < r.attnFusedRowFloor() || !r.aboveFastPrefillFloor() {
 		return 0, false
 	}
 	p, sh := r.attnFusedFor(hd)
@@ -302,6 +313,23 @@ func (r *cudaResident) useAttnFused(hd, M int) (uint32, bool) {
 		return 0, false
 	}
 	return sh, true
+}
+
+// attnFusedRowFloor is the fewest rows a pass takes the fused attention at: attnFusedMinRows (a shorter pass does not fill a
+// 64-row query tile), except on a Gated-DeltaNet model whose attention layers have no sliding window, where it is one. Without a
+// window a row's fused result depends only on its own keys and the key tiles counted from position 0, not on the pass it lands in,
+// so taking every row keeps it row-free, as gemm_w4a8_tc80 is (gemmRowFree): a recurrent prompt continued from a snapshot must
+// equal the same prompt prefilled cold, and a tail pass under the floor would otherwise give its rows the exact kernel.
+func (r *cudaResident) attnFusedRowFloor() int {
+	if r.dnet == nil {
+		return attnFusedMinRows
+	}
+	for l := range r.layers {
+		if r.layers[l].window > 0 {
+			return attnFusedMinRows
+		}
+	}
+	return 1
 }
 
 // gemmMMAMinRows: tensor cores lose below a warp's worth of rows, so M<16 takes gemv_w4a8_rn, the exact path. 16 is two

@@ -190,5 +190,16 @@ The 27B hybrid split over two cards, PrefillLast wall time, exact kernels agains
 | 2000 | 4540 ms | 2500 ms | 3.49 -> 1.55 s | 0.63 s |
 | 3000 | 7200 ms | 4145 ms | 5.26 -> 2.28 s | 1.41 s |
 
-Next: attention. These layers are head dim 256, which attn_fused does not instantiate (64 and 128 only), so they run
-attn_batched, the exact kernel; at 3000 tokens it is a third of the prefill.
+## Attention at head dim 256
+
+These layers are head dim 256, which attn_fused did not instantiate (64 and 128 only), so they ran attn_batched, the exact
+kernel: a third of a 3000-token prefill. attn_fused_hd256 is the same kernel at 32-key tiles (Q and O stay in registers, ~37 KB
+of shared memory, no spills on sm_75 or sm_120; the hd64/hd128 entries' PTX is byte-identical). The 27B split, PrefillLast:
+
+| prompt | exact | fast GEMM | fast GEMM + fused hd256 attention | attention per card |
+|---|---|---|---|---|
+| 600 | 1348 ms | 780 ms | 782 ms | 0.06 -> 0.05 s |
+| 2000 | 4540 ms | 2500 ms | 2020 ms | 0.63 -> 0.19 s |
+| 3000 | 7200 ms | 4145 ms | 3080 ms | 1.41 -> 0.43 s |
+
+llama.cpp prefills the same 3000 tokens in ~3.2 s.

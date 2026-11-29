@@ -565,7 +565,7 @@ func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPo
 		if tile == 0 && hd == 128 && Ly.window <= 0 && r.bAttnBM128hd128 != (Pipeline{}) {
 			tile = 3
 		}
-		if tile > 0 {
+		if tile > 0 && hd != 256 {
 			// Diagnostic query-tile arms (attn-fused-tile-PREREGISTERED.md): 32 / 32 / 128 rows. Name each pipeline at its launch:
 			// TestPipelineLint_boundKernelsAreLaunched keys on that.
 			bm, bn := 32, 64
@@ -597,6 +597,9 @@ func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPo
 			}
 		} else if hd == 64 {
 			attnErr = r.launch(r.bAttnFused64, fcfg, r.kvScaled(l, attnArgs...)...)
+			r.fastAttnLaunches++
+		} else if hd == 256 {
+			attnErr = r.launch(r.bAttnFused256, fcfg, r.kvScaled(l, attnArgs...)...)
 			r.fastAttnLaunches++
 		} else {
 			attnErr = r.launch(r.bAttnFused128, fcfg, r.kvScaled(l, attnArgs...)...)
@@ -1033,6 +1036,7 @@ type prefillKernels struct {
 	// dim. Zero-valued unless GOINFER_CUDA_FAST_PREFILL selected it AND the module loaded; every selection site
 	// treats the zero Pipeline as "use attn_batched".
 	bAttnFused64, bAttnFused128 Pipeline
+	bAttnFused256               Pipeline // attn_fused_hd256: 32-key tiles, no query-tile arms
 	// Tile-shape arms of attn_fused (attn_fused_bm.cu): 32x64 and 32x32 (query rows x keys), per head dim.
 	// attnTile: 0 = default (128x64 for hd128 layers without a window, else 64x64), -1 = 64x64 everywhere (GOINFER_CUDA_ATTN_FUSED_TILE=64x64), 1/2/3 = force 32x64 / 32x32 / 128x64 (experiment arms).
 	bAttnBM32x64hd64, bAttnBM32x64hd128, bAttnBM32x32hd64, bAttnBM32x32hd128 Pipeline

@@ -42,10 +42,10 @@ func (r *cudaResident) prefillSplitKVReady() bool {
 }
 
 // fusedLoadedFor reports whether the fused prefill attention is loaded for head dim hd. While planning (before any module loads)
-// it answers as a build whose modules load: under fastAttn, head dims 64 and 128 (attnFusedFor).
+// it answers as a build whose modules load: under fastAttn, head dims 64, 128 and 256 (attnFusedFor).
 func (r *cudaResident) fusedLoadedFor(hd int) bool {
 	if r.planning {
-		return r.fastAttn && (hd == 64 || hd == 128)
+		return r.fastAttn && (hd == 64 || hd == 128 || hd == 256)
 	}
 	p, _ := r.attnFusedFor(hd)
 	return p != (Pipeline{})
@@ -131,7 +131,7 @@ func (r *cudaResident) prefillSpanScratchPass(rows, keys int) int64 {
 		return 0
 	}
 	fused := func(hd int) bool {
-		if r.recurrentExact() || r.eModel || r.deepPlan != nil || !r.fastAttn || rows < attnFusedMinRows || r.prefillPastBoundExact(keys) ||
+		if r.recurrentExact() || r.eModel || r.deepPlan != nil || !r.fastAttn || rows < r.attnFusedRowFloor() || r.prefillPastBoundExact(keys) ||
 			keys < fastPrefillFloorFor(r.knobValue("GOINFER_CUDA_FAST_PREFILL_FLOOR")) {
 			return false
 		}
