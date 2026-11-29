@@ -3,6 +3,7 @@
 package cuda
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -31,6 +32,10 @@ type cudaMTP struct {
 	proj      cudaWQ // eh_proj: [hidden, 2*hidden]
 	in, q, sc Buffer // the step's normed concat, quantized for the projection
 	x         []float32
+
+	// extendRows' scratch for its batched projection, grown to the most rows seen.
+	bIn, bQ, bSc, bOut Buffer
+	bCap               int
 }
 
 // newCUDAMTP builds w's MTP head on device dev: the head's block as a one-layer resident, and eh_proj beside it.
@@ -141,6 +146,65 @@ func (h *cudaMTP) run(emb, hid []float32, pos int, head bool, next []float32) (i
 	return id, nil
 }
 
+// extendRows writes the head's K/V at positions [pos, pos+len(embs)) in batched passes, as len(embs) KV-only steps would: row i
+// pairs embs[i] with hids[i], the hidden state at pos+i-1. The projection runs once over every row, and the block takes the rows as
+// a prefill (ResidualAll), so a prompt costs a few passes rather than a step per token. The batched kernels quantize per row,
+// which a per-32 activation build does not take (errMTPRowsUnbatched): the caller steps instead.
+func (h *cudaMTP) extendRows(embs, hids [][]float32, pos int) error {
+	r := h.r
+	n, m := r.hidden, len(embs)
+	if r.actG32 {
+		return errMTPRowsUnbatched
+	}
+	in := make([]float32, m*2*n)
+	for i := range m {
+		row := in[i*2*n : (i+1)*2*n]
+		rmsScaledOff(row[:n], embs[i], h.mtp.ENorm, 0, h.eps)
+		rmsScaledOff(row[n:], hids[i], h.mtp.HNorm, 0, h.eps)
+	}
+	host := make([]float32, m*n)
+	err := r.doOn(mem.LineCompanion, func() error {
+		if m > h.bCap {
+			if h.bCap > 0 { // release before growing, as the block drafter's FuseContext does
+				for _, b := range []Buffer{h.bIn, h.bQ, h.bSc, h.bOut} {
+					r.dev.ReleaseBuf(b)
+				}
+			}
+			h.bIn, h.bQ, h.bSc, h.bOut = r.af(m*2*n), r.ai(m*(2*n/4)), r.af(m), r.af(m*n)
+			h.bCap = m
+		}
+		if e := gpu.Upload(h.bIn, in); e != nil {
+			return e
+		}
+		if e := r.launch(r.bQuant, LaunchConfig{GridX: uint32(m), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 4},
+			Arg(h.bIn), gpu.ArgValue(int32(2*n)), Arg(h.bQ), Arg(h.bSc), gpu.ArgValue(int32(m))); e != nil {
+			return e
+		}
+		if e := r.bGemvB(h.proj, h.bQ, h.bSc, ArgNull(), h.bOut, m, 0); e != nil {
+			return e
+		}
+		if e := r.stream.Sync(); e != nil {
+			return e
+		}
+		if e := gpu.Download(h.bOut, host); e != nil {
+			return e
+		}
+		return r.launchErr
+	})
+	if err != nil {
+		return err
+	}
+	rows := make([][]float32, m)
+	for i := range rows {
+		rows[i] = host[i*n : (i+1)*n]
+	}
+	_, err = r.ResidualAll(context.Background(), rows, pos)
+	return err
+}
+
+// errMTPRowsUnbatched is extendRows declining a build its batched kernels do not serve.
+var errMTPRowsUnbatched = errors.New("cuda mtp: per-32 activations: the rows step one at a time")
+
 // =============================================================================
 // The MTP head as the block-drafting loop's drafter (decoder/resident.MTPDrafter).
 
@@ -202,20 +266,46 @@ func (d *mtpDrafter) FuseContext(rows [][]float32) ([][]float32, error) {
 	return out, nil
 }
 
+// mtpBatchRows is the fewest rows ExtendContext writes in a batched pass (extendRows): a prompt. A round's few verified rows step.
+const mtpBatchRows = 4
+
 // ExtendContext appends fused rows at the context's end: each writes the head's K/V at its position, from its embedding and the
-// previous position's hidden state, and keeps its own hidden state for the next.
+// previous position's hidden state, and keeps its own hidden state for the next. A row whose predecessor the drafter no longer
+// holds (the very first) writes nothing.
 func (d *mtpDrafter) ExtendContext(fused [][]float32) error {
 	n := d.h.r.hidden
-	for _, f := range fused {
-		p := d.ctxLen
-		if prev := d.hiddenAt(p - 1); prev != nil {
-			if err := d.h.stepKV(f[:n], prev, p); err != nil {
-				return err
+	p0 := d.ctxLen
+	prev := d.hiddenAt(p0 - 1)
+	var embs, hids [][]float32
+	from := p0 // the first position the rows write
+	for i, f := range fused {
+		if prev == nil {
+			from = p0 + i + 1
+		} else {
+			embs, hids = append(embs, f[:n]), append(hids, prev)
+		}
+		prev = f[n:]
+	}
+	err := errMTPRowsUnbatched
+	if len(embs) >= mtpBatchRows {
+		err = d.h.extendRows(embs, hids, from)
+	}
+	if errors.Is(err, errMTPRowsUnbatched) {
+		err = nil
+		for i := range embs {
+			if err = d.h.stepKV(embs[i], hids[i], from+i); err != nil {
+				break
 			}
 		}
-		d.hist[p%mtpHist], d.histPos[p%mtpHist] = f[n:], p
-		d.ctxLen++
 	}
+	if err != nil {
+		return err
+	}
+	for i, f := range fused {
+		p := p0 + i
+		d.hist[p%mtpHist], d.histPos[p%mtpHist] = f[n:], p
+	}
+	d.ctxLen += len(fused)
 	return nil
 }
 

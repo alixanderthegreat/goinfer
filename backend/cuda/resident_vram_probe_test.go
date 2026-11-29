@@ -593,21 +593,28 @@ func TestMTPSpec_matchesGreedy(t *testing.T) {
 		"func reverse(s string) string {\n\trunes := []rune(s)\n",
 		"List three reasons to learn a second language:\n1.",
 		"Explain what a mutex is in two sentences.",
+		strings.Repeat("The library opens at nine and closes at six, except on Sundays, when it stays closed all day. ", 30) +
+			"Summarize the library's hours in one sentence:",
 	} {
 		prompt, err := tok.Encode(text, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		collect := func(ch <-chan int) []int {
+		var first time.Duration
+		collect := func(ch <-chan int, t0 time.Time) []int {
 			var out []int
 			for id := range ch {
+				if out == nil {
+					first = time.Since(t0)
+				}
 				out = append(out, id)
 			}
 			return out
 		}
 		t0 := time.Now()
 		ch, g := m.Generate(t.Context(), prompt, n, decoder.SamplingParams{})
-		want := collect(ch)
+		want := collect(ch, t0)
+		plainFirst := first
 		if err := g.Err(); err != nil {
 			t.Fatal(err)
 		}
@@ -619,7 +626,7 @@ func TestMTPSpec_matchesGreedy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := collect(ch)
+		got := collect(ch, t0)
 		if err := g.Err(); err != nil {
 			t.Fatalf("speculative: %v", err)
 		}
@@ -634,7 +641,9 @@ func TestMTPSpec_matchesGreedy(t *testing.T) {
 			t.Errorf("%.30q: speculative output differs from greedy at token %d of %d/%d\n  greedy %q\n  mtp    %q", text, i, len(want), len(got), w, out)
 			continue
 		}
-		t.Logf("%.30q: identical, %d tokens in %d rounds (%.2f per verify)", text, len(got), g.Spec.Rounds, float64(len(got))/float64(max(g.Spec.Rounds, 1)))
+		t.Logf("%.30q (%d prompt tokens): identical, %d tokens in %d rounds (%.2f per verify); first token %.0f ms (greedy %.0f ms)",
+			text, len(prompt), len(got), g.Spec.Rounds, float64(len(got))/float64(max(g.Spec.Rounds, 1)),
+			first.Seconds()*1000, plainFirst.Seconds()*1000)
 	}
 	t.Logf("greedy %.1f tok/s, MTP depth %d %.1f tok/s (%.2fx); %d rounds, %d drafts accepted, %.2f tokens per verify",
 		float64(plainN)/plainT.Seconds(), depth, float64(specN)/specT.Seconds(), plainT.Seconds()/specT.Seconds()*float64(specN)/float64(plainN),
