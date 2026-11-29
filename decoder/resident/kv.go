@@ -13,6 +13,15 @@ type KVSnapshot interface {
 	Release()
 }
 
+// KVTailRestorer is an optional capability of a KVSubsystem that snapshots: RestoreKVTail is RestoreKV into a slot whose rows [0, start)
+// already hold the snapshot's first start rows (the same tokens under the same root, as the slot's own record says), so only rows
+// [start, end) are written, with every windowed layer's rows and a recurrent model's state as RestoreKV writes them. A turn that goes on
+// from its own conversation's snapshot needs only the state: its rows are still in its slot. start is a whole number of blocks, at most
+// end; rows below start that the backend no longer answers for (a released or stopped slot, or past what it wrote) are written too.
+type KVTailRestorer interface {
+	RestoreKVTail(snap KVSnapshot, slot, start, end int) error
+}
+
 // KVPoolDetail is a resident's shared KV block pool as the load banner names it: the context positions it serves across every slot, the positions each slot is guaranteed (one conversation's cap,
 // Caps.ContextCap, may exceed it), the rows in a block, the layer groups that hold pools, the precision the rows are stored at, and the
 // device bytes the pools and block tables take. WindowRows is how many rows a sliding-window layer keeps for one conversation, its

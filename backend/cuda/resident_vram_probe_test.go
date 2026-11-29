@@ -1005,12 +1005,31 @@ func TestSplitResident_snapshotsAndMarks(t *testing.T) {
 		}
 	}
 
+	// The same conversation going on: the slot still holds the prompt's rows, its state is past the mark, and a tail restore from the
+	// mark writes the state and none of the rows. The prompt continued from there is the cold one.
+	tr, ok := kv.(dresident.KVTailRestorer)
+	if !ok {
+		t.Fatal("the split's KV offers no tail restore")
+	}
+	s.Reset()
+	prefill(emb, 0)
+	t0 := time.Now()
+	if err := tr.RestoreKVTail(snap, 0, mark, mark); err != nil {
+		t.Fatalf("tail restore: %v", err)
+	}
+	tailTook := time.Since(t0)
+	if !slices.Equal(prefill(emb[mark:], mark), want) {
+		t.Error("the prompt continued from a tail restore differs from a cold prefill")
+	}
+
 	// A different conversation runs in between, then the snapshot is restored and the prompt continues from the mark.
 	s.Reset()
 	prefill(emb[300:], 0)
+	t0 = time.Now()
 	if err := kv.RestoreKV(snap, 0, mark); err != nil {
 		t.Fatalf("restore: %v", err)
 	}
+	t.Logf("restore to %d: whole %v, the tail only %v", mark, time.Since(t0).Round(time.Microsecond), tailTook.Round(time.Microsecond))
 	if !slices.Equal(prefill(emb[mark:], mark), want) {
 		t.Error("the prompt continued from the restored snapshot differs from a cold prefill")
 	}

@@ -74,8 +74,24 @@ func (h *Host) RestoreSnapshot(prompt []int, adapterID uint64, sc KVScope, acq *
 	if x == nil {
 		return
 	}
+	// The slot's own rows that are the snapshot's (its conversation going on) stay: only the state and the rows past them are written.
+	kept := 0
+	tr, tail := sn.(resident.KVTailRestorer)
+	if tail {
+		if seq := h.KVSlots().Seq(acq.Slot); seq != nil && seq.Root() == root && len(seq.Images()) == 0 {
+			kept = kvmgr.CommonPrefixLen(seq.Tokens(), x.IDs[:q]) / kvmgr.BlockRows * kvmgr.BlockRows
+			if !kvmgr.ClassesAgree(seq.Classes(), x.Classes, kept) { // rows another kernel class wrote are not the snapshot's
+				kept = 0
+			}
+		}
+	}
 	t0 := time.Now()
-	err := sn.RestoreKV(x.Handle, acq.Slot, q)
+	var err error
+	if kept > 0 {
+		err = tr.RestoreKVTail(x.Handle, acq.Slot, kept, q)
+	} else {
+		err = sn.RestoreKV(x.Handle, acq.Slot, q)
+	}
 	d := time.Since(t0)
 	if err != nil {
 		if dec, ok := errors.AsType[*KVCopyDecline](err); ok {
@@ -92,7 +108,12 @@ func (h *Host) RestoreSnapshot(prompt []int, adapterID uint64, sc KVScope, acq *
 	h.KVSlots().Restored(acq.Slot, root, x.IDs[:q], x.Classes)
 	acq.Reuse, acq.SnapRows, acq.SnapDur, acq.snapFrom, acq.Shared, acq.Src = q, q, d, x, 0, -1
 	st.Use(x, q, d)
-	fmt.Fprintf(h.stderr(), "kv snapshot: restored %d rows of %d into slot %d in %.1f ms\n", q, x.Rows(), acq.Slot, float64(d.Microseconds())/1000)
+	if kept > 0 {
+		fmt.Fprintf(h.stderr(), "kv snapshot: restored %d rows of %d into slot %d (%d already there) in %.1f ms\n", q, x.Rows(), acq.Slot, kept,
+			float64(d.Microseconds())/1000)
+	} else {
+		fmt.Fprintf(h.stderr(), "kv snapshot: restored %d rows of %d into slot %d in %.1f ms\n", q, x.Rows(), acq.Slot, float64(d.Microseconds())/1000)
+	}
 }
 
 // SnapshotPrompt takes an end-of-prompt snapshot of prompt's full blocks from slot before decode begins.

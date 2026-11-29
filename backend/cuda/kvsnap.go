@@ -292,8 +292,16 @@ func (r *cudaResident) snapshotKV(slot, end int) (*cudaKVSnapshot, error) {
 
 // RestoreKV implements decoder.ResidentKVSubsystem.
 func (r *cudaResident) RestoreKV(h decoder.ResidentKVSnapshot, slot, end int) error {
+	return r.RestoreKVTail(h, slot, 0, end)
+}
+
+// RestoreKVTail implements resident.KVTailRestorer: RestoreKV for a slot that holds the snapshot's rows [0, start) already. The rows
+// below start stay when the slot answers for them, as CopyDemotedKV keeps its destination's: a live slot that wrote at least that far.
+func (r *cudaResident) RestoreKVTail(h decoder.ResidentKVSnapshot, slot, start, end int) error {
 	s, ok := h.(*cudaKVSnapshot)
 	switch {
+	case start < 0 || start > end || start%kvBlock != 0:
+		return fmt.Errorf("cuda: RestoreKVTail from row %d to %d is not a whole number of %d-row blocks below the end", start, end, kvBlock)
 	case !ok || s == nil || s.r != r:
 		return fmt.Errorf("cuda: RestoreKV of a snapshot another resident took")
 	case slot < 0 || slot >= r.KVSlots():
@@ -303,7 +311,13 @@ func (r *cudaResident) RestoreKV(h decoder.ResidentKVSnapshot, slot, end int) er
 	case !s.Serves(end):
 		return &decoder.KVCopyDecline{Reason: fmt.Sprintf("the snapshot's %d rows (windowed layers from %d) cannot serve a restore to %d, or the geometry changed", s.rows, s.lo, end)}
 	}
-	return r.do(func() error { return r.restoreKV(s, slot, 0, end) })
+	return r.do(func() error {
+		from := min(start, r.kvValid[slot]/kvBlock*kvBlock)
+		if r.kvReleased(slot) || r.kvStopped[slot] || r.kvFloor[slot] > 0 {
+			from = 0
+		}
+		return r.restoreKV(s, slot, from, end)
+	})
 }
 
 // restoreKV is RestoreKV's job, for rows [from, end): rows below from are the slot's own, and stay. A failure on a released or stopped slot leaves it

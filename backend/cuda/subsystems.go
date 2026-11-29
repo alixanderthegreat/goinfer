@@ -6,6 +6,7 @@ import (
 	"context"
 
 	"github.com/townsendmerino/goinfer/decoder"
+	dresident "github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/cost"
 )
 
@@ -16,6 +17,8 @@ var (
 	_ decoder.ResidentDecodeSubsystem   = cudaDecodeSub{}
 	_ decoder.ResidentPrefillSubsystem  = cudaPrefillSub{}
 	_ decoder.ResidentKVSubsystem       = cudaKVSub{}
+	_ dresident.KVTailRestorer          = cudaKVSub{}
+	_ dresident.KVTailRestorer          = splitKVSub{}
 	_ decoder.ResidentRuntimeSubsystem  = cudaRuntimeSub{}
 )
 
@@ -148,6 +151,9 @@ func (s cudaKVSub) SnapshotKV(slot, end int) (decoder.ResidentKVSnapshot, error)
 }
 func (s cudaKVSub) RestoreKV(snap decoder.ResidentKVSnapshot, slot, end int) error {
 	return s.r.RestoreKV(snap, slot, end)
+}
+func (s cudaKVSub) RestoreKVTail(snap decoder.ResidentKVSnapshot, slot, start, end int) error {
+	return s.r.RestoreKVTail(snap, slot, start, end)
 }
 func (s cudaKVSub) KVSnapshotBytes(end int) int64          { return s.r.KVSnapshotBytes(end) }
 func (s cudaKVSub) KVSnapshotRollback() int                { return s.r.KVSnapshotRollback() }

@@ -78,6 +78,11 @@ func (k splitKVSub) SnapshotKV(slot, end int) (decoder.ResidentKVSnapshot, error
 // *KVCopyDecline that leaves the slot as it was. A range that fails after an earlier one has written leaves the ranges at different
 // positions, which no decline may claim: its error is a plain one, and the decoder starts the prompt over.
 func (k splitKVSub) RestoreKV(h decoder.ResidentKVSnapshot, slot, end int) error {
+	return k.RestoreKVTail(h, slot, 0, end)
+}
+
+// RestoreKVTail is RestoreKV for a slot that holds the snapshot's rows [0, start) already: each range keeps its own (cudaResident.RestoreKVTail).
+func (k splitKVSub) RestoreKVTail(h decoder.ResidentKVSnapshot, slot, start, end int) error {
 	x, ok := h.(*splitKVSnapshot)
 	switch {
 	case !ok || x == nil || x.s != k.s || len(x.parts) != len(k.s.parts):
@@ -86,7 +91,7 @@ func (k splitKVSub) RestoreKV(h decoder.ResidentKVSnapshot, slot, end int) error
 		return &decoder.KVCopyDecline{Reason: fmt.Sprintf("layer split: the snapshot's %d rows cannot serve a restore to %d", x.Rows(), end)}
 	}
 	for i, p := range k.s.parts {
-		if err := p.RestoreKV(x.parts[i], slot, end); err != nil {
+		if err := p.RestoreKVTail(x.parts[i], slot, start, end); err != nil {
 			if _, decline := errors.AsType[*decoder.KVCopyDecline](err); decline && i == 0 {
 				return &decoder.KVCopyDecline{Reason: "layer split: range 0: " + err.Error()}
 			}
