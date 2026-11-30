@@ -74,6 +74,12 @@ func (r *cudaResident) createDevice() (*Device, error) {
 // next range takes as its input row. It writes this position's K/V like Forward and skips the head, which a range that is not
 // the last does not hold.
 func (r *cudaResident) forwardHidden(input []float32, pos int) ([]float32, error) {
+	return r.forwardHiddenAt(input, pos, pos)
+}
+
+// forwardHiddenAt is forwardHidden with the rotation position (ropePos) apart from the KV position (pos), as ForwardMRoPE takes
+// them: decode past an image block rotates by its m-RoPE position.
+func (r *cudaResident) forwardHiddenAt(input []float32, pos, ropePos int) ([]float32, error) {
 	if e := r.checkCap(pos, 1); e != nil {
 		return nil, e
 	}
@@ -85,7 +91,7 @@ func (r *cudaResident) forwardHidden(input []float32, pos int) ([]float32, error
 	}
 	out := make([]float32, r.hidden)
 	err := r.do(func() error {
-		if e := r.launchToken(input, pos, pos, false); e != nil {
+		if e := r.launchToken(input, pos, ropePos, false); e != nil {
 			return e
 		}
 		if e := r.stream.Sync(); e != nil {
@@ -191,6 +197,107 @@ func (s *splitResident) through(embedding []float32, pos int) ([]float32, error)
 		row = h
 	}
 	return row, nil
+}
+
+// throughAt is through with the rotation position apart from the KV position (ForwardMRoPE).
+func (s *splitResident) throughAt(embedding []float32, pos, ropePos int) ([]float32, error) {
+	row := embedding
+	for i, p := range s.parts[:len(s.parts)-1] {
+		h, err := p.forwardHiddenAt(row, pos, ropePos)
+		if err != nil {
+			return nil, fmt.Errorf("layer split: range %d (layers %d-%d, device %d): %w", i, p.part.lo, p.part.hi-1, p.part.dev, err)
+		}
+		row = h
+	}
+	return row, nil
+}
+
+// ForwardMRoPE runs one token through every range with its rotation position apart from its KV position, as one device's
+// ForwardMRoPE does, and returns its logits.
+func (s *splitResident) ForwardMRoPE(embedding []float32, pos, ropePos int) ([]float32, error) {
+	row, err := s.throughAt(embedding, pos, ropePos)
+	if err != nil {
+		return nil, err
+	}
+	return s.last().ForwardMRoPE(row, pos, ropePos)
+}
+
+// mropePrefillReady reports whether every range has the batched m-RoPE kernels: an image prompt's prefill runs on all of them.
+func (s *splitResident) mropePrefillReady() bool {
+	for _, p := range s.parts {
+		if !p.mropePrefillReady {
+			return false
+		}
+	}
+	return true
+}
+
+// hybridMRoPEPrefill is one device's HybridMRoPEPrefill over the whole model: every range has the m-RoPE kernels, no layer is
+// MoE, and some layer is Gated DeltaNet, whose recurrence the ranges' passes run over the spliced image rows.
+func (s *splitResident) hybridMRoPEPrefill() bool {
+	if !s.mropePrefillReady() {
+		return false
+	}
+	delta := false
+	for _, p := range s.parts {
+		for l := range p.layers {
+			if p.layers[l].isMoE || p.layers[l].g4moe {
+				return false
+			}
+			delta = delta || p.layers[l].isDeltaNet()
+		}
+	}
+	return delta
+}
+
+// PrefillMRoPELast is one device's PrefillMRoPELast across the ranges: each range but the last runs the image prompt's passes with
+// the m-RoPE table and hands its residual rows on (residualAll), and the last returns the logits. The ranges run one after
+// another, not pipelined: an image turn is the rare one, and this keeps the split's text pipeline untouched. The floor is the
+// whole prompt's, as for PrefillLast.
+func (s *splitResident) PrefillMRoPELast(ctx context.Context, embeddings [][]float32, startPos int, mropePos [][3]int) ([]float32, error) {
+	M := len(embeddings)
+	if M == 0 {
+		return nil, fmt.Errorf("layer split: empty prompt")
+	}
+	if len(mropePos) != startPos+M {
+		return nil, fmt.Errorf("layer split: mropePos len %d, want %d (startPos+M): %w", len(mropePos), startPos+M, errPrefillDeclined)
+	}
+	if !s.mropePrefillReady() {
+		return nil, fmt.Errorf("layer split: m-RoPE batched kernels unavailable on a range: %w", errPrefillDeclined)
+	}
+	for i, p := range s.parts {
+		if err := p.prefillStaticDecline(); err != nil {
+			return nil, fmt.Errorf("layer split: range %d: %w", i, err)
+		}
+		if err := p.checkCap(startPos, M); err != nil {
+			return nil, err
+		}
+	}
+	for _, p := range s.parts {
+		p.splitOrdinary, p.splitPromptLen = true, startPos+M
+	}
+	defer func() {
+		for _, p := range s.parts {
+			p.splitOrdinary, p.splitPromptLen = false, 0
+		}
+	}()
+	rows := embeddings
+	for i, p := range s.parts[:len(s.parts)-1] {
+		out, err := p.residualAll(ctx, rows, startPos, mropePos)
+		if err != nil {
+			if i == 0 && errors.Is(err, errPrefillDeclined) {
+				return nil, err // nothing committed yet: the decoder's fallback is safe
+			}
+			return nil, fmt.Errorf("layer split: range %d (layers %d-%d) m-RoPE prefill: %v", i, p.part.lo, p.part.hi-1, err)
+		}
+		rows = out
+	}
+	logits, err := s.last().PrefillMRoPELast(ctx, rows, startPos, mropePos)
+	if err != nil {
+		return nil, fmt.Errorf("layer split: last range m-RoPE prefill: %v", err)
+	}
+	s.batchedPrefills.Add(1)
+	return logits, nil
 }
 
 // Forward runs one token through every range and returns its logits.
@@ -402,6 +509,11 @@ func (p splitPrefillSub) PrefillMarkAlign() int        { return p.s.prefillMarkA
 func (p splitPrefillSub) PrefillLastMarked(ctx context.Context, embeddings [][]float32, startPos, mark int, at func(pos int)) ([]float32, error) {
 	return p.s.PrefillLastMarked(ctx, embeddings, startPos, mark, at)
 }
+func (p splitPrefillSub) MRoPEPrefillAvailable() bool { return p.s.mropePrefillReady() }
+func (p splitPrefillSub) HybridMRoPEPrefill() bool    { return p.s.hybridMRoPEPrefill() }
+func (p splitPrefillSub) PrefillMRoPELast(ctx context.Context, embeddings [][]float32, startPos int, mropePos [][3]int) ([]float32, error) {
+	return p.s.PrefillMRoPELast(ctx, embeddings, startPos, mropePos)
+}
 func (p splitPrefillSub) PrefillPathInfo() (bool, string, bool) {
 	return true, "layer split: batched passes per range, residual rows handed between devices", true
 }
@@ -422,6 +534,10 @@ func (d splitDecodeSub) ForwardArgmax(embedding []float32, pos int) (int, error)
 }
 
 // NoLogitsAvailable: a prompt token whose logits nobody reads writes its K/V in every range and skips the head.
+func (d splitDecodeSub) MRoPEDecodeAvailable() bool { return true }
+func (d splitDecodeSub) ForwardMRoPE(embedding []float32, pos, ropePos int) ([]float32, error) {
+	return d.s.ForwardMRoPE(embedding, pos, ropePos)
+}
 func (d splitDecodeSub) NoLogitsAvailable() bool { return true }
 func (d splitDecodeSub) ForwardNoLogits(embedding []float32, pos int) error {
 	row, err := d.s.through(embedding, pos)

@@ -95,3 +95,69 @@ func TestUploadPrefillKVSetsFloor(t *testing.T) {
 		t.Fatalf("UploadPrefillKV err=%v uploaded=%d floor=%d, want nil, 1, 2", err, uploaded, slots.State(0).Floor())
 	}
 }
+
+// ResumeRows embeds only the rows past from and splices only the images past it, skipping the held ones' feature rows; TowerAhead
+// runs the tower only when an image lies past from, and refuses DeepStack sets and rows that do not fit.
+func TestResumeRows(t *testing.T) {
+	const hidden = 2
+	embedN := func(ids []int) []float32 {
+		h := make([]float32, len(ids)*hidden)
+		for i, id := range ids {
+			h[i*hidden], h[i*hidden+1] = float32(id), float32(id)
+		}
+		return h
+	}
+	ids := []int{1, 9, 9, 2, 3, 9, 4}
+	spans := []ImageSpan{{Pos: 1, Len: 2, Hash: 7}, {Pos: 5, Len: 1, Hash: 8}}
+	calls := 0
+	rowsOK := []float32{-1, -1, -2, -2, -3, -3}
+	tower := func() ([]float32, [][]float32, error) { calls++; return rowsOK, nil, nil }
+
+	feats, ok, err := TowerAhead(spans, 3, len(ids), hidden, tower)
+	if err != nil || !ok || calls != 1 {
+		t.Fatalf("an image past row 3: ok %v, err %v, %d tower calls; want true, nil, 1", ok, err, calls)
+	}
+	rows, err := ResumeRows(embedN, ids, spans, 3, hidden, feats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]float32{{2, 2}, {3, 3}, {-3, -3}, {4, 4}}
+	if len(rows) != len(want) {
+		t.Fatalf("%d rows, want %d", len(rows), len(want))
+	}
+	for i := range want {
+		if rows[i][0] != want[i][0] || rows[i][1] != want[i][1] {
+			t.Errorf("row %d = %v, want %v", i, rows[i], want[i])
+		}
+	}
+
+	calls = 0
+	if feats, ok, err := TowerAhead(spans, 6, len(ids), hidden, tower); feats != nil || !ok || err != nil || calls != 0 {
+		t.Errorf("past every image: feats %v, ok %v, err %v, %d tower calls; want nil, true, nil, 0", feats, ok, err, calls)
+	}
+	if rows, err := ResumeRows(embedN, ids, spans, 6, hidden, nil); err != nil || len(rows) != 1 || rows[0][0] != 4 {
+		t.Errorf("past every image: rows %v, err %v; want [[4 4]]", rows, err)
+	}
+	if _, err := ResumeRows(embedN, ids, spans, 3, hidden, nil); err == nil {
+		t.Error("a resume with an image past it and no rows was accepted")
+	}
+	if _, err := ResumeRows(embedN, ids, spans, 2, hidden, rowsOK); err == nil {
+		t.Error("a resume inside an image block was accepted")
+	}
+	deep := func() ([]float32, [][]float32, error) { return rowsOK, [][]float32{{0}}, nil }
+	if _, ok, err := TowerAhead(spans, 3, len(ids), hidden, deep); ok || err != nil {
+		t.Errorf("DeepStack sets: ok %v, err %v; want false, nil", ok, err)
+	}
+	short := func() ([]float32, [][]float32, error) { return rowsOK[:4], nil, nil }
+	if _, _, err := TowerAhead(spans, 3, len(ids), hidden, short); err == nil {
+		t.Error("rows that do not fit the spans were accepted")
+	}
+
+	n := 0
+	once := OnceFeatures(func() ([]float32, [][]float32, error) { n++; return nil, nil, nil })
+	once()
+	once()
+	if n != 1 {
+		t.Errorf("OnceFeatures ran the tower %d times", n)
+	}
+}
