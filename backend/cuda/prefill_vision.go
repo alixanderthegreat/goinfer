@@ -292,6 +292,9 @@ func (r *cudaResident) checkPrefillShmemImg(startPos, M, imgStart, imgEnd int) e
 func (r *cudaResident) checkPrefillShmemImgBlocks(startPos, M int, blocks [][2]int) error {
 	for l := range r.layers {
 		Ly := &r.layers[l]
+		if Ly.noKV() {
+			continue
+		}
 		causalMaxNWin := startPos + M
 		window := int(Ly.window)
 		if window > 0 && window < causalMaxNWin {

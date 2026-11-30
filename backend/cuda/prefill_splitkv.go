@@ -68,6 +68,9 @@ func (r *cudaResident) prefillPastBoundExact(keys int) bool {
 	}
 	for l := range r.layers {
 		Ly := &r.layers[l]
+		if Ly.noKV() { // a recurrent or feed-forward-only layer attends nothing, at any prompt length
+			continue
+		}
 		maxNWin := keys
 		if Ly.window > 0 && int(Ly.window) < maxNWin {
 			maxNWin = int(Ly.window)
@@ -88,6 +91,9 @@ func (r *cudaResident) prefillPastBoundExact(keys int) bool {
 func (r *cudaResident) prefillSplitKVPlan(M, keys int, fused func(hd int) bool, blocks [][2]int) (stride, rows int) {
 	for l := range r.layers {
 		Ly := &r.layers[l]
+		if Ly.noKV() {
+			continue
+		}
 		maxNWin := keys
 		if Ly.window > 0 && int(Ly.window) < maxNWin {
 			maxNWin = int(Ly.window)
