@@ -1478,3 +1478,96 @@ func TestSplitResident_recurrentImageTurnsResume(t *testing.T) {
 	p4 := slices.Concat(p3, text(8, 2), text(9, 40))
 	turn("turn 4, another picture where the first was", p4, []img{{pos: 100, hash: 0x3333}, img2}, 0)
 }
+
+// TestSplitResident_imageTurnResumesAtKeep: a thinking template's next turn does not render the last prompt's generation tail back,
+// so it parts from the prompt a few tokens before its end, where the scope's Keep says. An image turn saves its checkpoint at Keep's
+// cut, not at the prompt's end, so that next turn restores there: it runs no tower, prefills from the cut, and its greedy tokens are
+// the same prompt's from a cold prefill.
+func TestSplitResident_imageTurnResumesAtKeep(t *testing.T) {
+	path := os.Getenv("GOINFER_SPLIT_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_SPLIT_TEST_MODEL is not set")
+	}
+	if n, err := DeviceCount(); err != nil || n < 2 {
+		t.Skipf("a split needs two CUDA devices: %d visible (%v)", n, err)
+	}
+	knobs := decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_PREFILL_CHUNK": "256"}
+	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: os.Getenv("GOINFER_SPLIT_TEST_QUANT"), RequireBackend: true,
+		DirectLoad: true, Knobs: &knobs, KVHostBytes: 1 << 30})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer m.Close()
+	if s, ok := m.ResidentForwardForTest().(*splitResident); !ok || !s.hybridMRoPEPrefill() {
+		t.Skip("not a Gated-DeltaNet split with the m-RoPE kernels")
+	}
+	hidden, _, _, _, _, _, vocab := m.Dims()
+	imageToken := vocab - 1
+	text := func(seed, n int) []int {
+		ids := make([]int, n)
+		for i := range ids {
+			ids[i] = (seed + i*53 + 11) % (vocab - 1)
+		}
+		return ids
+	}
+	const side = 16
+	feats := make([]float32, side*side*hidden)
+	for i := range feats {
+		feats[i] = float32(i%193)/193*0.05 - 0.025
+	}
+	towerCalls := 0
+	ns := ""
+	turn := func(name string, ids []int, imgPos, keep, wantReused int) []int {
+		t.Helper()
+		sc := decoder.KVScope{Keep: keep, Namespace: ns}
+		if keep < 0 { // the reference: a namespace of its own, so it prefills whole and leaves the conversation's slot alone
+			sc = decoder.KVScope{Namespace: "reference " + ns}
+		}
+		ctx := decoder.WithKVScope(t.Context(), sc)
+		features := func() ([]float32, [][]float32, error) { towerCalls++; return feats, nil, nil }
+		toks, g := m.GenerateQwenVLDeepstackSpans(ctx, ids, []decoder.ImageSpan{{Pos: imgPos, Len: side * side, Hash: 0x51}}, features,
+			[][3]int{{1, 2 * side, 2 * side}}, 2, imageToken, 8, decoder.SamplingParams{})
+		var out []int
+		for tok := range toks {
+			out = append(out, tok)
+		}
+		if err := g.Err(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !g.ImgPrefillResident || g.PrefillReused != wantReused {
+			t.Errorf("%s: resident %v (%s), reused %d, want %d", name, g.ImgPrefillResident, g.ImgPrefillDecline, g.PrefillReused, wantReused)
+		}
+		t.Logf("%s: %d rows, keep %d, reused %d; %v", name, len(ids), keep, g.PrefillReused, out)
+		return out
+	}
+	block := slices.Repeat([]int{imageToken}, side*side)
+	p1 := slices.Concat(text(1, 100), block, text(2, 2300), text(3, 4)) // the last 4 tokens: the generation tail
+	keep := len(p1) - 4
+	cut := len(p1) - 8 // Keep, less what keeps the last pass at the final-pass minimum (8 rows on this split)
+	turn("turn 1", p1, 100, keep, 0)
+	p2 := slices.Concat(p1[:keep], text(4, 3), text(5, 300)) // the reply rendered back, then a new message
+	towerCalls = 0
+	resumed := turn("turn 2, parting at Keep", p2, 100, len(p2)-4, cut)
+	if towerCalls != 0 {
+		t.Errorf("turn 2 ran the tower %d times over an image the slot holds", towerCalls)
+	}
+	cold := turn("turn 2, whole-prompt reference", p2, 100, -1, 0)
+	if !slices.Equal(resumed, cold) {
+		t.Errorf("resumed at the cut %v, cold %v", resumed, cold)
+	}
+
+	// The image right before the generation tail, fewer rows than the final-pass minimum after it: the cut would fall inside the
+	// image block, which no turn can restore, so it goes to the block's start; the next turn restores there and runs the tower once.
+	ns = "image last"
+	q1 := slices.Concat(text(11, 2400), block, text(13, 4))
+	turn("image last, turn 1", q1, 2400, len(q1)-4, 0)
+	q2 := slices.Concat(q1[:len(q1)-4], text(14, 3), text(15, 300))
+	towerCalls = 0
+	resumedB := turn("image last, turn 2", q2, 2400, len(q2)-4, 2400)
+	if towerCalls != 1 {
+		t.Errorf("image last, turn 2 ran the tower %d times, want once (the image lies past the restore)", towerCalls)
+	}
+	if coldB := turn("image last, reference", q2, 2400, -1, 0); !slices.Equal(resumedB, coldB) {
+		t.Errorf("image last: resumed at the block's end %v, cold %v", resumedB, coldB)
+	}
+}

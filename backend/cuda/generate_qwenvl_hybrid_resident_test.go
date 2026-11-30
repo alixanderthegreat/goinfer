@@ -5,6 +5,7 @@ package cuda
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -171,6 +172,13 @@ func TestGenerateQwenVL_hybridImageTurnsResume(t *testing.T) {
 	if !r.HybridMRoPEPrefill() || r.RecurrentCheckpointBytes() <= 0 {
 		t.Skip("the resident has no hybrid m-RoPE prefill or keeps no recurrent checkpoint on this build")
 	}
+	// The whole-prompt references run on a model of their own, so the conversation's resident state and checkpoint are each turn's
+	// own: every resume restores what the turn before it saved, after a resumed prefill of its own.
+	coldM, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 4096})
+	if err != nil {
+		t.Fatalf("load (cuda, reference): %v", err)
+	}
+	defer coldM.Close()
 	text := func(seed, n int) []int { // ids clear of the image and vision-start tokens
 		ids := make([]int, n)
 		for i := range ids {
@@ -183,8 +191,14 @@ func TestGenerateQwenVL_hybridImageTurnsResume(t *testing.T) {
 		hash uint64
 	}
 	towerCalls := 0
+	refs := 0
 	run := func(m *decoder.Model, ids []int, imgs []image) ([]int, *decoder.Generation) {
 		t.Helper()
+		ctx := context.Background()
+		if m == coldM { // a namespace of its own each time: the reference reuses nothing, and leaves the conversation's slot alone
+			refs++
+			ctx = decoder.WithKVScope(ctx, decoder.KVScope{Namespace: fmt.Sprintf("reference %d", refs)})
+		}
 		var spans []decoder.ImageSpan
 		var grids [][3]int
 		for _, im := range imgs {
@@ -199,7 +213,7 @@ func TestGenerateQwenVL_hybridImageTurnsResume(t *testing.T) {
 			}
 			return all, nil, nil
 		}
-		stream, gen := m.GenerateQwenVLDeepstackSpans(context.Background(), ids, spans, features, grids, merge, g.ImageToken, 8, decoder.SamplingParams{})
+		stream, gen := m.GenerateQwenVLDeepstackSpans(ctx, ids, spans, features, grids, merge, g.ImageToken, 8, decoder.SamplingParams{})
 		var out []int
 		for id := range stream {
 			out = append(out, id)
@@ -209,39 +223,41 @@ func TestGenerateQwenVL_hybridImageTurnsResume(t *testing.T) {
 		}
 		return out, gen
 	}
-	// Each turn runs twice on the resident: as the conversation's next turn (resumed where it can be), then sent again, which is
-	// shorter than what the slot then holds and so prefills whole. The two continuations must be the same tokens.
-	turn := func(name string, ids []int, imgs []image, wantReused, wantTower int) []int {
+	// Each turn runs as the conversation's next turn, resumed where it can be, and on the reference model prefilled whole; the two
+	// continuations must be the same tokens. restoredAt is where the turn must restore a checkpoint (0: none, the live state or a
+	// cold prefill), and every turn saves one for the next.
+	turn := func(name string, ids []int, imgs []image, wantReused, wantTower, restoredAt int) []int {
 		t.Helper()
 		towerCalls = 0
 		got, gen := run(gpuM, ids, imgs)
+		calls := towerCalls
 		if !gen.ImgPrefillResident {
 			t.Fatalf("%s: not the resident prefill (%s)", name, gen.ImgPrefillDecline)
 		}
-		if gen.PrefillReused != wantReused || towerCalls != wantTower {
-			t.Errorf("%s: reused %d rows with %d tower calls, want %d with %d (checkpoint restored at %d, declined %q)", name,
-				gen.PrefillReused, towerCalls, wantReused, wantTower, gen.CheckpointRestored, gen.CheckpointDeclined)
+		if gen.PrefillReused != wantReused || calls != wantTower || gen.CheckpointRestored != restoredAt || !gen.CheckpointSaved {
+			t.Errorf("%s: reused %d rows with %d tower calls, checkpoint restored at %d (declined %q), saved %v; want %d, %d, %d, saved",
+				name, gen.PrefillReused, calls, gen.CheckpointRestored, gen.CheckpointDeclined, gen.CheckpointSaved, wantReused, wantTower, restoredAt)
 		}
-		cold, cg := run(gpuM, ids, imgs)
-		if cg.PrefillReused != 0 {
-			t.Fatalf("%s: sent again, it reused %d rows; the comparison needs a whole-prompt prefill", name, cg.PrefillReused)
+		cold, cg := run(coldM, ids, imgs)
+		if cg.PrefillReused != 0 || !cg.ImgPrefillResident {
+			t.Fatalf("%s: the reference reused %d rows (resident %v); it must prefill whole on the resident", name, cg.PrefillReused, cg.ImgPrefillResident)
 		}
 		if !slices.Equal(got, cold) {
 			t.Errorf("%s: resumed continuation %v, whole-prompt prefill's %v", name, got, cold)
 		}
-		t.Logf("%s: %d rows, reused %d, %d tower calls; %v", name, len(ids), gen.PrefillReused, wantTower, got)
+		t.Logf("%s: %d rows, reused %d, restored at %d, %d tower calls; %v", name, len(ids), gen.PrefillReused, gen.CheckpointRestored, calls, got)
 		return got
 	}
 
 	img1 := image{pos: g.ImageStart, hash: 0xfeed}
 	p1 := slices.Concat(g.InputIDs, text(1, 64))
-	turn("turn 1", p1, []image{img1}, 0, 1)
+	turn("turn 1", p1, []image{img1}, 0, 1, 0)
 	p2 := slices.Concat(p1, text(2, 2), text(3, 64)) // a reply other than the one generated, then a new message
-	turn("turn 2", p2, []image{img1}, len(p1), 0)
+	turn("turn 2", p2, []image{img1}, len(p1), 0, len(p1))
 	img2 := image{pos: len(p2) + 40, hash: 0xbeef}
 	p3 := slices.Concat(p2, text(4, 40), slices.Repeat([]int{g.ImageToken}, g.NImageTokens), text(5, 64))
-	gen3 := turn("turn 3, a second image", p3, []image{img1, img2}, len(p2), 1)
+	gen3 := turn("turn 3, a second image", p3, []image{img1, img2}, len(p2), 1, len(p2))
 	// A strict extension: turn 3's prompt, the reply exactly as generated, and more text. The live state goes on, with no restore.
 	p4 := slices.Concat(p3, gen3, text(6, 64)) // all four turns within the fixture's 512 positions
-	turn("turn 4, a strict extension", p4, []image{img1, img2}, len(p3)+len(gen3), 0)
+	turn("turn 4, a strict extension", p4, []image{img1, img2}, len(p3)+len(gen3), 0, 0)
 }
