@@ -257,3 +257,31 @@ func TestPrefillPath_normPlacementsBatch(t *testing.T) {
 		t.Errorf("Cohere reported as not batched: %s", why)
 	}
 }
+
+// A layer with no attention (a Gated-DeltaNet or Mamba-2 mixer, a feed-forward-only block) holds no keys, so it never pushes a
+// long prompt onto the exact kernels or past the shared-memory guard: on a hybrid, only the attention layers count, and a fused
+// kernel for their head dim keeps a prompt past the single-block bound on the fast levers.
+func TestPrefillBounds_layersWithoutAttentionDoNotCount(t *testing.T) {
+	r := declineFixture(4, "int4")
+	r.planning, r.fastAttn = true, true // fusedLoadedFor and prefillSplitKVReady answer as a build whose modules load
+	for l := range r.layers {
+		r.layers[l].hd = 256
+		if l%4 != 3 { // three of four recurrent, as Qwen3.5 lays them out
+			r.layers[l].mixer, r.layers[l].hd = decoder.MixerDeltaNet, 0
+		}
+	}
+	const past = 14000 // past the single-block bound (12160 keys)
+	if r.prefillPastBoundExact(past) {
+		t.Errorf("a hybrid whose attention layers have the fused kernel went exact at %d keys", past)
+	}
+	if err := r.checkPrefillShmem(0, past, r.fusedLoadedFor); err != nil {
+		t.Errorf("the shared-memory guard declined a hybrid's prompt over its recurrent layers: %v", err)
+	}
+	if err := r.checkPrefillShmemImgBlocks(0, past, nil); err != nil {
+		t.Errorf("the image-block guard declined a hybrid's prompt over its recurrent layers: %v", err)
+	}
+	r.layers[3].hd = 96 // an attention head dim no fused kernel covers: that layer still sends a long prompt exact
+	if !r.prefillPastBoundExact(past) {
+		t.Errorf("an attention layer with no fused kernel did not send a %d-key prompt to the exact kernels", past)
+	}
+}

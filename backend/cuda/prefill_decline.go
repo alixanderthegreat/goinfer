@@ -104,6 +104,9 @@ func (r *cudaResident) prefillMaxGeom() (maxQDim, maxKvDim int) {
 func (r *cudaResident) checkPrefillShmem(startPos, M int, fused func(hd int) bool) error {
 	for l := range r.layers {
 		Ly := &r.layers[l]
+		if Ly.noKV() { // no attention to hold in shared memory
+			continue
+		}
 		maxNWin := startPos + M
 		if Ly.window > 0 && int(Ly.window) < maxNWin {
 			maxNWin = int(Ly.window)
