@@ -1363,3 +1363,118 @@ func TestSplitResident_mropeMatchesWhole(t *testing.T) {
 	}
 	t.Logf("n=%d (a %dx%d image block at %d): m-RoPE prefill and %d decode steps identical to one device; hybrid %v", n, side, side, before, len(ws), split.hybridMRoPEPrefill())
 }
+
+// TestSplitResident_recurrentImageTurnsResume: a Gated-DeltaNet model's image turns on a layer split resume from what the slot
+// holds. A turn that repeats the last prompt (its image included) with the reply re-rendered and more text restores the recurrent
+// checkpoint at that prompt's end, runs no tower and prefills only the new rows, and its greedy tokens are the same prompt's from
+// a cold prefill. A new image after the checkpoint runs the tower once and still resumes; another picture in the same place is a
+// cold turn.
+func TestSplitResident_recurrentImageTurnsResume(t *testing.T) {
+	path := os.Getenv("GOINFER_SPLIT_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_SPLIT_TEST_MODEL is not set")
+	}
+	if n, err := DeviceCount(); err != nil || n < 2 {
+		t.Skipf("a split needs two CUDA devices: %d visible (%v)", n, err)
+	}
+	knobs := decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_PREFILL_CHUNK": "256"}
+	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: os.Getenv("GOINFER_SPLIT_TEST_QUANT"), RequireBackend: true,
+		DirectLoad: true, Knobs: &knobs})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer m.Close()
+	split, ok := m.ResidentForwardForTest().(*splitResident)
+	if !ok {
+		t.Fatalf("GOINFER_CUDA_SPLIT=even didn't build a split resident: %s", m.ResidentDecline())
+	}
+	if !split.hybridMRoPEPrefill() {
+		t.Skip("not a Gated-DeltaNet model with the m-RoPE kernels")
+	}
+	hidden, _, _, _, _, _, vocab := m.Dims()
+	imageToken := vocab - 1
+	text := func(seed, n int) []int {
+		ids := make([]int, n)
+		for i := range ids {
+			ids[i] = (seed + i*53 + 11) % (vocab - 1)
+		}
+		return ids
+	}
+	const side = 16 // a 32x32-patch grid, merged 2x2: 256 image tokens
+	block := slices.Repeat([]int{imageToken}, side*side)
+	feats := func(hash uint64) []float32 {
+		f := make([]float32, side*side*hidden)
+		x := uint32(hash)
+		for i := range f {
+			x = x*1664525 + 1013904223
+			f[i] = (float32(x>>9)/float32(1<<23) - 0.5) * 0.05
+		}
+		return f
+	}
+	type img struct {
+		pos  int
+		hash uint64
+	}
+	towerCalls := 0
+	turn := func(name string, ids []int, imgs []img, wantReused int) []int {
+		t.Helper()
+		var spans []decoder.ImageSpan
+		var grids [][3]int
+		for _, im := range imgs {
+			spans = append(spans, decoder.ImageSpan{Pos: im.pos, Len: side * side, Hash: im.hash})
+			grids = append(grids, [3]int{1, 2 * side, 2 * side})
+		}
+		features := func() ([]float32, [][]float32, error) {
+			towerCalls++
+			var all []float32
+			for _, im := range imgs {
+				all = append(all, feats(im.hash)...)
+			}
+			return all, nil, nil
+		}
+		toks, g := m.GenerateQwenVLDeepstackSpans(t.Context(), ids, spans, features, grids, 2, imageToken, 8, decoder.SamplingParams{Logprobs: true})
+		var out []int
+		for tok := range toks {
+			out = append(out, tok)
+		}
+		if err := g.Err(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !g.ImgPrefillResident {
+			t.Fatalf("%s: not the resident prefill (%s)", name, g.ImgPrefillDecline)
+		}
+		if g.PrefillReused != wantReused {
+			t.Errorf("%s: reused %d rows, want %d (checkpoint restored at %d, declined %q)", name, g.PrefillReused, wantReused,
+				g.CheckpointRestored, g.CheckpointDeclined)
+		}
+		t.Logf("%s: %d rows, reused %d, checkpoint restored at %d, saved %v; tokens %v", name, len(ids), g.PrefillReused,
+			g.CheckpointRestored, g.CheckpointSaved, out)
+		return out
+	}
+
+	img1 := img{pos: 100, hash: 0x1111}
+	p1 := slices.Concat(text(1, 100), block, text(2, 300))
+	turn("turn 1, cold", p1, []img{img1}, 0)
+
+	p2 := slices.Concat(p1, text(3, 2), text(4, 200)) // the reply re-rendered, then a new user turn
+	towerCalls = 0
+	resumed := turn("turn 2, resumed", p2, []img{img1}, len(p1))
+	if towerCalls != 0 {
+		t.Errorf("turn 2 ran the tower %d times over an image the slot holds", towerCalls)
+	}
+	cold := turn("turn 2 again, cold", p2, []img{img1}, 0) // the same prompt sent again: shorter than the slot, so nothing to resume
+	if !slices.Equal(resumed, cold) {
+		t.Errorf("the resumed turn's tokens %v differ from a cold prefill's %v", resumed, cold)
+	}
+
+	img2 := img{pos: len(p2) + 2 + 50, hash: 0x2222}
+	p3 := slices.Concat(p2, text(5, 2), text(6, 50), block, text(7, 100)) // a new picture after the checkpoint
+	towerCalls = 0
+	turn("turn 3, a new image after the checkpoint", p3, []img{img1, img2}, len(p2))
+	if towerCalls != 1 {
+		t.Errorf("turn 3 ran the tower %d times, want once", towerCalls)
+	}
+
+	p4 := slices.Concat(p3, text(8, 2), text(9, 40))
+	turn("turn 4, another picture where the first was", p4, []img{{pos: 100, hash: 0x3333}, img2}, 0)
+}
