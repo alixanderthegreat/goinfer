@@ -58,7 +58,17 @@ func TestIsEmbeddingGemma2AndChooseDevice(t *testing.T) {
 	if _, err := ChooseEG2Device(bad, "metal", true); err == nil {
 		t.Error("metal declined under require must error")
 	}
-	if _, err := ChooseEG2Device(&accelStub{}, "cuda", true); err == nil {
-		t.Error("cuda under require must error")
+	cu := &accelStub{}
+	if where, err := ChooseEG2Device(cu, "cuda", true); err != nil || !strings.HasPrefix(where, "CUDA") || len(cu.used) != 1 || cu.used[0] != "cuda" {
+		t.Errorf("cuda: %q %v %v", where, err, cu.used)
+	}
+	if where, err := ChooseEG2Device(bad, "cuda", false); err != nil || !strings.Contains(where, "CUDA declined: no device") {
+		t.Errorf("cuda declined: %q %v", where, err)
+	}
+	if _, err := ChooseEG2Device(bad, "cuda", true); err == nil {
+		t.Error("cuda declined under require must error")
+	}
+	if _, err := ChooseEG2Device(&accelStub{}, "webgpu", true); err == nil {
+		t.Error("a backend with no EmbeddingGemma 2 path under require must error")
 	}
 }

@@ -5,8 +5,10 @@ package cuda
 import (
 	"fmt"
 
+	"github.com/townsendmerino/goinfer/backend/cuda/internal/eg2cuda"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/embeddinggemma2"
 	"github.com/townsendmerino/goinfer/internal/audio"
 	"github.com/townsendmerino/goinfer/internal/vision"
 	"github.com/townsendmerino/goinfer/multimodal"
@@ -59,4 +61,7 @@ func init() {
 	multimodal.MarkResidentTower(multimodal.TowerQwen25VL, "cuda")
 	vision.RegisterResident(newSiglipResident)
 	multimodal.MarkResidentTower(multimodal.TowerSigLIP, "cuda")
+	embeddinggemma2.RegisterAccelerator("cuda", func(m *embeddinggemma2.Model) (embeddinggemma2.Accelerator, error) {
+		return eg2cuda.New(m, towerPTX())
+	})
 }
