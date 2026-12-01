@@ -71,8 +71,11 @@ func (f *fakeModel) PromptLogitsMany(_ context.Context, prompts [][]int) ([][]fl
 	return out, nil
 }
 
-func (f *fakeModel) OutputEmbeddingRow(id int, dst []float32) error { copy(dst, headRow(id)); return nil }
-func (f *fakeModel) HiddenSize() int                               { return nHidden }
+func (f *fakeModel) OutputEmbeddingRow(id int, dst []float32) error {
+	copy(dst, headRow(id))
+	return nil
+}
+func (f *fakeModel) HiddenSize() int { return nHidden }
 
 func base(t *testing.T, bos int) *kld.Reader {
 	t.Helper()
