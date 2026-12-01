@@ -57,6 +57,17 @@
       "why": "decoder/quant (Tier 3, docs/layout.md) parses safetensors checkpoint quantization configs and reconstructs FP8, GPTQ, AWQ, NVFP4 and MLX quantized weights behind Reconstructor/RowStreamReconstructor. It sits below decoder and imports no goinfer package, decoder included."
     },
     {
+      "name": "kld-leaf",
+      "from": [
+        "internal/kld"
+      ],
+      "tests": true,
+      "forbid_goinfer": [
+        "*"
+      ],
+      "why": "internal/kld reads and writes llama.cpp's KL-divergence base files and computes llama-perplexity's --kl-divergence statistics (#31). It imports no goinfer package: a model is scored by the caller, which hands it logits."
+    },
+    {
       "name": "ggufconfig-leaf",
       "from": [
         "internal/runtime/ggufconfig"
