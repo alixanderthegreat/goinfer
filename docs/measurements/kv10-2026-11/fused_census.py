@@ -3,13 +3,13 @@
 
   python3 fused_census.py [models-dir, default ~/models] > fused-census.md
 
-The rule is backend/cuda/prefill.go:cudaResident.useAttnFused: the fused kernel serves a layer only for head dim 64 or 128 (attnFusedFor), with no attention
+The rule is backend/cuda/prefill_kernels.go:cudaResident.useAttnFused: the fused kernel serves a layer only for head dim 64, 128 or 256 (attnFusedFor), with no attention
 softcap, in a pass of enough rows above the fast-prefill floor. Everything else runs the exact attn_batched. This reads each config.json's head dim (head_dim, else
 hidden_size / num_attention_heads) and softcap, and groups by (model_type, head_dim, softcap). Gemma 3's config carries no head_dim: its 256 is the released value.
 """
 import collections, glob, json, os, sys
 
-FUSED_DIMS = (64, 128)
+FUSED_DIMS = (64, 128, 256)
 KNOWN_HD = {"gemma3_text": 256}  # configs that omit head_dim; the released checkpoints' value
 SOFTCAP_KEYS = ("attn_logit_softcapping", "attention_logit_softcapping", "attn_logit_softcap")
 # Families the rule does not read, with why: the layer path it governs is not theirs.
@@ -41,7 +41,7 @@ def main():
         n += 1
         groups[(t.get("model_type", "?"), hd, cap)].append(os.path.basename(os.path.dirname(p)))
     print(f"# Fused CUDA prefill attention: which checkpoints get it ({n} attention-decoder configs under {root})\n")
-    print("The rule (`backend/cuda/prefill.go:cudaResident.useAttnFused`): the fused kernel serves a layer only at head dim 64 or 128, with no attention softcap; every other layer runs the exact `attn_batched`.\n")
+    print("The rule (`backend/cuda/prefill_kernels.go:cudaResident.useAttnFused`): the fused kernel serves a layer only at head dim 64, 128 or 256, with no attention softcap; every other layer runs the exact `attn_batched`.\n")
     for title, keep in (("No fused prefill kernel", lambda mt, hd, cap: mt not in NOT_THIS_RULE and (hd not in FUSED_DIMS or cap)),
                         ("Fused prefill kernel", lambda mt, hd, cap: mt not in NOT_THIS_RULE and hd in FUSED_DIMS and not cap)):
         print(f"## {title}\n")

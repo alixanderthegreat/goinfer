@@ -279,7 +279,7 @@ func attnFusedShmem(hd int) uint32 {
 // attnFusedHD256BN is attn_fused_hd256's key tile (its BNT).
 const attnFusedHD256BN = 32
 
-// attnFusedFor returns the fused pipeline serving this head dim, or the zero Pipeline. hd 64 and 128 are the two
+// attnFusedFor returns the fused pipeline serving this head dim, or the zero Pipeline. hd 64, 128 and 256 are the three
 // instantiations attn_fused.cu emits; any other hd, or a build where the module did not load, is served by attn_batched,
 // which handles every shape, so there is no special case to write.
 func (r *cudaResident) attnFusedFor(hd int) (Pipeline, uint32) {
