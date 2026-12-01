@@ -1154,6 +1154,7 @@ Every import from one goinfer package to another, by repository-relative directo
 | `apps/site/cmd/build` | `site/internal/site` |  |
 | `backend/cuda` | `backend/cuda/internal/eg2cuda`, `backend/cuda/internal/fitdecide`, `backend/cuda/internal/gpudev`, `backend/cuda/internal/launchgeom`, `backend/cuda/internal/towers`, `backend/cuda/internal/wpack`, `decoder`, `decoder/arch`, `decoder/fit`, `decoder/mtp`, `decoder/resident`, `embeddinggemma2`, `internal/audio`, `internal/cost`, `internal/runtime/adapter`, `internal/runtime/batchplan`, `internal/runtime/blockdraft`, `internal/runtime/kvmgr`, `internal/runtime/logs`, `internal/runtime/mem`, `internal/runtime/moecache`, `internal/runtime/program`, `internal/runtime/residency`, `internal/runtime/sampling`, `internal/vision`, `multimodal` | `chat`, `internal/app/fitcmd`, `internal/app/loadflags`, `internal/clef`, `internal/diag/sb2census`, `internal/diag/towerid`, `internal/fidelity`, `internal/guard/memgate`, `internal/runtime/cpuengine`, `internal/runtime/giw`, `internal/runtime/mem/probe`, `internal/runtime/modelload`, `internal/testgate`, `internal/wrappedupload`, `tokenizer` |
 | `backend/cuda/cmd/chat` | `backend/cuda`, `internal/app/chatapp` |  |
+| `backend/cuda/cmd/kl` | `backend/cuda`, `internal/app/klapp` |  |
 | `backend/cuda/cmd/serve` | `backend/cuda`, `internal/app/serveapp` |  |
 | `backend/cuda/internal/eg2cuda` | `backend/cuda/internal/towers`, `embeddinggemma2` |  |
 | `backend/cuda/internal/fitdecide` | `internal/runtime/mem` |  |
@@ -1174,6 +1175,7 @@ Every import from one goinfer package to another, by repository-relative directo
 | `cmd/gate` | `internal/guard/gatecore`, `internal/guard/gatehygiene`, `internal/guard/gateidentity`, `internal/guard/gatequick`, `internal/guard/gaterelease` | `internal/guard/paritykey` |
 | `cmd/hostmem` | `internal/runtime/mem/probe` |  |
 | `cmd/imatrix` | `internal/runtime/imatrix` |  |
+| `cmd/kl` | `internal/app/klapp` |  |
 | `cmd/nvfp4gguf` | `decoder/quant`, `internal/runtime/f16`, `internal/runtime/ggufrw`, `internal/runtime/imatrix` |  |
 | `cmd/prequant` | `decoder`, `internal/runtime/prequant` |  |
 | `cmd/serve` | `internal/app/serveapp` |  |
@@ -1194,6 +1196,7 @@ Every import from one goinfer package to another, by repository-relative directo
 | `internal/app/chatapp` | `chat`, `constrain`, `decoder`, `internal/app/cliutil`, `internal/app/decidecmd`, `internal/app/fitcmd`, `internal/app/loadflags`, `internal/app/pullcmd`, `internal/batchio`, `internal/codec`, `internal/diag/hwreport`, `internal/runtime/giw`, `internal/runtime/modelload`, `internal/runtime/prequant`, `internal/vision`, `multimodal`, `pull`, `tokenizer` |  |
 | `internal/app/decidecmd` | `decoder`, `internal/app/loadflags`, `internal/decide`, `internal/runtime/modelload`, `internal/runtime/prequant` |  |
 | `internal/app/fitcmd` | `decoder`, `decoder/fit`, `internal/config`, `internal/runtime/mem`, `internal/runtime/modelload`, `internal/runtime/prequant` | `internal/runtime/giw` |
+| `internal/app/klapp` | `decoder`, `internal/kld` |  |
 | `internal/app/loadflags` | `decoder`, `internal/app/cliutil`, `internal/config` |  |
 | `internal/app/pullcmd` | `pull` |  |
 | `internal/app/serveapp` | `chat`, `constrain`, `decoder`, `decoder/fit`, `embeddinggemma2`, `engine`, `internal/app/cliutil`, `internal/app/connect`, `internal/app/loadflags`, `internal/app/pullcmd`, `internal/app/serveapp/adminsock`, `internal/app/serveapp/anthropicapi`, `internal/app/serveapp/banner`, `internal/app/serveapp/batchapi`, `internal/app/serveapp/carriedids`, `internal/app/serveapp/embedders`, `internal/app/serveapp/jobs`, `internal/app/serveapp/media`, `internal/app/serveapp/netguard`, `internal/app/serveapp/responsesapi`, `internal/app/serveapp/sessions`, `internal/app/serveapp/stores`, `internal/app/serveapp/streamframe`, `internal/app/serveapp/systemone`, `internal/app/serveapp/towerfit`, `internal/app/serveapp/towers`, `internal/app/serveapp/wirecore`, `internal/audio`, `internal/clef`, `internal/codec`, `internal/cost`, `internal/decide`, `internal/guard/servecheck`, `internal/guard/swapguard`, `internal/runtime/mem`, `internal/runtime/modelload`, `internal/runtime/prequant`, `internal/runtime/sampling`, `internal/runtime/scheduler`, `internal/runtime/whisper`, `internal/vision`, `multimodal`, `pull`, `tokenizer` | `engine/enginetest`, `internal/app/chatapp`, `internal/app/inproc`, `internal/config`, `internal/runtime/giw`, `internal/runtime/kvmgr`, `internal/testgate`, `internal/testpath` |

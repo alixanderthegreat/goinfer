@@ -110,6 +110,10 @@ func (w Row) MinLogProb() float32 {
 // LogProb is token i's stored log-probability, as llama.cpp decodes it.
 func (w Row) LogProb(i int) float32 { return w.Scale()*float32(w.raw[4+i]) + w.MinLogProb() }
 
+// Floored reports whether token i was stored at the floor: more than 16 below the top (or exactly at it), so the row
+// keeps no value for it beyond "at most MinLogProb".
+func (w Row) Floored(i int) bool { return w.raw[4+i] == 0 }
+
 // Writer writes a base file, as llama-perplexity --kl-divergence-base does: for fixtures, and for a goinfer reference.
 type Writer struct {
 	Header
