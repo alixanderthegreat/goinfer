@@ -1,8 +1,5 @@
-//go:build pending
-
-// Spec for the NVFP4 writer (#25): the exact inverse of the reader in nvfp4.go,
-// with an optional importance-weighted choice of each block's scale. Pending until
-// the writer lands; run with -tags pending.
+// The NVFP4 writer (#25): the exact inverse of the reader in nvfp4.go, with an
+// optional importance-weighted choice of each block's scale.
 
 package quant
 
