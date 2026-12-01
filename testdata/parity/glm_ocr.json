@@ -6,13 +6,15 @@
   ],
   "own": [
     "decoder/glm_ocr_test.go",
+    "internal/runtime/families/glm_ocr_test.go",
     "scripts/pin_glm_ocr_tiny.py",
-    "internal/runtime/families/arch_glm_ocr.go"
+    "internal/runtime/families/arch_glm_ocr.go",
+    "decoder/config/config_glmocr.go"
   ],
   "programs": [
     "testdata/glm-ocr-tiny"
   ],
-  "deps_hash": "sha256:0b8ae552bc8760e9dff4d9f04981ae80b8607bce74ac69c58d92de6b483b0209",
+  "deps_hash": "sha256:943f34cb5d3a8f6d1f7cd381705228fab290cf09d857ba7ae975b95b5b20d022",
   "status": "experimental",
   "validated_at": "7b50947a",
   "date": "2026-10-05",

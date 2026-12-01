@@ -6,12 +6,14 @@
     "moe"
   ],
   "own": [
-    "internal/runtime/families/arch_mixtral.go"
+    "internal/runtime/families/arch_mixtral.go",
+    "decoder/config/config_llama.go",
+    "decoder/config/config_mixtral.go"
   ],
   "programs": [
     "testdata/mixtral-tiny"
   ],
-  "deps_hash": "sha256:2a489cd75e74167d57e9fc66e675bb9c2533de3bf502537b49e0cab2297a68a8",
+  "deps_hash": "sha256:e60aa0510fce73bd838ebab1c6fed6aef1a9f3a7d0b9cd50201f7c7af501724a",
   "status": "experimental",
   "validated_at": "7b50947a",
   "date": "2026-10-05",

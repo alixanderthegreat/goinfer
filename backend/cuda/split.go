@@ -37,7 +37,7 @@ func (p layerPart) split() bool { return p.hi > 0 }
 // admit checks that the model can be split at this range: the range lies inside the model, and no feature reaches across a range
 // boundary. Gemma 4's per-layer embeddings feed every layer from the embedding row, and its KV-shared layers read another layer's
 // cache; both would need state carried between devices, so both decline.
-func (p layerPart) admit(m *decoder.Model, nLayers, pleP int) error {
+func (p layerPart) admit(m residentModel, nLayers, pleP int) error {
 	if p.lo < 0 || p.hi > nLayers || p.lo >= p.hi {
 		return fmt.Errorf("layer split: range [%d,%d) is outside the model's %d layers", p.lo, p.hi, nLayers)
 	}

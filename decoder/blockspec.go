@@ -12,9 +12,8 @@ import (
 )
 
 var (
-	errBlockSpecUnsupported   = specdecode.ErrUnsupported
-	errBlockSpecResidentBusy  = specdecode.ErrResidentBusy
-	blockSpecGuardTripForTest bool
+	errBlockSpecUnsupported  = specdecode.ErrUnsupported
+	errBlockSpecResidentBusy = specdecode.ErrResidentBusy
 )
 
 // ErrBlockSpecUnsupported reports whether err is the unsupported-backend decline.
@@ -264,7 +263,7 @@ func (s *BlockSpec) specEnv(ctx context.Context, width int, fold ResidentRuntime
 		Width:         width,
 		MaxTokens:     opt.MaxTokens,
 		EOS:           specdecode.StopSet(m.eosIDs, opt.StopIDs),
-		GuardTrip:     blockSpecGuardTripForTest,
+		GuardTrip:     m.seams.blockSpecGuardTrip,
 		Embed:         m.embedResident,
 		SeedAnchor:    func(embs [][]float32, pos int) (int, error) { return s.seedAnchor(ctx, embs, pos) },
 		CanFastGreedy: m.canDecode(outArgmax),

@@ -6,12 +6,13 @@
   ],
   "own": [
     "internal/runtime/families/arch_voxtral.go",
-    "internal/runtime/families/arch_llama.go"
+    "internal/runtime/families/arch_llama.go",
+    "decoder/config/config_llama.go"
   ],
   "programs": [
     "testdata/voxtral-tiny"
   ],
-  "deps_hash": "sha256:b4ca64043aefe3e5fdbdfa5fd6466552b0229e655a68c1035def4a632af78881",
+  "deps_hash": "sha256:08317cb2d9b457712757986712d064e75b9f5e61a6bd02ba0ef2bc11ef6e8515",
   "status": "validated",
   "validated_at": "8494de25",
   "date": "2026-10-09",

@@ -5,12 +5,13 @@
     "quant"
   ],
   "own": [
-    "internal/runtime/families/arch_smollm3.go"
+    "internal/runtime/families/arch_smollm3.go",
+    "decoder/config/config_llama.go"
   ],
   "programs": [
     "testdata/smollm3-tiny"
   ],
-  "deps_hash": "sha256:a971b22d8c5dea2b4aabd87408952fae53c9afa3cb496e4c8392e9ef2a5c5e4a",
+  "deps_hash": "sha256:41f3166c0f171564f21ada73d07e21a2312c63b692829e173c94dea030e15625",
   "status": "validated",
   "validated_at": "7b50947a",
   "date": "2026-10-06",

@@ -8,12 +8,14 @@
   "own": [
     "internal/runtime/families/arch_flint.go",
     "decoder/flint_parity_test.go",
-    "scripts/pin_flint_tiny.py"
+    "scripts/pin_flint_tiny.py",
+    "decoder/config/config_flint.go",
+    "decoder/config/config_laguna.go"
   ],
   "programs": [
     "testdata/flint-tiny"
   ],
-  "deps_hash": "sha256:6adf4130ab3815dc993de3979cc169ac47916ac91dc353513e54a00de35d7376",
+  "deps_hash": "sha256:34c51bffba452612479d9ac207cbb8c35a227dc7fd856cd74dbd4f1bbe988268",
   "status": "experimental",
   "validated_at": "d29d1ba4",
   "date": "2026-11-11",

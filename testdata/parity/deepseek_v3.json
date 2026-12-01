@@ -9,12 +9,13 @@
     "internal/runtime/cpuengine/forward_deepseek.go",
     "internal/runtime/families/arch_deepseek.go",
     "decoder/mla_int8.go",
-    "internal/runtime/cpuengine/mla_int8.go"
+    "internal/runtime/cpuengine/mla_int8.go",
+    "decoder/config/config_deepseek.go"
   ],
   "programs": [
     "testdata/deepseek-tiny"
   ],
-  "deps_hash": "sha256:97053cc4746fa8facc5003e842f8a3f8b35fcc7c20f89791db6fbe892f5242f5",
+  "deps_hash": "sha256:129b57855e159cb5d5f016ea72b98c7357f3d9543f6470b08c3c484eb77e8ca2",
   "status": "validated",
   "validated_at": "d5c5a1d53",
   "date": "2026-10-23",

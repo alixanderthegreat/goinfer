@@ -5,13 +5,14 @@
     "quant"
   ],
   "own": [
-    "internal/runtime/families/gemma12.go"
+    "internal/runtime/families/gemma12.go",
+    "decoder/config/config_gemma12.go"
   ],
   "programs": [
     "testdata/gemma2-hd-tiny",
     "testdata/gemma2-tiny"
   ],
-  "deps_hash": "sha256:60d31a20aaedef5844e040854f08826228b588f115c8836d0ff13e4bd9b6b5a4",
+  "deps_hash": "sha256:25623e4a23b763e0c48d11246c3ac242e992001c2d95f0a931fd7920ff566361",
   "status": "validated",
   "validated_at": "7b50947a",
   "date": "2026-10-05",

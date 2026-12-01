@@ -11,9 +11,10 @@
     "internal/runtime/wbuild/gptoss_safetensors.go",
     "decoder/gptoss_safetensors_test.go",
     "internal/runtime/families/arch_gpt_oss.go",
-    "internal/runtime/wbuild/gguf_build_gptoss.go"
+    "internal/runtime/wbuild/gguf_build_gptoss.go",
+    "decoder/config/config_gptoss.go"
   ],
-  "deps_hash": "sha256:48d35c2902a5fbf93c9c2a9c3edd8ae03cf983a6fc553e4e867ecbe0ea2d37cf",
+  "deps_hash": "sha256:04d6ef09502ae072f10eded47161a78e73b9ebebd0b8b7753eaf01e3b79a1749",
   "status": "validated",
   "validated_at": "960ef65a7",
   "date": "2026-10-26",
