@@ -480,7 +480,9 @@ func (r *cudaResident) prefillCore(ctx context.Context, embeddings [][]float32, 
 	}
 	// m-RoPE prefill (decoder.ResidentPrefillSubsystem); nil mropePos means not m-RoPE, as in decoder/rope.go's ropeAt. No
 	// shared-memory widening check: m-RoPE changes the rotation angle, not attention geometry.
-	if mropePos != nil && !r.mropePrefillReady {
+	// A rope shift (SetRopeShift) is an m-RoPE pass whose rows are all text: its table is built here, row p at p+ropeShift.
+	shift := mropePos == nil && rows == nil && r.ropeShift != 0
+	if (mropePos != nil || shift) && !r.mropePrefillReady {
 		return nil, nil, fmt.Errorf("cuda prefill: m-RoPE batched kernel unavailable: %w", errPrefillDeclined)
 	}
 	r.choosePassKernels(startPos, M, tail, rows)
@@ -521,6 +523,9 @@ func (r *cudaResident) prefillCore(ctx context.Context, embeddings [][]float32, 
 		p.psFused = psFused
 		if mropePos != nil {
 			p.mropeWin = mropePosWindow(mropePos, startPos, M)
+		} else if shift {
+			p.mropePos = shiftedRopeRows(startPos+r.ropeShift, M)
+			p.mropeWin = p.mropePos
 		}
 		if e := p.allocScratch(); e != nil {
 			return e

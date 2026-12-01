@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
+	"github.com/townsendmerino/goinfer/internal/runtime/residency"
 	"github.com/townsendmerino/goinfer/internal/runtime/specdecode"
 )
 
@@ -203,7 +204,7 @@ func (s *BlockSpec) seedAnchor(embs [][]float32, pos int) (int, error) {
 }
 
 func (s *BlockSpec) generate(prompt []int, opt BlockSpecOptions, emit func([]int) bool) (out []int, rounds int, err error) {
-	m, host, rd, dw := s.m, s.host, s.rd, s.dw
+	m, host, rd := s.m, s.host, s.rd
 	defer m.enterExactAttention()()
 	width := s.verifyWidth(opt)
 	if width < 2 {
@@ -240,16 +241,28 @@ func (s *BlockSpec) generate(prompt []int, opt BlockSpecOptions, emit func([]int
 	defer func() { _ = host.SetBatchedCapture(nil) }()
 	rd.TruncateContext(reuseFrom)
 
+	env := s.specEnv(width, fold, opt, emit)
+	env.ReuseFrom, env.Cuts = reuseFrom, cuts
+	out, rounds, pos, seamOff, completed, err := specdecode.RunBlockSpec(env, prompt)
+	if err != nil || !completed {
+		return out, rounds, err
+	}
+	return out, rounds, s.commitSpec(env, prompt, out, pos, seamOff, nil, true)
+}
+
+// specEnv is the specdecode.BlockSpecEnv s's resident decodes run in: fold verifying width rows, with opt's budget, stops, sampler
+// and round hook.
+func (s *BlockSpec) specEnv(width int, fold ResidentRuntimeSubsystem, opt BlockSpecOptions, emit func([]int) bool) specdecode.BlockSpecEnv {
+	m := s.m
 	var fallbackRow [1][]float32
-	env := specdecode.BlockSpecEnv{
-		Host:          host,
-		RD:            rd,
+	return specdecode.BlockSpecEnv{
+		Host:          s.host,
+		RD:            s.rd,
 		Fold:          fold,
 		HiddenDim:     m.w.Arch.HiddenDim,
-		MaskID:        dw.MaskTokenID(),
+		MaskID:        s.dw.MaskTokenID(),
 		Width:         width,
 		MaxTokens:     opt.MaxTokens,
-		ReuseFrom:     reuseFrom,
 		EOS:           specdecode.StopSet(m.eosIDs, opt.StopIDs),
 		GuardTrip:     blockSpecGuardTripForTest,
 		Embed:         m.embedResident,
@@ -264,23 +277,25 @@ func (s *BlockSpec) generate(prompt []int, opt BlockSpecOptions, emit func([]int
 		OnRound: opt.OnRound,
 		Emit:    emit,
 		Sampler: opt.sampler,
-		Cuts:    cuts,
 	}
-	out, rounds, pos, seamOff, completed, err := specdecode.RunBlockSpec(env, prompt)
-	if err != nil || !completed {
-		return out, rounds, err
-	}
-	if fold != nil {
-		if err := fold.FlushFold(); err != nil {
-			return out, rounds, err
+}
+
+// commitSpec ends a completed decode in env: its fold flushed and, on the resident, out's last token forwarded when the KV lacks it,
+// then prompt and the out the KV holds committed to the bound slot with blocks; synced records s's drafter as holding them too.
+func (s *BlockSpec) commitSpec(env specdecode.BlockSpecEnv, prompt, out []int, pos int, seamOff bool, blocks []residency.ImageBlock, synced bool) error {
+	if env.Fold != nil {
+		if err := env.Fold.FlushFold(); err != nil {
+			return err
 		}
 	}
-	if m.resident != nil {
+	if m := s.m; m.resident != nil {
 		keep := specdecode.FinishBlockSpecTrailing(env, prompt, out, pos, seamOff)
-		m.resHost().CommitIDs(prompt, out[:keep], nil, 0)
-		m.resDrafterSynced, s.held = s, append(prompt[:len(prompt):len(prompt)], out[:keep]...)
+		m.resHost().CommitIDs(prompt, out[:keep], blocks, 0)
+		if synced {
+			m.resDrafterSynced, s.held = s, append(prompt[:len(prompt):len(prompt)], out[:keep]...)
+		}
 	}
-	return out, rounds, nil
+	return nil
 }
 
 // GenerateStream is the serving-shaped entry point for greedy block-drafting speculation.
@@ -301,17 +316,6 @@ func (s *BlockSpec) GenerateStream(ctx context.Context, prompt []int, maxTokens 
 	leaveExact := s.m.enterExactAttention()
 	s.m.runGen(ctx, out, g, leaveExact, func(ctx context.Context) {
 		defer leaveExact()
-		emit := func(ids []int) bool {
-			for _, id := range ids {
-				select {
-				case out <- id:
-				case <-ctx.Done():
-					return false
-				}
-			}
-			return true
-		}
-		var drafted, evaluated int
 		var samp specdecode.NgramSampler
 		if sp.Temperature > 0 {
 			samp = ngramSamplerAdapter{NewSampler(sp)}
@@ -321,14 +325,11 @@ func (s *BlockSpec) GenerateStream(ctx context.Context, prompt []int, maxTokens 
 			MaxTokens: maxTokens,
 			StopIDs:   sp.StopIDs,
 			scope:     kvScopeOf(ctx),
-			OnRound: func(width, committed int) {
-				drafted += width - 1
-				evaluated += committed
-			},
+			OnRound:   stats.BlockRound,
 		}
-		toks, rounds, err := s.generate(prompt, opt, emit)
-		stats.Rounds, stats.Emitted, stats.Drafted, stats.Evaluated = rounds, len(toks), drafted, evaluated
-		stats.Accepted, g.PrefillReused = max(len(toks)-rounds-1, 0), s.reused
+		toks, rounds, err := s.generate(prompt, opt, specdecode.EmitOn(ctx, out))
+		stats.BlockDone(rounds, len(toks))
+		g.PrefillReused = s.reused
 		if err != nil {
 			g.err = err
 		} else if ctx.Err() != nil {

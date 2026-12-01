@@ -15,6 +15,17 @@ type SpecStats struct {
 	Emitted   int // tokens streamed to the caller
 }
 
+// BlockRound counts a block-drafting round of width rows, committed of them verified (BlockSpecEnv.OnRound).
+func (s *SpecStats) BlockRound(width, committed int) {
+	s.Drafted += width - 1
+	s.Evaluated += committed
+}
+
+// BlockDone records a block-drafting generation's rounds and emitted tokens, the first and each round's last the target's own.
+func (s *SpecStats) BlockDone(rounds, emitted int) {
+	s.Rounds, s.Emitted, s.Accepted = rounds, emitted, max(emitted-rounds-1, 0)
+}
+
 // AcceptanceRate is accepted draft tokens / proposed.
 func (s *SpecStats) AcceptanceRate() float64 {
 	if s.Drafted == 0 {
@@ -162,5 +173,19 @@ func DraftSpecLoop(ctx context.Context, tf, df Forward, isStop func(int) bool, c
 		if !emit(cur) {
 			return
 		}
+	}
+}
+
+// EmitOn is a BlockSpecEnv.Emit that streams ids on out until ctx ends, which it reports as false.
+func EmitOn(ctx context.Context, out chan<- int) func([]int) bool {
+	return func(ids []int) bool {
+		for _, id := range ids {
+			select {
+			case out <- id:
+			case <-ctx.Done():
+				return false
+			}
+		}
+		return true
 	}
 }

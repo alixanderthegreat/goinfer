@@ -7,6 +7,7 @@ import (
 
 	"github.com/townsendmerino/goinfer/internal/runtime/residency"
 	"github.com/townsendmerino/goinfer/internal/runtime/rope"
+	"github.com/townsendmerino/goinfer/internal/runtime/specdecode"
 	"github.com/townsendmerino/goinfer/internal/runtime/vlprep"
 )
 
@@ -58,9 +59,11 @@ func (m *Model) vlDecodeLoop(ctx context.Context, out chan<- int, g *Generation,
 // residentVLDecode is m's decode of an image turn once a resident start has prefilled its prompt and holds the claim: it streams up to
 // maxTokens from logits, commits the prompt and its image blocks to the resident slot when the decode ends cleanly (forgets them
 // otherwise), and releases the claim. mropeDelta is nil for 1-D positions, else the m-RoPE offset of every position past the prompt.
-func residentVLDecode(ctx context.Context, m *Model, out chan<- int, g *Generation, ids []int, spans []ImageSpan, logits []float32, maxTokens int, sp SamplingParams, mropeDelta *int) {
+// A ready d (vlSpecOf, given an mropeDelta) drafts the decode.
+func residentVLDecode(ctx context.Context, m *Model, out chan<- int, g *Generation, ids []int, spans []ImageSpan, logits []float32, maxTokens int, sp SamplingParams, mropeDelta *int, d *specdecode.PrefillDraft) {
 	committed := false
 	defer func() {
+		d.Disarm()
 		if !committed {
 			m.resHost().ForgetIDsIn(kvScopeOf(ctx))
 		}
@@ -71,6 +74,10 @@ func residentVLDecode(ctx context.Context, m *Model, out chan<- int, g *Generati
 		maxTokens, g.BudgetClamped = c, true
 	}
 	g.Budget = maxTokens // publish the effective (possibly clamped) budget so a cap-truncated turn reports finish_reason "length"
+	if d.Ready() {
+		committed = vlSpecDecode(ctx, m, d, out, g, ids, spans, logits, maxTokens, *mropeDelta)
+		return
+	}
 	sampler := NewSampler(sp)
 	sampler.Observe(ids...)
 	var row [1][]float32
@@ -175,7 +182,7 @@ func (m *Model) generateVLSpans(ctx context.Context, ids []int, spans []ImageSpa
 			}
 		}
 		if onRes {
-			residentVLDecode(ctx, m, out, g, ids, spans, logits, maxTokens, sp, nil)
+			residentVLDecode(ctx, m, out, g, ids, spans, logits, maxTokens, sp, nil, nil)
 			return
 		}
 
@@ -204,7 +211,7 @@ func (m *Model) generateVLSpans(ctx context.Context, ids []int, spans []ImageSpa
 		if resPrefill != nil && m.tryClaimResident() {
 			if logits, _, ferr := resPrefill(); ferr == nil {
 				g.ImgPrefillResident = true
-				residentVLDecode(ctx, m, out, g, ids, spans, logits, maxTokens, sp, nil)
+				residentVLDecode(ctx, m, out, g, ids, spans, logits, maxTokens, sp, nil, nil)
 				return
 			} else {
 				g.ImgPrefillDecline = ferr.Error()
@@ -315,6 +322,7 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 		// prefill where the resident builds the recurrent state itself (ResidentHybridMRoPEPrefill), resumed or over the whole
 		// prompt; otherwise it is CPU prefill + CPU decode (docs/multimodal.md, the Qwen3.x-VL image path record, item 5).
 		recurrent := m.hasRecurrentState()
+		vs := vlSpecOf(m, ctx, sp) // the drafter, armed by whichever resident prefill takes the claim
 
 		// Each resident start ends holding the claim with the last row's logits, for the decode they share; a decline releases it.
 		tower := vlprep.OnceFeatures(features)
@@ -362,8 +370,12 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 				rows, ferr := vlprep.ResumeRows(m.embedN, ids, spans, acq.Reuse, m.w.Arch.HiddenDim, feats)
 				if ferr == nil { // the checkpoint goes where the next turn will find it (CheckpointCut)
 					resumed = true
+					vs.Arm(ids, acq.Reuse)
 					logits, ferr = vlprep.PrefillCut(rows, acq.Reuse, m.resHost().CheckpointCut(ids, acq.Reuse, scope, claims), func(r [][]float32, pos int) ([]float32, error) {
 						sr, err := stepOn(m.resident, stepBatch{Pass: passRows, Ctx: ctx, In: inMRoPE, Emb: r, Pos: pos, MRoPE: mropePos[:pos+len(r)], Recurrent: true})
+						if err == nil {
+							vs.Fuse(len(r))
+						}
 						return sr.Logits, err
 					}, func(q int) { g.CheckpointSave, g.CheckpointSaved = m.resHost().CheckpointSave(ids[:q]) })
 				}
@@ -373,6 +385,7 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 				} else {
 					g.ImgPrefillDecline = ferr.Error()
 					m.resHost().ForgetIDsIn(kvScopeOf(ctx))
+					vs.Disarm()
 					atomic.StoreInt32(&m.resBusy, 0)
 				}
 			}
@@ -397,19 +410,22 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 					m.resHost().ForgetIDsIn(kvScopeOf(ctx))
 				}
 				var ferr error
+				vs.Arm(ids, 0)
 				if logits, _, ferr = m.residentMRoPEPrefillDeep(ctx, m.resident, ids, feats, spans, mropePos, deep); ferr == nil {
+					vs.Fuse(len(ids))
 					g.ImgPrefillResident, g.ImgPrefillDecline, onRes = true, "", true
 					if recurrent {
 						g.CheckpointSave, g.CheckpointSaved = m.resHost().CheckpointSave(ids)
 					}
 				} else {
 					g.ImgPrefillDecline = ferr.Error()
+					vs.Disarm()
 					atomic.StoreInt32(&m.resBusy, 0) // declined: release before falling through
 				}
 			}
 		}
 		if onRes {
-			residentVLDecode(ctx, m, out, g, ids, spans, logits, maxTokens, sp, &mropeDelta)
+			residentVLDecode(ctx, m, out, g, ids, spans, logits, maxTokens, sp, &mropeDelta, vs)
 			return
 		}
 

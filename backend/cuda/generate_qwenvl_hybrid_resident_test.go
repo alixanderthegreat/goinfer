@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/decoder/mtp"
 )
 
 // P26b: an image turn on a Gated-DeltaNet hybrid runs its prefill AND decode on the CUDA resident, through
@@ -260,4 +261,104 @@ func TestGenerateQwenVL_hybridImageTurnsResume(t *testing.T) {
 	// A strict extension: turn 3's prompt, the reply exactly as generated, and more text. The live state goes on, with no restore.
 	p4 := slices.Concat(p3, gen3, text(6, 64)) // all four turns within the fixture's 512 positions
 	turn("turn 4, a strict extension", p4, []image{img1, img2}, len(p3)+len(gen3), 0, 0)
+}
+
+// An image turn decodes with the model's MTP head drafting (BlockSpec.GenerateQwenVLDeepstackSpans). The drafter's context is the
+// image prefill's captured rows, and every verify row rotates at its m-RoPE position past the image (SetRopeShift; the image here
+// moves text positions by -240), so a greedy drafted turn's tokens are the plain decode's from a cold prefill of the same prompt.
+// Turn 2 resumes at Keep's cut with the drafter's context carried from turn 1; turn 3 drafts sampled. A verify rotating at the
+// slot's position, or a drafter fed the wrong rows, still verifies but diverges from the plain tokens or accepts nothing. Needs
+// qwen3.5-0.8b with its MTP head:
+//
+//	GOINFER_QWEN35_08B=qwen3.5-0.8b-mtp-q8_0.gguf go test -tags 'cuda goinfer_testhooks' -run HybridImageTurnsDraft .
+func TestGenerateQwenVL_hybridImageTurnsDraft(t *testing.T) {
+	requireCUDADevice(t)
+	path := os.Getenv("GOINFER_QWEN35_08B")
+	if path == "" {
+		t.Skip("GOINFER_QWEN35_08B is not set")
+	}
+	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: "int4", RequireBackend: true, ResidentContext: 4096,
+		Knobs: &decoder.Knobs{"GOINFER_PREFILL_CHUNK": "256", "GOINFER_MTP": "1"}, KVHostBytes: 1 << 30})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer m.Close()
+	r := mustResident(t, m)
+	if !r.HybridMRoPEPrefill() || r.RecurrentCheckpointBytes() <= 0 {
+		t.Skip("the resident has no hybrid m-RoPE prefill or keeps no recurrent checkpoint on this build")
+	}
+	d, err := mtp.NewDrafter(m.Weights(), 3)
+	if err != nil {
+		t.Skipf("no MTP head: %v", err)
+	}
+	spec, err := m.NewBlockSpec(d, d.Taps())
+	if err != nil {
+		t.Fatalf("attach the MTP head: %v", err)
+	}
+	hidden, _, _, _, _, _, vocab := m.Dims()
+	imageToken := vocab - 1
+	text := func(seed, n int) []int {
+		ids := make([]int, n)
+		for i := range ids {
+			ids[i] = (seed + i*53 + 11) % (vocab - 1)
+		}
+		return ids
+	}
+	const side = 16
+	feats := make([]float32, side*side*hidden)
+	for i := range feats {
+		feats[i] = float32(i%193)/193*0.05 - 0.025
+	}
+	turn := func(name string, drafted bool, ns string, ids []int, keep int, sp decoder.SamplingParams) ([]int, *decoder.Generation) {
+		t.Helper()
+		gen := m.GenerateQwenVLDeepstackSpans
+		if drafted {
+			gen = spec.GenerateQwenVLDeepstackSpans
+		}
+		ctx := decoder.WithKVScope(t.Context(), decoder.KVScope{Keep: keep, Namespace: ns})
+		features := func() ([]float32, [][]float32, error) { return feats, nil, nil }
+		toks, g := gen(ctx, ids, []decoder.ImageSpan{{Pos: 100, Len: side * side, Hash: 0x52}}, features, [][3]int{{1, 2 * side, 2 * side}}, 2,
+			imageToken, 48, sp)
+		var out []int
+		for tok := range toks {
+			out = append(out, tok)
+		}
+		if err := g.Err(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !g.ImgPrefillResident {
+			t.Errorf("%s: not resident (%s)", name, g.ImgPrefillDecline)
+		}
+		st := g.Spec
+		switch {
+		case drafted && (st == nil || st.Rounds == 0 || st.Drafted == 0):
+			t.Errorf("%s: did not draft (%+v)", name, st)
+		case st != nil:
+			t.Logf("%s: %d rows, reused %d; %d tokens in %d rounds, %d of %d drafts accepted; %v", name, len(ids), g.PrefillReused, len(out),
+				st.Rounds, st.Accepted, st.Drafted, out)
+		default:
+			t.Logf("%s: %d rows, reused %d; %v", name, len(ids), g.PrefillReused, out)
+		}
+		return out, g
+	}
+	block := slices.Repeat([]int{imageToken}, side*side)
+	p1 := slices.Concat(text(1, 100), block, text(2, 2300), text(3, 4))
+	k1 := len(p1) - 4
+	d1, _ := turn("turn 1, drafted", true, "draft", p1, k1, decoder.SamplingParams{})
+	p2 := slices.Concat(p1[:k1], text(4, 3), text(5, 300))
+	k2 := len(p2) - 4
+	d2, g2 := turn("turn 2, drafted, resumed", true, "draft", p2, k2, decoder.SamplingParams{})
+	if g2.PrefillReused == 0 {
+		t.Errorf("turn 2 resumed nothing")
+	}
+	p3 := slices.Concat(p2[:k2], text(6, 3), text(7, 200))
+	if _, g3 := turn("turn 3, drafted, sampled", true, "draft", p3, len(p3)-4, decoder.SamplingParams{Temperature: 0.4, Seed: 7}); g3.PrefillReused == 0 {
+		t.Errorf("turn 3 resumed nothing")
+	}
+	if plain, _ := turn("turn 1, plain", false, "plain 1", p1, 0, decoder.SamplingParams{}); !slices.Equal(d1, plain) {
+		t.Errorf("turn 1: drafted %v, plain %v", d1, plain)
+	}
+	if plain, _ := turn("turn 2, plain", false, "plain 2", p2, 0, decoder.SamplingParams{}); !slices.Equal(d2, plain) {
+		t.Errorf("turn 2: drafted %v, plain %v", d2, plain)
+	}
 }

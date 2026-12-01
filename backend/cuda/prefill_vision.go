@@ -317,3 +317,23 @@ func (r *cudaResident) checkPrefillShmemImgBlocks(startPos, M int, blocks [][2]i
 func mropePosWindow(mropePos [][3]int, startPos, M int) [][3]int {
 	return mropePos[startPos : startPos+M]
 }
+
+// shiftedRopeRows is the m-RoPE table of M text rows from position from: each row's three axes at the same position.
+func shiftedRopeRows(from, M int) [][3]int {
+	out := make([][3]int, M)
+	for i := range out {
+		out[i] = [3]int{from + i, from + i, from + i}
+	}
+	return out
+}
+
+// SetRopeShift makes every later batched pass given no m-RoPE table rotate row p at p+d on all three axes, its KV slot still p: the
+// position of text past an image block in an m-RoPE prompt (rope.MRoPEDelta), so a speculative verify or seed after an image turn's
+// prefill rotates as that turn's m-RoPE decode does. 0 turns it off. A single-token decode does not read it.
+func (r *cudaResident) SetRopeShift(d int) error {
+	if d != 0 && !r.mropePrefillReady {
+		return fmt.Errorf("cuda: a rope shift needs the m-RoPE batched kernel: %w", errPrefillDeclined)
+	}
+	r.ropeShift = d
+	return nil
+}

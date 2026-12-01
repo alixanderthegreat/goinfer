@@ -231,5 +231,6 @@ func (s cudaRuntimeSub) VerifyLastNArgmax(embeddings [][]float32, startPos int) 
 	return s.r.VerifyLastNArgmax(embeddings, startPos)
 }
 func (s cudaRuntimeSub) FoldVerified(n int) error { return s.r.FoldVerified(n) }
+func (s cudaRuntimeSub) SetRopeShift(d int) error { return s.r.SetRopeShift(d) }
 func (s cudaRuntimeSub) FlushFold() error         { return s.r.FlushFold() }
 func (s cudaRuntimeSub) DropFold()                { s.r.DropFold() }

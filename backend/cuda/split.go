@@ -715,6 +715,19 @@ func (r splitRuntimeSub) VerifyLastNLogits(embeddings [][]float32, startPos int)
 	return r.s.VerifyLastNLogits(embeddings, startPos)
 }
 
+// SetRopeShift sets every range's rope shift (cudaResident.SetRopeShift); on an error each range is left at 0.
+func (r splitRuntimeSub) SetRopeShift(d int) error {
+	for i, p := range r.s.parts {
+		if err := p.SetRopeShift(d); err != nil {
+			for _, q := range r.s.parts {
+				_ = q.SetRopeShift(0)
+			}
+			return fmt.Errorf("layer split: range %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 // FoldVerified marks the last verify's first n rows committed in every recurrent range.
 func (r splitRuntimeSub) FoldVerified(n int) error {
 	return r.s.eachRecurrent(func(p *cudaResident) error { return p.FoldVerified(n) })

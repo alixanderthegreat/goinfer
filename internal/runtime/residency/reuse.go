@@ -630,3 +630,15 @@ func (h *Host) ForgetIDsIn(sc KVScope) {
 	h.ForgetIDs()
 	h.KVSetNS(h.KVSlots().Bound(), sc.Namespace)
 }
+
+// TakeDrafterHeld is held, the sequence owner's drafter holds, when that drafter is in sync with the bound slot, nil otherwise; the
+// claim held, it ends the sync, as the drafter's context is about to change.
+func (h *Host) TakeDrafterHeld(owner any, held []int) []int {
+	if h.DrafterSynced == nil || *h.DrafterSynced != owner {
+		held = nil
+	}
+	if h.DrafterSynced != nil {
+		*h.DrafterSynced = nil
+	}
+	return held
+}
