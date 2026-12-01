@@ -101,3 +101,21 @@ func TestKVSnap_planAndRuns(t *testing.T) {
 		t.Fatalf("ClipRuns = %+v", clipped)
 	}
 }
+
+// TestSelectRestore_limitStopsBeforeAnImage: a restore covers no more than limit rows (the first image's start), so a recurrent
+// snapshot whose rows run into an image is not restored, and one that ends before it is.
+func TestSelectRestore_limitStopsBeforeAnImage(t *testing.T) {
+	var cm kvmgr.ClassMap
+	prompt := make([]int, 300)
+	for i := range prompt {
+		prompt[i] = i + 1
+	}
+	st := NewStore(1 << 20)
+	st.Add(&Entry{IDs: prompt[:128], Classes: cm.ColdClasses(len(prompt)), Handle: &fixedSizeSnap{rows: 128, bytes: 1}}, nil, 0, 0)
+	for _, c := range []struct{ limit, want int }{{len(prompt), 128}, {128, 128}, {200, 128}, {127, 0}, {100, 0}} {
+		x, q := st.SelectRestore(kvmgr.Root{}, prompt, c.limit, 0, 0, cm, true)
+		if q != c.want || (x != nil) != (c.want > 0) {
+			t.Errorf("limit %d: restored %d rows (entry %v), want %d", c.limit, q, x != nil, c.want)
+		}
+	}
+}

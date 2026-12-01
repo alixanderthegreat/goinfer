@@ -323,9 +323,7 @@ type KVAcquired struct {
 // more of the prompt than the bound slot does, it copies them into the bound slot (KVCopierAvailable) and skips them.
 func (h *Host) AcquireIn(prompt []int, imgs []ImageClaim, adapterID uint64, busy []bool, sc KVScope) KVAcquired {
 	acq := h.AcquireSlotAll(prompt, imgs, adapterID, busy, sc)
-	if imgs == nil {
-		h.RestoreSnapshot(prompt, adapterID, sc, &acq)
-	}
+	h.RestoreSnapshot(prompt, imgs, adapterID, sc, &acq)
 	// the slot is bound now, so its window is the one to ask (a parked slot's score was not floored when it was counted)
 	acq.Reuse = h.ReuseFloorFor(h.CapInPlaceReuse(h.DeclineShortLeadReuse(prompt, acq.Reuse), prompt, acq))
 	if acq.Reuse < acq.Shared { // the bound slot's window cannot serve the copied rows: none of them count
