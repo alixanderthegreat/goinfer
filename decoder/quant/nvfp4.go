@@ -194,3 +194,9 @@ func (NVFP4Reconstructor) ReconstructMat2D(st *embed.SafetensorsFile, name strin
 func (NVFP4Reconstructor) RowReader2D(st *embed.SafetensorsFile, name string, out, in int) (func(r int, dst []float32) error, error) {
 	return NVFP4RowReader2D(st, name, out, in)
 }
+
+// NVFP4ScaleName is the name of an NVFP4 weight's per-tensor F32 scale in a GGUF: the weight's name with ".weight" swapped
+// for ".scale" (blk.0.attn_q.weight -> blk.0.attn_q.scale), as llama.cpp's converter writes it and its loader looks for it.
+func NVFP4ScaleName(weight string) string {
+	return strings.TrimSuffix(weight, ".weight") + ".scale"
+}
