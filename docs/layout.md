@@ -45,6 +45,7 @@ Untagged, `backend/cuda/` does not build on its own (`backend/cuda/internal/gpud
 | `internal/runtime/families/` | per-family architecture adapters (`arch_*.go`, `gemma12.go`), `model_type` registry (`Resolve`), and safetensors tensor-name schemas below `decoder` (rule `families-leaf` in `internal/layout/imports.json`) |
 | `internal/runtime/giwcodec/` | `.giw` binary weight-bundle writer, reader, shape validator, island bf16/f32 helpers, arm64 row4 emitter, and target policy below `decoder` (rule `giwcodec-leaf` in `internal/layout/imports.json`) |
 | `internal/runtime/imatrix/` | llama.cpp's GGUF importance-matrix format, read and written byte-for-byte, and per-weight summaries, binned profiles and comparisons (standard library only) |
+| `internal/runtime/ggufrw/` | GGUF rewriting: a source file's metadata kept as raw bytes and its tensor infos, and a writer that streams a new tensor list in beside the same metadata (standard library only) |
 | `internal/runtime/wbuild/` | safetensors and GGUF weight builders, weight quantization, row streaming, arm64 row4 repacking, and `.giw` streaming sinks below `decoder` (rule `wbuild-leaf` in `internal/layout/imports.json`) |
 | `internal/runtime/cpuengine/` | CPU transformer forward engine, KV cache internals, decode scratch, attention/MLP/recurrent-mixer kernels, matmul dispatch, and batched prefill/decode walkers below `decoder` (rule `cpuengine-leaf` in `internal/layout/imports.json`) |
 | `internal/runtime/memprice/` | pure per-backend weight, KV, recurrent-state, decode-scratch, and allocator byte pricing over `decoder/arch` and `internal/runtime/program` below `decoder` (rule `memprice-leaf` in `internal/layout/imports.json`) |
@@ -148,6 +149,7 @@ In the other direction 13 non-test `decoder` files call it (`model.go`, `prefill
 | `cmd/lint/` | CI's staticcheck, pinned and verified | root |
 | `cmd/hostmem/`, `cmd/prequant/` | prints the memory figure the fit guard uses; builds a `.giw` bundle from a GGUF | root |
 | `cmd/imatrix/` | reads llama.cpp importance matrices (`internal/runtime/imatrix`): per-weight summaries, binned profiles as JSON, a comparison of two, a round-trip copy | root |
+| `cmd/nvfp4gguf/` | rewrites a BF16 GGUF as NVFP4 (ggml blocks plus a per-tensor `.scale`), each block's scale chosen by an importance matrix when given one, optionally with a Q6_K output head (`decoder/quant`, `internal/runtime/ggufrw`) | root |
 | `cmd/claude-guard/` | the Claude Code PreToolUse hook that refuses commands the repo rules forbid | root |
 | `demo/chat/` | `goinfer-chat`, the single-shot chat binary (`build-embed.sh` bakes a model in) | root |
 | `backend/{webgpu,cuda,metal}/cmd/{chat,serve}/` | the same two programs built with a backend | the backend module |
