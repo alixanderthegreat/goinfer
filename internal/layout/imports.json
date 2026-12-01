@@ -1300,6 +1300,9 @@
     "cmd/hostmem": [
       "internal/runtime/mem/probe"
     ],
+    "cmd/imatrix": [
+      "internal/runtime/imatrix"
+    ],
     "cmd/prequant": [
       "decoder",
       "internal/runtime/prequant"
