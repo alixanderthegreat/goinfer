@@ -7,7 +7,7 @@
   "own": [
     "internal/runtime/families/arch_qwen2.go"
   ],
-  "deps_hash": "sha256:acee6a439bacc429fc004755d003bcd401bc109cdbed77087323d2748916cecf",
+  "deps_hash": "sha256:d25b84c56fcb3449c7ec259d6c1301f5430af3c6986522db685c52c1ad074489",
   "status": "validated",
   "validated_at": "7b50947a",
   "date": "2026-10-05",

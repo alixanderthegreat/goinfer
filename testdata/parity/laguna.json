@@ -16,7 +16,7 @@
     "internal/runtime/families/arch_laguna.go",
     "internal/runtime/wbuild/gguf_build_laguna.go"
   ],
-  "deps_hash": "sha256:6730d524a7f7fd36e1401aa339e005ef5ed03fdafcd612f1bc583ab2bb41dd9b",
+  "deps_hash": "sha256:2a624ef7a2fb155b0158ea0040002f4f4946ffb75ee6e767d4b6d6d60753a193",
   "status": "validated",
   "validated_at": "7b50947a",
   "date": "2026-10-05",

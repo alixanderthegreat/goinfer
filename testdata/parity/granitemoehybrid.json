@@ -11,7 +11,7 @@
     "internal/runtime/families/arch_granitemoehybrid.go",
     "internal/runtime/wbuild/gguf_build_granite.go"
   ],
-  "deps_hash": "sha256:e1180d424e96af464e14631f643291e253e4b3c976e93d0a5858e1e6e4beae27",
+  "deps_hash": "sha256:63780f41902cac258085e3542be2dad19da8ba63c763406ea5dd70132cbeb475",
   "status": "validated",
   "validated_at": "7b50947a",
   "date": "2026-10-05",
