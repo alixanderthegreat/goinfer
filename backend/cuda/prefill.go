@@ -172,9 +172,16 @@ func (r *cudaResident) residualAll(ctx context.Context, embeddings [][]float32, 
 	if e := r.prefillStaticDecline(); e != nil {
 		return nil, e
 	}
-	if M <= chunk || len(r.capBTaps) > 0 {
+	if M <= chunk {
 		outs, _, err := r.prefillCore(ctx, embeddings, startPos, tailResidualAll, nil, mropePos, nil)
 		return outs, err
+	}
+	// capt joins the passes' captured rows per tap, as prefillChunkedRows does: a capture armed for a block drafter must not
+	// make a long prompt one pass, whose scratch need not fit beside the drafter (an image prompt's first split stage).
+	var capt [][]float32
+	if len(r.capBTaps) > 0 {
+		capt = make([][]float32, len(r.capBTaps))
+		defer func() { r.capBOut = capt }()
 	}
 	r.chunkOrdinary, r.chunkPromptLen = false, startPos+M
 	defer func() { r.chunkOrdinary, r.chunkPromptLen = false, 0 }()
@@ -192,6 +199,12 @@ func (r *cudaResident) residualAll(ctx context.Context, embeddings [][]float32, 
 				continue // same i: the failed pass committed nothing
 			}
 			return nil, err
+		}
+		if prefillPassDoneForTest != nil {
+			prefillPassDoneForTest()
+		}
+		for slot := range capt {
+			capt[slot] = append(capt[slot], r.capBOut[slot]...)
 		}
 		all = append(all, outs...)
 		i += n

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/townsendmerino/goinfer/internal/runtime/kvmgr"
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
 )
 
@@ -26,7 +25,8 @@ func (d *PrefillDraft) Arm(ids []int, from int) {
 	if d == nil {
 		return
 	}
-	d.Synced = from == 0 || kvmgr.CommonPrefixLen(d.Held(), ids) >= from
+	held := d.Held()
+	d.Synced = from == 0 || len(held) >= from && len(ids) >= from && slices.Equal(held[:from], ids[:from])
 	if !d.Synced {
 		from = 0
 	}

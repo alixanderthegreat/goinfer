@@ -597,6 +597,62 @@ func TestRecurrentSpec_seedChunksKeepTheCapture(t *testing.T) {
 	}
 }
 
+// TestResidualAll_chunksKeepTheCapture: ResidualAll with a capture armed runs a prompt longer than one pass in passes, as it does
+// without one, and the capture holds every row of the prompt, bit-equal to one pass's, beside the same residual rows. One pass of
+// a long image prompt with the drafter's taps armed did not fit beside the drafter on a split's first card.
+func TestResidualAll_chunksKeepTheCapture(t *testing.T) {
+	mc, r := loadSpecModel(t, specModels()[1]) // qwen3next-tiny
+	_, _, _, _, _, _, vocab := mc.Dims()
+	prompt := embsOf(mc, idsFor(40, 5, vocab))
+	taps := []int{0, 2}
+	if err := r.SetBatchedCapture(taps); err != nil {
+		t.Fatal(err)
+	}
+	defer r.SetBatchedCapture(nil)
+	run := func() ([][]float32, [][]float32, int) {
+		t.Helper()
+		passes := 0
+		prefillPassDoneForTest = func() { passes++ }
+		defer func() { prefillPassDoneForTest = nil }()
+		outs, err := r.ResidualAll(context.Background(), prompt, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var capt [][]float32 // copies: the next call's passes write the resident's slices in place
+		for _, rows := range r.BatchedCapture() {
+			capt = append(capt, slices.Clone(rows))
+		}
+		return outs, capt, passes
+	}
+	oneOut, one, _ := run()
+	r.prefillChunkCap.Store(8) // passes of 8 rows from here on
+	defer r.prefillChunkCap.Store(0)
+	gotOut, got, passes := run()
+	if passes != 5 {
+		t.Errorf("%d passes of 8 for 40 rows with the capture armed, want 5", passes)
+	}
+	if len(gotOut) != len(oneOut) {
+		t.Fatalf("%d residual rows in passes of 8, %d in one pass", len(gotOut), len(oneOut))
+	}
+	for i := range oneOut {
+		for j := range oneOut[i] {
+			if math.Float32bits(gotOut[i][j]) != math.Float32bits(oneOut[i][j]) {
+				t.Fatalf("residual row %d element %d: %g in passes of 8, %g in one pass", i, j, gotOut[i][j], oneOut[i][j])
+			}
+		}
+	}
+	for i := range taps {
+		if len(got[i]) != len(one[i]) {
+			t.Fatalf("tap %d: %d floats captured in passes of 8, %d in one pass", taps[i], len(got[i]), len(one[i]))
+		}
+		for j := range one[i] {
+			if math.Float32bits(got[i][j]) != math.Float32bits(one[i][j]) {
+				t.Fatalf("tap %d element %d: %g in passes of 8, %g in one pass", taps[i], j, got[i][j], one[i][j])
+			}
+		}
+	}
+}
+
 // TestRecurrentSpec_earlyExitLeavesNothingToFold: a speculative turn stopped by its consumer right after a round's FoldVerified, then
 // a second speculative turn on the same resident, must emit plain greedy's tokens and end on plain greedy's state: the stopped turn's
 // marked rows must never fold into the new sequence.
