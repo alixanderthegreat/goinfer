@@ -1,6 +1,7 @@
 package decoder
 
 import (
+	"context"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 )
@@ -261,7 +262,7 @@ func TestBlockSpecGenerate_foldsTheEmittedRows(t *testing.T) {
 		// Drafts 5 6 4 against a target answering 5 6 9 8: two accepted, the target's 9 next. Rounds repeat until max tokens.
 		host := &foldHost{script: []int{5, 6, 9, 8}}
 		s := &BlockSpec{m: m, host: host, rd: scriptDrafter{ids: []int{5, 6, 4}}, dw: blockspecCommitStubWeights{blockspecStubWeights{blockSize: 8}}}
-		out, _, err := s.generate(prompt, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 7}, nil)
+		out, _, err := s.generate(context.Background(), prompt, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 7}, nil)
 		if err != nil {
 			t.Fatalf("generate: %v", err)
 		}
@@ -276,7 +277,7 @@ func TestBlockSpecGenerate_foldsTheEmittedRows(t *testing.T) {
 		// Drafts 5 99 6, all accepted (the target answers 5 99 6 8), and 99 is a stop: the round emits only 5.
 		host := &foldHost{script: []int{5, 99, 6, 8}}
 		s := &BlockSpec{m: m, host: host, rd: scriptDrafter{ids: []int{5, 99, 6}}, dw: blockspecCommitStubWeights{blockspecStubWeights{blockSize: 8}}}
-		out, _, err := s.generate(prompt, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 32, StopIDs: []int{99}}, nil)
+		out, _, err := s.generate(context.Background(), prompt, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 32, StopIDs: []int{99}}, nil)
 		if err != nil {
 			t.Fatalf("generate: %v", err)
 		}
@@ -363,7 +364,7 @@ func TestBlockSpecGenerate_fusesALongSeedInPieces(t *testing.T) {
 	host := &captureHost{hidden: m.w.Arch.HiddenDim}
 	d := &fuseRecorder{}
 	s := &BlockSpec{m: m, host: host, rd: d, dw: blockspecCommitStubWeights{blockspecStubWeights{blockSize: 8}}}
-	if _, _, err := s.generate(prompt, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil); err != nil {
+	if _, _, err := s.generate(context.Background(), prompt, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil); err != nil {
 		t.Fatalf("generate: %v", err)
 	}
 	if want := []int{512, 512, 76, 1}; !equalIntSlices(d.calls, want) {
@@ -393,7 +394,7 @@ func TestBlockSpecGenerate_earlyExitDropsTheMarkedRows(t *testing.T) {
 	host := &foldHost{script: []int{5, 6, 9, 8}}
 	s := &BlockSpec{m: m, host: host, rd: scriptDrafter{ids: []int{5, 6, 4}}, dw: blockspecCommitStubWeights{blockspecStubWeights{blockSize: 8}}}
 	n := 0
-	out, _, err := s.generate([]int{1, 2, 3}, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 32}, func([]int) bool { n++; return n < 2 })
+	out, _, err := s.generate(context.Background(), []int{1, 2, 3}, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 32}, func([]int) bool { n++; return n < 2 })
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}

@@ -231,7 +231,7 @@ func sp0Capture(m *decoder.Model, r *cudaResident, taps []int, seq []int) ([][]f
 		return nil, err
 	}
 	defer func() { _ = r.SetBatchedCapture(nil) }()
-	if _, err := r.PrefillSeedArgmax(sp0Embed(m, seq), 0); err != nil {
+	if _, err := r.PrefillSeedArgmax(context.Background(), sp0Embed(m, seq), 0); err != nil {
 		return nil, err
 	}
 	capt := r.BatchedCapture()
@@ -356,7 +356,7 @@ func sp0Cost(t *testing.T, m *decoder.Model, r *cudaResident, rd decoder.Residen
 		var capt [][]float32
 		for lo := 0; lo < L; lo += piece {
 			hi := min(lo+piece, L)
-			if _, err := r.PrefillSeedArgmax(sp0Embed(m, fill[lo:hi]), lo); err != nil {
+			if _, err := r.PrefillSeedArgmax(context.Background(), sp0Embed(m, fill[lo:hi]), lo); err != nil {
 				t.Fatalf("cost fill [%d,%d) of %d: %v", lo, hi, L, err)
 			}
 			if dr != nil {

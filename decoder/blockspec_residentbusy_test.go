@@ -1,6 +1,7 @@
 package decoder
 
 import (
+	"context"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -88,7 +89,7 @@ func TestBlockSpecGenerate_residentBusyDeclines(t *testing.T) {
 	atomic.StoreInt32(&m.resBusy, 1) // simulate another in-flight generation
 	s := &BlockSpec{m: m, host: host, dw: blockspecStubWeights{blockSize: 8}}
 
-	_, _, err := s.generate([]int{1, 2, 3}, BlockSpecOptions{VerifyWidth: 4}, nil)
+	_, _, err := s.generate(context.Background(), []int{1, 2, 3}, BlockSpecOptions{VerifyWidth: 4}, nil)
 	if !ErrBlockSpecResidentBusy(err) {
 		t.Fatalf("generate() with resBusy held: err = %v, want ErrBlockSpecResidentBusy", err)
 	}
@@ -116,7 +117,7 @@ func TestBlockSpecGenerate_forgetsResIDsBeforeAnyWrite(t *testing.T) {
 	m.setBoundSeqForTest([]int{9, 9, 9}, nil, nil)
 	s := &BlockSpec{m: m, host: host, dw: blockspecStubWeights{blockSize: 8}}
 
-	_, _, err := s.generate([]int{1, 2, 3}, BlockSpecOptions{VerifyWidth: 4}, nil)
+	_, _, err := s.generate(context.Background(), []int{1, 2, 3}, BlockSpecOptions{VerifyWidth: 4}, nil)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("generate() error = %v, want the stub's SetBatchedCapture error", err)
 	}

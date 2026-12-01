@@ -279,7 +279,7 @@ func rowsDo(r any, pf ResidentPrefillSubsystem, rt ResidentRuntimeSubsystem, b s
 		}
 		var res stepResult
 		var err error
-		res.ID, err = rt.PrefillSeedArgmax(b.Emb, b.Pos)
+		res.ID, err = rt.PrefillSeedArgmax(ctx, b.Emb, b.Pos)
 		return res, true, err
 	case outEveryArgmax:
 		if !rt.LastNArgmaxAvailable() {

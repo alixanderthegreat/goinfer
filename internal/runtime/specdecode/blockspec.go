@@ -1,6 +1,7 @@
 package specdecode
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -121,6 +122,9 @@ func (g *AcceptanceGuard) Observe(committed int) bool {
 
 // BlockSpecEnv carries the narrow host operations RunBlockSpec needs to drive a block-drafting generation loop.
 type BlockSpecEnv struct {
+	// Ctx is the request's: once it ends, the prompt's seed stops between its passes and between the batches it fuses into the
+	// drafter (nil: it runs to the end).
+	Ctx           context.Context
 	Host          resident.DrafterHost
 	RD            resident.BlockDrafter
 	Fold          resident.RuntimeSubsystem // nil when not recurrent
@@ -168,6 +172,9 @@ func StopSet(eosIDs, stopIDs []int) map[int]bool {
 // ReuseFrom to it, so the seed that follows starts there.
 func seedCuts(env *BlockSpecEnv, prompt []int) error {
 	for _, c := range env.Cuts {
+		if err := ctxErr(env.Ctx); err != nil {
+			return err
+		}
 		seg := prompt[env.ReuseFrom:c.Q]
 		embs := make([][]float32, len(seg))
 		for i, id := range seg {
@@ -176,7 +183,7 @@ func seedCuts(env *BlockSpecEnv, prompt []int) error {
 		if _, err := env.SeedAnchor(embs, env.ReuseFrom); err != nil {
 			return err
 		}
-		if err := fuseCaptures(env.RD, env.HiddenDim, env.Host.BatchedCapture(), len(seg)); err != nil {
+		if err := fuseCaptures(env.Ctx, env.RD, env.HiddenDim, env.Host.BatchedCapture(), len(seg)); err != nil {
 			return err
 		}
 		c.At(c.Q)
@@ -195,8 +202,21 @@ type LogitsVerifier interface {
 	VerifyLastNLogits(embeddings [][]float32, startPos int) ([][]float32, error)
 }
 
-func fuseCaptures(rd resident.BlockDrafter, hidden int, capt [][]float32, n int) error {
+// ctxErr is ctx's error, nil for a nil ctx.
+func ctxErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
+// fuseCaptures moves n captured rows into the drafter's context in batches of BlockSpecFuseRows, stopping between batches once ctx
+// ends.
+func fuseCaptures(ctx context.Context, rd resident.BlockDrafter, hidden int, capt [][]float32, n int) error {
 	for lo := 0; lo < n; lo += BlockSpecFuseRows {
+		if err := ctxErr(ctx); err != nil {
+			return err
+		}
 		hi := min(lo+BlockSpecFuseRows, n)
 		cat := make([][]float32, 0, hi-lo)
 		for i := lo; i < hi; i++ {
@@ -232,11 +252,14 @@ func RunBlockSpec(env BlockSpecEnv, prompt []int) (out []int, rounds int, pos in
 	for i, id := range suffix {
 		embs[i] = env.Embed(id)
 	}
+	if err := ctxErr(env.Ctx); err != nil {
+		return nil, 0, 0, false, false, err
+	}
 	anchor, err := env.SeedAnchor(embs, env.ReuseFrom)
 	if err != nil {
 		return nil, 0, 0, false, false, err
 	}
-	if err := fuseCaptures(rd, env.HiddenDim, host.BatchedCapture(), len(suffix)); err != nil {
+	if err := fuseCaptures(env.Ctx, rd, env.HiddenDim, host.BatchedCapture(), len(suffix)); err != nil {
 		return nil, 0, 0, false, false, err
 	}
 	pos = len(prompt)
@@ -351,7 +374,7 @@ func RunBlockSpec(env BlockSpecEnv, prompt []int) (out []int, rounds int, pos in
 			return out, rounds, pos, seamOff, false, nil
 		}
 		pos += rows
-		if e := fuseCaptures(rd, env.HiddenDim, capt, rows); e != nil {
+		if e := fuseCaptures(env.Ctx, rd, env.HiddenDim, capt, rows); e != nil {
 			return out, rounds, pos, seamOff, false, e
 		}
 		if stop {
@@ -391,7 +414,7 @@ func runBlockSpecSampled(env BlockSpecEnv, prompt []int) (out []int, rounds int,
 		if _, err := env.SeedAnchor(embs, env.ReuseFrom); err != nil {
 			return nil, 0, 0, false, false, err
 		}
-		if err := fuseCaptures(rd, env.HiddenDim, host.BatchedCapture(), len(suffix)); err != nil {
+		if err := fuseCaptures(env.Ctx, rd, env.HiddenDim, host.BatchedCapture(), len(suffix)); err != nil {
 			return nil, 0, 0, false, false, err
 		}
 	}
@@ -459,7 +482,7 @@ func runBlockSpecSampled(env BlockSpecEnv, prompt []int) (out []int, rounds int,
 			return out, rounds, pos, false, false, nil
 		}
 		pos += rows
-		if e := fuseCaptures(rd, env.HiddenDim, capt, rows); e != nil {
+		if e := fuseCaptures(env.Ctx, rd, env.HiddenDim, capt, rows); e != nil {
 			return out, rounds, pos, false, false, e
 		}
 		if stop {
@@ -487,7 +510,7 @@ func FinishBlockSpecTrailing(env BlockSpecEnv, prompt, out []int, pos int, seamO
 		var e error
 		if !seamOff {
 			if _, e = env.Host.PrefillLastNArgmax([][]float32{emb}, pos); e == nil {
-				e = fuseCaptures(env.RD, env.HiddenDim, env.Host.BatchedCapture(), 1)
+				e = fuseCaptures(env.Ctx, env.RD, env.HiddenDim, env.Host.BatchedCapture(), 1)
 			}
 		} else if env.CanFastGreedy {
 			_, e = env.FastGreedy(emb, pos)

@@ -23,7 +23,7 @@ func TestBlockSpecGenerate_declinesWhileAnMC3HolderIsActive(t *testing.T) {
 		t.Fatal("setup: the MC3 claim failed")
 	}
 	s := &BlockSpec{m: m, host: host, dw: blockspecStubWeights{blockSize: 8}}
-	_, _, err := s.generate([]int{1, 2, 3}, BlockSpecOptions{VerifyWidth: 4}, nil)
+	_, _, err := s.generate(context.Background(), []int{1, 2, 3}, BlockSpecOptions{VerifyWidth: 4}, nil)
 	if !ErrBlockSpecResidentBusy(err) {
 		t.Fatalf("generate() with an MC3 holder active: err = %v, want ErrBlockSpecResidentBusy", err)
 	}

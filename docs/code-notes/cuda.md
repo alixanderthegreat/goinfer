@@ -634,6 +634,11 @@ interface change on a different seam, and doing it silently as a side effect of 
 how a surface changes without anyone deciding to. Filed with the P20 cancellation item.
 ```
 
+Closed 2026-12-01: `PrefillSeedArgmax` takes the request's context (decoder/resident.RuntimeSubsystem), one
+device's passes and a split's pipelined prefill stop between passes once it ends, and the block-spec seed
+checks it between its cuts and between the batches it fuses into the drafter
+(`TestBlockSpec_cancelStopsTheSeed`). A cancelled 53K-token MTP turn had held the GPU for minutes.
+
 ## prefillCore: batched hidden-state capture
 
 Moved from `backend/cuda/prefill.go` (the comment in the body of `prefillCore`) on 2026-10-09.

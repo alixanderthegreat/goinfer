@@ -4,6 +4,7 @@ package cuda
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/testgate"
 )
 
 // SP2's tier-0 gates: G1a, a verify leaves the committed
@@ -567,7 +569,7 @@ func TestRecurrentSpec_seedChunksKeepTheCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.SetBatchedCapture(nil)
-	oneTok, err := r.PrefillSeedArgmax(prompt, 0)
+	oneTok, err := r.PrefillSeedArgmax(context.Background(), prompt, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -577,7 +579,7 @@ func TestRecurrentSpec_seedChunksKeepTheCapture(t *testing.T) {
 	}
 	r.prefillChunkCap.Store(8) // passes of 8 rows from here on
 	defer r.prefillChunkCap.Store(0)
-	tok, err := r.PrefillSeedArgmax(prompt, 0)
+	tok, err := r.PrefillSeedArgmax(context.Background(), prompt, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -597,6 +599,47 @@ func TestRecurrentSpec_seedChunksKeepTheCapture(t *testing.T) {
 	}
 }
 
+// TestBlockSpec_cancelStopsTheSeed: a block-spec stream whose request ends during its prompt's seed stops at the next pass boundary
+// and reports the cancellation, instead of running every pass of the prompt and fusing it into the drafter for a client that left.
+// A long prompt cancelled this way held the GPU for minutes.
+func TestBlockSpec_cancelStopsTheSeed(t *testing.T) {
+	mc, r := loadSpecModel(t, specModels()[1]) // qwen3next-tiny
+	_, _, _, _, _, _, vocab := mc.Dims()
+	prompt := idsFor(40, 9, vocab)
+	d := &scriptedDrafter{oracle: idsFor(64, 3, vocab), promptLen: len(prompt), vocab: vocab, width: 4}
+	s, err := mc.NewBlockSpecForTest(d, scriptedWeights{}, []int{0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.prefillChunkCap.Store(8) // the seed takes passes of 8 rows: 5 for the whole prompt
+	defer r.prefillChunkCap.Store(0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	passes := 0
+	testgate.SetForTest(t, &prefillPassDoneForTest, func() {
+		if passes++; passes == 1 {
+			cancel() // the client leaves after the seed's first pass
+		}
+	})
+	ch, g, err := s.GenerateStream(ctx, prompt, 16, decoder.SamplingParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for range ch {
+		n++
+	}
+	if passes > 2 {
+		t.Errorf("the seed ran %d of 5 passes after its request ended at the first", passes)
+	}
+	if n != 0 {
+		t.Errorf("%d tokens streamed for a request cancelled during its seed", n)
+	}
+	if !errors.Is(g.Err(), context.Canceled) {
+		t.Errorf("generation error %v, want context.Canceled", g.Err())
+	}
+}
+
 // TestResidualAll_chunksKeepTheCapture: ResidualAll with a capture armed runs a prompt longer than one pass in passes, as it does
 // without one, and the capture holds every row of the prompt, bit-equal to one pass's, beside the same residual rows. One pass of
 // a long image prompt with the drafter's taps armed did not fit beside the drafter on a split's first card.
@@ -609,11 +652,11 @@ func TestResidualAll_chunksKeepTheCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.SetBatchedCapture(nil)
+	passes := 0
+	testgate.SetForTest(t, &prefillPassDoneForTest, func() { passes++ })
 	run := func() ([][]float32, [][]float32, int) {
 		t.Helper()
-		passes := 0
-		prefillPassDoneForTest = func() { passes++ }
-		defer func() { prefillPassDoneForTest = nil }()
+		passes = 0
 		outs, err := r.ResidualAll(context.Background(), prompt, 0)
 		if err != nil {
 			t.Fatal(err)

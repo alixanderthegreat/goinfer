@@ -1,6 +1,9 @@
 package decoder
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 // blockspecCommitStubHost is a ResidentDrafterHost whose PrefillLastNArgmax always answers with a
 // fixed anchor token, non-EOS by construction (the tiny fixture's own EOS set is empty) — enough
@@ -75,7 +78,7 @@ func TestBlockSpecGenerate_commitsResIDsOnFullCompletion(t *testing.T) {
 	s := &BlockSpec{m: m, host: host, rd: blockspecCommitStubDrafter{}, dw: blockspecCommitStubWeights{blockspecStubWeights{blockSize: 8}}}
 
 	prompt := []int{1, 2, 3}
-	out, _, err := s.generate(prompt, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil)
+	out, _, err := s.generate(context.Background(), prompt, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -150,7 +153,7 @@ func TestBlockSpecGenerate_commitsOnlyWrittenPositions(t *testing.T) {
 		host := &blockspecWriteHost{id: 7, written: map[int]bool{}}
 		s := &BlockSpec{m: m, host: host, rd: blockspecEchoDrafter{id: 7}, dw: blockspecCommitStubWeights{blockspecStubWeights{blockSize: 8}}}
 		prompt := []int{1, 2, 3}
-		out, rounds, err := s.generate(prompt, BlockSpecOptions{VerifyWidth: 4, MaxTokens: maxTok}, nil)
+		out, rounds, err := s.generate(context.Background(), prompt, BlockSpecOptions{VerifyWidth: 4, MaxTokens: maxTok}, nil)
 		if err != nil {
 			t.Fatalf("maxTokens %d: generate: %v", maxTok, err)
 		}
