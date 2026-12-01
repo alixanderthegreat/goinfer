@@ -41,6 +41,57 @@ func (e taskStub) EncodeTasks(texts []string, prompt string) ([][]float32, []int
 	return vecs, counts, nil
 }
 
+// truncStub is a taskStub that can cut: it records whether the handler asked it to.
+type truncStub struct {
+	taskStub
+	truncated *bool
+}
+
+func (e truncStub) EncodeTasksTruncated(texts []string, prompt string) ([][]float32, []int, error) {
+	*e.truncated = true
+	return e.EncodeTasks(texts, prompt)
+}
+
+// TestEmbeddings_truncate: "truncate": true goes to an embedder that can cut, and only then; an embedder that can't
+// takes the request as before (it cuts at its own max length already).
+func TestEmbeddings_truncate(t *testing.T) {
+	for _, c := range []struct {
+		body string
+		want bool
+	}{
+		{`{"input":"a"}`, false},
+		{`{"input":"a","truncate":false}`, false},
+		{`{"input":"a","truncate":true,"input_type":"document"}`, true},
+	} {
+		s, last := newTaskTestServer()
+		cut := new(bool)
+		s.embed = truncStub{taskStub: s.embed.(taskStub), truncated: cut}
+		if rr := postEmbed(t, s, c.body); rr.Code != 200 {
+			t.Fatalf("%s: status %d: %s", c.body, rr.Code, rr.Body.String())
+		}
+		if *cut != c.want {
+			t.Errorf("%s: truncated %v, want %v", c.body, *cut, c.want)
+		}
+		if *last == "<not called>" {
+			t.Errorf("%s: never encoded", c.body)
+		}
+	}
+	s, last := newTaskTestServer()
+	if rr := postEmbed(t, s, `{"input":"a","truncate":true}`); rr.Code != 200 || *last == "<not called>" {
+		t.Errorf("truncate on an embedder that can't cut: status %d", rr.Code)
+	}
+}
+
+// TestLoadEncoder_maxTokensOnlyForEG2: -embed-max-tokens on a model with no token limit setting fails at startup
+// rather than being ignored.
+func TestLoadEncoder_maxTokensOnlyForEG2(t *testing.T) {
+	var s server
+	err := s.loadEncoder(config{embedPath: t.TempDir(), embedMaxTokens: 513})
+	if err == nil || !strings.Contains(err.Error(), "-embed-max-tokens") {
+		t.Errorf("loadEncoder: %v, want a refusal naming -embed-max-tokens", err)
+	}
+}
+
 func newTaskTestServer() (*server, *string) {
 	last := new(string)
 	*last = "<not called>"
@@ -173,9 +224,9 @@ func (s *eg2AccelStub) UseAccelerator(name string) (embeddinggemma2.Accelerator,
 	return nil, s.err
 }
 
-// TestChooseEG2Device: serve puts EmbeddingGemma 2 on Metal when its backend resolved to metal, falls back to the CPU
-// with the reason when Metal declines (and refuses instead under -require-backend), and runs it on the CPU, saying so,
-// for every other backend.
+// TestChooseEG2Device: serve puts EmbeddingGemma 2 on Metal or CUDA when its backend resolved to one, falls back to the
+// CPU with the reason when the device declines (and refuses instead under -require-backend), and runs it on the CPU,
+// saying so, for every other backend.
 func TestChooseEG2Device(t *testing.T) {
 	ok := &eg2AccelStub{}
 	if where, err := chooseEG2Device(ok, "metal", false); err != nil || where != "Metal" || len(ok.used) != 1 || ok.used[0] != "metal" {
@@ -195,10 +246,19 @@ func TestChooseEG2Device(t *testing.T) {
 		}
 	}
 	s := &eg2AccelStub{}
-	if where, err := chooseEG2Device(s, "cuda", false); err != nil || !strings.Contains(where, "Metal only") || len(s.used) != 0 {
+	if where, err := chooseEG2Device(s, "cuda", false); err != nil || !strings.HasPrefix(where, "CUDA") || len(s.used) != 1 || s.used[0] != "cuda" {
 		t.Errorf("cuda: %q %v %v", where, err, s.used)
 	}
-	if _, err := chooseEG2Device(s, "cuda", true); err == nil {
-		t.Error("cuda under -require-backend did not refuse")
+	if where, err := chooseEG2Device(bad, "cuda", false); err != nil || !strings.Contains(where, "CUDA declined: no device") {
+		t.Errorf("cuda declined: %q %v", where, err)
+	}
+	if _, err := chooseEG2Device(bad, "cuda", true); err == nil {
+		t.Error("cuda declined under -require-backend did not refuse")
+	}
+	if where, err := chooseEG2Device(&eg2AccelStub{}, "vulkan", false); err != nil || !strings.Contains(where, "Metal and CUDA") {
+		t.Errorf("vulkan: %q %v", where, err)
+	}
+	if _, err := chooseEG2Device(&eg2AccelStub{}, "vulkan", true); err == nil {
+		t.Error("vulkan under -require-backend did not refuse")
 	}
 }
