@@ -5,8 +5,8 @@
 # No third-party actions: each job clones the repository from the forge ($GITEA_API, set by the
 # runner, less its /api/v1). A git clone, not an archive: the quality scans, the census and the
 # parity manifest ask git which files are committed and what changed since a noted commit. Blobs
-# are fetched on demand (--filter=blob:none), so the history costs little. GOTOOLCHAIN=local: the image's Go meets go.mod's minimum, and a job should not
-# download the toolchain line's newer one.
+# are fetched on demand (--filter=blob:none), so the history costs little. GOTOOLCHAIN=local: the
+# image's Go meets go.mod's minimum, and a job should not download the toolchain line's newer one.
 #
 # Two jobs, not upstream's race-tested shards: the runner is shared with other repositories, so
 # this is one pass of everything without -race. The tests that need a GPU, and the checkpoint tests
