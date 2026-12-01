@@ -12,7 +12,7 @@ const (
 
 // NVFP4ToGGMLBlocks rewrites one row from the writer's layout (packed: in/2 bytes, element 2j in byte j's low nibble;
 // scales: one e4m3 byte per 16 values) into ggml's block layout in dst (in/64*36 bytes). The per-tensor global scale
-// is not part of a ggml block; it goes in a companion `<name>.scale` tensor.
+// is not part of a ggml block; it goes in a companion F32 tensor named by NVFP4ScaleName.
 func NVFP4ToGGMLBlocks(packed, scales []byte, in int, dst []byte) error {
 	if in <= 0 || in%NVFP4GGMLBlockElems != 0 {
 		return fmt.Errorf("nvfp4 ggml: row width %d is not a positive multiple of %d", in, NVFP4GGMLBlockElems)

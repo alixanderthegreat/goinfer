@@ -146,9 +146,12 @@ func scaled(t *testing.T, g *embed.GGUFFile, name string) []float32 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, s, err := g.Tensor(name + ".scale")
+	_, s, err := g.Tensor(quant.NVFP4ScaleName(name))
 	if err != nil || len(s) != 1 {
-		t.Fatalf("%s.scale: %v %v", name, s, err)
+		t.Fatalf("%s: %v %v", quant.NVFP4ScaleName(name), s, err)
+	}
+	if g.Has(name + ".scale") {
+		t.Errorf("%s.scale: the scale goes under llama.cpp's name, %s (#29)", name, quant.NVFP4ScaleName(name))
 	}
 	for i := range w {
 		w[i] *= s[0]
@@ -177,7 +180,7 @@ func TestRewrite_standardRecipe(t *testing.T) {
 	}
 	// Kept tensors come through exactly; the narrow projection and ssm_alpha stay as they were.
 	for _, name := range []string{"token_embd.weight", "output.weight", "blk.0.attn_norm.weight", "blk.0.ssm_alpha.weight", "blk.0.attn_k.weight"} {
-		if g.Has(name + ".scale") {
+		if g.Has(quant.NVFP4ScaleName(name)) || g.Has(name+".scale") {
 			t.Errorf("%s was quantized", name)
 		}
 		_, got, err := g.Tensor(name)
@@ -232,7 +235,7 @@ func TestRewrite_headQ6K(t *testing.T) {
 		if !strings.Contains(log, "3 tensors quantized, 4 kept") || !strings.Contains(log, "output.weight [3,256] q6_k "+tc.wantImp) {
 			t.Errorf("log: %s", log)
 		}
-		if g.Has("output.weight.scale") {
+		if g.Has("output.scale") || g.Has("output.weight.scale") {
 			t.Error("a Q6_K head has no .scale companion")
 		}
 		dims, got, err := g.Tensor("output.weight")
