@@ -133,7 +133,8 @@ In the other direction 13 non-test `decoder` files call it (`model.go`, `prefill
 | `backend/webgpu/internal/towers/` | standalone WebGPU vision tower accelerators below `backend/webgpu` (rule `webgpu-towers-leaf` in `internal/layout/imports.json`) |
 | `backend/webgpu/internal/wgsl/` | cgo-free pure WGSL compute shader source tables for `backend/webgpu` (rule `webgpu-wgsl-leaf` in `internal/layout/imports.json`) |
 | `backend/cuda/` | the CUDA backend (cgo-free, tag `cuda`), `.cu` kernels and `backend/cuda/cmd/{chat,serve}` |
-| `backend/cuda/internal/towers/` | standalone CUDA vision and audio tower accelerators below `backend/cuda` (rule `cuda-towers-leaf` in `internal/layout/imports.json`) |
+| `backend/cuda/internal/towers/` | standalone CUDA vision and audio tower accelerators below `backend/cuda` (rule `cuda-towers-leaf` in `internal/layout/imports.json`), and EmbeddingGemma 2's text encoder on plain weights |
+| `backend/cuda/internal/eg2cuda/` | EmbeddingGemma 2's `cuda` accelerator: adapts an `embeddinggemma2.Model` to the towers' encoder, the CPU forward for inputs past the sliding window; never reaches `decoder` |
 | `backend/metal/` | the Metal backend (tag `metal`), `backend/metal/cmd/{chat,serve}` |
 | `backend/metal/internal/towers/` | standalone Metal vision, audio and `embeddinggemma2` tower accelerators below `backend/metal` (rule `metal-towers-leaf` in `internal/layout/imports.json`) |
 

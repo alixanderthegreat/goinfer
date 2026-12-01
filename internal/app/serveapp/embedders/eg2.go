@@ -26,7 +26,7 @@ type EG2Accelerable interface {
 	UseAccelerator(name string) (embeddinggemma2.Accelerator, error)
 }
 
-// ChooseEG2Device attaches the Metal accelerator when backend == "metal", falling
+// ChooseEG2Device attaches the Metal or CUDA accelerator when backend names one, falling
 // back to CPU with an explanation unless require is true.
 func ChooseEG2Device(e EG2Accelerable, backend string, require bool) (string, error) {
 	switch backend {
@@ -38,12 +38,20 @@ func ChooseEG2Device(e EG2Accelerable, backend string, require bool) (string, er
 			return "CPU (Metal declined: " + err.Error() + ")", nil
 		}
 		return "Metal", nil
+	case "cuda":
+		if _, err := e.UseAccelerator("cuda"); err != nil {
+			if require {
+				return "", fmt.Errorf("-require-backend: EmbeddingGemma 2 could not start on CUDA: %w", err)
+			}
+			return "CPU (CUDA declined: " + err.Error() + ")", nil
+		}
+		return "CUDA (inputs over the sliding window run on the CPU)", nil
 	case "", "cpu":
 		return "CPU", nil
 	default:
 		if require {
-			return "", fmt.Errorf("-require-backend: EmbeddingGemma 2 has no %s path; it runs on Metal or the CPU", backend)
+			return "", fmt.Errorf("-require-backend: EmbeddingGemma 2 has no %s path; it runs on Metal, CUDA or the CPU", backend)
 		}
-		return "CPU (its GPU path is Metal only; -backend is " + backend + ")", nil
+		return "CPU (its GPU paths are Metal and CUDA; -backend is " + backend + ")", nil
 	}
 }
