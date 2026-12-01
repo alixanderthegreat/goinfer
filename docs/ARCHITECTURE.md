@@ -1174,7 +1174,7 @@ Every import from one goinfer package to another, by repository-relative directo
 | `cmd/gate` | `internal/guard/gatecore`, `internal/guard/gatehygiene`, `internal/guard/gateidentity`, `internal/guard/gatequick`, `internal/guard/gaterelease` | `internal/guard/paritykey` |
 | `cmd/hostmem` | `internal/runtime/mem/probe` |  |
 | `cmd/imatrix` | `internal/runtime/imatrix` |  |
-| `cmd/nvfp4gguf` | `decoder/quant`, `internal/runtime/ggufrw`, `internal/runtime/imatrix` |  |
+| `cmd/nvfp4gguf` | `decoder/quant`, `internal/runtime/f16`, `internal/runtime/ggufrw`, `internal/runtime/imatrix` |  |
 | `cmd/prequant` | `decoder`, `internal/runtime/prequant` |  |
 | `cmd/serve` | `internal/app/serveapp` |  |
 | `cmd/testcmdtags` | `internal/guard/testcmdtags` |  |

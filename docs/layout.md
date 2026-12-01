@@ -149,7 +149,7 @@ In the other direction 13 non-test `decoder` files call it (`model.go`, `prefill
 | `cmd/lint/` | CI's staticcheck, pinned and verified | root |
 | `cmd/hostmem/`, `cmd/prequant/` | prints the memory figure the fit guard uses; builds a `.giw` bundle from a GGUF | root |
 | `cmd/imatrix/` | reads llama.cpp importance matrices (`internal/runtime/imatrix`): per-weight summaries, binned profiles as JSON, a comparison of two, a round-trip copy | root |
-| `cmd/nvfp4gguf/` | rewrites a BF16 GGUF as NVFP4 (ggml blocks plus a per-tensor `.scale`), each block's scale chosen by an importance matrix when given one (`decoder/quant`, `internal/runtime/ggufrw`) | root |
+| `cmd/nvfp4gguf/` | rewrites a BF16 GGUF as NVFP4 (ggml blocks plus a per-tensor `.scale`), each block's scale chosen by an importance matrix when given one, optionally with a Q6_K output head (`decoder/quant`, `internal/runtime/ggufrw`) | root |
 | `cmd/claude-guard/` | the Claude Code PreToolUse hook that refuses commands the repo rules forbid | root |
 | `demo/chat/` | `goinfer-chat`, the single-shot chat binary (`build-embed.sh` bakes a model in) | root |
 | `backend/{webgpu,cuda,metal}/cmd/{chat,serve}/` | the same two programs built with a backend | the backend module |

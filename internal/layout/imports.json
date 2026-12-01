@@ -1319,6 +1319,7 @@
     ],
     "cmd/nvfp4gguf": [
       "decoder/quant",
+      "internal/runtime/f16",
       "internal/runtime/ggufrw",
       "internal/runtime/imatrix"
     ],

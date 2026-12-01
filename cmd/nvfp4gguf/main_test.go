@@ -54,6 +54,7 @@ func source(t *testing.T) (*ggufrw.File, map[string][]float32) {
 	r := rand.New(rand.NewPCG(11, 12))
 	vals := map[string][]float32{
 		"token_embd.weight":      randVals(r, 128*3),
+		"output.weight":          randVals(r, 256*3),
 		"blk.0.attn_norm.weight": randVals(r, 128),
 		"blk.0.ffn_up.weight":    randVals(r, 128*5),
 		"blk.0.attn_qkv.weight":  randVals(r, 192*2),
@@ -76,6 +77,7 @@ func source(t *testing.T) (*ggufrw.File, map[string][]float32) {
 	var buf bytes.Buffer
 	err := ggufrw.Write(&buf, src, []ggufrw.Out{
 		out("token_embd.weight", []uint64{128, 3}, ggufrw.TypeBF16, bf16Bytes(vals["token_embd.weight"])),
+		out("output.weight", []uint64{256, 3}, ggufrw.TypeBF16, bf16Bytes(vals["output.weight"])),
 		out("blk.0.attn_norm.weight", []uint64{128}, ggufrw.TypeF32, f32Bytes(vals["blk.0.attn_norm.weight"])),
 		out("blk.0.ffn_up.weight", []uint64{128, 5}, ggufrw.TypeBF16, bf16Bytes(vals["blk.0.ffn_up.weight"])),
 		out("blk.0.attn_qkv.weight", []uint64{192, 2}, ggufrw.TypeF32, f32Bytes(vals["blk.0.attn_qkv.weight"])),
@@ -89,17 +91,17 @@ func source(t *testing.T) (*ggufrw.File, map[string][]float32) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []string{"token_embd.weight", "blk.0.ffn_up.weight", "blk.0.ssm_alpha.weight", "blk.0.attn_k.weight"} {
+	for _, n := range []string{"token_embd.weight", "output.weight", "blk.0.ffn_up.weight", "blk.0.ssm_alpha.weight", "blk.0.attn_k.weight"} {
 		vals[n] = bf16Round(vals[n])
 	}
 	return g, vals
 }
 
-func rewriteToGGUF(t *testing.T, imp *imatrix.File) (*embed.GGUFFile, string) {
+func rewriteToGGUF(t *testing.T, imp *imatrix.File, head string) (*embed.GGUFFile, string) {
 	t.Helper()
 	src, _ := source(t)
 	var out, log bytes.Buffer
-	if err := rewrite(src, imp, &out, 3, &log); err != nil {
+	if err := rewrite(src, imp, &out, head, 3, &log); err != nil {
 		t.Fatal(err)
 	}
 	g, err := embed.OpenGGUFBytes(out.Bytes())
@@ -159,12 +161,12 @@ func near(a, b []float32) bool {
 }
 
 func TestRewrite_standardRecipe(t *testing.T) {
-	g, log := rewriteToGGUF(t, nil)
+	g, log := rewriteToGGUF(t, nil, headBF16)
 	_, vals := source(t)
 	if a, ok := g.Str("general.architecture"); !ok || a != "qwen35" {
 		t.Errorf("metadata: architecture %q %v", a, ok)
 	}
-	if !strings.Contains(log, "2 tensors to NVFP4, 4 kept") {
+	if !strings.Contains(log, "2 tensors quantized, 5 kept") {
 		t.Errorf("log: %s", log)
 	}
 	for name, in := range map[string]int{"blk.0.ffn_up.weight": 128, "blk.0.attn_qkv.weight": 192} {
@@ -174,7 +176,7 @@ func TestRewrite_standardRecipe(t *testing.T) {
 		}
 	}
 	// Kept tensors come through exactly; the narrow projection and ssm_alpha stay as they were.
-	for _, name := range []string{"token_embd.weight", "blk.0.attn_norm.weight", "blk.0.ssm_alpha.weight", "blk.0.attn_k.weight"} {
+	for _, name := range []string{"token_embd.weight", "output.weight", "blk.0.attn_norm.weight", "blk.0.ssm_alpha.weight", "blk.0.attn_k.weight"} {
 		if g.Has(name + ".scale") {
 			t.Errorf("%s was quantized", name)
 		}
@@ -196,7 +198,7 @@ func TestRewrite_importanceFromTheImatrix(t *testing.T) {
 		{Name: "blk.0.attn_qkv.weight", NPerRow: 64, NMat: 1, Sum2: make([]float32, 64), Counts: []float32{1}}, // wrong width: unused
 		{Name: "blk.0.ffn_up.weight", NPerRow: 128, NMat: 1, Sum2: loud, Counts: []float32{1}},
 	}}
-	g, log := rewriteToGGUF(t, imp)
+	g, log := rewriteToGGUF(t, imp, headBF16)
 	if !strings.Contains(log, "1 quantized without importance") || !strings.Contains(log, "blk.0.ffn_up.weight [5,128] nvfp4") {
 		t.Errorf("log: %s", log)
 	}
@@ -211,5 +213,42 @@ func TestRewrite_importanceFromTheImatrix(t *testing.T) {
 	wantQKV, _ := expected(t, vals["blk.0.attn_qkv.weight"], 192, nil)
 	if got := scaled(t, g, "blk.0.attn_qkv.weight"); !near(got, wantQKV) {
 		t.Error("attn_qkv: an imatrix entry of the wrong width should leave the standard recipe")
+	}
+}
+
+func TestRewrite_headQ6K(t *testing.T) {
+	_, vals := source(t)
+	loud := make([]float32, 256)
+	for i := range loud {
+		loud[i] = 1
+	}
+	loud[100] = 1e4
+	imp := &imatrix.File{Entries: []*imatrix.Entry{{Name: "output.weight", NPerRow: 256, NMat: 1, Sum2: loud, Counts: []float32{1}}}}
+	for _, tc := range []struct {
+		imp     *imatrix.File
+		wantImp string
+	}{{nil, "importance false"}, {imp, "importance true"}} {
+		g, log := rewriteToGGUF(t, tc.imp, headQ6K)
+		if !strings.Contains(log, "3 tensors quantized, 4 kept") || !strings.Contains(log, "output.weight [3,256] q6_k "+tc.wantImp) {
+			t.Errorf("log: %s", log)
+		}
+		if g.Has("output.weight.scale") {
+			t.Error("a Q6_K head has no .scale companion")
+		}
+		dims, got, err := g.Tensor("output.weight")
+		if err != nil || !slices.Equal(dims, []int{256, 3}) {
+			t.Fatalf("output.weight: dims %v, %v", dims, err)
+		}
+		// What loads is what the writer wrote, through aikit's own Q6_K decoder.
+		want := vals["output.weight"]
+		var e2, s2 float64
+		for i := range want {
+			d := float64(got[i] - want[i])
+			e2 += d * d
+			s2 += float64(want[i]) * float64(want[i])
+		}
+		if rel := math.Sqrt(e2 / s2); rel > 0.025 {
+			t.Errorf("imatrix %v: the Q6_K head loads with relative RMS error %.4f", tc.imp != nil, rel)
+		}
 	}
 }
