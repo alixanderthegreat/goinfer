@@ -1192,7 +1192,8 @@ query instruction prefix.
 
 **EmbeddingGemma 2** (`google/embeddinggemma-2`, text only) loads the same way, from its HF directory or
 `hf:google/embeddinggemma-2:safetensors`: `--embed-model ~/models/embeddinggemma-2`. It runs in float32, on the GPU
-when `--backend` is (or resolves to) `metal` on a Mac and otherwise on the CPU, and the startup line says which
+when `--backend` is (or resolves to) `metal` on a Mac or `cuda` (an input longer than the sliding window, 513 tokens,
+runs on the CPU there), and otherwise on the CPU, and the startup line says which
 (`--embed-quant` other than `f32` is refused), with a 768-wide vector that `dimensions` truncates to 512 and nothing
 else (any other width is a 400 naming 768 and 512). The model card also lists 256 and 128; measured here, they lost
 too much retrieval to offer (recall@10 0.89x and 0.68x of the full width on this repo's docs). Its quality depends on a task prompt, and the OpenAI shape has nowhere
@@ -1203,6 +1204,12 @@ for one, so it takes a non-standard field:
 - without `task`, `input_type` selects the model's `query` or `document` prompt;
 - with neither, **no prompt is applied**, which is what sentence-transformers does by default, so an unmodified OpenAI
   client gets the reference model's own output.
+
+A text input may be up to 8,192 tokens, the prompt and `<bos>`/`<eos>` included, or fewer with `--embed-max-tokens`
+(`513` keeps every input on the CUDA path). A longer input is a 400, since a silently cut input embeds a different text
+than the one sent, unless the request sends `"truncate": true` (TEI's and Ollama's field): then it is cut to the limit,
+the prompt and the text's first tokens kept, and `usage` counts the tokens embedded. The other encoders cut at their
+own max length and ignore `truncate`.
 
 **Images.** EmbeddingGemma 2 also embeds images into the same space as text, so text can find images and the other
 way round. An `input` element may be an image, in either of two shapes, mixed freely with plain strings in one
