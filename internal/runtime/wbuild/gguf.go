@@ -7,6 +7,7 @@ import (
 	"github.com/townsendmerino/aikit/linalg"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/decoder/config"
+	"github.com/townsendmerino/goinfer/decoder/quant"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 	"github.com/townsendmerino/goinfer/internal/runtime/giwcodec"
 )
@@ -171,7 +172,7 @@ func BuildWeightsFromGGUF(cfg *config.Config, arch *darch.Architecture, g *embed
 		if len(dims) != 2 || dims[0] != in || dims[1] != out {
 			return linalg.WeightMat{}, fmt.Errorf("decoder(gguf): %q dims %v, want [in=%d, out=%d]", name, dims, in, out)
 		}
-		q4k := mode == QuantQ4K && !g.Has(name+".scale")
+		q4k := mode == QuantQ4K && !ggufHasScale(g, name)
 		if q4k {
 			if wm, ok, err := q4kMat(g, name, out, in, rowSrc, native56); ok || err != nil {
 				return wm, err
@@ -199,7 +200,7 @@ func BuildWeightsFromGGUF(cfg *config.Config, arch *darch.Architecture, g *embed
 		if len(dims) != 2 || dims[0] != in || dims[1] != out {
 			return linalg.WeightMat{}, fmt.Errorf("decoder(gguf): %q dims %v, want [in=%d, out=%d]", name, dims, in, out)
 		}
-		q4k := mode == QuantQ4K && !g.Has(name+".scale")
+		q4k := mode == QuantQ4K && !ggufHasScale(g, name)
 		if q4k {
 			if wm, ok, err := q4kMat(g, name, out, in, rowSrc, native56); ok || err != nil {
 				return wm, err
@@ -433,28 +434,56 @@ func BuildWeightsFromGGUF(cfg *config.Config, arch *darch.Architecture, g *embed
 	return b.loadFamily()
 }
 
-// releaseTensor drops a converted tensor's pages, and its `.scale` companion's, from the mapping (GGUFFile.ReleaseTensors),
+// releaseTensor drops a converted tensor's pages, and its scale companion's (ggufScaleName), from the mapping (GGUFFile.ReleaseTensors),
 // so a build does not hold the whole source resident beside the weights built from it. Every builder that reads a tensor
 // releases it (TestWbuild_everyTensorReadReleases); the fit guard prices the source on that basis (ggufInFlightSourceBytes).
 // Advisory: a later read re-faults the same bytes.
 func releaseTensor(g *embed.GGUFFile, name string) {
-	_ = g.ReleaseTensors(name)            //nolint:errcheck // advisory; the name was just read
-	_ = g.ReleaseTensors(name + ".scale") //nolint:errcheck // absent on most tensors
+	_ = g.ReleaseTensors(name) //nolint:errcheck // advisory; the name was just read
+	if s, ok := ggufScaleName(g, name); ok {
+		_ = g.ReleaseTensors(s) //nolint:errcheck // advisory, as above
+	}
 }
 
-// GGUFScaledRowDequantizer wraps g.RowDequantizer(name) and, when a companion `<name>.scale` tensor is present (llama.cpp
-// PR #21445's GGUF NVFP4 per-tensor F32 [1] multiplier), scales each dequantized row in place before quantization.
+// ggufScaleNames are the names a weight's NVFP4 per-tensor scale may have: llama.cpp's (quant.NVFP4ScaleName), then the
+// appended `<name>.scale` goinfer wrote before #29.
+func ggufScaleNames(name string) [2]string {
+	return [2]string{quant.NVFP4ScaleName(name), name + ".scale"}
+}
+
+// ggufScaleName is the name of the scale tensor g holds for the weight, if any. Under llama.cpp's name only a [1] tensor
+// counts: other architectures keep different things at <base>.scale (gemma4's ffn_gate_inp.scale is the router's
+// per-channel scale, its ffn_down_exps.scale a per-expert one), which their builders read themselves.
+func ggufScaleName(g *embed.GGUFFile, name string) (string, bool) {
+	names := ggufScaleNames(name)
+	if d, ok := g.Dims(names[0]); ok && len(d) == 1 && d[0] == 1 {
+		return names[0], true
+	}
+	if g.Has(names[1]) {
+		return names[1], true
+	}
+	return "", false
+}
+
+func ggufHasScale(g *embed.GGUFFile, name string) bool {
+	_, ok := ggufScaleName(g, name)
+	return ok
+}
+
+// GGUFScaledRowDequantizer wraps g.RowDequantizer(name) and, when the weight has a per-tensor scale (llama.cpp PR #21445's
+// GGUF NVFP4 F32 [1] multiplier, named by ggufScaleName), scales each dequantized row in place before quantization.
 func GGUFScaledRowDequantizer(g *embed.GGUFFile, name string) ([]int, func(offset int, dst []float32) error, error) {
 	dims, into, err := g.RowDequantizer(name)
-	if err != nil || !g.Has(name+".scale") {
+	sName, ok := ggufScaleName(g, name)
+	if err != nil || !ok {
 		return dims, into, err
 	}
-	sDims, sData, sErr := g.Tensor(name + ".scale")
+	sDims, sData, sErr := g.Tensor(sName)
 	if sErr != nil {
-		return nil, nil, fmt.Errorf("decoder(gguf): %q: %w", name+".scale", sErr)
+		return nil, nil, fmt.Errorf("decoder(gguf): %q: %w", sName, sErr)
 	}
 	if len(sDims) != 1 || sDims[0] != 1 || len(sData) != 1 {
-		return nil, nil, fmt.Errorf("decoder(gguf): %q dims %v, want [1]", name+".scale", sDims)
+		return nil, nil, fmt.Errorf("decoder(gguf): %q dims %v, want [1]", sName, sDims)
 	}
 	scale := sData[0]
 	if scale == 1 {

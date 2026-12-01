@@ -94,3 +94,19 @@ func TestNVFP4ToGGMLBlocks_refuses(t *testing.T) {
 		wantErr(t, tc.name, err, tc.sub)
 	}
 }
+
+// TestNVFP4ScaleName: llama.cpp names an NVFP4 tensor's per-tensor F32 scale by swapping its ".weight" for ".scale"
+// (convert_hf_to_gguf's _repack_nvfp4; the loader's tn(..., "scale", i)), not by appending (#29).
+func TestNVFP4ScaleName(t *testing.T) {
+	for in, want := range map[string]string{
+		"blk.0.attn_q.weight":         "blk.0.attn_q.scale",
+		"blk.12.ffn_down.weight":      "blk.12.ffn_down.scale",
+		"blk.64.nextn.eh_proj.weight": "blk.64.nextn.eh_proj.scale",
+		"output.weight":               "output.scale",
+		"no_suffix":                   "no_suffix.scale",
+	} {
+		if got := NVFP4ScaleName(in); got != want {
+			t.Errorf("NVFP4ScaleName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

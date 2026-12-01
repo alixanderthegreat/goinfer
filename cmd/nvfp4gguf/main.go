@@ -1,6 +1,7 @@
 // Command nvfp4gguf rewrites a BF16 (or F16/F32) GGUF into an NVFP4 GGUF: ggml's GGML_TYPE_NVFP4 blocks with a
-// per-tensor F32 `<name>.scale`, which llama.cpp and goinfer both load. Given an importance matrix (llama.cpp's GGUF
-// imatrix format), each 16-value block's scale is chosen for the lowest importance-weighted error
+// per-tensor F32 scale named as llama.cpp names it (blk.0.attn_q.weight -> blk.0.attn_q.scale), which llama.cpp and
+// goinfer both load. Given an importance matrix (llama.cpp's GGUF imatrix format), each 16-value block's scale is chosen
+// for the lowest importance-weighted error
 // (quant.NVFP4QuantizeRow); without one it is the standard recipe.
 //
 //	nvfp4gguf -in MODEL-BF16.gguf [-imatrix FILE] [-head bf16|q6_k] -out MODEL-NVFP4.gguf [-j N]
@@ -163,7 +164,7 @@ func rewrite(src *ggufrw.File, imp *imatrix.File, w io.Writer, head string, jobs
 				}
 				return err
 			}},
-			ggufrw.Out{Name: t.Name + ".scale", Dims: []uint64{1}, Type: ggufrw.TypeF32, Size: 4, Write: func(w io.Writer) error {
+			ggufrw.Out{Name: quant.NVFP4ScaleName(t.Name), Dims: []uint64{1}, Type: ggufrw.TypeF32, Size: 4, Write: func(w io.Writer) error {
 				_, err := w.Write(binary.LittleEndian.AppendUint32(nil, math.Float32bits(*global)))
 				return err
 			}})
