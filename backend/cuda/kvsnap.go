@@ -11,6 +11,9 @@ import (
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/decoder/resident"
+	"github.com/townsendmerino/goinfer/internal/runtime/kvmgr"
+	"github.com/townsendmerino/goinfer/internal/runtime/residency"
 )
 
 // Prefix snapshots: a slot's KV rows in host memory, and back. It is CopyKV with
@@ -85,7 +88,7 @@ func (s *cudaKVSnapshot) Bytes() int64 { return s.bytes }
 // Serves implements decoder.ResidentKVSnapshot.
 func (s *cudaKVSnapshot) Serves(end int) bool {
 	r := s.r
-	if end <= 0 || end > s.rows || end%decoder.KVBlockRows != 0 || s.released.Load() {
+	if end <= 0 || end > s.rows || end%kvmgr.BlockRows != 0 || s.released.Load() {
 		return false
 	}
 	if len(s.rec) > 0 && end != s.rows {
@@ -112,10 +115,10 @@ func (s *cudaKVSnapshot) Release() {
 }
 
 // snapshotDecline is the refusal that needs no slot: the same ones CopyKV makes.
-func (r *cudaResident) snapshotDecline(end int) *decoder.KVCopyDecline {
+func (r *cudaResident) snapshotDecline(end int) *residency.KVCopyDecline {
 	switch {
 	case end > r.ctxCap:
-		return &decoder.KVCopyDecline{Reason: fmt.Sprintf("rows up to %d are past the %d-position cache", end, r.ctxCap)}
+		return &residency.KVCopyDecline{Reason: fmt.Sprintf("rows up to %d are past the %d-position cache", end, r.ctxCap)}
 	}
 	return nil
 }
@@ -184,7 +187,7 @@ func (r *cudaResident) segLayout(a, b, lo int) ([]snapLayer, int) {
 
 // KVSnapshotBytes implements decoder.ResidentKVSubsystem. A windowed layer's start is taken at its earliest, so it is an upper bound.
 func (r *cudaResident) KVSnapshotBytes(end int) int64 {
-	if end <= 0 || end%decoder.KVBlockRows != 0 || r.snapshotDecline(end) != nil {
+	if end <= 0 || end%kvmgr.BlockRows != 0 || r.snapshotDecline(end) != nil {
 		return 0
 	}
 	lo := 0
@@ -205,12 +208,12 @@ func (r *cudaResident) KVSnapshotRollback() int {
 }
 
 // SnapshotKV implements decoder.ResidentKVSubsystem.
-func (r *cudaResident) SnapshotKV(slot, end int) (decoder.ResidentKVSnapshot, error) {
+func (r *cudaResident) SnapshotKV(slot, end int) (resident.KVSnapshot, error) {
 	switch {
 	case slot < 0 || slot >= r.KVSlots():
 		return nil, fmt.Errorf("cuda: SnapshotKV slot %d of %d", slot, r.KVSlots())
-	case end <= 0 || end%decoder.KVBlockRows != 0:
-		return nil, fmt.Errorf("cuda: SnapshotKV rows [0, %d) are not whole %d-row blocks", end, decoder.KVBlockRows)
+	case end <= 0 || end%kvmgr.BlockRows != 0:
+		return nil, fmt.Errorf("cuda: SnapshotKV rows [0, %d) are not whole %d-row blocks", end, kvmgr.BlockRows)
 	}
 	if d := r.snapshotDecline(end); d != nil {
 		return nil, d
@@ -218,7 +221,7 @@ func (r *cudaResident) SnapshotKV(slot, end int) (decoder.ResidentKVSnapshot, er
 	var s *cudaKVSnapshot
 	err := r.do(func() error {
 		if r.kvFloor[slot] > 0 {
-			return &decoder.KVCopyDecline{Reason: fmt.Sprintf("slot %d's upload holds rows only for prefixes of at least %d", slot, r.kvFloor[slot])}
+			return &residency.KVCopyDecline{Reason: fmt.Sprintf("slot %d's upload holds rows only for prefixes of at least %d", slot, r.kvFloor[slot])}
 		}
 		var e error
 		s, e = r.snapshotKV(slot, end)
@@ -236,7 +239,7 @@ func (r *cudaResident) snapshotKV(slot, end int) (*cudaKVSnapshot, error) {
 	lo := 0
 	if r.kvWin {
 		if !decoder.KVWindowReusable(r.kvBases[slot], end, r.kvWindow) {
-			return nil, &decoder.KVCopyDecline{Reason: fmt.Sprintf("slot %d's windowed layers hold rows from %d; position %d needs them from %d; %s",
+			return nil, &residency.KVCopyDecline{Reason: fmt.Sprintf("slot %d's windowed layers hold rows from %d; position %d needs them from %d; %s",
 				slot, r.kvBases[slot], end, end-(r.kvWindow-1), r.kvBudgetText())}
 		}
 		lo = max(0, r.kvBases[slot], end-(r.kvWindow-1)-r.kvRollback())
@@ -319,13 +322,13 @@ func (r *cudaResident) downloadSeg(slot, a, b, lo int) (*snapSeg, error) {
 }
 
 // RestoreKV implements decoder.ResidentKVSubsystem.
-func (r *cudaResident) RestoreKV(h decoder.ResidentKVSnapshot, slot, end int) error {
+func (r *cudaResident) RestoreKV(h resident.KVSnapshot, slot, end int) error {
 	return r.RestoreKVTail(h, slot, 0, end)
 }
 
 // RestoreKVTail implements resident.KVTailRestorer: RestoreKV for a slot that holds the snapshot's rows [0, start) already. The rows
 // below start stay when the slot answers for them, as CopyDemotedKV keeps its destination's: a live slot that wrote at least that far.
-func (r *cudaResident) RestoreKVTail(h decoder.ResidentKVSnapshot, slot, start, end int) error {
+func (r *cudaResident) RestoreKVTail(h resident.KVSnapshot, slot, start, end int) error {
 	s, ok := h.(*cudaKVSnapshot)
 	switch {
 	case start < 0 || start > end || start%kvBlock != 0:
@@ -334,10 +337,10 @@ func (r *cudaResident) RestoreKVTail(h decoder.ResidentKVSnapshot, slot, start, 
 		return fmt.Errorf("cuda: RestoreKV of a snapshot another resident took")
 	case slot < 0 || slot >= r.KVSlots():
 		return fmt.Errorf("cuda: RestoreKV slot %d of %d", slot, r.KVSlots())
-	case end <= 0 || end%decoder.KVBlockRows != 0:
-		return fmt.Errorf("cuda: RestoreKV rows [0, %d) are not whole %d-row blocks", end, decoder.KVBlockRows)
+	case end <= 0 || end%kvmgr.BlockRows != 0:
+		return fmt.Errorf("cuda: RestoreKV rows [0, %d) are not whole %d-row blocks", end, kvmgr.BlockRows)
 	case !s.Serves(end):
-		return &decoder.KVCopyDecline{Reason: fmt.Sprintf("the snapshot's %d rows (windowed layers from %d) cannot serve a restore to %d, or the geometry changed", s.rows, s.lo, end)}
+		return &residency.KVCopyDecline{Reason: fmt.Sprintf("the snapshot's %d rows (windowed layers from %d) cannot serve a restore to %d, or the geometry changed", s.rows, s.lo, end)}
 	}
 	return r.do(func() error {
 		from := min(start, r.kvValid[slot]/kvBlock*kvBlock)
@@ -369,7 +372,7 @@ func (r *cudaResident) restoreKV(s *cudaKVSnapshot, slot, from, end int) error {
 		}
 		r.kvWriteFailed(w, lost)
 		if w.fresh || r.kvValid[slot] == valid {
-			return &decoder.KVCopyDecline{Reason: err.Error()}
+			return &residency.KVCopyDecline{Reason: err.Error()}
 		}
 		return err
 	}
