@@ -2131,7 +2131,9 @@
       "internal/runtime/modelload"
     ],
     "internal/app/klapp": [
-      "internal/kld"
+      "decoder",
+      "internal/kld",
+      "internal/testpath"
     ],
     "internal/app/loadflags": [
       "decoder",
