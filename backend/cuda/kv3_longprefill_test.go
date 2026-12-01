@@ -495,15 +495,16 @@ func TestMEM6_cudaPrefillAllocatesNoRowCopy(t *testing.T) {
 }
 
 // TestKV10_fusedPrefillRule is KV10-a's rule test (docs/measurements/kv10-2026-11/README.md): on a resident whose fused attention module loaded, useAttnFused answers
-// yes for exactly the head dims 64 and 128 of every width from 1 to 512, and no under an attention softcap. docs/measurements/kv10-2026-11/fused_census.py applies the
+// yes for exactly the head dims 64, 128 and 256 of every width from 1 to 512, and no under an attention softcap. docs/measurements/kv10-2026-11/fused_census.py applies the
 // same rule to the checkpoints' configs.
 func TestKV10_fusedPrefillRule(t *testing.T) {
 	const base = "../../testdata/llama-tiny"
 	requireDeviceAndFixture(t, base)
 	g := kv0LoadCtx(t, base, "f16", 128, kv0RandomTokens)
 	r := g.r
-	if r.bAttnFused64 == (Pipeline{}) || r.bAttnFused128 == (Pipeline{}) || !r.fastAttn {
-		t.Fatalf("VOID: the fused modules did not load (64 %v, 128 %v, fastAttn %v), so every answer would be no", r.bAttnFused64 != (Pipeline{}), r.bAttnFused128 != (Pipeline{}), r.fastAttn)
+	if r.bAttnFused64 == (Pipeline{}) || r.bAttnFused128 == (Pipeline{}) || r.bAttnFused256 == (Pipeline{}) || !r.fastAttn {
+		t.Fatalf("VOID: the fused modules did not load (64 %v, 128 %v, 256 %v, fastAttn %v), so every answer would be no", r.bAttnFused64 != (Pipeline{}),
+			r.bAttnFused128 != (Pipeline{}), r.bAttnFused256 != (Pipeline{}), r.fastAttn)
 	}
 	g.floorKnob("0") // fast kernels at any prompt length, so the floor does not answer for the head dim
 	r.passPromptLen = 4096
@@ -513,12 +514,14 @@ func TestKV10_fusedPrefillRule(t *testing.T) {
 			served = append(served, hd)
 		}
 	}
-	if !slices.Equal(served, []int{64, 128}) {
-		t.Errorf("the fused kernel serves head dims %v, want exactly [64 128]", served)
+	if !slices.Equal(served, []int{64, 128, 256}) {
+		t.Errorf("the fused kernel serves head dims %v, want exactly [64 128 256]", served)
 	}
 	r.attnCap = 30
-	if _, ok := r.useAttnFused(128, attnFusedMinRows); ok {
-		t.Errorf("the fused kernel serves head dim 128 under an attention softcap")
+	for _, hd := range []int{64, 128, 256} {
+		if _, ok := r.useAttnFused(hd, attnFusedMinRows); ok {
+			t.Errorf("the fused kernel serves head dim %d under an attention softcap", hd)
+		}
 	}
 	r.attnCap = 0
 	if _, ok := r.useAttnFused(128, attnFusedMinRows-1); ok {
