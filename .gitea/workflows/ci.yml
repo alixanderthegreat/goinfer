@@ -2,8 +2,10 @@
 # runners and marketplace actions; Gitea reads this folder instead of .github/workflows whenever it
 # exists, so they don't queue here, and upstream never touches it, so syncs don't conflict.
 #
-# No third-party actions: each job fetches the commit's archive from the forge's API ($GITEA_API,
-# set by the runner). GOTOOLCHAIN=local: the image's Go meets go.mod's minimum, and a job should not
+# No third-party actions: each job clones the repository from the forge ($GITEA_API, set by the
+# runner, less its /api/v1). A git clone, not an archive: the quality scans, the census and the
+# parity manifest ask git which files are committed and what changed since a noted commit. Blobs
+# are fetched on demand (--filter=blob:none), so the history costs little. GOTOOLCHAIN=local: the image's Go meets go.mod's minimum, and a job should not
 # download the toolchain line's newer one.
 #
 # Two jobs, not upstream's race-tested shards: the runner is shared with other repositories, so
@@ -22,9 +24,10 @@ jobs:
     steps:
       - name: fetch this commit
         run: |
-          curl -fsSL -H "Authorization: token $TOKEN" -o /tmp/src.tar.gz \
-            "$GITEA_API/repos/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz"
-          mkdir -p /tmp/src && tar -xzf /tmp/src.tar.gz -C /tmp/src --strip-components=1
+          git clone -q --filter=blob:none --no-checkout \
+            -c http.extraHeader="Authorization: token $TOKEN" \
+            "${GITEA_API%/api/v1}/$GITHUB_REPOSITORY.git" /tmp/src
+          git -C /tmp/src -c http.extraHeader="Authorization: token $TOKEN" checkout -q "$GITHUB_SHA"
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: test decoder and sampling
@@ -37,9 +40,10 @@ jobs:
     steps:
       - name: fetch this commit
         run: |
-          curl -fsSL -H "Authorization: token $TOKEN" -o /tmp/src.tar.gz \
-            "$GITEA_API/repos/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz"
-          mkdir -p /tmp/src && tar -xzf /tmp/src.tar.gz -C /tmp/src --strip-components=1
+          git clone -q --filter=blob:none --no-checkout \
+            -c http.extraHeader="Authorization: token $TOKEN" \
+            "${GITEA_API%/api/v1}/$GITHUB_REPOSITORY.git" /tmp/src
+          git -C /tmp/src -c http.extraHeader="Authorization: token $TOKEN" checkout -q "$GITHUB_SHA"
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: gofmt
