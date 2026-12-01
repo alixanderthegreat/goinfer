@@ -62,7 +62,9 @@ func snapSlackOf(sn resident.KVSubsystem) int {
 }
 
 // RestoreSnapshot restores a held snapshot's rows into the bound slot when that serves more of prompt than the slot's own rows do.
-func (h *Host) RestoreSnapshot(prompt []int, adapterID uint64, sc KVScope, acq *KVAcquired) {
+// With images it restores only rows before the first: there the ids are the text itself, while an image's placeholder ids are the
+// same for any picture, so a match over them says nothing about the rows. A conversation's first image turn resumes from its text.
+func (h *Host) RestoreSnapshot(prompt []int, imgs []ImageClaim, adapterID uint64, sc KVScope, acq *KVAcquired) {
 	sn := h.Snapshotter()
 	recurrent := h.hasRecurrentState()
 	if sn == nil || sc.Off || h.ShareOff || adapterID != 0 || h.ReuseDisabled || h.SnapshotsBlocked() || acq.Slot < 0 {
@@ -70,7 +72,11 @@ func (h *Host) RestoreSnapshot(prompt []int, adapterID uint64, sc KVScope, acq *
 	}
 	st := *h.KVSnaps
 	root := h.KVRootIn(0, sc.Namespace)
-	x, q := st.SelectRestore(root, prompt, acq.Reuse, h.PrefillTailMin, h.KVClassMap(), recurrent)
+	limit := len(prompt)
+	for _, c := range imgs {
+		limit = min(limit, c.Start)
+	}
+	x, q := st.SelectRestore(root, prompt, limit, acq.Reuse, h.PrefillTailMin, h.KVClassMap(), recurrent)
 	if x == nil {
 		return
 	}

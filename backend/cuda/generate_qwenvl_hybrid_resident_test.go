@@ -380,3 +380,96 @@ func TestGenerateQwenVL_hybridImageTurnsDraft(t *testing.T) {
 		t.Errorf("turn 2: drafted %v, plain %v", d2, plain)
 	}
 }
+
+// A conversation's first image turn resumes from its text turn: the text turn left a host snapshot of its prompt, the image arrives
+// past it, and the image turn restores the snapshot (rows before the image only) and prefills from there, as a served chat whose
+// user shows the model a picture after some text. Its tokens are those of the same prompt prefilled whole. Needs qwen3.5-0.8b with
+// its MTP head, as served:
+//
+//	GOINFER_QWEN35_08B=qwen3.5-0.8b-mtp-q8_0.gguf go test -tags 'cuda goinfer_testhooks' -run HybridFirstImageResumesText .
+func TestGenerateQwenVL_hybridFirstImageResumesText(t *testing.T) {
+	requireCUDADevice(t)
+	path := os.Getenv("GOINFER_QWEN35_08B")
+	if path == "" {
+		t.Skip("GOINFER_QWEN35_08B is not set")
+	}
+	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: "int4", RequireBackend: true, ResidentContext: 4096,
+		Knobs: &decoder.Knobs{"GOINFER_PREFILL_CHUNK": "256", "GOINFER_MTP": "1"}, KVHostBytes: 1 << 30})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer m.Close()
+	r := mustResident(t, m)
+	if !r.HybridMRoPEPrefill() || r.RecurrentCheckpointBytes() <= 0 {
+		t.Skip("the resident has no hybrid m-RoPE prefill or keeps no recurrent checkpoint on this build")
+	}
+	d, err := mtp.NewDrafter(m.Weights(), 3)
+	if err != nil {
+		t.Skipf("no MTP head: %v", err)
+	}
+	spec, err := m.NewBlockSpec(d, d.Taps())
+	if err != nil {
+		t.Fatalf("attach the MTP head: %v", err)
+	}
+	hidden, _, _, _, _, _, vocab := m.Dims()
+	imageToken := vocab - 1
+	text := func(seed, n int) []int {
+		ids := make([]int, n)
+		for i := range ids {
+			ids[i] = (seed + i*53 + 11) % (vocab - 1)
+		}
+		return ids
+	}
+	const side = 16
+	feats := make([]float32, side*side*hidden)
+	for i := range feats {
+		feats[i] = float32(i%193)/193*0.05 - 0.025
+	}
+	drain := func(toks <-chan int, g *decoder.Generation) []int {
+		var out []int
+		for tok := range toks {
+			out = append(out, tok)
+		}
+		if err := g.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	image := func(ns string, ids []int, pos, keep int) ([]int, *decoder.Generation) {
+		t.Helper()
+		ctx := decoder.WithKVScope(t.Context(), decoder.KVScope{Keep: keep, Namespace: ns})
+		toks, g := spec.GenerateQwenVLDeepstackSpans(ctx, ids, []decoder.ImageSpan{{Pos: pos, Len: side * side, Hash: 0x52}},
+			func() ([]float32, [][]float32, error) { return feats, nil, nil }, [][3]int{{1, 2 * side, 2 * side}}, 2, imageToken, 32,
+			decoder.SamplingParams{})
+		out := drain(toks, g)
+		if !g.ImgPrefillResident {
+			t.Fatalf("%s: not resident (%s)", ns, g.ImgPrefillDecline)
+		}
+		return out, g
+	}
+
+	// Turn 1, text alone: its prefill leaves a snapshot at a pass boundary before Keep.
+	p1 := text(1, 2400)
+	k1 := len(p1) - 4
+	toks, g1, err := spec.GenerateStream(decoder.WithKVScope(t.Context(), decoder.KVScope{Keep: k1, Namespace: "chat"}), p1, 16, decoder.SamplingParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain(toks, g1)
+
+	// Turn 2: a reply other than the one generated, then a message with the conversation's first image.
+	at := k1 + 3 + 40
+	p2 := slices.Concat(p1[:k1], text(4, 3), text(5, 40), slices.Repeat([]int{imageToken}, side*side), text(6, 120))
+	got, g2 := image("chat", p2, at, len(p2)-4)
+	t.Logf("turn 2: %d rows, image at %d, reused %d (checkpoint at %d)", len(p2), at, g2.PrefillReused, g2.CheckpointRestored)
+	if g2.PrefillReused == 0 || g2.PrefillReused > at {
+		t.Errorf("the first image turn reused %d rows; want the text turn's snapshot, before the image at %d", g2.PrefillReused, at)
+	}
+	cold, gc := image("cold", p2, at, 0)
+	if gc.PrefillReused != 0 {
+		t.Fatalf("the reference reused %d rows; it must prefill whole", gc.PrefillReused)
+	}
+	if !slices.Equal(got, cold) {
+		t.Errorf("resumed %v, whole-prompt prefill %v", got, cold)
+	}
+}

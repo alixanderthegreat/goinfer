@@ -314,8 +314,9 @@ func (s *Store) Stats() resident.KVSnapshotStats {
 	return out
 }
 
-// SelectRestore picks the best servable snapshot in s for prompt that beats currentReuse, recording decline counters when candidates fail window, class, or tail rules.
-func (s *Store) SelectRestore(root kvmgr.Root, prompt []int, currentReuse, minTail int, cm kvmgr.ClassMap, recurrent bool) (*Entry, int) {
+// SelectRestore picks the best servable snapshot in s for prompt that beats currentReuse and covers no more than limit rows,
+// recording decline counters when candidates fail window, class, or tail rules.
+func (s *Store) SelectRestore(root kvmgr.Root, prompt []int, limit, currentReuse, minTail int, cm kvmgr.ClassMap, recurrent bool) (*Entry, int) {
 	cands := s.Candidates(root, prompt)
 	if len(cands) == 0 {
 		return nil, 0
@@ -324,7 +325,7 @@ func (s *Store) SelectRestore(root kvmgr.Root, prompt []int, currentReuse, minTa
 	var sawWindow, sawClass bool
 	for _, c := range cands {
 		cq := min(c.LCP, c.Entry.Rows()) / kvmgr.BlockRows * kvmgr.BlockRows
-		cq = min(cq, (n-1)/kvmgr.BlockRows*kvmgr.BlockRows)
+		cq = min(cq, (n-1)/kvmgr.BlockRows*kvmgr.BlockRows, limit/kvmgr.BlockRows*kvmgr.BlockRows)
 		cq = cm.CapHit(n, cq)
 		if cq <= currentReuse {
 			continue
