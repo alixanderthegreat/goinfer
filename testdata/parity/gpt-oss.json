@@ -13,7 +13,7 @@
     "internal/runtime/families/arch_gpt_oss.go",
     "internal/runtime/wbuild/gguf_build_gptoss.go"
   ],
-  "deps_hash": "sha256:74d709d80d482025158750f6ccdfa733ca919a6e8f12ba911e82495f168db071",
+  "deps_hash": "sha256:48d35c2902a5fbf93c9c2a9c3edd8ae03cf983a6fc553e4e867ecbe0ea2d37cf",
   "status": "validated",
   "validated_at": "960ef65a7",
   "date": "2026-10-26",

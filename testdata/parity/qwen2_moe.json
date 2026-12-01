@@ -8,7 +8,7 @@
   "own": [
     "internal/runtime/families/arch_qwen2_moe.go"
   ],
-  "deps_hash": "sha256:30ae76d569738d07bfcd6db430c178eebb45ac0635fb53697bb94adb96ac2eac",
+  "deps_hash": "sha256:6056dbba66d6f801271ff122028e42a957aadb4d4f7803a0a34f484cd976d104",
   "status": "validated",
   "validated_at": "7b50947a",
   "date": "2026-10-05",
