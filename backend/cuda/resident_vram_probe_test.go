@@ -1232,13 +1232,13 @@ func TestSplitResident_pipelinedMatchesWhole(t *testing.T) {
 
 		// The block-spec seed an MTP head takes: PrefillSeedArgmax, pipelined, with the same capture.
 		whole.Reset()
-		wid, err := whole.PrefillSeedArgmax(emb[:n], 0)
+		wid, err := whole.PrefillSeedArgmax(context.Background(), emb[:n], 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		split.Reset()
 		before = split.pipelinedPrefills.Load()
-		sid, err := split.PrefillSeedArgmax(emb[:n], 0)
+		sid, err := split.PrefillSeedArgmax(context.Background(), emb[:n], 0)
 		if err != nil {
 			t.Fatal(err)
 		}

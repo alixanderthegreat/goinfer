@@ -1,6 +1,9 @@
 package decoder
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 // blockspecReuseStubHost is a ResidentDrafterHost that records every PrefillLastNArgmax call's
 // startPos and embedding count, and always answers with a fixed anchor — enough to drive
@@ -70,7 +73,7 @@ func TestBlockSpecGenerate_reusesDrafterContextOnExtension(t *testing.T) {
 	s := &BlockSpec{m: m, host: host, rd: drafter, dw: blockspecCommitStubWeights{blockspecStubWeights{blockSize: 8}}}
 
 	prompt1 := []int{1, 2, 3}
-	out1, _, err := s.generate(prompt1, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil)
+	out1, _, err := s.generate(context.Background(), prompt1, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil)
 	if err != nil {
 		t.Fatalf("first generate: %v", err)
 	}
@@ -78,7 +81,7 @@ func TestBlockSpecGenerate_reusesDrafterContextOnExtension(t *testing.T) {
 
 	// Second call: an extension by exactly one new token — the shape a real agent turn takes.
 	prompt2 := append(append([]int{}, committed...), 5)
-	if _, _, err := s.generate(prompt2, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil); err != nil {
+	if _, _, err := s.generate(context.Background(), prompt2, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil); err != nil {
 		t.Fatalf("second generate: %v", err)
 	}
 
@@ -142,7 +145,7 @@ func TestBlockSpecGenerate_declinesDrafterReuseAfterOtherWriter(t *testing.T) {
 	s := &BlockSpec{m: m, host: host, rd: drafter, dw: blockspecCommitStubWeights{blockspecStubWeights{blockSize: 8}}}
 
 	prompt1 := []int{1, 2, 3}
-	out1, _, err := s.generate(prompt1, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil)
+	out1, _, err := s.generate(context.Background(), prompt1, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil)
 	if err != nil {
 		t.Fatalf("first generate: %v", err)
 	}
@@ -155,7 +158,7 @@ func TestBlockSpecGenerate_declinesDrafterReuseAfterOtherWriter(t *testing.T) {
 
 	prompt2 := append(append([]int{}, committed...), 5)
 	firstGenCalls := len(host.seedCalls) // the first generate's seed and its trailing-token forward
-	if _, _, err := s.generate(prompt2, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil); err != nil {
+	if _, _, err := s.generate(context.Background(), prompt2, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil); err != nil {
 		t.Fatalf("second generate: %v", err)
 	}
 

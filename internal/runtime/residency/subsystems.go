@@ -182,7 +182,7 @@ func (NoopRuntime) VerifyCost() []float64                { return nil }
 func (NoopRuntime) DecodeVerifyDivergence() error        { return nil }
 func (NoopRuntime) EnterExactAttention() func()          { return noopLeave }
 func (NoopRuntime) SeedArgmaxAvailable() bool            { return false }
-func (NoopRuntime) PrefillSeedArgmax([][]float32, int) (int, error) {
+func (NoopRuntime) PrefillSeedArgmax(context.Context, [][]float32, int) (int, error) {
 	return 0, errSubsystemUnavailable
 }
 func (NoopRuntime) LastNArgmaxAvailable() bool { return false }

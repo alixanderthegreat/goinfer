@@ -32,7 +32,7 @@ func vlSpecOf(m *Model, ctx context.Context, sp SamplingParams) *specdecode.Pref
 	if sp.Temperature > 0 {
 		opt.sampler = ngramSamplerAdapter{NewSampler(sp)}
 	}
-	return &specdecode.PrefillDraft{Env: s.specEnv(width, fold, opt, nil), Taps: s.taps, Held: func() []int { return m.resHost().TakeDrafterHeld(s, s.held) }}
+	return &specdecode.PrefillDraft{Env: s.specEnv(ctx, width, fold, opt, nil), Taps: s.taps, Held: func() []int { return m.resHost().TakeDrafterHeld(s, s.held) }}
 }
 
 // vlSpecDecode is residentVLDecode's decode drafting with d, the rows past the prompt verified at their m-RoPE positions (shifted by

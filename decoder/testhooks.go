@@ -856,7 +856,7 @@ func (m *Model) ForgetResidentForTest() { m.resHost().ForgetIDs() }
 // GenerateFirstTokenForTest is BlockSpec.Generate that also returns when its first token was emitted, so a speed gate can time
 // decode apart from the prompt's prefill.
 func (s *BlockSpec) GenerateFirstTokenForTest(prompt []int, opt BlockSpecOptions) (out []int, rounds int, first time.Time, err error) {
-	out, rounds, err = s.generate(prompt, opt, func([]int) bool {
+	out, rounds, err = s.generate(context.Background(), prompt, opt, func([]int) bool {
 		if first.IsZero() {
 			first = time.Now()
 		}
@@ -869,7 +869,7 @@ func (s *BlockSpec) GenerateFirstTokenForTest(prompt []int, opt BlockSpecOptions
 // does: the loop returns early, committing nothing.
 func (s *BlockSpec) GenerateStopAfterForTest(prompt []int, opt BlockSpecOptions, emits int) ([]int, error) {
 	n := 0
-	out, _, err := s.generate(prompt, opt, func([]int) bool { n++; return n < emits })
+	out, _, err := s.generate(context.Background(), prompt, opt, func([]int) bool { n++; return n < emits })
 	return out, err
 }
 

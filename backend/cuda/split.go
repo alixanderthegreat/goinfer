@@ -660,9 +660,8 @@ func (s *splitResident) PrefillLastNArgmax(embeddings [][]float32, startPos int)
 // PrefillSeedArgmax runs a prompt through every range and returns its last row's argmax: the head runs over that row alone, where
 // PrefillLastNArgmax runs it over every row. It is PrefillLast and an argmax, as one device's is, so a block-spec seed (an MTP
 // head's, its taps armed) takes the pipelined prefill.
-func (s *splitResident) PrefillSeedArgmax(embeddings [][]float32, startPos int) (int, error) {
-	// No context, as one device's PrefillSeedArgmax: decoder.ResidentRuntimeSubsystem carries none.
-	row, err := s.PrefillLast(context.Background(), embeddings, startPos)
+func (s *splitResident) PrefillSeedArgmax(ctx context.Context, embeddings [][]float32, startPos int) (int, error) {
+	row, err := s.PrefillLast(ctx, embeddings, startPos)
 	if err != nil {
 		return 0, err
 	}
@@ -744,8 +743,8 @@ func (r splitRuntimeSub) DropFold() {
 }
 
 func (r splitRuntimeSub) SeedArgmaxAvailable() bool { return true }
-func (r splitRuntimeSub) PrefillSeedArgmax(embeddings [][]float32, startPos int) (int, error) {
-	return r.s.PrefillSeedArgmax(embeddings, startPos)
+func (r splitRuntimeSub) PrefillSeedArgmax(ctx context.Context, embeddings [][]float32, startPos int) (int, error) {
+	return r.s.PrefillSeedArgmax(ctx, embeddings, startPos)
 }
 
 func (r splitRuntimeSub) LastNArgmaxAvailable() bool { return true }

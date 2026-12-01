@@ -369,7 +369,7 @@ type RuntimeSubsystem interface {
 	// PrefillSeedArgmax runs the same batched forward and returns only the LAST row's argmax.
 	// The batched capture seam must be armed and filled exactly as PrefillLastNArgmax fills it.
 	SeedArgmaxAvailable() bool
-	PrefillSeedArgmax(embeddings [][]float32, startPos int) (int, error)
+	PrefillSeedArgmax(ctx context.Context, embeddings [][]float32, startPos int) (int, error)
 
 	LastNArgmaxAvailable() bool
 	PrefillLastNArgmax(embeddings [][]float32, startPos int) ([]int, error)

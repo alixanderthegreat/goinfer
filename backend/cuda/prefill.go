@@ -368,11 +368,9 @@ func (r *cudaResident) PrefillLastNArgmax(embeddings [][]float32, startPos int) 
 // ONE row (tailLastLogits), since the block-spec prompt seed needs only the last row's argmax. Heading all M rows
 // allocates M x vocab of logits on device and host (1.24 GB at a 2048-token prompt, vocab 151,936), and an OOM there can
 // leave the context launching kernels that "return SUCCESS and execute NOTHING" (prefillRun.prefillChunkCap).
-func (r *cudaResident) PrefillSeedArgmax(embeddings [][]float32, startPos int) (int, error) {
-	// No context: decoder.ResidentRuntimeSubsystem carries none, so a cancelled block-spec seed runs to completion. Known gap;
-	// closing it is an interface change (docs/code-notes/cuda.md#PrefillSeedArgmax: cancellation gap). The passes are
-	// PrefillLast's, so the seed writes the K/V and state a plain prefill of the prompt writes.
-	row, err := r.prefillChunked(context.Background(), embeddings, startPos, tailLastLogits, nil)
+func (r *cudaResident) PrefillSeedArgmax(ctx context.Context, embeddings [][]float32, startPos int) (int, error) {
+	// The passes are PrefillLast's, so the seed writes the K/V and state a plain prefill of the prompt writes, and a cancelled request's seed stops between them.
+	row, err := r.prefillChunked(ctx, embeddings, startPos, tailLastLogits, nil)
 	if err != nil {
 		return 0, err
 	}

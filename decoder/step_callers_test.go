@@ -201,7 +201,7 @@ func TestStepCallers_blockSpecFallbackCallLog(t *testing.T) {
 	m, be := loadWithCallLog(t)
 	host := &callLogHost{rf: be.rf, id: 7}
 	s := &BlockSpec{m: m, host: host, rd: blockspecEchoDrafter{id: 3}, dw: blockspecCommitStubWeights{blockspecStubWeights{blockSize: 8}}}
-	out, rounds, err := s.generate([]int{1, 2, 3}, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 14}, nil)
+	out, rounds, err := s.generate(context.Background(), []int{1, 2, 3}, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 14}, nil)
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -314,7 +314,7 @@ type callLogSeedHost struct{ *callLogHost }
 func (f callLogSeedHost) ResidentSubsystems() ResidentSubsystems { return runtimeSubsystems(f) }
 func (f callLogSeedHost) SeedArgmaxAvailable() bool              { return true }
 
-func (h callLogSeedHost) PrefillSeedArgmax(embs [][]float32, start int) (int, error) {
+func (h callLogSeedHost) PrefillSeedArgmax(_ context.Context, embs [][]float32, start int) (int, error) {
 	h.rf.log = append(h.rf.log, fmt.Sprintf("host PrefillSeedArgmax %d+%d", start, len(embs)))
 	return h.id, nil
 }
@@ -324,7 +324,7 @@ func TestStepCallers_blockSpecSeedCallLog(t *testing.T) {
 	m, be := loadWithCallLog(t)
 	host := callLogSeedHost{&callLogHost{rf: be.rf, id: 7}}
 	s := &BlockSpec{m: m, host: host, rd: blockspecEchoDrafter{id: 7}, dw: blockspecCommitStubWeights{blockspecStubWeights{blockSize: 8}}}
-	if _, _, err := s.generate([]int{1, 2, 3}, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil); err != nil {
+	if _, _, err := s.generate(context.Background(), []int{1, 2, 3}, BlockSpecOptions{VerifyWidth: 4, MaxTokens: 1}, nil); err != nil {
 		t.Fatalf("generate: %v", err)
 	}
 	got := strings.Join(be.rf.log, "; ")

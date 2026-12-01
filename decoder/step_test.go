@@ -141,7 +141,7 @@ func (f *stepLogResident) PrefillMRoPEDeepstackLast(ctx context.Context, es [][]
 	f.log("PrefillMRoPEDeepstackLast %s %d %v %s %d %d", stepEmbs(es), start, mp, stepEmbs(deep), lo, n)
 	return []float32{16}, nil
 }
-func (f *stepLogResident) PrefillSeedArgmax(es [][]float32, start int) (int, error) {
+func (f *stepLogResident) PrefillSeedArgmax(_ context.Context, es [][]float32, start int) (int, error) {
 	f.log("PrefillSeedArgmax %s %d", stepEmbs(es), start)
 	return 17, nil
 }

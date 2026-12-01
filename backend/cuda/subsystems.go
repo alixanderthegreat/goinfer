@@ -208,8 +208,8 @@ func (s cudaRuntimeSub) VerifyLastNLogits(embeddings [][]float32, startPos int) 
 }
 
 func (s cudaRuntimeSub) SeedArgmaxAvailable() bool { return true }
-func (s cudaRuntimeSub) PrefillSeedArgmax(embeddings [][]float32, startPos int) (int, error) {
-	return s.r.PrefillSeedArgmax(embeddings, startPos)
+func (s cudaRuntimeSub) PrefillSeedArgmax(ctx context.Context, embeddings [][]float32, startPos int) (int, error) {
+	return s.r.PrefillSeedArgmax(ctx, embeddings, startPos)
 }
 func (s cudaRuntimeSub) LastNArgmaxAvailable() bool { return true }
 func (s cudaRuntimeSub) PrefillLastNArgmax(embeddings [][]float32, startPos int) ([]int, error) {

@@ -1,6 +1,7 @@
 package decoder
 
 import (
+	"context"
 	"errors"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"testing"
@@ -51,7 +52,7 @@ func (s splitRuntime) PrepareRecurrentSpec(int) error {
 	s.r.prepared++
 	return nil
 }
-func (s splitRuntime) PrefillSeedArgmax([][]float32, int) (int, error) {
+func (s splitRuntime) PrefillSeedArgmax(context.Context, [][]float32, int) (int, error) {
 	s.r.seeds++
 	return 42, nil
 }
@@ -81,7 +82,7 @@ func TestBlockSpec_hostIsTheResident(t *testing.T) {
 	if s.recurrentFold(8) == nil {
 		t.Error("recurrentFold(8) is nil: the fold path the resident serves was not found")
 	}
-	id, err := s.seedAnchor([][]float32{{1}}, 0)
+	id, err := s.seedAnchor(context.Background(), [][]float32{{1}}, 0)
 	if err != nil || id != 42 || res.seeds != 1 {
 		t.Errorf("seedAnchor = (%d, %v) after %d logits-free seeds, want (42, nil) after 1", id, err, res.seeds)
 	}
