@@ -1,0 +1,81 @@
+# CI for this fork, on its own Gitea runner. Upstream's .github/workflows target GitHub's hosted
+# runners and marketplace actions; Gitea reads this folder instead of .github/workflows whenever it
+# exists, so they don't queue here, and upstream never touches it, so syncs don't conflict.
+#
+# No third-party actions: each job fetches the commit's archive from the forge's API ($GITEA_API,
+# set by the runner). GOTOOLCHAIN=local: the image's Go meets go.mod's minimum, and a job should not
+# download the toolchain line's newer one.
+#
+# Two jobs, not upstream's race-tested shards: the runner is shared with other repositories, so
+# this is one pass of everything without -race. The tests that need a GPU, and the checkpoint tests
+# behind realckpt, are not run here (realckpt is vetted, as upstream's lint does); the CUDA and
+# WebGPU modules are built and vetted, and their tests compiled.
+name: ci
+on: [push]
+env:
+  GOTOOLCHAIN: local
+  GOFLAGS: -buildvcs=false
+jobs:
+  # decoder and sampling: the two packages whose tests take longest, together.
+  decoder:
+    runs-on: golang
+    steps:
+      - name: fetch this commit
+        run: |
+          curl -fsSL -H "Authorization: token $TOKEN" -o /tmp/src.tar.gz \
+            "$GITEA_API/repos/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz"
+          mkdir -p /tmp/src && tar -xzf /tmp/src.tar.gz -C /tmp/src --strip-components=1
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: test decoder and sampling
+        working-directory: /tmp/src
+        run: go test -count=1 -timeout 28m -tags goinfer_testhooks ./decoder/ ./internal/runtime/sampling/
+
+  # Everything else: upstream's lint lane, the other packages' tests, and the backend modules.
+  rest:
+    runs-on: golang
+    steps:
+      - name: fetch this commit
+        run: |
+          curl -fsSL -H "Authorization: token $TOKEN" -o /tmp/src.tar.gz \
+            "$GITEA_API/repos/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz"
+          mkdir -p /tmp/src && tar -xzf /tmp/src.tar.gz -C /tmp/src --strip-components=1
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: gofmt
+        working-directory: /tmp/src
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then echo "gofmt needed on:"; echo "$unformatted"; exit 1; fi
+      - name: build and vet
+        working-directory: /tmp/src
+        run: |
+          go build ./...
+          go vet -tags goinfer_testhooks ./...
+          go vet -tags 'realckpt goinfer_testhooks' ./...
+          GOEXPERIMENT=simd go test -c -o /dev/null ./internal/vision
+      - name: quality scan
+        working-directory: /tmp/src
+        run: go test -count=1 -tags quality_scan ./internal/guard/qualityscan/
+      - name: script checks
+        working-directory: /tmp/src
+        run: |
+          python3 -B scripts/comment_census.py tree
+          python3 -B scripts/changelog.py render > /dev/null
+      - name: test (everything but decoder and sampling)
+        working-directory: /tmp/src
+        run: |
+          pkgs=$(go list ./... | grep -v -e '/goinfer/decoder$' -e '/goinfer/internal/runtime/sampling$')
+          go test -count=1 -timeout 25m -tags goinfer_testhooks $pkgs
+      # The backend modules resolve the root from this checkout through a workspace (go.work is
+      # not committed; upstream's CI makes one the same way).
+      - name: backend modules (build, vet, compile tests)
+        working-directory: /tmp/src
+        run: |
+          go work init . ./backend/cuda ./backend/webgpu
+          CGO_ENABLED=0 go build -tags 'cuda goinfer_testhooks' ./backend/cuda/...
+          go vet -tags 'cuda goinfer_testhooks' ./backend/cuda/...
+          go test -c -o /dev/null -tags 'cuda goinfer_testhooks' ./backend/cuda
+          go build -tags 'gpu goinfer_testhooks' ./backend/webgpu/...
+          go vet -tags 'gpu goinfer_testhooks' ./backend/webgpu/...
+          go test -c -o /dev/null -tags 'gpu goinfer_testhooks' ./backend/webgpu
