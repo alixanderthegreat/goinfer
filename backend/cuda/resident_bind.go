@@ -331,6 +331,10 @@ func (s *buildState) bindFastPrefill(r *cudaResident, m residentModel) {
 	// setting, never a serving one, since a verify on it is no longer bit for bit sequential decode.
 	tc := r.knobValue("GOINFER_CUDA_Q4K_TC")
 	r.q4kTC, r.q4kTCAll = (tc == "1" || tc == "all") && !m.ExactPrefill(), tc == "all"
+	// The fused prefill attention on a per-32 load: off unless GOINFER_CUDA_G32_FAST_ATTN=1 ("all" as for the q4k GEMM). Its
+	// kernels are bound below with the other fast levers.
+	fa := r.knobValue("GOINFER_CUDA_G32_FAST_ATTN")
+	r.g32Attn, r.g32AttnAll = (fa == "1" || fa == "all") && !m.ExactPrefill(), fa == "all"
 	r.bindQ4KTC()
 	r.gemmRowFree = false // set below if gemm_w4a8_tc80 loads
 	if m.ExactPrefill() { // Options.ExactPrefill: this model's prefill stays on the exact path

@@ -1036,14 +1036,18 @@ type prefillKernels struct {
 	bQ4KTC16, bQ4KTC32, bQ4KTC64 Pipeline
 	q4kTC, q4kTCPass             bool
 	q4kTCAll                     bool // GOINFER_CUDA_Q4K_TC=all: the every-row and verify passes too, for measurement only
-	q4kTCLaunches                int
-	prefillG32Ready              bool
-	bQKN                         Pipeline // batched per-head Q/K RMSNorm (qwen3 etc.); loaded with the batched set
-	bNormF32                     Pipeline // batched plain f32 RMSNorm for Gemma sandwich post-norms; loaded with the batched set
-	bLN                          Pipeline // batched mean-centered LayerNorm+quant (layernorm_quant.ptx) for Cohere/Command-R
-	zeroBias                     Buffer   // [hidden] zeros for bias-free layernorm_quant_batched
-	psScores, psSoftmax, psVsum  Pipeline // the exact batched-prefill attention past attn_batched's shared-memory bound (prefill_splitkv.cu)
-	psLaunches                   int      // launch groups of it, for tests
+	// g32Attn is GOINFER_CUDA_G32_FAST_ATTN: a per-32 load's ordinary prompt prefill may take the fused attention (attn_fused), which
+	// forceExactKernels otherwise keeps off for every per-32 pass. g32AttnPass says this pass may (choosePassKernels); g32AttnAll
+	// (=all) also gives it the decode-identical passes, for measurement only.
+	g32Attn, g32AttnAll, g32AttnPass bool
+	q4kTCLaunches                    int
+	prefillG32Ready                  bool
+	bQKN                             Pipeline // batched per-head Q/K RMSNorm (qwen3 etc.); loaded with the batched set
+	bNormF32                         Pipeline // batched plain f32 RMSNorm for Gemma sandwich post-norms; loaded with the batched set
+	bLN                              Pipeline // batched mean-centered LayerNorm+quant (layernorm_quant.ptx) for Cohere/Command-R
+	zeroBias                         Buffer   // [hidden] zeros for bias-free layernorm_quant_batched
+	psScores, psSoftmax, psVsum      Pipeline // the exact batched-prefill attention past attn_batched's shared-memory bound (prefill_splitkv.cu)
+	psLaunches                       int      // launch groups of it, for tests
 	// L2: the fused prefill attention, one instantiation per supported head
 	// dim. Zero-valued unless GOINFER_CUDA_FAST_PREFILL selected it AND the module loaded; every selection site
 	// treats the zero Pipeline as "use attn_batched".
