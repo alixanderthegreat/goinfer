@@ -166,7 +166,8 @@ func prefillG32Rig(t *testing.T) (*decoder.Model, *cudaResident) {
 }
 
 // g32TestWeight builds an N x K weight of the given kind in the layout the resident uploads: Q4_K's 144-byte and Q5_K's
-// 176-byte blocks with sane f16 d/dmin, Q6_K in q6kPlanes' planes with sane f16 d, int8 words with f32 row scales.
+// 176-byte blocks with sane f16 d/dmin, Q6_K in q6kPlanes' and IQ3_S in iq3sPlanes' planes with sane f16 d, int8 words with f32
+// row scales.
 func g32TestWeight(rf *cudaResident, rng *rand.Rand, kind string, N, K int) cudaWQ {
 	nSB := K / 256
 	half := func() uint32 { return uint32(0x1400 + rng.Intn(0x0c00)) } // positive f16 in about [0.001, 0.03]
@@ -191,6 +192,15 @@ func g32TestWeight(rf *cudaResident, rng *rand.Rand, kind string, N, K int) cuda
 		w := words((210*T + 3) / 4)
 		for g := range T {
 			byteOff := 208*T + 2*g
+			sh := uint(byteOff%4) * 8
+			w[byteOff/4] = w[byteOff/4]&^(0xffff<<sh) | half()<<sh
+		}
+		wt.W = rf.tupu32(w)
+	case "iq3s":
+		T := N * nSB
+		w := words((110*T + 3) / 4)
+		for g := range T {
+			byteOff := 108*T + 2*g
 			sh := uint(byteOff%4) * 8
 			w[byteOff/4] = w[byteOff/4]&^(0xffff<<sh) | half()<<sh
 		}
@@ -227,7 +237,7 @@ func sameBits32(a, b []float32) int {
 }
 
 // TestPrefillG32_rowsMatchDecode: each per-32 rows GEMV (prefill_g32.cu) equals its decode kernel (doG, one launch per activation
-// row) bit for bit, for Q4_K, Q5_K, Q6_K and int8, at M = 1..33 (inside and across the MT tile), N with a ragged last warp and
+// row) bit for bit, for Q4_K, Q5_K, Q6_K, IQ3_S and int8, at M = 1..33 (inside and across the MT tile), N with a ragged last warp and
 // block, K from one super-block to the FFN width, with and without a bias, writing and accumulating. The batched quantizer
 // produces both arms' activations, so a quantizer difference cannot hide here; TestPrefillG32_quantizersMatchDecode checks it.
 func TestPrefillG32_rowsMatchDecode(t *testing.T) {
@@ -240,7 +250,7 @@ func TestPrefillG32_rowsMatchDecode(t *testing.T) {
 		for _, N := range []int{1, 15, 1001} {
 			bias := g32Floats(rng, N, 0.5)
 			init := g32Floats(rng, maxM*N, 1)
-			for _, kind := range []string{"q4k", "q5k", "q6k", "int8"} {
+			for _, kind := range []string{"q4k", "q5k", "q6k", "iq3s", "int8"} {
 				err := rf.do(func() error {
 					wt := g32TestWeight(rf, rng, kind, N, K)
 					xb, aq, as := rf.tup32(x), rf.ti(maxM*K/4), rf.tf(maxM*rf.actScaleLen(K))

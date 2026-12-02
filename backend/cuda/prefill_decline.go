@@ -171,10 +171,10 @@ func nonBatchableKind(Ly *cudaLayer, actG32 bool) string {
 }
 
 // batchableKind reports whether bGemvRows has a batched GEMV for a weight of this kind: int4 and int8 under per-vector
-// activations, the q4k lane's Q4_K, Q5_K, Q6_K and int8 under per-32 (prefill_g32.cu has no int4 twin).
+// activations, the q4k lane's Q4_K, Q5_K, Q6_K, IQ3_S and int8 under per-32 (prefill_g32.cu has no int4 twin).
 func batchableKind(kind string, actG32 bool) bool {
 	if actG32 {
-		return kind == "q4k" || kind == "q5k" || kind == "q6k" || kind == "int8"
+		return kind == "q4k" || kind == "q5k" || kind == "q6k" || kind == "iq3s" || kind == "int8"
 	}
 	return kind == "int4" || kind == "int8"
 }

@@ -605,9 +605,10 @@ type decodeKernels struct {
 	// gemvQ4K is actgroup.cu's gemv_q4k_g32: native GGUF Q4_K weights (--quant q4k), bound only
 	// under per-32 activations, the only mode that carries the per-group activation sums it needs.
 	gemvQ4K Pipeline
-	// gemvQ5K / gemvQ6K are actgroup.cu's gemv_q5k_g32 / gemv_q6k_g32: the file's own Q5_K blocks and Q6_K planes (q6kPlanes)
-	// for the int8 copies of a q4k load (decoder.Model.KQuantNative), launchgeom.KQuantGemvRows rows a warp. Bound with gemvQ4K.
-	gemvQ5K, gemvQ6K Pipeline
+	// gemvQ5K / gemvQ6K / gemvIQ3S are actgroup.cu's gemv_q5k_g32 / gemv_q6k_g32 / gemv_iq3s_g32: the file's own Q5_K blocks, Q6_K
+	// planes (q6kPlanes) and IQ3_S planes (iq3sPlanes) for the int8 copies of a q4k load (decoder.Model.KQuantNative),
+	// launchgeom.KQuantGemvRows rows a warp. Bound with gemvQ4K.
+	gemvQ5K, gemvQ6K, gemvIQ3S Pipeline
 	// kquantAlt pairs each native weight with its int8 copy when kquantKeepInt8ForTest held at the build; nil otherwise.
 	kquantAlt [][2]cudaWQ
 	// fQKVg32 / fGUg32 are actgroup.cu's fused_rms_qkv_g32 / fused_rms_gu_g32: the per-32 twins of

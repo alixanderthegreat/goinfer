@@ -490,6 +490,8 @@ func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst
 		return r.launch(r.bQ5KRows, cfg, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
 	case "q6k":
 		return r.launch(r.bQ6KRows, cfg, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
+	case "iq3s":
+		return r.launch(r.bIQ3SRows, cfg, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
 	case "int8":
 		if r.q4kTCPass && r.bW8TC64 != (Pipeline{}) {
 			// gemm_w8a8_g32_tc80: the int8 weights' tensor-core GEMM, under the same rule as the q4k one above.
@@ -507,5 +509,5 @@ func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst
 		return r.launch(r.bW8G32Rows, cfg, Arg(wt.W), Arg(a), Arg(wt.ws), Arg(as), bias,
 			n, gpu.ArgValue(int32(wt.K/4)), m, Arg(dst), gpu.ArgValue(accum))
 	}
-	return fmt.Errorf("cuda prefill: the per-32 batched GEMV takes q4k, q5k, q6k or int8, got %q", wt.kind)
+	return fmt.Errorf("cuda prefill: the per-32 batched GEMV takes q4k, q5k, q6k, iq3s or int8, got %q", wt.kind)
 }

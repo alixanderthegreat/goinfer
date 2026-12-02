@@ -4,6 +4,7 @@ package kernels
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand"
@@ -547,4 +548,205 @@ func TestKSO1C_referenceMatchesAikit(t *testing.T) {
 		}
 		t.Logf("O1C-G1 reference: %s, within 1e-6 of aikit on %d Q5_K and %d Q6_K tensors", name, checked["q5k"], checked["q6k"])
 	}
+}
+
+// iq3sGGUF is a one-tensor GGUF of IQ3_S blocks raw over [K, N] (GGUF order), for aikit's reader to dequantize.
+func iq3sGGUF(raw []byte, N, K int) []byte {
+	le := binary.LittleEndian
+	b := le.AppendUint32([]byte("GGUF"), 3)
+	b = le.AppendUint64(b, 1)
+	b = le.AppendUint64(b, 0)
+	b = le.AppendUint64(b, 1)
+	b = append(b, 'w')
+	b = le.AppendUint32(b, 2)
+	b = le.AppendUint64(b, uint64(K))
+	b = le.AppendUint64(b, uint64(N))
+	b = le.AppendUint32(b, 21)
+	b = le.AppendUint64(b, 0)
+	for len(b)%32 != 0 {
+		b = append(b, 0)
+	}
+	return append(b, raw...)
+}
+
+// iq3sAikit is aikit's own dequantization of IQ3_S blocks raw (N rows over K), row-major.
+func iq3sAikit(t *testing.T, raw []byte, N, K int) []float32 {
+	t.Helper()
+	g, err := embed.OpenGGUFBytes(iq3sGGUF(raw, N, K))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	_, into, err := g.RowDequantizer("w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make([]float32, N*K)
+	if err := into(0, out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// iq3sGridFromAikit reads ggml's iq3s_grid back out of aikit's dequantization: blocks of d = 1, every scale nibble 0 (a group
+// scale of 1) and no signs put grid entry m·64 + c of block m at elements 4c..4c+3, so this table is independent of actgroup.cu's.
+func iq3sGridFromAikit(t *testing.T) [512][4]int {
+	t.Helper()
+	raw := make([]byte, 8*110)
+	for m := range 8 {
+		b := raw[m*110:]
+		b[0], b[1] = 0x00, 0x3c // f16 1.0
+		for c := range 64 {
+			idx := m*64 + c
+			b[2+c] = byte(idx)
+			b[66+c/8] |= byte(idx>>8) << (c % 8)
+		}
+	}
+	w := iq3sAikit(t, raw, 1, 8*256)
+	var grid [512][4]int
+	for i := range grid {
+		for e := range 4 {
+			grid[i][e] = int(w[4*i+e])
+		}
+	}
+	return grid
+}
+
+// iq3sRow decodes one row's IQ3_S blocks r into out from grid, with a planted defect when plant is non-zero: (1) the signs
+// dropped; (2) the grid index's ninth bit (qh) dropped; (3) each group read with its neighbour's scale nibble.
+func iq3sRow(grid *[512][4]int, r []byte, out []float64, plant int) {
+	for sb := range len(r) / 110 {
+		b := r[sb*110 : (sb+1)*110]
+		d := ksA1HalfVal(uint16(b[0]) | uint16(b[1])<<8)
+		for j := range 8 {
+			js := j
+			if plant == 3 {
+				js ^= 1
+			}
+			db := d * float64(1+2*int((b[106+js/2]>>(4*(js%2)))&15))
+			for c := range 8 {
+				idx := int(b[2+8*j+c])
+				if plant != 2 {
+					idx |= int((b[66+j]>>c)&1) << 8
+				}
+				for e := range 4 {
+					p := 32*j + 4*c + e
+					v := db * float64(grid[idx][e])
+					if plant != 1 && (b[74+p/8]>>(p%8))&1 == 1 {
+						v = -v
+					}
+					out[256*sb+p] = v
+				}
+			}
+		}
+	}
+}
+
+// iq3sRef is the float64 reference of an N-row IQ3_S GEMV over the per-32 codes and scales (iq3sRow), with plant 1-3 as
+// iq3sRow's or (4) every row read one block late. It returns the outputs and each row's Σ|w·a|.
+func iq3sRef(grid *[512][4]int, raw []byte, N, K int, codes []int8, scales []float32, plant int) (want, bar []float64) {
+	nSB := K / 256
+	want, bar = make([]float64, N), make([]float64, N)
+	wrow := make([]float64, K)
+	for n := range N {
+		r := slices.Clone(raw[n*nSB*110 : (n+1)*nSB*110])
+		if plant == 4 && nSB > 1 {
+			r = append(r[110:], r[:110]...)
+		}
+		iq3sRow(grid, r, wrow, plant)
+		for k := range K {
+			x := wrow[k] * float64(codes[k]) * float64(scales[k/32])
+			want[n] += x
+			bar[n] += math.Abs(x)
+		}
+	}
+	return want, bar
+}
+
+// iq3sPlanesRef lays out IQ3_S blocks (T = len(raw)/110) as iq3sPlanes does, written independently of streamKQuant: qs, qh,
+// signs, scales, d, each over the whole weight.
+func iq3sPlanesRef(raw []byte) []uint8 {
+	T := len(raw) / 110
+	out := make([]uint8, T*110)
+	for g := range T {
+		b := raw[g*110 : (g+1)*110]
+		copy(out[g*64:], b[2:66])
+		copy(out[T*64+g*8:], b[66:74])
+		copy(out[T*72+g*32:], b[74:106])
+		copy(out[T*104+g*4:], b[106:110])
+		copy(out[T*108+g*2:], b[0:2])
+	}
+	return out
+}
+
+// gemv_iq3s_g32 against iq3sRef at block counts 1, 2, 3, 5, 20 and 68 (the 27B's widths: 5120 and 17408), a row count that leaves
+// a partial block of rows, with bias and accumulate, every row within G-Q1's bar. iq3sRef's decoding first equals aikit's,
+// element for element, and each planted reference is red against the kernel.
+func TestIQ3S_decodeGemv(t *testing.T) {
+	ctx, _, launch := actGroupHarness(t)
+	grid := iq3sGridFromAikit(t)
+	rng := rand.New(rand.NewSource(62))
+	const N = 8*launchgeom.KQuantGemvRows*3 + 5
+	worst := 0.0
+	plantMin := map[int]float64{1: math.Inf(1), 2: math.Inf(1), 3: math.Inf(1), 4: math.Inf(1)}
+	for _, nSB := range []int{1, 2, 3, 5, 20, 68} {
+		K := 256 * nSB
+		raw := make([]byte, N*nSB*110)
+		rng.Read(raw)
+		for o := 0; o < len(raw); o += 110 {
+			h := 0x2000 + uint16(rng.Intn(0x0800)) // f16 in [2^-7, 2^-6)
+			raw[o], raw[o+1] = byte(h), byte(h>>8)
+		}
+		wa, wrow := iq3sAikit(t, raw, N, K), make([]float64, K)
+		for n := range N {
+			iq3sRow(&grid, raw[n*nSB*110:(n+1)*nSB*110], wrow, 0)
+			for k := range K {
+				if wrow[k] != float64(wa[n*K+k]) {
+					t.Fatalf("NB=%d row %d element %d: iq3sRow %v, aikit %v", nSB, n, k, wrow[k], wa[n*K+k])
+				}
+			}
+		}
+		av := outlierVec(rng, K)
+		aC, aSc := quantG32Go(av)
+		nG := K / 32
+		aBuf := make([]float32, 2*nG)
+		copy(aBuf, aSc)
+		bias, dst0 := make([]float32, N), make([]float32, N)
+		for i := range bias {
+			bias[i], dst0[i] = float32(rng.NormFloat64()), float32(rng.NormFloat64())
+		}
+		want, bar := iq3sRef(&grid, raw, N, K, aC, aSc, 0)
+		dw := upload(t, ctx, iq3sPlanesRef(raw))
+		da, das, db, dd := upload(t, ctx, packActI8(aC)), upload(t, ctx, aBuf), upload(t, ctx, bias), upload(t, ctx, dst0)
+		cfg := gc.LaunchConfig{GridX: uint32(launchgeom.KQuantGemvGridX(N)), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
+		launch("gemv_iq3s_g32", cfg, gc.Arg(dw), gc.Arg(da), gc.Arg(das), gc.Arg(db),
+			gc.ArgValue(int32(N)), gc.ArgValue(int32(nSB)), gc.Arg(dd), gc.ArgValue(int32(1)))
+		got := download(t, dd, N)
+		for n := range N {
+			g := float64(got[n]) - float64(dst0[n]) - float64(bias[n])
+			e := math.Abs(g-want[n]) / (bar[n] + 1e-30)
+			if math.IsNaN(e) || e > 1e-5 {
+				t.Fatalf("NB=%d row %d: |err|/Σ|w·a| %.3g > 1e-5 (got %v, want %v)", nSB, n, e, g, want[n])
+			}
+			worst = max(worst, e)
+		}
+		for p := range plantMin {
+			if p == 4 && nSB == 1 {
+				continue // a one-block row has no neighbour to shift into
+			}
+			pw, pb := iq3sRef(&grid, raw, N, K, aC, aSc, p)
+			red := 0.0
+			for n := range N {
+				g := float64(got[n]) - float64(dst0[n]) - float64(bias[n])
+				red = max(red, math.Abs(g-pw[n])/(pb[n]+1e-30))
+			}
+			plantMin[p] = min(plantMin[p], red)
+		}
+	}
+	for p, v := range plantMin {
+		if !(v > 1e-5) {
+			t.Errorf("plant %d is not red at every shape: smallest worst |err|/Σ|w·a| %.3g", p, v)
+		}
+	}
+	t.Logf("gemv_iq3s_g32: worst |err|/Σ|w·a| %.3g (bar 1e-5); plants' smallest reds %v", worst, plantMin)
 }
