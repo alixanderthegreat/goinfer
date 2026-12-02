@@ -28,7 +28,7 @@ func Refusal(w *darch.Weights) string {
 	switch {
 	case w == nil:
 		return "no weights"
-	case w.HostReleased != "":
+	case w.Released() != nil:
 		return "already released"
 	}
 	for i := range w.Layers {
@@ -83,8 +83,7 @@ func Release(w *darch.Weights, why string) (int64, string) {
 		}
 	}
 	w.KQuant = nil
-	w.ReleasedDenseBytes = before
-	w.HostReleased = why
+	w.MarkHostReleased(why, before)
 	return dropped, ""
 }
 

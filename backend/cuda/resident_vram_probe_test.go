@@ -1872,10 +1872,10 @@ func TestHostRelease_residentKeepsServing(t *testing.T) {
 
 	kept := load(decoder.Knobs{})
 	released := load(decoder.Knobs{"GOINFER_RESIDENT_RELEASE_HOST": "1"})
-	if why := kept.Weights().HostReleased; why != "" {
+	if why, _, ok := kept.Weights().HostRelease(); ok {
 		t.Fatalf("released without the knob: %s", why)
 	}
-	if released.Weights().HostReleased == "" {
+	if _, _, ok := released.Weights().HostRelease(); !ok {
 		t.Fatal("the knob released nothing")
 	}
 	if l := &released.Weights().Layers[0]; l.Delta != nil && l.Delta.InProjQKV.Rows() != 0 {

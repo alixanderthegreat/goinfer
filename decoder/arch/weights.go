@@ -1,9 +1,6 @@
 package arch
 
 import (
-	"errors"
-	"fmt"
-
 	"github.com/townsendmerino/aikit/embed"
 	"github.com/townsendmerino/aikit/linalg"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
@@ -162,26 +159,6 @@ type Weights struct {
 	// MTP is the checkpoint's multi-token-prediction (NextN) draft head, loaded only when the load asks for it (GOINFER_MTP)
 	// and the checkpoint carries one; nil otherwise. The main forward never reads it.
 	MTP *MTPWeights
-
-	// HostReleased is why the per-layer matrices were dropped once a resident build held them on the device
-	// (internal/runtime/hostrelease), "" while the host copy is kept. The CPU layer walkers refuse a forward once it is set.
-	HostReleased string
-	// ReleasedDenseBytes is memprice.WeightBytesSplit's dense figure from before the release, which it reports afterwards so a
-	// loaded model's footprint reads the same.
-	ReleasedDenseBytes int64
-}
-
-// ErrHostReleased is what a CPU forward over a released model returns (wrapped with the reason): the per-layer matrices it
-// would read are gone.
-var ErrHostReleased = errors.New("the host copy of the layer weights was released after the resident build (GOINFER_RESIDENT_RELEASE_HOST); " +
-	"this call needs the CPU forward")
-
-// Released is ErrHostReleased wrapped with why the host copy went, or nil while it is kept.
-func (w *Weights) Released() error {
-	if w.HostReleased == "" {
-		return nil
-	}
-	return fmt.Errorf("%w: %s", ErrHostReleased, w.HostReleased)
 }
 
 // MTPWeights is a NextN/MTP draft head: one decoder block the target was trained with, predicting the token after next from the
