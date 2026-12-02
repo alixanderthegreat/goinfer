@@ -51,6 +51,14 @@ func (b *ggufBuild) loadQwen35(q *archparts.Qwen35Params) (*darch.Weights, error
 	wrapQ := func(f []float32, out, in int) linalg.WeightMat {
 		return b.h.QuantizeLayerWM(linalg.WrapF32(f, out, in), quant, needCanonical, skipRow4)
 	}
+	// Under q4k a Q4_K projection keeps its own super-blocks (streamMat, then q4kMat): the dequantize, un-tile and
+	// re-quantize path above would widen it to int8. The V-head un-tile moves whole rows of attn_qkv's V block and of
+	// attn_gate, so it becomes a row map (untiledVRow); ssm_out's un-tile moves columns across Q4_K's 256-wide blocks and
+	// stays on that path. A tensor that is not Q4_K falls back to int8 inside streamMat, as on every other family.
+	q4kRows := func(name string, out, in int, row func(r int) int) (linalg.WeightMat, error) {
+		return streamMat(name, out, in, QuantQ4K, func(r int) int { return row(r) * in })
+	}
+	untiled := func(r int) int { return untiledVRow(r, numK, vpk, hvd) }
 	// loadQ35Into loads the block whose tensors are prefixed p into l: a Gated DeltaNet block when linear, else a gated
 	// full-attention one, with the family's FFN either way.
 	loadQ35Into := func(l *darch.LayerWeights, p string, linear bool, i int) error {
@@ -65,20 +73,35 @@ func (b *ggufBuild) loadQwen35(q *archparts.Qwen35Params) (*darch.Weights, error
 		}
 		if linear {
 			d := &archparts.DeltaNetWeights{}
-			// in_proj_qkv (attn_qkv): only the V output rows are tiled; q/k untouched.
-			qkv, err := f32mat(p+"attn_qkv.weight", convDim, hidden)
-			if err != nil {
-				return err
+			if quant == QuantQ4K {
+				var err error
+				if d.InProjQKV, err = q4kRows(p+"attn_qkv.weight", convDim, hidden, func(r int) int {
+					if r < 2*keyDim {
+						return r
+					}
+					return 2*keyDim + untiled(r-2*keyDim)
+				}); err != nil {
+					return err
+				}
+				if d.InProjZ, err = q4kRows(p+"attn_gate.weight", valueDim, hidden, untiled); err != nil {
+					return err
+				}
+			} else {
+				// in_proj_qkv (attn_qkv): only the V output rows are tiled; q/k untouched.
+				qkv, err := f32mat(p+"attn_qkv.weight", convDim, hidden)
+				if err != nil {
+					return err
+				}
+				vOff := 2 * keyDim * hidden
+				copy(qkv[vOff:], UntileVHeads(qkv[vOff:], 1, numK, vpk, hvd, hidden))
+				d.InProjQKV = wrapQ(qkv, convDim, hidden)
+				// in_proj_z (attn_gate): all rows tiled.
+				z, err := f32mat(p+"attn_gate.weight", valueDim, hidden)
+				if err != nil {
+					return err
+				}
+				d.InProjZ = wrapQ(UntileVHeads(z, 1, numK, vpk, hvd, hidden), valueDim, hidden)
 			}
-			vOff := 2 * keyDim * hidden
-			copy(qkv[vOff:], UntileVHeads(qkv[vOff:], 1, numK, vpk, hvd, hidden))
-			d.InProjQKV = wrapQ(qkv, convDim, hidden)
-			// in_proj_z (attn_gate): all rows tiled.
-			z, err := f32mat(p+"attn_gate.weight", valueDim, hidden)
-			if err != nil {
-				return err
-			}
-			d.InProjZ = wrapQ(UntileVHeads(z, 1, numK, vpk, hvd, hidden), valueDim, hidden)
 			// in_proj_a / in_proj_b (ssm_alpha/ssm_beta): one row per value head (hd=1).
 			a, err := f32mat(p+"ssm_alpha.weight", numV, hidden)
 			if err != nil {
@@ -128,16 +151,22 @@ func (b *ggufBuild) loadQwen35(q *archparts.Qwen35Params) (*darch.Weights, error
 			a := &archparts.QwenAttnWeights{}
 			shd := arch.HeadDim
 			kvDim := arch.NumKVHeads * shd
-			if a.QProj, e = wmQ(p+"attn_q.weight", arch.NumHeads*shd*2, hidden); e != nil {
+			proj := wmQ
+			if quant == QuantQ4K { // no transform on these: Q4_K stays in its blocks, row for row
+				proj = func(name string, out, in int) (linalg.WeightMat, error) {
+					return q4kRows(name, out, in, func(r int) int { return r })
+				}
+			}
+			if a.QProj, e = proj(p+"attn_q.weight", arch.NumHeads*shd*2, hidden); e != nil {
 				return e
 			}
-			if a.KProj, e = wmQ(p+"attn_k.weight", kvDim, hidden); e != nil {
+			if a.KProj, e = proj(p+"attn_k.weight", kvDim, hidden); e != nil {
 				return e
 			}
-			if a.VProj, e = wmQ(p+"attn_v.weight", kvDim, hidden); e != nil {
+			if a.VProj, e = proj(p+"attn_v.weight", kvDim, hidden); e != nil {
 				return e
 			}
-			if a.OProj, e = wmQ(p+"attn_output.weight", hidden, arch.NumHeads*shd); e != nil {
+			if a.OProj, e = proj(p+"attn_output.weight", hidden, arch.NumHeads*shd); e != nil {
 				return e
 			}
 			if a.QNorm, e = vnorm(p+"attn_q_norm.weight", shd); e != nil {

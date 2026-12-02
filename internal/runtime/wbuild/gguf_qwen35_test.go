@@ -133,3 +133,23 @@ func TestVReorder_roundTripAllBlocks(t *testing.T) {
 		})
 	}
 }
+
+// TestUntiledVRow_isUntileVHeads: the row map the q4k load uses for attn_qkv's V block and attn_gate picks, for every HF row,
+// the GGUF row UntileVHeads would have copied there, on a small shape and on Qwen3.8 27B's (16 K heads, 3 V heads each, 128).
+func TestUntiledVRow_isUntileVHeads(t *testing.T) {
+	for _, c := range []struct{ numK, vpk, hd int }{{2, 3, 4}, {4, 2, 8}, {16, 3, 128}, {8, 1, 16}} {
+		const width = 3
+		rows := c.numK * c.vpk * c.hd
+		src := make([]float32, rows*width)
+		for i := range src {
+			src[i] = float32(i)
+		}
+		got := UntileVHeads(src, 1, c.numK, c.vpk, c.hd, width)
+		for r := range rows {
+			s := untiledVRow(r, c.numK, c.vpk, c.hd)
+			if s < 0 || s >= rows || got[r*width] != src[s*width] {
+				t.Fatalf("numK %d vpk %d hd %d: HF row %d maps to GGUF row %d, UntileVHeads put row %v there", c.numK, c.vpk, c.hd, r, s, got[r*width]/width)
+			}
+		}
+	}
+}
