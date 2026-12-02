@@ -435,6 +435,21 @@ func (r *cudaResident) bGemvRows(wt cudaWQ, a, as Buffer, bias KernelArg, dst Bu
 	}
 }
 
+// q4kRowsShape is the gemv_q4k_g32_rows tile shape a pass of M rows takes, and its output rows a warp. Measured on 16 GB
+// sm_120 cards at a 27B's FFN shapes (TestPrefillG32_q4kShapesSpeed, #41): one row a warp up to 3 rows, where weight bandwidth
+// binds and more warps keep more of it in flight (decode's speed at one row); four rows a warp from 4, sharing each
+// activation load across them, with 4-row tiles at 4 and 8-row tiles above. Every shape's arithmetic is decode's.
+func (r *cudaResident) q4kRowsShape(M int) (Pipeline, int) {
+	switch {
+	case M <= 3:
+		return r.bQ4KRowsR1M8, 1
+	case M == 4:
+		return r.bQ4KRowsR4M4, 4
+	default:
+		return r.bQ4KRowsR4M8, 4
+	}
+}
+
 // bGemvRowsG32 is bGemvRows under per-32 activations: prefill_g32.cu's rows GEMV for the weight's kind, each output bit for bit
 // its decode kernel's (doG). a and as hold M activation rows of K/4 ints and actScaleLen(K) floats.
 func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst Buffer, M int, accum int32) error {
@@ -442,7 +457,9 @@ func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst
 	nSB, n, m := gpu.ArgValue(int32(wt.K/256)), gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(M))
 	switch wt.kind {
 	case "q4k":
-		return r.launch(r.bQ4KRows, cfg, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
+		pl, rows := r.q4kRowsShape(M)
+		cfg.GridX = uint32((wt.N + 8*rows - 1) / (8 * rows))
+		return r.launch(pl, cfg, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
 	case "q5k":
 		return r.launch(r.bQ5KRows, cfg, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
 	case "q6k":
