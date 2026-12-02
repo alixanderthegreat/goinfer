@@ -7,6 +7,7 @@ import (
 	"github.com/townsendmerino/aikit/linalg"
 
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
+	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 )
 
 // WMBytes returns one weight matrix's in-memory footprint from its backing slices.
@@ -288,7 +289,7 @@ func HostCopyBytes(w *darch.Weights, slots int, in func([]byte) bool) int64 {
 	return dense + expertBytesAt(0) + ExpertBiasBytes(w) - mmapDense - mmapExpertBytesAt(0)
 }
 
-// KQuantLane returns the weight matrices backend's q4k lane uploads as native Q5_K/Q6_K blocks in place of int8 copies.
+// KQuantLane returns the weight matrices backend's q4k lane uploads as native file blocks (laneTakes) in place of int8 copies.
 func KQuantLane(backend string, w *darch.Weights, quant string, actQuantGroup int, nativeOff bool) []*linalg.WeightMat {
 	if nativeOff || w == nil || len(w.KQuant) == 0 || quant != "q4k" || (backend != "metal" && backend != "cuda") {
 		return nil
@@ -309,18 +310,34 @@ func KQuantLane(backend string, w *darch.Weights, quant string, actQuantGroup in
 			}
 		}
 		for _, wm := range ps {
-			if _, ok := w.KQuantOf(wm); ok {
+			if s, ok := w.KQuantOf(wm); ok && laneTakes(backend, s) {
 				ws = append(ws, wm)
 			}
 		}
 	}
-	if _, ok := w.KQuantOf(&w.LMHead); ok && backend == "cuda" && w.LMHead.Rows() > 0 {
+	if s, ok := w.KQuantOf(&w.LMHead); ok && backend == "cuda" && w.LMHead.Rows() > 0 && laneTakes(backend, s) {
 		ws = append(ws, &w.LMHead)
 	}
 	return ws
 }
 
-// KQuantSavings returns the device bytes backend's q4k lane saves by uploading native Q5_K/Q6_K blocks instead of int8 copies.
+// CUDAIQ3SNative says CUDA's q4k lane multiplies IQ3_S blocks natively. Until it does, an IQ3_S source keeps its int8 copy on
+// every lane; a test turns it on to exercise the plumbing.
+var CUDAIQ3SNative = false
+
+// laneTakes reports whether backend's q4k lane uploads a native source s: Q5_K and Q6_K on both lanes, IQ3_S on CUDA's only
+// (CUDAIQ3SNative) and only once located in its file (a load from bytes has none to read).
+func laneTakes(backend string, s archparts.KQuantSrc) bool {
+	switch s.Kind {
+	case "q5k", "q6k":
+		return true
+	case "iq3s":
+		return backend == "cuda" && CUDAIQ3SNative && s.File != ""
+	}
+	return false
+}
+
+// KQuantSavings returns the device bytes backend's q4k lane saves by uploading native file blocks instead of int8 copies.
 func KQuantSavings(backend string, w *darch.Weights, quant string, actQuantGroup int, nativeOff bool) int64 {
 	var n int64
 	for _, wm := range KQuantLane(backend, w, quant, actQuantGroup, nativeOff) {
@@ -330,7 +347,7 @@ func KQuantSavings(backend string, w *darch.Weights, quant string, actQuantGroup
 	return n
 }
 
-// KQuantNativeKind returns "q5k" or "q6k" when backend's q4k lane uploads wm as native file blocks, else "".
+// KQuantNativeKind returns "q5k", "q6k" or "iq3s" when backend's q4k lane uploads wm as native file blocks, else "".
 func KQuantNativeKind(backend string, w *darch.Weights, quant string, actQuantGroup int, nativeOff bool, wm *linalg.WeightMat) string {
 	if slices.Contains(KQuantLane(backend, w, quant, actQuantGroup, nativeOff), wm) {
 		s, _ := w.KQuantOf(wm)

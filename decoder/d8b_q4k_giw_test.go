@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -17,9 +18,12 @@ import (
 	"unsafe"
 
 	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/goinfer/internal/runtime/ggufrw"
 	"github.com/townsendmerino/goinfer/internal/runtime/giw"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
+	"github.com/townsendmerino/goinfer/internal/runtime/memprice"
 	"github.com/townsendmerino/goinfer/internal/runtime/wbuild"
+	"github.com/townsendmerino/goinfer/internal/testgate"
 )
 
 // D8B-G: a q4k load's Q4_K tensors as .giw kind 8.
@@ -894,5 +898,124 @@ func TestPlan_metalAdmitsAQ4KLoadThroughItsSidecar(t *testing.T) {
 		if p := m.Plan("metal", 1<<40, PlanRequest{Ctx: 256, CtxPinned: true}); p.Placement != PlacementResident {
 			t.Errorf("%s: Plan(\"metal\") is %v: %s", name, p.Placement, p.Reason)
 		}
+	}
+}
+
+// iq3sTinyGGUF is q4kTinyGGUF with attn_q stored as IQ3_S and attn_k as Q3_K (random codes, a small f16 scale): two types
+// of 110 bytes per 256 weights, which only the header tells apart. It returns the path and attn_q's raw blocks.
+func iq3sTinyGGUF(t *testing.T, dir string) (string, []byte) {
+	t.Helper()
+	f, err := ggufrw.Open(q4kTinyGGUF(t, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r := rand.New(rand.NewPCG(62, 63))
+	blocks := func(n uint64, dAt int) []byte {
+		b := make([]byte, n/256*110)
+		for i := range b {
+			b[i] = byte(r.Uint32())
+		}
+		for o := 0; o < len(b); o += 110 {
+			b[o+dAt], b[o+dAt+1] = 0x1f, 0x21 // f16 0.0101
+		}
+		return b
+	}
+	var outs []ggufrw.Out
+	var qRaw []byte
+	for _, tn := range f.Tensors {
+		n := tn.Elems()
+		size := n * 4
+		if tn.Type != ggufrw.TypeF32 {
+			size = n / 256 * 144 // Q4_K
+		}
+		o := ggufrw.Out{Name: tn.Name, Dims: tn.Dims, Type: tn.Type, Size: size, Write: func(w io.Writer) error {
+			_, err := io.Copy(w, f.Data(tn, size))
+			return err
+		}}
+		var data []byte
+		switch tn.Name {
+		case "blk.0.attn_q.weight":
+			o.Type, data = ggufrw.TypeIQ3S, blocks(n, 0)
+			qRaw = data
+		case "blk.0.attn_k.weight":
+			o.Type, data = 11, blocks(n, 108) // Q3_K: d is the block's last two bytes
+		}
+		if data != nil {
+			o.Size, o.Write = uint64(len(data)), func(w io.Writer) error { _, err := w.Write(data); return err }
+		}
+		outs = append(outs, o)
+	}
+	var buf bytes.Buffer
+	if err := ggufrw.Write(&buf, f, outs); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "iq3s-1layer.gguf")
+	if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p, qRaw
+}
+
+// A q4k load records an IQ3_S projection's file blocks for the native lane and leaves a Q3_K one (the same block size) on its
+// int8 copy: the header settles which is which. The reader serves the file's blocks row for row, and CUDA's lane takes the
+// IQ3_S weight only when it multiplies IQ3_S natively. A load from bytes has no file to read, so its lane takes none.
+func TestIQ3S_nativeSourceFromTheHeader(t *testing.T) {
+	path, qRaw := iq3sTinyGGUF(t, t.TempDir())
+	m, err := Load(path, Options{Backend: "cpu", Quant: "q4k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	lw := &m.w.Layers[0]
+	src, ok := m.w.KQuantOf(&lw.QProj)
+	if !ok || src.Kind != "iq3s" || src.File != path || src.Offset <= 0 {
+		t.Fatalf("attn_q's source %+v (recorded %v), want iq3s in %s", src, ok, path)
+	}
+	if s, ok := m.w.KQuantOf(&lw.KProj); ok {
+		t.Fatalf("attn_k (Q3_K) recorded as %+v", s)
+	}
+	kq, err := m.OpenKQuant()
+	if err != nil || kq == nil {
+		t.Fatalf("OpenKQuant: %v", err)
+	}
+	rb := lw.QProj.Cols() / 256 * 110
+	err = kq.Rows(&lw.QProj, func(r int, raw []byte) error {
+		s := src.Src(r)
+		if !bytes.Equal(raw, qRaw[s*rb:(s+1)*rb]) {
+			return fmt.Errorf("row %d (source row %d) is not the file's blocks", r, s)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := kq.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, on := range []bool{false, true} {
+		testgate.SetForTest(t, &memprice.CUDAIQ3SNative, on)
+		lane := memprice.KQuantLane("cuda", m.w, "q4k", 32, false)
+		if got := slices.Contains(lane, &lw.QProj); got != on {
+			t.Errorf("CUDAIQ3SNative=%v: attn_q in CUDA's lane %v", on, got)
+		}
+		if slices.Contains(memprice.KQuantLane("metal", m.w, "q4k", 32, false), &lw.QProj) {
+			t.Errorf("CUDAIQ3SNative=%v: attn_q in Metal's lane", on)
+		}
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mb, err := LoadGGUFBytes(raw, Options{Backend: "cpu", Quant: "q4k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mb.Close()
+	testgate.SetForTest(t, &memprice.CUDAIQ3SNative, true)
+	if lane := memprice.KQuantLane("cuda", mb.w, "q4k", 32, false); slices.Contains(lane, &mb.w.Layers[0].QProj) {
+		t.Error("a load from bytes put attn_q in CUDA's lane, with no file to read its blocks from")
 	}
 }

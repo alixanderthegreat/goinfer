@@ -114,7 +114,7 @@ func planKQuantHeld(w *linalg.WeightMat) (hostW, error) {
 
 func planKQuant(w *linalg.WeightMat, kind string, row func(r int) []byte) (hostW, error) {
 	N, K := w.Rows(), w.Cols()
-	bb := map[string]int{"q5k": 176, "q6k": 210}[kind]
+	bb := map[string]int{"q5k": 176, "q6k": 210, "iq3s": 110}[kind]
 	if bb == 0 || K%256 != 0 || N <= 0 {
 		return hostW{}, fmt.Errorf("cuda: native %s weight %dx%d", kind, N, K)
 	}

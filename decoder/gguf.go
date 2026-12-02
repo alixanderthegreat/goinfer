@@ -13,6 +13,7 @@ import (
 	"github.com/townsendmerino/goinfer/internal/runtime/giwcodec"
 
 	"github.com/townsendmerino/goinfer/internal/runtime/ggufconfig"
+	"github.com/townsendmerino/goinfer/internal/runtime/ggufrw"
 	"github.com/townsendmerino/goinfer/internal/runtime/logs"
 
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
@@ -74,7 +75,8 @@ func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, ski
 		return nil, err
 	}
 	w.Prof = prof
-	if len(w.KQuant) > 0 {
+	if shards, _ := GGUFShards(path); len(w.KQuant) > 0 {
+		w.LocateIQ3S(ggufrw.Finder(shards, ggufrw.TypeIQ3S))
 		w.KQuantFile, w.GGUFPath, keep = g, path, true
 	}
 	return w, nil
