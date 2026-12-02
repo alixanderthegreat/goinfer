@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
@@ -45,6 +46,12 @@ func specModels() []specModel {
 // loadSpecModel loads m on CUDA with the fold path's arena allocated, or skips when its weights are absent.
 func loadSpecModel(t *testing.T, m specModel) (*decoder.Model, *cudaResident) {
 	t.Helper()
+	return loadSpecModelKV(t, m, "")
+}
+
+// loadSpecModelKV is loadSpecModel at KV precision kv ("" is the default).
+func loadSpecModelKV(t *testing.T, m specModel, kv string) (*decoder.Model, *cudaResident) {
+	t.Helper()
 	requireCUDADevice(t)
 	if m.heavy && os.Getenv("GOINFER_HEAVY_TESTS") == "" && os.Getenv("GOINFER_QWEN35_08B") == "" {
 		t.Skip("set GOINFER_HEAVY_TESTS=1 for the 0.8B")
@@ -52,12 +59,15 @@ func loadSpecModel(t *testing.T, m specModel) (*decoder.Model, *cudaResident) {
 	if !hasWeights(m.path) {
 		t.Skipf("no fixture at %s", m.path)
 	}
-	mc, err := decoder.Load(m.path, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 4096})
+	mc, err := decoder.Load(m.path, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 4096, KVPrecision: kv})
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
 	t.Cleanup(func() { mc.Close() })
 	r := mustResident(t, mc)
+	if kv == "i8" && !r.kvI8 {
+		t.Fatal("asked for an int8 cache and the build holds another")
+	}
 	if err := r.PrepareRecurrentSpec(decoder.RecurrentSpecMaxRows); err != nil {
 		t.Fatalf("PrepareRecurrentSpec: %v", err)
 	}
@@ -82,6 +92,9 @@ func withGuardTripped(m *decoder.Model, fn func()) {
 }
 
 func hasWeights(dir string) bool {
+	if st, err := os.Stat(dir); err == nil && !st.IsDir() && strings.HasSuffix(dir, ".gguf") {
+		return true // a GGUF file
+	}
 	for _, f := range []string{"model.safetensors", "model.safetensors-00001-of-00001.safetensors", "model.safetensors.index.json"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
 			return true
@@ -371,6 +384,36 @@ func scriptedLoopFailures(t *testing.T, mc *decoder.Model, r *cudaResident, maxN
 		}
 	}
 	return fails
+}
+
+// TestRecurrentSpec_scriptedLoopKV8 is G1b on an int8 KV cache: on the dense Qwen3.5 hybrids int8 admits, the speculative
+// loop's verify rows (rope_kv_batched, kv8_store, the int8 lanes) and its rollback leave the tokens and the recurrent state plain greedy
+// leaves on the same int8 cache. The 0.8B is the 27B's attention shape (head dim 256).
+func TestRecurrentSpec_scriptedLoopKV8(t *testing.T) {
+	ms := []specModel{{"qwen35vl-tiny", filepath.Join("../../testdata/qwen35vl-tiny"), false}}
+	for _, m := range specModels() {
+		if m.heavy {
+			ms = append(ms, m)
+		}
+	}
+	for _, m := range ms {
+		t.Run(m.name, func(t *testing.T) {
+			mc, r := loadSpecModelKV(t, m, "i8")
+			if fails := scriptedLoopFailures(t, mc, r, 24); len(fails) > 0 {
+				t.Fatalf("%d failures; first: %s", len(fails), fails[0])
+			}
+			// The plant: the verify rows land one position late in the int8 cache. The gate must see it, or it is not reading the
+			// int8 path.
+			r.kv8PlantForTest = 1
+			fails := scriptedLoopFailures(t, mc, r, 24)
+			r.kv8PlantForTest = 0
+			if len(fails) == 0 {
+				t.Error("plant verify-rows-shifted passed G1b on the int8 cache: the gate cannot see it")
+			} else {
+				t.Logf("plant verify-rows-shifted caught [expected]: %d failures; first: %s", len(fails), fails[0])
+			}
+		})
+	}
 }
 
 // TestRecurrentSpec_scriptedLoop is G1b: the real BlockSpec loop with a scripted drafter, with P1 and P2 registered to fail it,

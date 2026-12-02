@@ -12,6 +12,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/townsendmerino/aikit/linalg"
+
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/decoder/mtp"
 )
@@ -122,6 +124,143 @@ func TestGenerateQwenVL_hybridResidentPrefillMatchesCPU(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Errorf("turn %d: resident continuation %v, CPU %v (same int4 weights, same image features and prompt)", turn+1, got, want)
 		}
+	}
+}
+
+// TestGenerateQwenVL_hybridKV8ImagePrefill: on an int8 KV cache the hybrid's image prompt prefills on the device (the m-RoPE
+// kernel's int8 twin, then kv8_store), and the first attention layer's cache after it is the f32 build's quantized per (position, head),
+// bit for bit, image rows included: the DeltaNet layers before it run the same f32 arithmetic at either precision. The last-token logits
+// stay within the smoke bar of f32's, and a two-turn image conversation runs on the int8 resident. A planted skip of the store after the
+// m-RoPE rotation must fail the identity.
+func TestGenerateQwenVL_hybridKV8ImagePrefill(t *testing.T) {
+	requireCUDADevice(t)
+	path := filepath.Join("../../testdata/qwen35vl-tiny")
+	rawG, err := os.ReadFile(filepath.Join("../../testdata/qwen35vl_tiny_image_golden.json"))
+	if err != nil {
+		t.Skipf("no golden: %v", err)
+	}
+	var g struct {
+		InputIDs      []int     `json:"input_ids"`
+		ImageToken    int       `json:"image_token_id"`
+		ImageStart    int       `json:"image_token_start"`
+		NImageTokens  int       `json:"n_image_tokens"`
+		GridTHW       [][3]int  `json:"grid_thw"`
+		ImageFeatures []float32 `json:"image_features"`
+	}
+	if err := json.Unmarshal(rawG, &g); err != nil {
+		t.Fatal(err)
+	}
+	const merge = 2
+	load := func(kv string) (*decoder.Model, *cudaResident) {
+		t.Helper()
+		m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 4096, KVPrecision: kv})
+		if err != nil {
+			t.Fatalf("load (%s): %v", kv, err)
+		}
+		t.Cleanup(func() { m.Close() })
+		r, ok := m.ResidentForwardForTest().(*cudaResident)
+		if !ok {
+			t.Fatalf("not CUDA-resident at %s KV: %s", kv, m.ResidentDecline())
+		}
+		if !r.HybridMRoPEPrefill() {
+			t.Fatalf("the %s resident does not claim hybrid m-RoPE prefill", kv)
+		}
+		return m, r
+	}
+	m32, r32 := load("f32")
+	m8, r8 := load("i8")
+	if !r8.kvI8 {
+		t.Fatal("asked for an int8 cache and the build holds another")
+	}
+	mropePos, err := decoder.MRopePositionsForTest(g.InputIDs, g.ImageToken, g.GridTHW, merge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefill := func(m *decoder.Model, r *cudaResident) []float32 {
+		t.Helper()
+		r.Reset()
+		lg, _, err := m.ResidentMRoPEPrefillForTest(context.Background(), r, g.InputIDs, g.ImageFeatures, g.ImageStart, g.NImageTokens, mropePos)
+		if err != nil {
+			t.Fatalf("resident m-RoPE prefill (int8 %v): %v", r.kvI8, err)
+		}
+		return lg
+	}
+	want, got := prefill(m32, r32), prefill(m8, r8)
+	if c := logitCos(got, want); c < 0.99 {
+		t.Errorf("int8 against f32 last-token logits cosine %.6f < 0.99", c)
+	} else {
+		t.Logf("int8 against f32 last-token logits cosine %.6f", c)
+	}
+
+	kl := slices.IndexFunc(r8.layers, func(L cudaLayer) bool { return !L.noKV() })
+	nPos := len(g.InputIDs)
+	identity := func(r8 *cudaResident) string {
+		var k32, v32 []float32
+		var k8, v8 []int8
+		var ks, vs []float32
+		if err := r32.do(func() (e error) { k32, v32, e = r32.kvRowsForTest(r32.kvSlot, kl, 0, nPos); return e }); err != nil {
+			t.Fatal(err)
+		}
+		if err := r8.do(func() (e error) {
+			if e = r8.stream.Sync(); e != nil {
+				return e
+			}
+			k8, v8, ks, vs, e = r8.kv8RowsForTest(r8.kvSlot, kl, 0, nPos)
+			return e
+		}); err != nil {
+			t.Fatal(err)
+		}
+		Ly := &r8.layers[kl]
+		q := make([]int8, Ly.hd)
+		for _, c := range []struct {
+			name string
+			f    []float32
+			q    []int8
+			sc   []float32
+		}{{"K", k32, k8, ks}, {"V", v32, v8, vs}} {
+			for p := range nPos {
+				for h := range Ly.nKV {
+					off := p*Ly.kvDim + h*Ly.hd
+					sc := linalg.QuantizeRowInt8(c.f[off:off+Ly.hd], q)
+					if math.Float32bits(sc) != math.Float32bits(c.sc[p*Ly.nKV+h]) || !slices.Equal(q, c.q[off:off+Ly.hd]) {
+						return fmt.Sprintf("layer %d %s, position %d (image rows %d-%d), head %d: not the f32 row quantized", kl, c.name, p,
+							g.ImageStart, g.ImageStart+g.NImageTokens-1, h)
+					}
+				}
+			}
+		}
+		return ""
+	}
+	if d := identity(r8); d != "" {
+		t.Fatal(d)
+	}
+	t.Logf("layer %d's int8 cache is the f32 cache quantized at all %d positions, %d of them image rows", kl, nPos, g.NImageTokens)
+
+	// On a fresh load: the first load's cache already holds the right rows, which a skipped store would leave in place.
+	mp, rp := load("i8")
+	rp.kv8PlantForTest = 2
+	prefill(mp, rp)
+	rp.kv8PlantForTest = 0
+	if d := identity(rp); d == "" {
+		t.Error("plant m-RoPE-store-skipped passed the identity: the gate cannot see it")
+	} else {
+		t.Logf("plant m-RoPE-store-skipped caught [expected]: %s", d)
+	}
+
+	for turn, ids := range [][]int{g.InputIDs, slices.Concat(g.InputIDs, []int{5, 6, 7})} {
+		stream, gen := m8.GenerateQwenVL(context.Background(), ids, g.ImageStart, g.NImageTokens, 0xfeed,
+			func() ([]float32, error) { return g.ImageFeatures, nil }, g.GridTHW, merge, g.ImageToken, 8, decoder.SamplingParams{})
+		n := 0
+		for range stream {
+			n++
+		}
+		if e := gen.Err(); e != nil {
+			t.Fatalf("turn %d on the int8 cache: %v", turn+1, e)
+		}
+		if !gen.ImgPrefillResident {
+			t.Fatalf("turn %d: the image prefill did not run on the int8 resident", turn+1)
+		}
+		t.Logf("turn %d: %d tokens, image prefill on the int8 resident", turn+1, n)
 	}
 }
 

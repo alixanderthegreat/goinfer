@@ -80,17 +80,21 @@ func CUDAF16AutoDecline(f darch.KVFacts) string {
 	return "f16 KV is delivered on request (--kv f16) for this build; auto keeps f32 until its quality gate passes"
 }
 
-var cudaKVI8Families = []string{"llama", "mistral", "qwen2", "qwen3", "phi3"}
+var cudaKVI8Families = []string{"llama", "mistral", "qwen2", "qwen3", "phi3", "qwen3_5"}
 
-// CUDAI8Decline returns why a CUDA resident cannot hold f's KV cache as int8, or "" when it can.
+// CUDAI8Decline returns why a CUDA resident cannot hold f's KV cache as int8, or "" when it can. qwen3_5 is the dense Gated DeltaNet
+// hybrid: its recurrent layers hold no KV, and its gated-attention layers read and write the cache through the same
+// int8-built kernels as the dense families (hd256 included). Its m-RoPE image prefill has its own int8 build.
 func CUDAI8Decline(f darch.KVFacts) string {
 	if !slices.Contains(cudaKVI8Families, f.Family) {
-		return "int8 KV on CUDA covers the dense families (" + strings.Join(cudaKVI8Families, ", ") + "); " + f.Family + " is not among them (widening to other families is parked)"
+		return "int8 KV on CUDA covers the dense families and the dense Qwen3.5/3.8 hybrid (" + strings.Join(cudaKVI8Families, ", ") + "); " + f.Family + " is not among them (widening to other families is parked)"
 	}
 	switch {
 	case f.SlidingWindow:
 		return "int8 KV on CUDA does not cover sliding-window layers yet (the windowed ring and its rollback carry no scales)"
-	case f.MoE || f.MLA || f.MRoPE || f.PairwiseRoPE || f.Hybrid:
+	case f.MoE || f.MLA || f.PairwiseRoPE:
+		return "int8 KV on CUDA covers dense attention only so far"
+	case (f.MRoPE || f.Hybrid) && f.Family != "qwen3_5":
 		return "int8 KV on CUDA covers dense attention only so far"
 	case f.KVRowNotWords > 0:
 		return fmt.Sprintf("int8 KV on CUDA moves rows as whole 4-byte words, and this model's %d-element K/V row is not", f.KVRowNotWords)

@@ -351,9 +351,10 @@ func TestKV16_everyAttentionPathStaysCloseToF32(t *testing.T) {
 // own bar is S1's G1 exact-input identity (kernels/kv8_identity_test.go); these tests hold what S2 adds: the pools and scale pools the
 // build allocates (G3), the store wired after the rope kernels, and every attention path an int8 cache takes reading them.
 
-// kv8Fixtures are the dense layouts the int8 cache is delivered for: a tiny llama (head dim 16), phi3 (fused qkv), a head dim 128 llama,
-// and a real 0.5B Qwen2 (head dim 64, GQA 7:1).
-var kv8Fixtures = []string{"llama-tiny", "phi3-tiny", "llama-attnfa-tiny", "~qwen2.5-coder-0.5b-instruct-q4_k_m.gguf"}
+// kv8Fixtures are the layouts the int8 cache is delivered for: a tiny llama (head dim 16), phi3 (fused qkv), a head dim 128 llama,
+// a real 0.5B Qwen2 (head dim 64, GQA 7:1), and the dense Qwen3.5 Gated DeltaNet hybrid: a tiny one (head dim 64, m-RoPE
+// config, gated attention every fourth layer) and a real 0.8B (head dim 256, the 27B's attention shape).
+var kv8Fixtures = []string{"llama-tiny", "phi3-tiny", "llama-attnfa-tiny", "~qwen2.5-coder-0.5b-instruct-q4_k_m.gguf", "qwen35vl-tiny", "~qwen3.5-0.8b-mtp-q8_0.gguf"}
 
 // kv8Path resolves a kv8Fixtures entry: a name under testdata/, or ~name under the models directory.
 func kv8Path(fx string) string {
@@ -563,7 +564,8 @@ func (r *cudaResident) kv8RowsForTest(s, l, lo, hi int) (k, v []int8, ks, vs []f
 	return k, v, ks, vs, err
 }
 
-// TestKV8_layer0StoreIsTheQuantizedF32Store is G1's store half wired into the build: the first cache layer's K and V come from the same
+// TestKV8_layer0StoreIsTheQuantizedF32Store is G1's store half wired into the build: the first cache layer's K and V (layer 0, or a
+// hybrid's first attention layer) come from the same
 // embedding by the same f32 arithmetic at either precision, so the int8 build's layer-0 cache is the f32 build's quantized per (position, head)
 // by aikit's QuantizeRowInt8, the CPU int8 cache's own quantizer: the same int8 codes and the same f32 scale bits, at every position the
 // batched prefill wrote and every position decode wrote.
@@ -573,7 +575,12 @@ func TestKV8_layer0StoreIsTheQuantizedF32Store(t *testing.T) {
 		t.Run(filepath.Base(fx), func(t *testing.T) {
 			m8, r8 := kv8Load(t, fx, "i8", decoder.Options{})
 			_, r32 := kv8Load(t, fx, "f32", decoder.Options{})
-			const kl = 0
+			// The first layer with a cache: layer 0, or a hybrid's first softmax-attention layer, whose input comes through recurrent
+			// layers that run the same f32 arithmetic at either cache precision.
+			kl := slices.IndexFunc(r8.layers, func(L cudaLayer) bool { return !L.noKV() })
+			if kl < 0 {
+				t.Fatal("no layer holds a cache")
+			}
 			_, _, _, _, _, _, vocab := m8.Dims()
 			nPrompt, nDecode := min(70, r8.ctxCap/2), 6
 			embs := make([][]float32, nPrompt)
@@ -717,7 +724,8 @@ func TestKV8_everyAttentionPathStaysCloseToF32(t *testing.T) {
 	// The 1.5B only. The 0.5B misses the 0.97 bar on every cell (min cosine 0.86 to 0.87) because int8 KV costs that model as much on the
 	// CPU's own int8 cache (min cosine 0.82, top-1 35/65 against f32): a quality reading (G4), not a reader fault; the exact-input G2 holds
 	// the 0.5B's readers (scope.md, "S2", "Readings so far").
-	for _, model := range []string{"qwen2.5-coder-1.5b-instruct-q4_k_m.gguf"} {
+	// And the dense Qwen3.5 hybrid at head dim 256: every path at the 27B's attention shape, through its gated attention.
+	for _, model := range []string{"qwen2.5-coder-1.5b-instruct-q4_k_m.gguf", "qwen3.5-0.8b-mtp-q8_0.gguf"} {
 		for _, c := range cells {
 			t.Run(model[:len("qwen2.5-coder-0.5b")]+"/"+c.name, func(t *testing.T) {
 				const K, steps = 300, 8
@@ -913,7 +921,7 @@ func kv8G2(t *testing.T, model, file string) kv8G2Read {
 func TestKV8_verifyIsSequentialDecode(t *testing.T) {
 	requireCUDADevice(t)
 	for _, lane := range []string{"0", "16"} {
-		for _, fx := range []string{"llama-attnfa-tiny", "~qwen2.5-coder-0.5b-instruct-q4_k_m.gguf"} {
+		for _, fx := range []string{"llama-attnfa-tiny", "~qwen2.5-coder-0.5b-instruct-q4_k_m.gguf", "qwen35vl-tiny", "~qwen3.5-0.8b-mtp-q8_0.gguf"} {
 			t.Run(filepath.Base(fx)+"/lane="+lane, func(t *testing.T) {
 				t.Setenv("GOINFER_CUDA_FLASH_DECODE", lane)
 				t.Setenv("GOINFER_CUDA_FLASH_DECODE_MIN_KEYS", "0")
@@ -964,17 +972,54 @@ func TestKV8_verifyIsSequentialDecode(t *testing.T) {
 	}
 }
 
-// TestKV8_uploadRefused: the CPU-prefill UploadKV bridge (the VL families' path) is refused by name on an int8 cache, never written as floats.
-// A host snapshot carries the scales (TestKV7_restoreFull/i8) and is priced with them: kvDim bytes and 4 B per head for each of K and V a row.
-func TestKV8_uploadRefused(t *testing.T) {
+// TestKV8_uploadQuantizes: the CPU-prefill UploadKV bridge (the VL families' path, and any batched prefill's decline) writes an int8 cache
+// through kv8_store: every uploaded row reads back as the f32 row quantized by aikit's QuantizeRowInt8, codes and scale bits, across
+// more than one 256-row staging chunk where the context allows, on a dense layer 0 and on a hybrid's first attention layer.
+func TestKV8_uploadQuantizes(t *testing.T) {
 	requireCUDADevice(t)
 	_, r := kv8Load(t, "llama-tiny", "i8", decoder.Options{})
 	Ly := &r.layers[0]
 	if b, want := r.KVSnapshotBytes(decoder.KVBlockRows), int64(decoder.KVBlockRows)*int64(len(r.layers))*2*(int64(Ly.kvDim)+4*int64(Ly.nKV)); b != want {
 		t.Errorf("KVSnapshotBytes of 64 int8 rows: %d, want %d", b, want)
 	}
-	if err := r.UploadKV(0, 0, make([]float32, r.layers[0].kvDim), make([]float32, r.layers[0].kvDim)); err == nil || !strings.Contains(err.Error(), "int8") {
-		t.Errorf("UploadKV into an int8 cache: %v, want a refusal naming int8", err)
+	for _, fx := range []string{"llama-tiny", "qwen35vl-tiny"} {
+		t.Run(fx, func(t *testing.T) {
+			_, r := kv8Load(t, fx, "i8", decoder.Options{ResidentContext: 512})
+			kl := slices.IndexFunc(r.layers, func(L cudaLayer) bool { return !L.noKV() })
+			L := &r.layers[kl]
+			n := min(300, r.ctxCap) // llama-tiny's own window is 128; the hybrid crosses the 256-row staging chunk
+			k, v := make([]float32, n*L.kvDim), make([]float32, n*L.kvDim)
+			for i := range k {
+				k[i] = float32(math.Sin(float64(i)*0.37)) * float32(1+i%7)
+				v[i] = float32(math.Cos(float64(i)*0.53)) * float32(1+i%5)
+			}
+			if err := r.UploadKV(kl, 0, k, v); err != nil {
+				t.Fatalf("UploadKV into the int8 cache: %v", err)
+			}
+			var k8, v8 []int8
+			var ks, vs []float32
+			if err := r.do(func() (e error) { k8, v8, ks, vs, e = r.kv8RowsForTest(r.kvSlot, kl, 0, n); return e }); err != nil {
+				t.Fatal(err)
+			}
+			q := make([]int8, L.hd)
+			for _, c := range []struct {
+				name string
+				f    []float32
+				q    []int8
+				sc   []float32
+			}{{"K", k, k8, ks}, {"V", v, v8, vs}} {
+				for p := range n {
+					for h := range L.nKV {
+						off := p*L.kvDim + h*L.hd
+						sc := linalg.QuantizeRowInt8(c.f[off:off+L.hd], q)
+						if math.Float32bits(sc) != math.Float32bits(c.sc[p*L.nKV+h]) || !slices.Equal(q, c.q[off:off+L.hd]) {
+							t.Fatalf("layer %d %s, position %d, head %d: the uploaded row is not the f32 row quantized", kl, c.name, p, h)
+						}
+					}
+				}
+			}
+			t.Logf("layer %d: %d uploaded rows read back as the f32 rows quantized", kl, n)
+		})
 	}
 }
 

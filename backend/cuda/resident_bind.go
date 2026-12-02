@@ -286,10 +286,10 @@ func (s *buildState) bindPrefillKernels(r *cudaResident, bv decoder.BackendModel
 	if r.prefillReady {
 		// GLM-OCR's pairwise m-RoPE kernel writes f32 rows, so an f16 cache never compiles or loads it, whatever the policy says: the
 		// batched m-RoPE prefill stays unready and PrefillMRoPELast declines to the CPU prefill and upload (TestKV16_pairwiseMRoPENeverF16).
-		if sec := bv.MRopeSection(); len(sec) == 3 && !(r.pairwiseRoPE && r.kvF16) && !r.kvI8 {
+		if sec := bv.MRopeSection(); len(sec) == 3 && !(r.pairwiseRoPE && (r.kvF16 || r.kvI8)) {
 			// Pairwise m-RoPE (GLM-OCR) rotates (2d, 2d+1): its own kernel in rope_pairwise.ptx. A
 			// model that needs it and cannot load it must NOT fall back to the NeoX m-RoPE kernel.
-			mropePTX, mropeName := r.kvPTX(ropeMRopePrefillPTX, ropeMRopePrefillKV16PTX), "rope_kv_mrope_batched"
+			mropePTX, mropeName := r.kvPTX8(ropeMRopePrefillPTX, ropeMRopePrefillKV16PTX, ropeMRopePrefillKV8PTX), "rope_kv_mrope_batched"
 			if r.pairwiseRoPE { // GLM-OCR, which keeps f32 KV (decoder.CUDAKVF16Decline), so the f32 module's kernel
 				mropePTX, mropeName = ropePairwisePTX, "rope_kv_mrope_batched_pw"
 			}
