@@ -762,6 +762,212 @@ func TestMTPProjection_matchesCPU(t *testing.T) {
 	}
 }
 
+// TestMTPExtendRows_matchesSteps holds the head's batched K/V fill (extendRows, what a prompt of mtpBatchRows rows or more takes) to
+// the per-row steps it replaces: rows 1..m written either way, then one real step at m+1 must draft the same token from the same
+// next hidden state. Below 16 rows every kernel on the batched side is its step's own twin, bit for bit (the per-32 quantizer and
+// rows GEMV, TestPrefillG32_rowsMatchDecode; the exact pass), so the outputs must match to the bit; above, the draft and a cosine
+// of 0.9999 hold. A build that declines the batched fill fails here rather than stepping. GOINFER_MTP_TEST_SPLIT splits the target.
+func TestMTPExtendRows_matchesSteps(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+	knobs := decoder.Knobs{"GOINFER_MTP": "1"}
+	if sp := os.Getenv("GOINFER_MTP_TEST_SPLIT"); sp != "" {
+		knobs["GOINFER_CUDA_SPLIT"] = sp
+	}
+	tgt, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer tgt.Close()
+	var tr *cudaResident
+	switch r := tgt.ResidentForwardForTest().(type) {
+	case *cudaResident:
+		tr = r
+	case *splitResident:
+		tr = r.last()
+	default:
+		t.Fatalf("the target isn't CUDA-resident: %s", tgt.ResidentDecline())
+	}
+	tok, err := tokenizer.LoadGGUF(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	be, err := decoder.NewBackend("cpu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := cpuengine.Engine{W: tgt.Weights(), Be: be}
+	head, err := newCUDAMTP(tgt.Weights(), tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer head.Close()
+	t.Logf("eh_proj kind %q, actG32 %v", head.proj.kind, head.r.actG32)
+
+	text := strings.Repeat("The library opens at nine and closes at six, except on Sundays, when it stays closed all day. ", 4)
+	seq, err := tok.Encode(text, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs, err := tgt.PromptHiddenAll(t.Context(), seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emb := func(id int) []float32 { return eng.EmbedN([]int{id}) }
+	n := head.r.hidden
+	for _, m := range []int{mtpBatchRows, 15, 40} {
+		if m+2 > len(seq) {
+			t.Fatalf("a %d-token prompt is too short for %d rows", len(seq), m)
+		}
+		// Row i writes position 1+i from the token there and the hidden state before it, as ExtendContext pairs them.
+		var embs, hids [][]float32
+		for i := range m {
+			embs, hids = append(embs, emb(seq[1+i])), append(hids, hs[i])
+		}
+		draft := func(fill func() error) (int, []float32) {
+			if err := fill(); err != nil {
+				t.Fatalf("%d rows: %v", m, err)
+			}
+			next := make([]float32, n)
+			id, err := head.step(emb(seq[m+1]), hs[m], m+1, next)
+			if err != nil {
+				t.Fatalf("%d rows: the step after the fill: %v", m, err)
+			}
+			return id, next
+		}
+		stepID, stepNext := draft(func() error {
+			for i := range m {
+				if err := head.stepKV(embs[i], hids[i], 1+i); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		rowsID, rowsNext := draft(func() error { return head.extendRows(embs, hids, 1) })
+		cos, diff := cosine64(rowsNext, stepNext), sameBits32(rowsNext, stepNext)
+		t.Logf("%d rows: drafts %d (steps) and %d (batched); next hidden cosine %.6f, first differing float %d", m, stepID, rowsID, cos, diff)
+		switch {
+		case rowsID != stepID:
+			t.Errorf("%d rows: the batched fill drafts %d, the steps %d", m, rowsID, stepID)
+		case m < 16 && diff >= 0:
+			t.Errorf("%d rows: the batched fill's next hidden state differs from the steps' at float %d (cosine %.6f)", m, diff, cos)
+		case cos < 0.9999:
+			t.Errorf("%d rows: the batched fill's next hidden state drifts from the steps': cosine %.6f", m, cos)
+		}
+	}
+}
+
+// TestMTPRoundCost is a diagnostic, not a gate (GOINFER_MTP_ROUND_COST=1): what one MTP round's parts cost against a decode step
+// on the loaded target, so a round's time can be read as verify + drafts + head fill. It times a step (Forward), a verify of 1..5
+// rows (VerifyLastNArgmax, its rows dropped after), the head's draft step and K/V step, and a 4-row batched fill, and profiles a
+// 4-row verify by kernel category. The verifies run on whatever the steps left behind: their outputs are not read.
+func TestMTPRoundCost(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" || os.Getenv("GOINFER_MTP_ROUND_COST") == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL and GOINFER_MTP_ROUND_COST are not both set")
+	}
+	knobs := decoder.Knobs{"GOINFER_MTP": "1"}
+	if sp := os.Getenv("GOINFER_MTP_TEST_SPLIT"); sp != "" {
+		knobs["GOINFER_CUDA_SPLIT"] = sp
+	}
+	tgt, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer tgt.Close()
+	type roundTarget interface {
+		Forward(embedding []float32, pos int) ([]float32, error)
+		PrefillLast(ctx context.Context, embeddings [][]float32, startPos int) ([]float32, error)
+		VerifyLastNArgmax(embeddings [][]float32, startPos int) ([]int, error)
+		Reset()
+	}
+	var rt roundTarget
+	var parts []*cudaResident
+	var prep func(int) error
+	var drop func()
+	switch r := tgt.ResidentForwardForTest().(type) {
+	case *cudaResident:
+		rt, parts, prep, drop = r, []*cudaResident{r}, r.PrepareRecurrentSpec, r.DropFold
+	case *splitResident:
+		sub := splitRuntimeSub{s: r}
+		rt, parts, prep, drop = r, r.parts, sub.PrepareRecurrentSpec, sub.DropFold
+	default:
+		t.Fatalf("the target isn't CUDA-resident: %s", tgt.ResidentDecline())
+	}
+	be, err := decoder.NewBackend("cpu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := cpuengine.Engine{W: tgt.Weights(), Be: be}
+	emb := func(id int) []float32 { return eng.EmbedN([]int{id}) }
+	head, err := newCUDAMTP(tgt.Weights(), parts[len(parts)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer head.Close()
+	t.Logf("actG32 %v, %d range(s), eh_proj %q", parts[0].actG32, len(parts), head.proj.kind)
+
+	const L, reps = 512, 16
+	prompt := make([][]float32, L)
+	for i := range prompt {
+		prompt[i] = emb(i*131 + 7)
+	}
+	rt.Reset()
+	if _, err := rt.PrefillLast(t.Context(), prompt, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := prep(8); err != nil {
+		t.Fatalf("verify rows: %v", err)
+	}
+	timeIt := func(what string, f func(i int) error) time.Duration {
+		if err := f(0); err != nil { // warm
+			t.Fatalf("%s: %v", what, err)
+		}
+		t0 := time.Now()
+		for i := range reps {
+			if err := f(i); err != nil {
+				t.Fatalf("%s: %v", what, err)
+			}
+		}
+		return time.Since(t0) / reps
+	}
+	step := timeIt("step", func(i int) error { _, e := rt.Forward(emb(100+i), L+i); return e })
+	t.Logf("decode step: %.2f ms", ms(step))
+	at := L + reps + 1
+	for k := 1; k <= 5; k++ {
+		v := timeIt("verify", func(int) error {
+			_, e := rt.VerifyLastNArgmax(prompt[:k], at)
+			drop()
+			return e
+		})
+		t.Logf("verify of %d rows: %.2f ms (%.2f steps)", k, ms(v), float64(v)/float64(step))
+	}
+	for _, p := range parts {
+		p.prof = &prefillProf{}
+	}
+	if _, err := rt.VerifyLastNArgmax(prompt[:4], at); err != nil {
+		t.Fatal(err)
+	}
+	drop()
+	for i, p := range parts {
+		t.Logf("4-row verify, range %d: gemv %v, attention %v, DeltaNet recurrence %v, glue %v, moe %v", i, p.prof.gemv, p.prof.attn, p.prof.rec, p.prof.glue, p.prof.moe)
+		p.prof = nil
+	}
+	n := head.r.hidden
+	next := make([]float32, n)
+	hid := emb(9)
+	draft := timeIt("draft", func(i int) error { _, e := head.step(emb(200+i), hid, 1+i, next); return e })
+	kv := timeIt("head K/V", func(i int) error { return head.stepKV(emb(200+i), hid, 1+i) })
+	embs, hids := [][]float32{emb(1), emb(2), emb(3), emb(4)}, [][]float32{hid, hid, hid, hid}
+	fill := timeIt("head fill", func(int) error { return head.extendRows(embs, hids, 1) })
+	t.Logf("head: draft step %.2f ms (%.2f steps), K/V step %.2f ms, 4-row batched fill %.2f ms (4 K/V steps %.2f ms)",
+		ms(draft), float64(draft)/float64(step), ms(kv), ms(fill), 4*ms(kv))
+}
+
 // TestMTPSpec_sampledMatchesDistribution samples short continuations many times with plain decoding and with the MTP head's
 // sampled verify, and holds the per-position token frequencies of the two to each other: speculative sampling changes how the
 // randomness is spent, never the distribution the tokens follow.
