@@ -1028,13 +1028,22 @@ type prefillKernels struct {
 	// bQ4KRowsR1M8 / R4M4 / R4M8 are gemv_q4k_g32_rows at other tile shapes (rows a warp, activation rows a tile): the same
 	// per-element arithmetic, chosen by a pass's width (q4kRowsShape).
 	bQ4KRowsR1M8, bQ4KRowsR4M4, bQ4KRowsR4M8 Pipeline
-	prefillG32Ready                          bool
-	bQKN                                     Pipeline // batched per-head Q/K RMSNorm (qwen3 etc.); loaded with the batched set
-	bNormF32                                 Pipeline // batched plain f32 RMSNorm for Gemma sandwich post-norms; loaded with the batched set
-	bLN                                      Pipeline // batched mean-centered LayerNorm+quant (layernorm_quant.ptx) for Cohere/Command-R
-	zeroBias                                 Buffer   // [hidden] zeros for bias-free layernorm_quant_batched
-	psScores, psSoftmax, psVsum              Pipeline // the exact batched-prefill attention past attn_batched's shared-memory bound (prefill_splitkv.cu)
-	psLaunches                               int      // launch groups of it, for tests
+	// bQ4KRowsR4M16 is the same at 4 rows a warp and 16-row activation tiles: a pass from 9 rows on (q4kRowsShape).
+	bQ4KRowsR4M16 Pipeline
+	// bQ4KTC16 / 32 / 64 are gemm_q4k_tc80's token tiles, the q4k GEMM on the tensor cores (sm_80 and newer): bound only when
+	// GOINFER_CUDA_Q4K_TC asks (q4kTC) and the module loads. q4kTCPass says this pass may take them (choosePassKernels), and
+	// q4kTCLaunches counts their launches, so a test can prove which kernel a pass used.
+	bQ4KTC16, bQ4KTC32, bQ4KTC64 Pipeline
+	q4kTC, q4kTCPass             bool
+	q4kTCAll                     bool // GOINFER_CUDA_Q4K_TC=all: the every-row and verify passes too, for measurement only
+	q4kTCLaunches                int
+	prefillG32Ready              bool
+	bQKN                         Pipeline // batched per-head Q/K RMSNorm (qwen3 etc.); loaded with the batched set
+	bNormF32                     Pipeline // batched plain f32 RMSNorm for Gemma sandwich post-norms; loaded with the batched set
+	bLN                          Pipeline // batched mean-centered LayerNorm+quant (layernorm_quant.ptx) for Cohere/Command-R
+	zeroBias                     Buffer   // [hidden] zeros for bias-free layernorm_quant_batched
+	psScores, psSoftmax, psVsum  Pipeline // the exact batched-prefill attention past attn_batched's shared-memory bound (prefill_splitkv.cu)
+	psLaunches                   int      // launch groups of it, for tests
 	// L2: the fused prefill attention, one instantiation per supported head
 	// dim. Zero-valued unless GOINFER_CUDA_FAST_PREFILL selected it AND the module loaded; every selection site
 	// treats the zero Pipeline as "use attn_batched".

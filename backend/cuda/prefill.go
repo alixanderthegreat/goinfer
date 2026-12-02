@@ -413,7 +413,7 @@ func (r *cudaResident) choosePassKernels(startPos, M, tail int, rows []stepRow) 
 	// bit-identity contract, speculative verify's "verify == sequential greedy"), so the fast L2/L3 levers, cosine-close but
 	// not proven bit-identical, must not engage. forceExactKernels is a field, not a parameter, to avoid threading it
 	// through bGemvB's call sites (see its comment in resident.go).
-	r.forceExactKernels = tail != tailLastLogits && !(tail == tailKVOnly && (r.chunkOrdinary || r.splitOrdinary)) &&
+	otherExact := tail != tailLastLogits && !(tail == tailKVOnly && (r.chunkOrdinary || r.splitOrdinary)) &&
 		!(tail == tailResidualAll && r.splitOrdinary) ||
 		// A recurrent state the levers have no evidence for (recurrentExact): Mamba, and Gated DeltaNet when its knob asks.
 		r.recurrentExact() ||
@@ -425,11 +425,13 @@ func (r *cudaResident) choosePassKernels(startPos, M, tail int, rows []stepRow) 
 		// real reading was clearly worse with them on), so such a pass runs the exact kernels, as the E-model does, until they
 		// have.
 		r.deepPlan != nil ||
-		// Per-32 activations (the q4k lane): the levers have no fidelity evidence on it, and on the exact kernels its pass is
-		// bit-identical to the sequential path (prefill_g32.cu).
-		r.actG32 ||
 		// a prompt with a layer on the row-batched attention past its bound (prefillPastBoundExact)
 		r.prefillPastBoundExact(r.passPromptLen)
+	// Per-32 activations (the q4k lane) keep the levers off too: they have no fidelity evidence on it, and on the exact kernels
+	// its pass is bit-identical to the sequential path (prefill_g32.cu). Its own lever, the tensor-core q4k GEMM, may take an
+	// ordinary prompt's pass when GOINFER_CUDA_Q4K_TC asks, and nothing else would keep the pass exact.
+	r.forceExactKernels = otherExact || r.actG32
+	r.q4kTCPass = r.q4kTC && r.actG32 && (!otherExact || r.q4kTCAll) && rows == nil
 	if c := &r.stepChunk; rows != nil && c.rows > 0 {
 		// A step's prefill chunk: the floor is its prompt's, and its class is the one its own pass takes as a pass of an ordinary
 		// prompt (chunkOrdinary), so only the model-wide reasons above make it exact. The step's other rows stay exact.

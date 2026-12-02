@@ -302,6 +302,8 @@ var q4kRowsShapes = []struct {
 }{
 	{"gemv_q4k_g32_rows", 2, 8}, {"gemv_q4k_g32_rows_r1m8", 1, 8}, {"gemv_q4k_g32_rows_r4m4", 4, 4},
 	{"gemv_q4k_g32_rows_r4m8", 4, 8},
+	{"gemv_q4k_g32_rows_r1m16", 1, 16}, {"gemv_q4k_g32_rows_r1m32", 1, 32}, {"gemv_q4k_g32_rows_r2m16", 2, 16},
+	{"gemv_q4k_g32_rows_r2m32", 2, 32}, {"gemv_q4k_g32_rows_r4m16", 4, 16},
 }
 
 // q4kShapeLauncher loads every q4kRows shape from the embedded module and returns a launcher for shape i over M rows.
@@ -413,7 +415,8 @@ func TestPrefillG32_q4kShapesSpeed(t *testing.T) {
 	_, rf := prefillG32Rig(t)
 	launch := q4kShapeLauncher(t, rf)
 	rng := rand.New(rand.NewSource(17))
-	const maxM, reps = 16, 100
+	const maxM = 256
+	reps := 100
 	for _, sz := range []struct{ N, K int }{{17408, 5120}, {5120, 17408}, {6144, 5120}} {
 		err := rf.do(func() error {
 			wt := g32TestWeight(rf, rng, "q4k", sz.N, sz.K)
@@ -437,9 +440,10 @@ func TestPrefillG32_q4kShapesSpeed(t *testing.T) {
 					}
 				}
 				e := rf.stream.Sync()
-				return time.Since(t0) / reps, e
+				return time.Since(t0) / time.Duration(reps), e
 			}
-			for _, M := range []int{1, 2, 3, 4, 5, 6, 8, 16} {
+			for _, M := range []int{1, 2, 3, 4, 5, 6, 8, 16, 32, 64, 128, 256} {
+				reps = max(4, 1600/max(M, 16)) // a 256-row arm runs a decode GEMV per row: fewer reps keep the test in minutes
 				// Best of five interleaved rounds per arm: a round's mean tracks whatever else the card did, the minimum least.
 				arms := []func() error{func() error {
 					for m := range M {
@@ -864,4 +868,236 @@ func TestOP6C_q4kPassSpeed(t *testing.T) {
 		med := (r[(len(r)-1)/2] + r[len(r)/2]) / 2
 		t.Logf("OP6C_SUMMARY P=%d pairs=%d median_A_over_B=%.3f pairs_above_1=%d ratios=%v", P, len(r), med, above, ratios[P])
 	}
+}
+
+// TestQ4KTC80_closeToRowsAndFaster: gemm_q4k_tc80 against the exact rows GEMV (gemv_q4k_g32_rows_r4m8) on the same q4k weights and
+// per-32 activations. Each 32-group's dot is exact on both; only the fp32 folding order differs, so every output must sit within
+// a tight relative bound of the rows kernel's. Then both are timed at a 27B's shapes, at the pass widths a prefill runs.
+func TestQ4KTC80_closeToRowsAndFaster(t *testing.T) {
+	_, rf := prefillG32Rig(t)
+	launch := q4kShapeLauncher(t, rf)
+	var tc [3]Pipeline
+	if err := rf.do(func() error {
+		mod, e := rf.dev.CompileLibrary(gemmQ4KTC80PTX)
+		if e != nil {
+			return e
+		}
+		for i, name := range []string{"gemm_q4k_tc80_bm16", "gemm_q4k_tc80_bm32", "gemm_q4k_tc80_bm64"} {
+			if tc[i], e = rf.dev.NewComputePipeline(mod, name); e != nil {
+				return fmt.Errorf("%s: %w", name, e)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Skipf("gemm_q4k_tc80 does not load here (an sm_80+ module): %v", err)
+	}
+	tcLaunch := func(i int, wt cudaWQ, aq, as, dst Buffer, M int) error {
+		bm := 16 << i
+		cfg := LaunchConfig{GridX: uint32((wt.N + 63) / 64), GridY: uint32((M + bm - 1) / bm), GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1}
+		return rf.launch(tc[i], cfg, Arg(wt.W), Arg(aq), Arg(as), ArgNull(), gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/256)),
+			gpu.ArgValue(int32(M)), Arg(dst), gpu.ArgValue(int32(0)))
+	}
+	rowsShape := slices.IndexFunc(q4kRowsShapes, func(s struct {
+		name string
+		R, T int
+	}) bool {
+		return s.name == "gemv_q4k_g32_rows_r4m8"
+	})
+	rng := rand.New(rand.NewSource(23))
+	speed := os.Getenv("GOINFER_G32_SHAPE_SPEED") != ""
+	sizes := []struct{ N, K int }{{200, 512}, {1000, 1280}}
+	if speed {
+		sizes = append(sizes, struct{ N, K int }{17408, 5120}, struct{ N, K int }{5120, 17408}, struct{ N, K int }{6144, 5120})
+	}
+	for _, sz := range sizes {
+		err := rf.do(func() error {
+			const maxM = 256
+			wt := g32TestWeight(rf, rng, "q4k", sz.N, sz.K)
+			xb, aq, as := rf.tup32(g32Floats(rng, maxM*sz.K, 1)), rf.ti(maxM*sz.K/4), rf.tf(maxM*rf.actScaleLen(sz.K))
+			if e := rf.launch(rf.bQuant, LaunchConfig{GridX: maxM, GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 4},
+				Arg(xb), gpu.ArgValue(int32(sz.K)), Arg(aq), Arg(as), gpu.ArgValue(int32(maxM))); e != nil {
+				return e
+			}
+			want, got := rf.tf(maxM*sz.N), rf.tf(maxM*sz.N)
+			for _, M := range []int{1, 2, 7, 16, 33, 64, 200, 256} {
+				if e := launch(rowsShape, wt, aq, as, ArgNull(), want, M, 0); e != nil {
+					return e
+				}
+				if e := rf.stream.Sync(); e != nil { // a download does not wait for the stream
+					return e
+				}
+				w := make([]float32, M*sz.N)
+				if e := gpu.Download(want, w); e != nil {
+					return e
+				}
+				for i := range tc {
+					if e := tcLaunch(i, wt, aq, as, got, M); e != nil {
+						return e
+					}
+					if e := rf.stream.Sync(); e != nil {
+						return e
+					}
+					g := make([]float32, M*sz.N)
+					if e := gpu.Download(got, g); e != nil {
+						return e
+					}
+					var worst, scale float64
+					for k := range w {
+						scale = max(scale, math.Abs(float64(w[k])))
+						worst = max(worst, math.Abs(float64(g[k]-w[k])))
+					}
+					if c := cosine64(w, g); c < 0.999999 || worst > 1e-4*scale {
+						diag := ""
+						for m := range min(M, 8) {
+							diag += fmt.Sprintf(" t%d:%.4f", m, cosine64(w[m*sz.N:(m+1)*sz.N], g[m*sz.N:(m+1)*sz.N]))
+						}
+						bad := map[int]int{} // wrong outputs by weight row mod 16
+						for m := range M {
+							for n := range sz.N {
+								if d := math.Abs(float64(g[m*sz.N+n] - w[m*sz.N+n])); d > 1e-3*scale {
+									bad[n%16]++
+								}
+							}
+						}
+						return fmt.Errorf("N=%d K=%d M=%d bm%d: cosine %.9f, worst |diff| %.3g against max |out| %.3g; per token%s; bad by row%%16 %v",
+							sz.N, sz.K, M, 16<<i, c, worst, scale, diag, bad)
+					}
+				}
+			}
+			t.Logf("N=%d K=%d: every tile within rounding of the rows GEMV at M = 1..256", sz.N, sz.K)
+			if !speed || sz.N < 4096 {
+				return nil
+			}
+			timeIt := func(f func() error, reps int) (time.Duration, error) {
+				if e := f(); e != nil {
+					return 0, e
+				}
+				if e := rf.stream.Sync(); e != nil {
+					return 0, e
+				}
+				t0 := time.Now()
+				for range reps {
+					if e := f(); e != nil {
+						return 0, e
+					}
+				}
+				e := rf.stream.Sync()
+				return time.Since(t0) / time.Duration(reps), e
+			}
+			for _, M := range []int{16, 32, 64, 128, 256} {
+				reps := max(4, 1600/M)
+				best := make([]time.Duration, 4)
+				for range 5 {
+					arms := []func() error{func() error { return launch(rowsShape, wt, aq, as, ArgNull(), want, M, 0) }}
+					for i := range tc {
+						arms = append(arms, func() error { return tcLaunch(i, wt, aq, as, got, M) })
+					}
+					for i, f := range arms {
+						d, e := timeIt(f, reps)
+						if e != nil {
+							return e
+						}
+						if best[i] == 0 || d < best[i] {
+							best[i] = d
+						}
+					}
+				}
+				t.Logf("N=%d K=%d M=%3d: rows r4m8 %7.1f µs | tc80 bm16 %7.1f bm32 %7.1f bm64 %7.1f", sz.N, sz.K, M,
+					float64(best[0].Nanoseconds())/1e3, float64(best[1].Nanoseconds())/1e3, float64(best[2].Nanoseconds())/1e3, float64(best[3].Nanoseconds())/1e3)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestQ4KTC_takesOnlyOrdinaryPrefill: with GOINFER_CUDA_Q4K_TC=1 a q4k load's ordinary prompt prefill runs its weight GEMMs on the
+// tensor cores (gemm_q4k_tc80) and its logits stay within rounding of the exact rows GEMVs', while the decode-identical passes
+// (HiddenLast, and PrefillLastN, a speculative verify's every-row tail) never take it and stay bit for bit what the knob-off
+// load gives. GOINFER_Q4K_TEST_MODEL names a q4k GGUF (a Qwen3.5 hybrid, or any per-32 model).
+func TestQ4KTC_takesOnlyOrdinaryPrefill(t *testing.T) {
+	requireCUDADevice(t)
+	path := os.Getenv("GOINFER_Q4K_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_Q4K_TEST_MODEL is not set")
+	}
+	load := func(tc string) (*decoder.Model, *cudaResident) {
+		t.Helper()
+		knobs := decoder.Knobs{"GOINFER_CUDA_Q4K_TC": tc}
+		m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: "q4k", ResidentContext: 1024, DirectLoad: true, Knobs: &knobs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { m.Close() })
+		r, ok := m.ResidentForwardForTest().(*cudaResident)
+		if !ok || !r.actG32 {
+			t.Fatalf("not a per-32 CUDA resident: %s", m.ResidentDecline())
+		}
+		return m, r
+	}
+	mOff, rOff := load("")
+	_, rOn := load("1")
+	if rOn.bQ4KTC64 == (Pipeline{}) {
+		t.Skip("gemm_q4k_tc80 did not load on this device")
+	}
+	if rOff.bQ4KTC64 != (Pipeline{}) {
+		t.Fatal("the knob-off load bound the tensor-core GEMM")
+	}
+	_, _, _, _, _, _, vocab := mOff.Dims()
+	embs := make([][]float32, 300)
+	for i := range embs {
+		embs[i] = mOff.EmbedResidentForTest(3 + (i*131+7)%(vocab-3))
+	}
+	ctx := context.Background()
+
+	rOff.Reset()
+	want, err := rOff.PrefillLast(ctx, embs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rOn.Reset()
+	before := rOn.q4kTCLaunches
+	got, err := rOn.PrefillLast(ctx, embs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rOn.q4kTCLaunches == before {
+		t.Fatal("an ordinary prefill with the knob on took no tensor-core launch")
+	}
+	c := cosine64(want, got)
+	t.Logf("ordinary prefill, %d rows: %d tensor-core launches, last-row logits cosine %.7f against the rows GEMVs, argmax %d / %d",
+		len(embs), rOn.q4kTCLaunches-before, c, argmaxF32(want), argmaxF32(got))
+	if c < 0.999 {
+		t.Errorf("logits cosine %.7f against the exact pass, want >= 0.999", c)
+	}
+
+	exact := func(name string, run func(r *cudaResident) ([]float32, error)) {
+		rOff.Reset()
+		w, err := run(rOff)
+		if err != nil {
+			t.Fatalf("%s off: %v", name, err)
+		}
+		rOn.Reset()
+		before := rOn.q4kTCLaunches
+		g, err := run(rOn)
+		if err != nil {
+			t.Fatalf("%s on: %v", name, err)
+		}
+		if n := rOn.q4kTCLaunches - before; n != 0 {
+			t.Errorf("%s took %d tensor-core launches: a decode-identical pass", name, n)
+		}
+		if !slices.Equal(w, g) {
+			t.Errorf("%s differs with the knob on: it must stay bit for bit the exact pass", name)
+		}
+	}
+	exact("HiddenLast", func(r *cudaResident) ([]float32, error) { return r.HiddenLast(ctx, embs, 0) })
+	exact("PrefillLastN", func(r *cudaResident) ([]float32, error) {
+		rows, err := r.PrefillLastN(embs[:200], 0)
+		if err != nil {
+			return nil, err
+		}
+		return slices.Concat(rows...), nil
+	})
 }

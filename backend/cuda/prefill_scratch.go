@@ -193,10 +193,11 @@ func (r *cudaResident) bindPrefillG32() {
 		{&r.bQ4KRows, "gemv_q4k_g32_rows"}, {&r.bQ5KRows, "gemv_q5k_g32_rows"}, {&r.bQ6KRows, "gemv_q6k_g32_rows"},
 		{&r.bW8G32Rows, "gemv_w8a8_g32_rows"},
 		{&r.bQ4KRowsR1M8, "gemv_q4k_g32_rows_r1m8"}, {&r.bQ4KRowsR4M4, "gemv_q4k_g32_rows_r4m4"}, {&r.bQ4KRowsR4M8, "gemv_q4k_g32_rows_r4m8"},
+		{&r.bQ4KRowsR4M16, "gemv_q4k_g32_rows_r4m16"},
 	} {
 		if *f.dst, e = r.dev.NewComputePipeline(mod, f.name); e != nil {
 			r.bQ4KRows, r.bQ5KRows, r.bQ6KRows, r.bW8G32Rows = Pipeline{}, Pipeline{}, Pipeline{}, Pipeline{}
-			r.bQ4KRowsR1M8, r.bQ4KRowsR4M4, r.bQ4KRowsR4M8 = Pipeline{}, Pipeline{}, Pipeline{}
+			r.bQ4KRowsR1M8, r.bQ4KRowsR4M4, r.bQ4KRowsR4M8, r.bQ4KRowsR4M16 = Pipeline{}, Pipeline{}, Pipeline{}, Pipeline{}
 			return
 		}
 	}
