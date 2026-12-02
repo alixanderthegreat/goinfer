@@ -51,3 +51,12 @@ func ReorderVHeads(src []float32, lead, outer, inner, hd, trail int) []float32 {
 func UntileVHeads(src []float32, lead, numKHeads, numVPerK, hd, trail int) []float32 {
 	return ReorderVHeads(src, lead, numVPerK, numKHeads, hd, trail)
 }
+
+// untiledVRow is UntileVHeads as a row map over a block of whole rows (trail = the row width): HF row r of the un-tiled
+// block is GGUF row untiledVRow(r) of the tiled one. HF groups the V heads by K head (block i*numVPerK + o) where the
+// converter tiles them (block o*numKHeads + i).
+func untiledVRow(r, numKHeads, numVPerK, hd int) int {
+	blk, c := r/hd, r%hd
+	i, o := blk/numVPerK, blk%numVPerK
+	return (o*numKHeads+i)*hd + c
+}

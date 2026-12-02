@@ -238,8 +238,10 @@ func (s *buildState) admit() error {
 	parallelBlock := shape.Parallel
 	logitScale, _ := bv.LogitScale() // ok=false ⇒ 1, already the applyLogitScale no-op value
 	// Per-32 ACTIVATION quantization (decoder.Options.ActQuantGroup, actgroup.cu): implemented for the
-	// plain dense RMSNorm decode path. Every path whose kernels read ONE activation scale per vector
-	// declines by name rather than reading a per-group buffer as a per-vector one.
+	// plain dense RMSNorm decode path and the Gated DeltaNet mixer (its projections run through doG and
+	// its gated output through fQ, both bound to the per-32 kernels; its scale buffers are actScaleLen
+	// wide). Every path whose kernels read ONE activation scale per vector declines by name rather than
+	// reading a per-group buffer as a per-vector one.
 	actG32 := m.ActQuantGroup() == 32
 	if actG32 {
 		switch {
@@ -249,8 +251,6 @@ func (s *buildState) admit() error {
 			return decline(fmt.Errorf("per-32 activations: the MLA path is not implemented"))
 		case isGemma4:
 			return decline(fmt.Errorf("per-32 activations: the Gemma 4 path is not implemented"))
-		case dnetOK:
-			return decline(fmt.Errorf("per-32 activations: the Gated DeltaNet path is not implemented"))
 		case layerNorm, postOnly, parallelBlock:
 			return decline(fmt.Errorf("per-32 activations: LayerNorm / post-norm-only / parallel-block families are not implemented"))
 		case H%32 != 0 || I%32 != 0:
@@ -669,7 +669,7 @@ func (s *buildState) bindFamilyState(r *cudaResident) error {
 		r.dnQn, r.dnKn = r.af(dp.keyDim), r.af(dp.keyDim)
 		r.dnHeadP, r.dnBt, r.dnAt = r.af(dp.nv*2), r.af(dp.nv), r.af(dp.nv)
 		r.dnZOut, r.dnCore, r.dnGated = r.af(dp.valueDim), r.af(dp.valueDim), r.af(dp.valueDim)
-		r.dnGq, r.dnGSc = r.ai(dp.valueDim/4), r.af(1)
+		r.dnGq, r.dnGSc = r.ai(dp.valueDim/4), r.af(r.actScaleLen(dp.valueDim)) // 1, or 2·valueDim/32 under per-32
 	}
 	if mambaP != nil {
 		needNonGated := false

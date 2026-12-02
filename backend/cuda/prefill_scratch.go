@@ -158,7 +158,7 @@ func (r *cudaResident) PrefillScratchBytes(rows int) int64 {
 	}
 	if dp := r.dnet; dp != nil {
 		for _, n := range []int{M * dp.convDim, M * dp.nv, M * dp.nv, M * dp.valueDim, M * dp.convDim, M * dp.keyDim, M * dp.keyDim,
-			M * dp.nv * 2, M * dp.valueDim, M * dp.valueDim, M * dp.valueDim / 4, M, M * 2 * maxQDim, M * maxQDim} {
+			M * dp.nv * 2, M * dp.valueDim, M * dp.valueDim, M * dp.valueDim / 4, M * r.actScaleLen(dp.valueDim), M * 2 * maxQDim, M * maxQDim} {
 			sum += scratchBufBytes(n)
 		}
 	}
