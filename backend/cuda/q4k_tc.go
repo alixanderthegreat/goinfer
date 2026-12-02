@@ -25,4 +25,17 @@ func (r *cudaResident) bindQ4KTC() {
 		}
 		*t.dst = pl
 	}
+	// The int8 twin, for a per-32 load's int8 weights (a tensor the GGUF stores in a type the q4k lane does not keep natively).
+	w8 := []struct {
+		dst  *Pipeline
+		name string
+	}{{&r.bW8TC16, "gemm_w8a8_g32_tc80_bm16"}, {&r.bW8TC32, "gemm_w8a8_g32_tc80_bm32"}, {&r.bW8TC64, "gemm_w8a8_g32_tc80_bm64"}}
+	for _, t := range w8 {
+		pl, e := r.dev.NewComputePipeline(mod, t.name)
+		if e != nil {
+			r.bW8TC16, r.bW8TC32, r.bW8TC64 = Pipeline{}, Pipeline{}, Pipeline{}
+			return
+		}
+		*t.dst = pl
+	}
 }
