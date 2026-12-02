@@ -477,7 +477,7 @@ func TestMTPResident_matchesCPU(t *testing.T) {
 	}
 	// The target loads on the device, as it serves: a CPU load keeps no canonical int4 layout for the head's upload.
 	tgt, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &decoder.Knobs{"GOINFER_MTP": "1"},
-		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT"), ResidentContext: mtpTestCtx(t)})
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -599,11 +599,12 @@ func TestMTPSpec_matchesGreedy(t *testing.T) {
 		knobs["GOINFER_CUDA_SPLIT"] = sp
 	}
 	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
-		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT"), ResidentContext: mtpTestCtx(t)})
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
 	defer m.Close()
+	logDevicesFree(t)
 	t.Logf("resident: %T", m.ResidentForwardForTest())
 	tok, err := tokenizer.LoadGGUF(path)
 	if err != nil {
@@ -709,7 +710,7 @@ func TestMTPProjection_matchesCPU(t *testing.T) {
 		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
 	}
 	tgt, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &decoder.Knobs{"GOINFER_MTP": "1"},
-		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT"), ResidentContext: mtpTestCtx(t)})
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -777,7 +778,7 @@ func TestMTPExtendRows_matchesSteps(t *testing.T) {
 		knobs["GOINFER_CUDA_SPLIT"] = sp
 	}
 	tgt, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
-		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT"), ResidentContext: mtpTestCtx(t)})
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -874,10 +875,11 @@ func TestMTPRoundCost(t *testing.T) {
 		knobs["GOINFER_CUDA_SPLIT"] = sp
 	}
 	tgt, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
-		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT"), ResidentContext: mtpTestCtx(t)})
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
+	logDevicesFree(t)
 	defer tgt.Close()
 	type roundTarget interface {
 		Forward(embedding []float32, pos int) ([]float32, error)
@@ -981,7 +983,7 @@ func TestMTPSpec_sampledMatchesDistribution(t *testing.T) {
 		knobs["GOINFER_CUDA_SPLIT"] = sp
 	}
 	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
-		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT"), ResidentContext: mtpTestCtx(t)})
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -1076,7 +1078,7 @@ func TestMTPSpec_sampledSpeed(t *testing.T) {
 		knobs["GOINFER_CUDA_SPLIT"] = sp
 	}
 	m, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
-		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT")})
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT"), ResidentContext: mtpTestCtx(t)})
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -1775,5 +1777,39 @@ func TestSplitResident_imageTurnResumesAtKeep(t *testing.T) {
 	}
 	if coldB := turn("image last, reference", q2, 2400, -1, 0); !slices.Equal(resumedB, coldB) {
 		t.Errorf("image last: resumed at the block's end %v, cold %v", resumedB, coldB)
+	}
+}
+
+// mtpTestCtx is GOINFER_MTP_TEST_CTX, the resident context the MTP tests load with (decoder.Options.ResidentContext), so a
+// fit at a server's context window can be tried; 0, the default, leaves it to goinfer.
+func mtpTestCtx(t *testing.T) int {
+	v := os.Getenv("GOINFER_MTP_TEST_CTX")
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		t.Fatalf("GOINFER_MTP_TEST_CTX=%q: want a whole number of positions", v)
+	}
+	t.Logf("resident context %d positions", n)
+	return n
+}
+
+// logDevicesFree logs each device's free and total memory, to show what a load left.
+func logDevicesFree(t *testing.T) {
+	n, err := DeviceCount()
+	if err != nil {
+		t.Logf("device count: %v", err)
+		return
+	}
+	for i := 0; i < n; i++ {
+		d, err := CreateDevice(i)
+		if err != nil {
+			t.Logf("device %d: %v", i, err)
+			continue
+		}
+		free, total, _ := d.Context().MemInfo()
+		d.ReleaseObjects()
+		t.Logf("device %d: %.0f MiB free of %.0f MiB", i, float64(free)/(1<<20), float64(total)/(1<<20))
 	}
 }
