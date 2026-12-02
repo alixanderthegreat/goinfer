@@ -15,7 +15,7 @@ type dnPrefillBufs struct {
 	headP          Buffer // (beta, gt) per row and value head, [M × nv × 2]
 	core           Buffer // the recurrence output per row, [M × valueDim]
 	g              Buffer // the gated recurrence output, [M × valueDim]
-	gq, gsc        Buffer // g quantized for out_proj (int8 rows + one scale per row)
+	gq, gsc        Buffer // g quantized for out_proj (int8 rows + actScaleLen(valueDim) scales per row)
 	qg, gate       Buffer // softmax layers with attn_output_gate: the double-width q projection and its gate half
 }
 

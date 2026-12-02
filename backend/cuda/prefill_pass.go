@@ -141,7 +141,7 @@ func (p *prefillPass) allocScratch() error {
 		p.dnB = dnPrefillBufs{
 			mix: p.af(M * dp.convDim), bt: p.af(M * dp.nv), at: p.af(M * dp.nv), z: p.af(M * dp.valueDim),
 			conv: p.af(M * dp.convDim), qn: p.af(M * dp.keyDim), kn: p.af(M * dp.keyDim), headP: p.af(M * dp.nv * 2),
-			core: p.af(M * dp.valueDim), g: p.af(M * dp.valueDim), gq: p.ai(M * dp.valueDim / 4), gsc: p.af(M),
+			core: p.af(M * dp.valueDim), g: p.af(M * dp.valueDim), gq: p.ai(M * dp.valueDim / 4), gsc: p.af(M * r.actScaleLen(dp.valueDim)),
 			qg: p.af(M * 2 * maxQDim), gate: p.af(M * maxQDim),
 		}
 		if p.startPos == 0 {
