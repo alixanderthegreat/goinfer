@@ -221,3 +221,125 @@ extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32) gemm_q4k_tc80_bm64(
     int nSB, int M, float* __restrict__ dst, int accum) {
     gemm_q4k_tc80_impl<64>(W, A, aS, bias, N, nSB, M, dst, accum);
 }
+
+// gemm_w8a8_g32_tc80: the same tiling for a per-32 load's int8 weights (one f32 scale a row: what a q4k load keeps for a tensor the
+// GGUF stores in another type, such as IQ3_S), where the rows GEMV is gemv_w8a8_g32_rows:
+//
+//   dst[m,n] = wScale[n] * sum_g dot_g(w[n], aq[m]) * aS[m,g] + bias[n]   (+ dst when accum)
+//
+// Each 32-group's dot is one exact m16n8k32 (int8 times int8) folded by the token's group scale in group order; the rows GEMV folds
+// every four elements instead, so the two agree to rounding. K need not be a multiple of the 256-element pass: the tail is zeros.
+template <int BM>
+__device__ __forceinline__ void gemm_w8a8_g32_tc80_impl(const int* __restrict__ W, const int* __restrict__ A,
+                                                        const float* __restrict__ wScale, const float* __restrict__ aS,
+                                                        const float* __restrict__ bias, int N, int Kdiv4, int M,
+                                                        float* __restrict__ dst, int accum) {
+    static_assert(BM % 16 == 0, "token tiles go in ldmatrix.x4 pairs of 8");
+    constexpr int NT = BM / 8;
+    constexpr int T = TQ_WARPS * 32;
+    __shared__ __align__(16) unsigned char Ws[TQ_BN * TQ_RS];
+    __shared__ __align__(16) unsigned char As[BM * TQ_RS];
+    __shared__ float Sa[BM][TQ_G + 1];
+
+    const int n0 = blockIdx.x * TQ_BN;
+    const int m0 = blockIdx.y * BM;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int lr = lane >> 2, tig = lane & 3;
+    const int nG = Kdiv4 >> 3;       // 32-element groups a row
+    const int sStride = 2 * nG;      // aS's row stride (scale, then scale times sum)
+    const int nPass = (Kdiv4 + 63) / 64;
+    const unsigned wsBase = q4tc_smem_u32(Ws), asBase = q4tc_smem_u32(As);
+
+    float acc[NT][4];
+#pragma unroll
+    for (int j = 0; j < NT; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+
+    for (int p = 0; p < nPass; p++) {
+        __syncthreads();
+        // 256 int8 a row this pass: 16 chunks of 16 bytes (4 words); a chunk past K stages zeros.
+        for (int c = threadIdx.x; c < TQ_BN * 16; c += T) {
+            const int r = c >> 4, q = c & 15, kw = p * 64 + q * 4;
+            uint4 w = make_uint4(0, 0, 0, 0);
+            if (n0 + r < N && kw < Kdiv4) w = *reinterpret_cast<const uint4*>(W + (long)(n0 + r) * Kdiv4 + kw);
+            const int off = r * TQ_RS + q * 16;
+            *reinterpret_cast<uint4*>(Ws + off) = w;
+        }
+        for (int c = threadIdx.x; c < BM * 16; c += T) {
+            const int r = c >> 4, q = c & 15, kw = p * 64 + q * 4;
+            uint4 a = make_uint4(0, 0, 0, 0);
+            if (m0 + r < M && kw < Kdiv4) a = *reinterpret_cast<const uint4*>(A + (long)(m0 + r) * Kdiv4 + kw);
+            const int off = r * TQ_RS + q * 16;
+            *reinterpret_cast<uint4*>(As + off) = a;
+        }
+        for (int c = threadIdx.x; c < BM * TQ_G; c += T) {
+            const int r = c >> 3, g = c & 7, gg = p * TQ_G + g;
+            Sa[r][g] = (m0 + r < M && gg < nG) ? aS[(long)(m0 + r) * sStride + gg] : 0.f;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int g = 0; g < TQ_G; g++) {
+            unsigned a0, a1, a2, a3;
+            {
+                const int row = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int kb = g * 32 + (lane >> 4) * 16;
+                const int off = row * TQ_RS + kb;
+                q4tc_ldsm_x4(a0, a1, a2, a3, wsBase + off);
+            }
+#pragma unroll
+            for (int j = 0; j < NT; j += 2) {
+                unsigned b0, b1, b2, b3;
+                {
+                    const int row = (j + (lane >> 4)) * 8 + (lane & 7);
+                    const int kb = g * 32 + ((lane >> 3) & 1) * 16;
+                    const int off = row * TQ_RS + kb;
+                    q4tc_ldsm_x4(b0, b1, b2, b3, asBase + off);
+                }
+                int c0[4], c1[4];
+                q4tc_mma(c0, a0, a1, a2, a3, b0, b1);
+                q4tc_mma(c1, a0, a1, a2, a3, b2, b3);
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    const int jj = j + h;
+                    const int* c = h ? c1 : c0;
+                    const int t0 = jj * 8 + tig * 2, t1 = t0 + 1;
+                    const float sa0 = Sa[t0][g], sa1 = Sa[t1][g];
+                    acc[jj][0] = __fmaf_rn(q4tc_i2f(c[0]), sa0, acc[jj][0]);
+                    acc[jj][1] = __fmaf_rn(q4tc_i2f(c[1]), sa1, acc[jj][1]);
+                    acc[jj][2] = __fmaf_rn(q4tc_i2f(c[2]), sa0, acc[jj][2]);
+                    acc[jj][3] = __fmaf_rn(q4tc_i2f(c[3]), sa1, acc[jj][3]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < NT; j++) {
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int n = n0 + warp * 16 + lr + (e >> 1) * 8;
+            const int m = m0 + j * 8 + tig * 2 + (e & 1);
+            if (n >= N || m >= M) continue;
+            const float val = __fmaf_rn(acc[j][e], wScale[n], bias ? bias[n] : 0.f);
+            dst[(long)m * N + n] = accum ? dst[(long)m * N + n] + val : val;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32) gemm_w8a8_g32_tc80_bm16(
+    const int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ wScale, const float* __restrict__ aS,
+    const float* __restrict__ bias, int N, int Kdiv4, int M, float* __restrict__ dst, int accum) {
+    gemm_w8a8_g32_tc80_impl<16>(W, A, wScale, aS, bias, N, Kdiv4, M, dst, accum);
+}
+
+extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32) gemm_w8a8_g32_tc80_bm32(
+    const int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ wScale, const float* __restrict__ aS,
+    const float* __restrict__ bias, int N, int Kdiv4, int M, float* __restrict__ dst, int accum) {
+    gemm_w8a8_g32_tc80_impl<32>(W, A, wScale, aS, bias, N, Kdiv4, M, dst, accum);
+}
+
+extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32) gemm_w8a8_g32_tc80_bm64(
+    const int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ wScale, const float* __restrict__ aS,
+    const float* __restrict__ bias, int N, int Kdiv4, int M, float* __restrict__ dst, int accum) {
+    gemm_w8a8_g32_tc80_impl<64>(W, A, wScale, aS, bias, N, Kdiv4, M, dst, accum);
+}

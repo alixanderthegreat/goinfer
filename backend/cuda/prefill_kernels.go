@@ -256,7 +256,7 @@ func (r *cudaResident) FastPrefillFloor() int {
 		// choosePassKernels keeps every per-32 pass on the exact kernels unless a per-32 lever is on, and those take an ordinary
 		// prompt's prefill at every length: fast from the first token.
 		attn := r.g32Attn && (r.bAttnFused64 != (Pipeline{}) || r.bAttnFused128 != (Pipeline{}) || r.bAttnFused256 != (Pipeline{}))
-		if attn || r.q4kTC && r.bQ4KTC64 != (Pipeline{}) {
+		if attn || r.q4kTC && (r.bQ4KTC64 != (Pipeline{}) || r.bW8TC64 != (Pipeline{})) {
 			return 1
 		}
 		return 0
@@ -491,6 +491,19 @@ func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst
 	case "q6k":
 		return r.launch(r.bQ6KRows, cfg, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
 	case "int8":
+		if r.q4kTCPass && r.bW8TC64 != (Pipeline{}) {
+			// gemm_w8a8_g32_tc80: the int8 weights' tensor-core GEMM, under the same rule as the q4k one above.
+			pl, bm := r.bW8TC64, 64
+			switch {
+			case M <= 16:
+				pl, bm = r.bW8TC16, 16
+			case M <= 32:
+				pl, bm = r.bW8TC32, 32
+			}
+			r.w8TCLaunches++
+			tc := LaunchConfig{GridX: uint32((wt.N + 63) / 64), GridY: uint32((M + bm - 1) / bm), GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1}
+			return r.launch(pl, tc, Arg(wt.W), Arg(a), Arg(wt.ws), Arg(as), bias, n, gpu.ArgValue(int32(wt.K/4)), m, Arg(dst), gpu.ArgValue(accum))
+		}
 		return r.launch(r.bW8G32Rows, cfg, Arg(wt.W), Arg(a), Arg(wt.ws), Arg(as), bias,
 			n, gpu.ArgValue(int32(wt.K/4)), m, Arg(dst), gpu.ArgValue(accum))
 	}
