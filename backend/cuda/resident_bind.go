@@ -326,6 +326,12 @@ func (s *buildState) bindFastPrefill(r *cudaResident, m residentModel) {
 	// load failure is not fatal: bAttnFused* stay zero and every selection site falls back to attn_batched, the exact path.
 	r.fastAttn, r.fastGemm = fastPrefillEnabled(r.knobValue("GOINFER_CUDA_FAST_PREFILL"))
 	r.dnetExactPrefill = r.knobValue("GOINFER_CUDA_DELTANET_EXACT_PREFILL") == "1"
+	// The tensor-core q4k GEMM: off unless GOINFER_CUDA_Q4K_TC=1, and never for an exact-prefill model. "all" also gives it the
+	// decode-identical every-row passes, so an every-position scorer (goinfer-kl) can measure its fidelity: a measurement
+	// setting, never a serving one, since a verify on it is no longer bit for bit sequential decode.
+	tc := r.knobValue("GOINFER_CUDA_Q4K_TC")
+	r.q4kTC, r.q4kTCAll = (tc == "1" || tc == "all") && !m.ExactPrefill(), tc == "all"
+	r.bindQ4KTC()
 	r.gemmRowFree = false // set below if gemm_w4a8_tc80 loads
 	if m.ExactPrefill() { // Options.ExactPrefill: this model's prefill stays on the exact path
 		r.fastAttn, r.fastGemm = false, false

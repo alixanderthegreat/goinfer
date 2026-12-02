@@ -211,6 +211,7 @@ __global__ void gemv_q4k_g32_rows_r4m8(const unsigned int* __restrict__ W, const
     q4kRows<4, 8>(W, A, aS, bias, N, nSB, M, dst, accum);
 }
 
+
 // gemv_q5k_g32_rows: gemv_q5k_g32 over M activation rows (rowsQ5K's lane map: 8 lanes a block, 4 blocks in flight; lane l on
 // pair j = (l & 7) >> 1, half h = l & 1).
 __global__ void gemv_q5k_g32_rows(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
@@ -404,6 +405,30 @@ __global__ void gemv_w8a8_g32_rows(const int* __restrict__ W, const int* __restr
         }
         rowsEpilogue(facc, n0, N, m0, mcnt, lane, wScale, bias, dst, accum);
     }
+}
+
+
+// The wide-tile shapes, for a prefill pass's tens to hundreds of rows: a weight block is loaded once per T activation rows, so a
+// 256-row pass reads the weights 256/T times. Bit for bit decode's like the others.
+__global__ void gemv_q4k_g32_rows_r1m16(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
+                                        const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    q4kRows<1, 16>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
+__global__ void gemv_q4k_g32_rows_r1m32(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
+                                        const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    q4kRows<1, 32>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
+__global__ void gemv_q4k_g32_rows_r2m16(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
+                                        const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    q4kRows<2, 16>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
+__global__ void gemv_q4k_g32_rows_r2m32(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
+                                        const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    q4kRows<2, 32>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
+__global__ void gemv_q4k_g32_rows_r4m16(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
+                                        const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    q4kRows<4, 16>(W, A, aS, bias, N, nSB, M, dst, accum);
 }
 
 } // extern "C"

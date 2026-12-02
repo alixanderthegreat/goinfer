@@ -317,6 +317,16 @@
         },
         {
           "vars": [
+            "GOINFER_CUDA_Q4K_TC"
+          ],
+          "cells": [
+            "off",
+            "`=1`",
+            "On a CUDA load with per-32 activations (q4k), runs an ordinary prompt's prefill weight GEMMs on the tensor cores (gemm_q4k_tc80, sm_80 and newer) instead of the per-32 rows GEMVs. Each 32-group's dot stays exact; only the fp32 folding order differs, so the outputs are rounding-close to the rows GEMV, not bit-identical. Speculative verify, HiddenLast, steps and every other decode-identical pass keep the rows GEMVs. An older device keeps the rows GEMVs. `=all` also puts the decode-identical passes on it (PromptHiddenAll, verify), so an every-position scorer such as goinfer-kl measures its fidelity: a measurement setting only, never for serving."
+          ]
+        },
+        {
+          "vars": [
             "GOINFER_NO_OPTFWD"
           ],
           "cells": [

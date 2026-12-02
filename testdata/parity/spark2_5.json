@@ -11,7 +11,7 @@
     "scripts/pin_spark2_5_real.py",
     "internal/runtime/families/arch_spark2_5.go"
   ],
-  "deps_hash": "sha256:57bb7079ce2a41c36dc5235be842cce86e64cc92e6e019ef5d645535caa651b4",
+  "deps_hash": "sha256:7c8f4301861498aed2ffa84e04588d53d91c7769b14a5b296cb747e6dcd37b1c",
   "status": "validated",
   "validated_at": "7b50947a",
   "date": "2026-10-06",

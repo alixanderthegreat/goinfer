@@ -271,6 +271,13 @@ var gemmMMAPTX []byte
 //go:embed testdata/gemm_w4a8_tc80.ptx
 var gemmTC80PTX []byte
 
+// gemmQ4KTC80PTX: gemm_q4k_tc80, the q4k weight GEMM on the tensor cores (m16n8k32 per 32-group, staged and unpacked Q4_K
+// blocks, per-32 activation scales), in token tiles of 16, 32 and 64 rows: a prefill pass's fast lever under per-32
+// activations. compute_80 PTX, like gemm_w4a8_tc80.
+//
+//go:embed testdata/gemm_q4k_tc80.ptx
+var gemmQ4KTC80PTX []byte
+
 // moePTX: sparse mixture-of-experts — moe_route (on-GPU router), gemv_f32_a8 (the f32 router
 // projection), gemv_w4a8_moe / _wacc (indexed stacked-expert GEMVs), shared_gate_combine.
 //

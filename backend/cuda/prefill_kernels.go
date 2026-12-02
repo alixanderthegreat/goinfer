@@ -436,17 +436,20 @@ func (r *cudaResident) bGemvRows(wt cudaWQ, a, as Buffer, bias KernelArg, dst Bu
 }
 
 // q4kRowsShape is the gemv_q4k_g32_rows tile shape a pass of M rows takes, and its output rows a warp. Measured on 16 GB
-// sm_120 cards at a 27B's FFN shapes (TestPrefillG32_q4kShapesSpeed, #41): one row a warp up to 3 rows, where weight bandwidth
-// binds and more warps keep more of it in flight (decode's speed at one row); four rows a warp from 4, sharing each
-// activation load across them, with 4-row tiles at 4 and 8-row tiles above. Every shape's arithmetic is decode's.
+// sm_120 cards at a 27B's FFN and attention shapes (TestPrefillG32_q4kShapesSpeed, #41, #51): one row a warp up to 3 rows,
+// where weight bandwidth binds and more warps keep more of it in flight (decode's speed at one row); four rows a warp from 4,
+// sharing each activation load across them, with 4-row tiles at 4, 8-row tiles to 8, and 16-row tiles above (10-13% faster
+// than 8 at 16 to 256 rows). Every shape's arithmetic is decode's.
 func (r *cudaResident) q4kRowsShape(M int) (Pipeline, int) {
 	switch {
 	case M <= 3:
 		return r.bQ4KRowsR1M8, 1
 	case M == 4:
 		return r.bQ4KRowsR4M4, 4
-	default:
+	case M <= 8 || r.bQ4KRowsR4M16 == (Pipeline{}):
 		return r.bQ4KRowsR4M8, 4
+	default:
+		return r.bQ4KRowsR4M16, 4
 	}
 }
 
@@ -457,6 +460,20 @@ func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst
 	nSB, n, m := gpu.ArgValue(int32(wt.K/256)), gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(M))
 	switch wt.kind {
 	case "q4k":
+		if r.q4kTCPass && r.bQ4KTC64 != (Pipeline{}) {
+			// The tensor-core GEMM (gemm_q4k_tc80), for every row of a pass that may take it: rounding-close to the rows GEMV,
+			// not bit-identical, so only an ordinary prompt's prefill (choosePassKernels) and only on request.
+			pl, bm := r.bQ4KTC64, 64
+			switch {
+			case M <= 16:
+				pl, bm = r.bQ4KTC16, 16
+			case M <= 32:
+				pl, bm = r.bQ4KTC32, 32
+			}
+			r.q4kTCLaunches++
+			tc := LaunchConfig{GridX: uint32((wt.N + 63) / 64), GridY: uint32((M + bm - 1) / bm), GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1}
+			return r.launch(pl, tc, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
+		}
 		pl, rows := r.q4kRowsShape(M)
 		cfg.GridX = uint32((wt.N + 8*rows - 1) / (8 * rows))
 		return r.launch(pl, cfg, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
