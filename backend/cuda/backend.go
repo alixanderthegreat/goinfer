@@ -13,6 +13,7 @@ import (
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/decoder/resident"
+	"github.com/townsendmerino/goinfer/internal/runtime/hostrelease"
 	"github.com/townsendmerino/goinfer/internal/runtime/logs"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 	"github.com/townsendmerino/goinfer/internal/runtime/program"
@@ -129,9 +130,19 @@ type hlayer struct {
 // LockOSThread-pinned CUDA executor, and uploads weights and KV scratch once, returning a *cudaResident. It declines
 // (ok=false, no crash) when the driver is absent or a projection shape is not residency-compatible; the decoder then
 // uses the staged/CPU path.
+//
+// With GOINFER_RESIDENT_RELEASE_HOST set, a build that succeeds then drops the host copy of the layer matrices it uploaded
+// (hostrelease.Release; decoder's load returns the freed heap to the OS right after), and the CPU forward refuses from then on.
 func (b *cudaBackend) BuildResident(m *decoder.Model) (rf resident.Forward, ok bool, err error) {
-	return b.buildResident(m, false)
+	rf, ok, err = b.buildResident(m, false)
+	if v, _ := m.Knob(hostReleaseKnob); ok && err == nil && v != "" {
+		logs.Infof("[cuda] %s", hostrelease.Line(hostrelease.Release(m.Weights(), hostReleaseKnob+" is set")))
+	}
+	return rf, ok, err
 }
+
+// hostReleaseKnob opts a model into dropping its host layer matrices once resident (goinfer #48).
+const hostReleaseKnob = "GOINFER_RESIDENT_RELEASE_HOST"
 
 // moeActG32DeclineOffForTest lets a MoE model with per-32 activations past its decline (the planted defect of
 // TestBackendAdmissionCensus_cuda_plant).

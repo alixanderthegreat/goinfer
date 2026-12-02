@@ -93,6 +93,9 @@ func (m *Engine) RunLayersFromEmbed(h []float32, cache *Cache) ([]float32, error
 // RunLayersFromEmbedPLE is runLayersFromEmbed with the token id behind h for Gemma 4's per-layer embedding: the id itself for a
 // text row, the checkpoint's pad id for a multimodal row (docs/multimodal.md, the Gemma 4 vision entry).
 func (m *Engine) RunLayersFromEmbedPLE(h []float32, pleID int, cache *Cache) ([]float32, error) {
+	if err := m.released(); err != nil {
+		return nil, err
+	}
 	if cache.Scr == nil { // direct callers (tests / the interleaver) may skip runLayers
 		cache.Knobs, cache.Scr = m.Knobs, NewDecodeScratch(m.W.Arch, m.Knobs)
 	}

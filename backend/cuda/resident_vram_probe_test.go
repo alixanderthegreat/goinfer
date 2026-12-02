@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -605,6 +606,7 @@ func TestMTPSpec_matchesGreedy(t *testing.T) {
 	}
 	defer m.Close()
 	logDevicesFree(t)
+	logHostRSS(t)
 	t.Logf("resident: %T", m.ResidentForwardForTest())
 	tok, err := tokenizer.LoadGGUF(path)
 	if err != nil {
@@ -880,6 +882,7 @@ func TestMTPRoundCost(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 	logDevicesFree(t)
+	logHostRSS(t)
 	defer tgt.Close()
 	type roundTarget interface {
 		Forward(embedding []float32, pos int) ([]float32, error)
@@ -1811,5 +1814,21 @@ func logDevicesFree(t *testing.T) {
 		free, total, _ := d.Context().MemInfo()
 		d.ReleaseObjects()
 		t.Logf("device %d: %.0f MiB free of %.0f MiB", i, float64(free)/(1<<20), float64(total)/(1<<20))
+	}
+}
+
+// logHostRSS logs the process's resident host memory once freed heap is handed back, to show what a load keeps on the host
+// (goinfer #48: GOINFER_RESIDENT_RELEASE_HOST).
+func logHostRSS(t *testing.T) {
+	debug.FreeOSMemory()
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		t.Logf("host RSS: %v", err)
+		return
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "VmRSS:") {
+			t.Logf("host %s (GOINFER_RESIDENT_RELEASE_HOST=%q)", strings.Join(strings.Fields(line), " "), os.Getenv("GOINFER_RESIDENT_RELEASE_HOST"))
+		}
 	}
 }

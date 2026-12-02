@@ -14,6 +14,9 @@ import (
 // (prefillLogitsGemma4VLBidirectionalSpans), and a row's image membership is read at its absolute position. ids[row] is the row's
 // real token id, used only for PLE's token-identity lookup (an image row takes arch.gemma4.PadTokenID, as the per-token path does).
 func (m *Engine) RunLayersGemma4FromEmbedN(reqCtx context.Context, h []float32, ids []int, spans []ImageSpan, cache *Cache) ([]float32, error) {
+	if err := m.released(); err != nil {
+		return nil, err
+	}
 	hidden := m.W.Arch.HiddenDim
 	K := len(ids)
 	if len(h) != K*hidden {

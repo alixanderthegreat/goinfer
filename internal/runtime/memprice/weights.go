@@ -169,6 +169,9 @@ func WeightBytesSplit(w *darch.Weights, in func([]byte) bool) (dense, mmapDense 
 	if w == nil {
 		return 0, 0, noop, noop
 	}
+	if w.HostReleased != "" {
+		return w.ReleasedDenseBytes, 0, noop, noop // hostrelease refuses a model with routed experts
+	}
 	count := func(mat *linalg.WeightMat) {
 		dense += WMBytes(mat)
 		mmapDense += MmapAliasedBytes(mat, in)

@@ -307,6 +307,16 @@
         },
         {
           "vars": [
+            "GOINFER_RESIDENT_RELEASE_HOST"
+          ],
+          "cells": [
+            "off",
+            "`=1`",
+            "Once a CUDA resident build holds every layer on the device, drops the host copy of the per-layer weight matrices (attention, MLP and Gated DeltaNet projections; ~16 GB on a 27B q4k direct load) and frees it. The token embedding, LM head, MTP draft head and norms stay. A CPU forward (a Session, a prompt past the resident context, a lost claim on the resident) then fails with an error naming this variable instead of running at CPU speed. Dense and Qwen3.5/3.8 hybrid layers only; a model with experts, paging or another mixer keeps its host copy, and the load log says why. A compute-time adapter cannot be bound afterwards (internal/runtime/hostrelease)."
+          ]
+        },
+        {
+          "vars": [
             "GOINFER_NO_OPTFWD"
           ],
           "cells": [

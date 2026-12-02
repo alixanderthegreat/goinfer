@@ -159,6 +159,13 @@ type Weights struct {
 	// MTP is the checkpoint's multi-token-prediction (NextN) draft head, loaded only when the load asks for it (GOINFER_MTP)
 	// and the checkpoint carries one; nil otherwise. The main forward never reads it.
 	MTP *MTPWeights
+
+	// HostReleased is why the per-layer matrices were dropped once a resident build held them on the device
+	// (internal/runtime/hostrelease), "" while the host copy is kept. The CPU layer walkers refuse a forward once it is set.
+	HostReleased string
+	// ReleasedDenseBytes is memprice.WeightBytesSplit's dense figure from before the release, which it reports afterwards so a
+	// loaded model's footprint reads the same.
+	ReleasedDenseBytes int64
 }
 
 // MTPWeights is a NextN/MTP draft head: one decoder block the target was trained with, predicting the token after next from the

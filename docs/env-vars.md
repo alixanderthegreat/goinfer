@@ -29,21 +29,22 @@ enforces the first.
 ## Read once per model, at Load (since 2026-09-24)
 
 <!-- generated: knobs -->
-These 55 knobs are snapshotted when a model is loaded, not read on every forward: `GOINFER_MOE_CACHE_EXPERTS`,
+These 56 knobs are snapshotted when a model is loaded, not read on every forward: `GOINFER_MOE_CACHE_EXPERTS`,
 `GOINFER_MOE_CACHE_SLOTS`, `GOINFER_ATTN_GROUPED`, `GOINFER_ATTN_ROW_TILE`, `GOINFER_BATCHED_PREFILL`,
 `GOINFER_CPU_FAST_ATTENTION`, `GOINFER_CUDA_ATTN_FUSED_TILE`, `GOINFER_CUDA_FAST_PREFILL`,
 `GOINFER_CUDA_FAST_PREFILL_FLOOR`, `GOINFER_CUDA_DELTANET_EXACT_PREFILL`, `GOINFER_CUDA_FLASH_DECODE`,
-`GOINFER_CUDA_SPLIT`, `GOINFER_MTP`, `GOINFER_CUDA_FLASH_DECODE_MIN_KEYS`, `GOINFER_CUDA_FLASH_DECODE_VERIFY`,
-`GOINFER_CUDA_MOE_EXPERT_MAJOR`, `GOINFER_CUDA_NO_FUSE`, `GOINFER_FUSED_ATTENTION`, `GOINFER_METAL_ALIAS`,
-`GOINFER_METAL_ATTN_FA`, `GOINFER_METAL_BATCHED_PREFILL`, `GOINFER_METAL_DECODE_LANE`, `GOINFER_METAL_FAST_PREFILL`,
-`GOINFER_METAL_FAST_PREFILL_FLOOR`, `GOINFER_METAL_FUSED_ATTENTION`, `GOINFER_METAL_MOE_SLOTS`, `GOINFER_MLA_NAIVE`,
-`GOINFER_MOE_DMA_OVERLAP`, `GOINFER_MOE_EXPERT_MAJOR`, `GOINFER_MOE_NOCACHE`, `GOINFER_MOE_PIN_REGISTER`,
-`GOINFER_MOE_PREAD`, `GOINFER_MOE_PREAD_CPU`, `GOINFER_MOE_RESIDENCY`, `GOINFER_MOE_RESIDENCY_SCOPE`,
-`GOINFER_NO_FIT_DEFAULT`, `GOINFER_NO_FIT_GUARD`, `GOINFER_NO_GREEDY_FASTPATH`, `GOINFER_NO_KVONLY_PREFILL`,
-`GOINFER_NO_LORA_CACHE`, `GOINFER_NO_OPTFWD`, `GOINFER_NO_RESIDENCY`, `GOINFER_NO_RESIDENT_MEM_GUARD`,
-`GOINFER_NO_RESIDENT_REUSE`, `GOINFER_NO_SAMPLE_FASTPATH`, `GOINFER_NO_TOPK_FASTPATH`, `GOINFER_OPTFWD_MAX_TEMP`,
-`GOINFER_PRECISE_MATH`, `GOINFER_PREFILL_ATTN_WORKERS`, `GOINFER_PREFILL_CHUNK`, `GOINFER_PREFILL_IMAGE_CHUNK`,
-`GOINFER_SPEC_ADAPTIVE_NEVER_YIELD`, `GOINFER_SPLITKV_ATTN`, `GOINFER_SPLITKV_MIN_KEYS`, `GOINFER_SSM_RESIDENT`.
+`GOINFER_CUDA_SPLIT`, `GOINFER_MTP`, `GOINFER_RESIDENT_RELEASE_HOST`, `GOINFER_CUDA_FLASH_DECODE_MIN_KEYS`,
+`GOINFER_CUDA_FLASH_DECODE_VERIFY`, `GOINFER_CUDA_MOE_EXPERT_MAJOR`, `GOINFER_CUDA_NO_FUSE`, `GOINFER_FUSED_ATTENTION`,
+`GOINFER_METAL_ALIAS`, `GOINFER_METAL_ATTN_FA`, `GOINFER_METAL_BATCHED_PREFILL`, `GOINFER_METAL_DECODE_LANE`,
+`GOINFER_METAL_FAST_PREFILL`, `GOINFER_METAL_FAST_PREFILL_FLOOR`, `GOINFER_METAL_FUSED_ATTENTION`,
+`GOINFER_METAL_MOE_SLOTS`, `GOINFER_MLA_NAIVE`, `GOINFER_MOE_DMA_OVERLAP`, `GOINFER_MOE_EXPERT_MAJOR`,
+`GOINFER_MOE_NOCACHE`, `GOINFER_MOE_PIN_REGISTER`, `GOINFER_MOE_PREAD`, `GOINFER_MOE_PREAD_CPU`,
+`GOINFER_MOE_RESIDENCY`, `GOINFER_MOE_RESIDENCY_SCOPE`, `GOINFER_NO_FIT_DEFAULT`, `GOINFER_NO_FIT_GUARD`,
+`GOINFER_NO_GREEDY_FASTPATH`, `GOINFER_NO_KVONLY_PREFILL`, `GOINFER_NO_LORA_CACHE`, `GOINFER_NO_OPTFWD`,
+`GOINFER_NO_RESIDENCY`, `GOINFER_NO_RESIDENT_MEM_GUARD`, `GOINFER_NO_RESIDENT_REUSE`, `GOINFER_NO_SAMPLE_FASTPATH`,
+`GOINFER_NO_TOPK_FASTPATH`, `GOINFER_OPTFWD_MAX_TEMP`, `GOINFER_PRECISE_MATH`, `GOINFER_PREFILL_ATTN_WORKERS`,
+`GOINFER_PREFILL_CHUNK`, `GOINFER_PREFILL_IMAGE_CHUNK`, `GOINFER_SPEC_ADAPTIVE_NEVER_YIELD`, `GOINFER_SPLITKV_ATTN`,
+`GOINFER_SPLITKV_MIN_KEYS`, `GOINFER_SSM_RESIDENT`.
 <!-- /generated -->
 
 Changing one after Load does not affect a model already loaded. A
@@ -118,6 +119,7 @@ after upgrading needs one place to look.
 | `GOINFER_CUDA_FAST_PREFILL` | **ON above 512 prompt tokens** | `=0` (exact everywhere); `=attn` / `=gemm` select one lever | CUDA fast prompt prefill: `attn_fused` (FlashAttention-style, tensor-core) for the attention term and `gemm_w4a8_mma` (tensor-core int4 GEMM) for the weight term. **3.91× end-to-end prefill at K=3900** on a 1.5B int4, and the deficit vs Ollama at depth goes 12.1× → 3.16× behind (`measurements/prefill-l2l3-phase{2,4}-*`). Not bit-identical: L2 uses f16 K/V with an online-rescaled softmax, L3 re-associates the cross-group float sum. **The 512-token floor is not a guess** — §3's fidelity gate passes at 512/1024/3900 on both bench models and FAILS at 256, so short prompts stay exact (`measurements/prefill-l2l3-phase3-2026-09-05.md`). At depth the fast path is measurably CLOSER to an f32 reference than the exact path. `=0` restores `attn_batched` + `gemv_w4a8_rn`, which spec-decode verify and the parity gates always use regardless of this knob. Server flag: `--exact-prefill` sets this to `0`. |
 | `GOINFER_CUDA_SPLIT` | off | `=33,32` (layers per device, in device order) or `=even` | CUDA layer split: run a model too large for one device across several, each holding a contiguous range of layers on its own device (the first range on device 0), the residual stream copied between them once per token through host memory. Each range is the single-device resident restricted to its layers; only the last holds the final norm and LM head. Prefill and speculative verify run in batched passes, each range handing every row's residual stream to the next; a recurrent model's prefill runs the ranges at once over pass-sized chunks, each range a chunk behind the one before, bit-identical to range after range; prefix snapshots, the recurrent checkpoint and a recurrent model's marked prefill are taken on every range together, so a conversation is reused as on one device. Declines Gemma 4 per-layer embeddings, KV-shared layers and the MoE expert cache, which would need state across a boundary. |
 | `GOINFER_MTP` | off | `=1` | Keeps a checkpoint's NextN/MTP draft head when it has one (Qwen3.5/3.6/3.8 GGUFs that kept the block: `nextn_predict_layers` 1 and the `blk.<N>.nextn.*` tensors), as `Weights.MTP`, instead of skipping it. A direct GGUF load only. The main forward never reads it; it is the draft head for speculative decoding. A checkpoint without the head loads as before. |
+| `GOINFER_RESIDENT_RELEASE_HOST` | off | `=1` | Once a CUDA resident build holds every layer on the device, drops the host copy of the per-layer weight matrices (attention, MLP and Gated DeltaNet projections; ~16 GB on a 27B q4k direct load) and frees it. The token embedding, LM head, MTP draft head and norms stay. A CPU forward (a Session, a prompt past the resident context, a lost claim on the resident) then fails with an error naming this variable instead of running at CPU speed. Dense and Qwen3.5/3.8 hybrid layers only; a model with experts, paging or another mixer keeps its host copy, and the load log says why. A compute-time adapter cannot be bound afterwards (internal/runtime/hostrelease). |
 | `GOINFER_NO_OPTFWD` | (unset) | `=1` | Disables the optimistic-forward speculation gate. Same convention as `GOINFER_NO_GREEDY_FASTPATH`. `GOINFER_OPTFWD_MAX_TEMP` bounds the temperature at which it engages. |
 | `GOINFER_NO_TOPK_FASTPATH` | (unset) | `=1` | Disables the CUDA device top-K sampling fast path (`top_k` / `top_p` / `min_p` at temperature > 0): the sampler reads the whole logits row instead of the K best. Same convention as `GOINFER_NO_GREEDY_FASTPATH`; for A/B checks and as an escape hatch. Token streams are identical either way at a fixed seed (except, in principle, at a rounding-boundary `top_p` draw). |
 | `GOINFER_NO_SAMPLE_FASTPATH` | (unset) | `=1` | Disables the device temperature-only sampling fast path (`temperature` > 0 with no `top_k` / `top_p` / `min_p`): the sampler reads the whole logits row and draws on the host. The draw is the same Gumbel-max either way, so the token stream is identical except where two candidates' scores are within an f32 rounding (measured ~1e-6 per token); it is an A/B switch and escape hatch, like `GOINFER_NO_GREEDY_FASTPATH`. |

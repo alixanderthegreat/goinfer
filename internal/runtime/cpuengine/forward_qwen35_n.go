@@ -32,5 +32,8 @@ func (m *Engine) Qwen35BatchNAnyPos(K int, cache *Cache) bool {
 // RunLayersQwen35N runs K embedded rows h [K*HiddenDim] through every layer on the batched walker, advances cache by K, and
 // returns the post-final-norm hidden states [K*HiddenDim]. h is consumed. The caller checks qwen35BatchN first.
 func (m *Engine) RunLayersQwen35N(reqCtx context.Context, h []float32, cache *Cache) ([]float32, error) {
+	if err := m.released(); err != nil {
+		return nil, err
+	}
 	return m.WalkBatch(reqCtx, m.Program(), h, cache, false, len(h)/m.W.Arch.HiddenDim, nil, nil)
 }
