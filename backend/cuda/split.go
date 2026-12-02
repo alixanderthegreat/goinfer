@@ -495,6 +495,63 @@ func (s *splitResident) PrefillLast(ctx context.Context, embeddings [][]float32,
 	return logits, nil
 }
 
+// ResidualAll (decoder.ResidentPrefillSubsystem) is PrefillLast's range-after-range path with the last range returning every
+// row's residual too, so a head that reads every position (PromptHiddenAll) runs on the devices instead of the CPU. Every range
+// takes the exact kernels, as a whole-model ResidualAll does (splitOrdinary stays false), so the rows are the whole model's.
+// A decline before any range has written is returned as one; a failure after is a hard error, as in PrefillLast.
+func (s *splitResident) ResidualAll(ctx context.Context, embeddings [][]float32, startPos int) ([][]float32, error) {
+	for i, p := range s.parts {
+		if err := p.prefillStaticDecline(); err != nil {
+			return nil, fmt.Errorf("layer split: range %d: %w", i, err)
+		}
+		if err := p.checkCap(startPos, len(embeddings)); err != nil {
+			return nil, err
+		}
+	}
+	rows := embeddings
+	for i, p := range s.parts {
+		out, err := p.ResidualAll(ctx, rows, startPos)
+		if err != nil {
+			if i == 0 && errors.Is(err, errPrefillDeclined) {
+				return nil, err // nothing written yet
+			}
+			return nil, fmt.Errorf("layer split: range %d (layers %d-%d) residual rows: %w", i, p.part.lo, p.part.hi-1, err)
+		}
+		rows = out
+	}
+	return rows, nil
+}
+
+// HiddenLast (decoder.ResidentPrefillSubsystem) is ResidualAll's twin for the last row: every range but the last hands its rows
+// on, and the last returns the final row's post-norm hidden state (PromptHidden, and the head check of an every-position
+// scorer), so it too runs on the devices instead of the CPU. The ranges take the exact kernels, as a whole-model HiddenLast does.
+func (s *splitResident) HiddenLast(ctx context.Context, embeddings [][]float32, startPos int) ([]float32, error) {
+	for i, p := range s.parts {
+		if err := p.prefillStaticDecline(); err != nil {
+			return nil, fmt.Errorf("layer split: range %d: %w", i, err)
+		}
+		if err := p.checkCap(startPos, len(embeddings)); err != nil {
+			return nil, err
+		}
+	}
+	rows := embeddings
+	for i, p := range s.parts[:len(s.parts)-1] {
+		out, err := p.ResidualAll(ctx, rows, startPos)
+		if err != nil {
+			if i == 0 && errors.Is(err, errPrefillDeclined) {
+				return nil, err // nothing written yet
+			}
+			return nil, fmt.Errorf("layer split: range %d (layers %d-%d) residual rows: %w", i, p.part.lo, p.part.hi-1, err)
+		}
+		rows = out
+	}
+	h, err := s.last().HiddenLast(ctx, rows, startPos)
+	if err != nil {
+		return nil, fmt.Errorf("layer split: last range hidden state: %w", err)
+	}
+	return h, nil
+}
+
 type splitPrefillSub struct {
 	decoder.NoopResidentPrefill
 	s *splitResident
@@ -503,6 +560,14 @@ type splitPrefillSub struct {
 func (p splitPrefillSub) PrefillAvailable() bool { return true }
 func (p splitPrefillSub) PrefillLast(ctx context.Context, embeddings [][]float32, startPos int) ([]float32, error) {
 	return p.s.PrefillLast(ctx, embeddings, startPos)
+}
+func (p splitPrefillSub) HiddenLastAvailable() bool { return true }
+func (p splitPrefillSub) HiddenLast(ctx context.Context, embeddings [][]float32, startPos int) ([]float32, error) {
+	return p.s.HiddenLast(ctx, embeddings, startPos)
+}
+func (p splitPrefillSub) ResidualAllAvailable() bool { return true }
+func (p splitPrefillSub) ResidualAll(ctx context.Context, embeddings [][]float32, startPos int) ([][]float32, error) {
+	return p.s.ResidualAll(ctx, embeddings, startPos)
 }
 func (p splitPrefillSub) PrefillMarkedAvailable() bool { return p.s.recurrent() }
 func (p splitPrefillSub) PrefillMarkAlign() int        { return p.s.prefillMarkAlign() }

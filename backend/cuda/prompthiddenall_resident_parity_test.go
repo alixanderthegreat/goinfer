@@ -4,6 +4,7 @@ package cuda
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -165,5 +166,83 @@ func TestPromptHiddenAllResidentCUDA_chunked(t *testing.T) {
 				t.Fatalf("row %d differs at %d between one pass and passes of 16 (%v vs %v): a chunk's rows were lost or reordered", i, j, a[i][j], b[i][j])
 			}
 		}
+	}
+}
+
+// TestPromptHiddenAllResidentCUDA_split: on a layer split, PromptHiddenAll runs on the devices (every range's ResidualAll, the
+// last one's included) and its rows are bit for bit the whole model's on one device: each range runs the single-device exact
+// kernels on its own layers, and the rows cross between devices exactly. The CPU path is only cosine-close, so identity also
+// shows the split did not fall back to it. PromptHidden (the last row, HiddenLast) is held to the same identity. A prompt in
+// passes of 16 rows gives the same rows. Needs two devices. The models are
+// dense: a split range needs a softmax-attention layer, and the tiny Qwen3.5 hybrids have one, in their last layer.
+func TestPromptHiddenAllResidentCUDA_split(t *testing.T) {
+	requireCUDADevice(t)
+	if n, err := DeviceCount(); err != nil || n < 2 {
+		t.Skipf("a split needs two CUDA devices: %d visible (%v)", n, err)
+	}
+	for _, ckpt := range []string{"../../decoder/testdata/internlm2-tiny", "../../decoder/testdata/internlm3-tiny"} {
+		t.Run(ckpt, func(t *testing.T) {
+			load := func(knobs decoder.Knobs) *decoder.Model {
+				t.Helper()
+				m, err := decoder.Load(ckpt, decoder.Options{Backend: "cuda", Quant: "int4", Knobs: &knobs})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { m.Close() })
+				if m.ResidentForwardForTest() == nil {
+					t.Fatalf("did not go resident: %s", m.ResidentDecline())
+				}
+				return m
+			}
+			whole := load(decoder.Knobs{})
+			split := load(decoder.Knobs{"GOINFER_CUDA_SPLIT": "even"})
+			chunked := load(decoder.Knobs{"GOINFER_CUDA_SPLIT": "even", "GOINFER_PREFILL_CHUNK": "16"})
+			for _, m := range []*decoder.Model{split, chunked} {
+				if _, ok := m.ResidentForwardForTest().(*splitResident); !ok {
+					t.Fatalf("GOINFER_CUDA_SPLIT=even built %T, not a split", m.ResidentForwardForTest())
+				}
+			}
+			_, _, _, _, _, _, vocab := whole.Dims()
+			for _, n := range []int{40, 9, 1} {
+				ids := make([]int, n)
+				for i := range ids {
+					ids[i] = (i*37 + 11) % vocab
+				}
+				want, err := whole.PromptHiddenAll(context.Background(), ids)
+				if err != nil {
+					t.Fatalf("%d tokens: whole: %v", n, err)
+				}
+				for name, m := range map[string]*decoder.Model{"split": split, "split, passes of 16": chunked} {
+					got, err := m.PromptHiddenAll(context.Background(), ids)
+					if err != nil {
+						t.Fatalf("%d tokens, %s: %v", n, name, err)
+					}
+					if len(got) != n {
+						t.Fatalf("%d tokens, %s: %d rows", n, name, len(got))
+					}
+					for i := range got {
+						for j := range got[i] {
+							if got[i][j] != want[i][j] {
+								t.Fatalf("%d tokens, %s, row %d, element %d: %v, the whole model's %v", n, name, i, j, got[i][j], want[i][j])
+							}
+						}
+					}
+				}
+				wantLast, err := whole.PromptHidden(context.Background(), ids)
+				if err != nil {
+					t.Fatalf("%d tokens: whole PromptHidden: %v", n, err)
+				}
+				for name, m := range map[string]*decoder.Model{"split": split, "split, passes of 16": chunked} {
+					got, err := m.PromptHidden(context.Background(), ids)
+					if err != nil {
+						t.Fatalf("%d tokens, %s: PromptHidden: %v", n, name, err)
+					}
+					if !slices.Equal(got, wantLast) {
+						t.Fatalf("%d tokens, %s: PromptHidden differs from the whole model's", n, name)
+					}
+				}
+				t.Logf("%d tokens: the split's rows and last hidden state are the whole model's, in one pass and in passes of 16", n)
+			}
+		})
 	}
 }
