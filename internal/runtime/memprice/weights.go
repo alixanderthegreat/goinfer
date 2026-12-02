@@ -321,9 +321,9 @@ func KQuantLane(backend string, w *darch.Weights, quant string, actQuantGroup in
 	return ws
 }
 
-// CUDAIQ3SNative says CUDA's q4k lane multiplies IQ3_S blocks natively. Until it does, an IQ3_S source keeps its int8 copy on
-// every lane; a test turns it on to exercise the plumbing.
-var CUDAIQ3SNative = false
+// CUDAIQ3SNative says CUDA's q4k lane multiplies IQ3_S blocks natively (gemv_iq3s_g32, its rows GEMV and gemm_iq3s_tc80), so
+// an IQ3_S source located in its file uploads its own blocks there instead of an int8 copy. Metal's lane keeps the int8 copy.
+var CUDAIQ3SNative = true
 
 // laneTakes reports whether backend's q4k lane uploads a native source s: Q5_K and Q6_K on both lanes, IQ3_S on CUDA's only
 // (CUDAIQ3SNative) and only once located in its file (a load from bytes has none to read).
