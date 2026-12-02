@@ -24,6 +24,11 @@ type testSeams struct {
 	// loraPanicAfterForTest, when > 0, makes the Nth LoRA buffer allocation of a bind panic with a value that is not a device allocation
 	// failure (test seam; zero in production).
 	loraPanicAfterForTest int
+	// kv8PlantForTest plants a defect in the int8 cache's store for its gates to catch: 1 stores every multi-row batch past position 0
+	// one position late, so a speculative verify's rows land shifted in the int8 cache (a prompt's prefill from 0 and one-row decode
+	// store as they should). A plant that skips the store instead is invisible to a gate that ran plain greedy over the same positions
+	// first: the cache already holds the right rows. Set by tests only.
+	kv8PlantForTest int
 	// deepDefectForTest plants a defect for the DeepStack gate to catch: 1 the sets not added, 2 each set one layer late, 3
 	// the sets added to the text rows too.
 	deepDefectForTest int

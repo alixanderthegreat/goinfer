@@ -63,6 +63,9 @@ func (r *cudaResident) kvStore8(l int, k, v Buffer, nKV, hd, startPos, rows int)
 	if !r.kvI8 || nKV == 0 || rows == 0 {
 		return nil
 	}
+	if r.kv8PlantForTest == 1 && rows > 1 && startPos > 0 {
+		startPos++
+	}
 	return r.launch(r.kv8Store, LaunchConfig{GridX: uint32(nKV), GridY: uint32(rows), GridZ: 1, BlockX: 32, BlockY: 1, BlockZ: 1},
 		Arg(k), Arg(v), Arg(r.kvK(l)), Arg(r.kvV(l)), Arg(r.ksc[l]), Arg(r.vsc[l]), Arg(r.kvT(l)),
 		gpu.ArgValue(int32(nKV)), gpu.ArgValue(int32(hd)), gpu.ArgValue(int32(startPos)), gpu.ArgValue(int32(rows)))
