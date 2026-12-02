@@ -327,6 +327,16 @@
         },
         {
           "vars": [
+            "GOINFER_CUDA_G32_FAST_ATTN"
+          ],
+          "cells": [
+            "off",
+            "`=1`",
+            "On a CUDA load with per-32 activations (q4k), runs an ordinary prompt's prefill attention on the fused tensor-core kernel (attn_fused, f32, f16 or int8 KV) instead of the exact row-batched kernels, at every prompt length. Rounding-close to the exact pass, not bit-identical; speculative verify, HiddenLast, steps and every other decode-identical pass keep the exact attention. Long prompts gain most: on a 27B split, 29k tokens prefill 2.4x faster. `=all` also covers the decode-identical passes, for an every-position scorer's measurement only."
+          ]
+        },
+        {
+          "vars": [
             "GOINFER_NO_OPTFWD"
           ],
           "cells": [

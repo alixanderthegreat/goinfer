@@ -432,6 +432,7 @@ func (r *cudaResident) choosePassKernels(startPos, M, tail int, rows []stepRow) 
 	// ordinary prompt's pass when GOINFER_CUDA_Q4K_TC asks, and nothing else would keep the pass exact.
 	r.forceExactKernels = otherExact || r.actG32
 	r.q4kTCPass = r.q4kTC && r.actG32 && (!otherExact || r.q4kTCAll) && rows == nil
+	r.g32AttnPass = r.g32Attn && r.actG32 && (!otherExact || r.g32AttnAll) && rows == nil
 	if c := &r.stepChunk; rows != nil && c.rows > 0 {
 		// A step's prefill chunk: the floor is its prompt's, and its class is the one its own pass takes as a pass of an ordinary
 		// prompt (chunkOrdinary), so only the model-wide reasons above make it exact. The step's other rows stay exact.

@@ -253,7 +253,13 @@ func (r *cudaResident) aboveFastPrefillFloor() bool {
 // the record's "never". The decoder uses it to decline reuse of a short prefix whose rows an exact-kernel request computed (decoder.declineShortLeadReuse).
 func (r *cudaResident) FastPrefillFloor() int {
 	if r.actG32 {
-		return 0 // choosePassKernels keeps every per-32 pass on the exact kernels
+		// choosePassKernels keeps every per-32 pass on the exact kernels unless a per-32 lever is on, and those take an ordinary
+		// prompt's prefill at every length: fast from the first token.
+		attn := r.g32Attn && (r.bAttnFused64 != (Pipeline{}) || r.bAttnFused128 != (Pipeline{}) || r.bAttnFused256 != (Pipeline{}))
+		if attn || r.q4kTC && r.bQ4KTC64 != (Pipeline{}) {
+			return 1
+		}
+		return 0
 	}
 	attn := r.fastAttn && (r.bAttnFused64 != (Pipeline{}) || r.bAttnFused128 != (Pipeline{}) || r.bAttnFused256 != (Pipeline{}))
 	gemm := r.fastGemm && (r.bGemmMMA != (Pipeline{}) || r.bGemmTC64 != (Pipeline{}))
@@ -305,7 +311,10 @@ func (r *cudaResident) attnFusedFor(hd int) (Pipeline, uint32) {
 // including TestPipelineLint_boundKernelsAreLaunched, which flags a field bound at every model load and launched by
 // nothing.
 func (r *cudaResident) useAttnFused(hd, M int) (uint32, bool) {
-	if r.forceExactKernels || !r.fastAttn || r.attnCap != 0 || M < r.attnFusedRowFloor() || !r.aboveFastPrefillFloor() {
+	// A per-32 load's pass may take it under GOINFER_CUDA_G32_FAST_ATTN (g32AttnPass): at every prompt length, so a prompt's rows
+	// are never split between the two classes, as gemm_q4k_tc80's are not.
+	if r.forceExactKernels && !r.g32AttnPass || !r.fastAttn || r.attnCap != 0 || M < r.attnFusedRowFloor() ||
+		!r.aboveFastPrefillFloor() && !r.g32AttnPass {
 		return 0, false
 	}
 	p, sh := r.attnFusedFor(hd)

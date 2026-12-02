@@ -1013,91 +1013,105 @@ func TestQ4KTC80_closeToRowsAndFaster(t *testing.T) {
 	}
 }
 
-// TestQ4KTC_takesOnlyOrdinaryPrefill: with GOINFER_CUDA_Q4K_TC=1 a q4k load's ordinary prompt prefill runs its weight GEMMs on the
-// tensor cores (gemm_q4k_tc80) and its logits stay within rounding of the exact rows GEMVs', while the decode-identical passes
-// (HiddenLast, and PrefillLastN, a speculative verify's every-row tail) never take it and stay bit for bit what the knob-off
-// load gives. GOINFER_Q4K_TEST_MODEL names a q4k GGUF (a Qwen3.5 hybrid, or any per-32 model).
-func TestQ4KTC_takesOnlyOrdinaryPrefill(t *testing.T) {
+// TestG32Levers_takeOnlyOrdinaryPrefill: each per-32 fast lever, GOINFER_CUDA_Q4K_TC (the q4k GEMM on the tensor cores) and
+// GOINFER_CUDA_G32_FAST_ATTN (the fused prefill attention), takes an ordinary prompt's prefill, with logits within rounding of the
+// exact pass's, and never a decode-identical pass: HiddenLast and PrefillLastN (a speculative verify's every-row tail) take none
+// of its launches and stay bit for bit what the knob-off load gives. At the default KV and at int8, the cache production serves.
+// GOINFER_Q4K_TEST_MODEL names a q4k GGUF (a Qwen3.5 hybrid, or any per-32 model).
+func TestG32Levers_takeOnlyOrdinaryPrefill(t *testing.T) {
 	requireCUDADevice(t)
 	path := os.Getenv("GOINFER_Q4K_TEST_MODEL")
 	if path == "" {
 		t.Skip("GOINFER_Q4K_TEST_MODEL is not set")
 	}
-	load := func(tc string) (*decoder.Model, *cudaResident) {
-		t.Helper()
-		knobs := decoder.Knobs{"GOINFER_CUDA_Q4K_TC": tc}
-		m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: "q4k", ResidentContext: 1024, DirectLoad: true, Knobs: &knobs})
-		if err != nil {
-			t.Fatal(err)
+	levers := []struct {
+		knob     string
+		launches func(r *cudaResident) int
+		bound    func(r *cudaResident) bool
+	}{
+		{"GOINFER_CUDA_Q4K_TC", func(r *cudaResident) int { return r.q4kTCLaunches }, func(r *cudaResident) bool { return r.bQ4KTC64 != (Pipeline{}) }},
+		{"GOINFER_CUDA_G32_FAST_ATTN", func(r *cudaResident) int { return r.fastAttnLaunches },
+			func(r *cudaResident) bool { return r.g32Attn && r.bAttnFused256 != (Pipeline{}) }},
+	}
+	for _, lv := range levers {
+		for _, kv := range []string{"", "i8"} {
+			t.Run(lv.knob+"/kv="+kv, func(t *testing.T) {
+				load := func(on string) (*decoder.Model, *cudaResident) {
+					t.Helper()
+					knobs := decoder.Knobs{lv.knob: on}
+					m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: "q4k", KVPrecision: kv, ResidentContext: 1024, DirectLoad: true, Knobs: &knobs})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { m.Close() })
+					r, ok := m.ResidentForwardForTest().(*cudaResident)
+					if !ok || !r.actG32 {
+						t.Fatalf("not a per-32 CUDA resident: %s", m.ResidentDecline())
+					}
+					return m, r
+				}
+				mOff, rOff := load("")
+				_, rOn := load("1")
+				if !lv.bound(rOn) {
+					t.Skip("the lever's kernels did not load on this device")
+				}
+				if rOff.FastPrefillFloor() != 0 || rOn.FastPrefillFloor() != 1 {
+					t.Errorf("FastPrefillFloor off %d, on %d: want 0 and 1 (fast from the first token)", rOff.FastPrefillFloor(), rOn.FastPrefillFloor())
+				}
+				_, _, _, _, _, _, vocab := mOff.Dims()
+				embs := make([][]float32, 300)
+				for i := range embs {
+					embs[i] = mOff.EmbedResidentForTest(3 + (i*131+7)%(vocab-3))
+				}
+				ctx := context.Background()
+				rOff.Reset()
+				want, err := rOff.PrefillLast(ctx, embs, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rOn.Reset()
+				before := lv.launches(rOn)
+				got, err := rOn.PrefillLast(ctx, embs, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if lv.launches(rOn) == before {
+					t.Fatal("an ordinary prefill with the knob on took none of the lever's launches")
+				}
+				c := cosine64(want, got)
+				t.Logf("ordinary prefill, %d rows: %d launches, last-row logits cosine %.7f against the exact pass, argmax %d / %d",
+					len(embs), lv.launches(rOn)-before, c, argmaxF32(want), argmaxF32(got))
+				if c < 0.999 {
+					t.Errorf("logits cosine %.7f against the exact pass, want >= 0.999", c)
+				}
+				exact := func(name string, run func(r *cudaResident) ([]float32, error)) {
+					rOff.Reset()
+					w, err := run(rOff)
+					if err != nil {
+						t.Fatalf("%s off: %v", name, err)
+					}
+					rOn.Reset()
+					before := lv.launches(rOn)
+					g, err := run(rOn)
+					if err != nil {
+						t.Fatalf("%s on: %v", name, err)
+					}
+					if n := lv.launches(rOn) - before; n != 0 {
+						t.Errorf("%s took %d of the lever's launches: a decode-identical pass", name, n)
+					}
+					if !slices.Equal(w, g) {
+						t.Errorf("%s differs with the knob on: it must stay bit for bit the exact pass", name)
+					}
+				}
+				exact("HiddenLast", func(r *cudaResident) ([]float32, error) { return r.HiddenLast(ctx, embs, 0) })
+				exact("PrefillLastN", func(r *cudaResident) ([]float32, error) {
+					rows, err := r.PrefillLastN(embs[:200], 0)
+					if err != nil {
+						return nil, err
+					}
+					return slices.Concat(rows...), nil
+				})
+			})
 		}
-		t.Cleanup(func() { m.Close() })
-		r, ok := m.ResidentForwardForTest().(*cudaResident)
-		if !ok || !r.actG32 {
-			t.Fatalf("not a per-32 CUDA resident: %s", m.ResidentDecline())
-		}
-		return m, r
 	}
-	mOff, rOff := load("")
-	_, rOn := load("1")
-	if rOn.bQ4KTC64 == (Pipeline{}) {
-		t.Skip("gemm_q4k_tc80 did not load on this device")
-	}
-	if rOff.bQ4KTC64 != (Pipeline{}) {
-		t.Fatal("the knob-off load bound the tensor-core GEMM")
-	}
-	_, _, _, _, _, _, vocab := mOff.Dims()
-	embs := make([][]float32, 300)
-	for i := range embs {
-		embs[i] = mOff.EmbedResidentForTest(3 + (i*131+7)%(vocab-3))
-	}
-	ctx := context.Background()
-
-	rOff.Reset()
-	want, err := rOff.PrefillLast(ctx, embs, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rOn.Reset()
-	before := rOn.q4kTCLaunches
-	got, err := rOn.PrefillLast(ctx, embs, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rOn.q4kTCLaunches == before {
-		t.Fatal("an ordinary prefill with the knob on took no tensor-core launch")
-	}
-	c := cosine64(want, got)
-	t.Logf("ordinary prefill, %d rows: %d tensor-core launches, last-row logits cosine %.7f against the rows GEMVs, argmax %d / %d",
-		len(embs), rOn.q4kTCLaunches-before, c, argmaxF32(want), argmaxF32(got))
-	if c < 0.999 {
-		t.Errorf("logits cosine %.7f against the exact pass, want >= 0.999", c)
-	}
-
-	exact := func(name string, run func(r *cudaResident) ([]float32, error)) {
-		rOff.Reset()
-		w, err := run(rOff)
-		if err != nil {
-			t.Fatalf("%s off: %v", name, err)
-		}
-		rOn.Reset()
-		before := rOn.q4kTCLaunches
-		g, err := run(rOn)
-		if err != nil {
-			t.Fatalf("%s on: %v", name, err)
-		}
-		if n := rOn.q4kTCLaunches - before; n != 0 {
-			t.Errorf("%s took %d tensor-core launches: a decode-identical pass", name, n)
-		}
-		if !slices.Equal(w, g) {
-			t.Errorf("%s differs with the knob on: it must stay bit for bit the exact pass", name)
-		}
-	}
-	exact("HiddenLast", func(r *cudaResident) ([]float32, error) { return r.HiddenLast(ctx, embs, 0) })
-	exact("PrefillLastN", func(r *cudaResident) ([]float32, error) {
-		rows, err := r.PrefillLastN(embs[:200], 0)
-		if err != nil {
-			return nil, err
-		}
-		return slices.Concat(rows...), nil
-	})
 }
