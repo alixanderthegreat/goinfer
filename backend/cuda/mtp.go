@@ -47,8 +47,14 @@ func newCUDAMTP(w *darch.Weights, target *cudaResident) (*cudaMTP, error) {
 	if one == nil {
 		return nil, errors.New("cuda mtp: the model was loaded without an MTP head (GOINFER_MTP)")
 	}
-	// The head's K/V runs alongside the target's, position for position, so it takes the target's context.
-	om, err := decoder.NewModelWithOptions(one, decoder.Options{Backend: "cpu", ResidentContext: target.ctxCap})
+	// The head's K/V runs alongside the target's, position for position, so it takes the target's context. It takes the target's
+	// activation group too: a per-32 target's head holds the same kinds of weight (a q4k load's Q4_K blocks plan only under
+	// per-32), and run and extendRows already serve a per-32 block.
+	opts := decoder.Options{Backend: "cpu", ResidentContext: target.ctxCap}
+	if target.actG32 {
+		opts.ActQuantGroup = 32
+	}
+	om, err := decoder.NewModelWithOptions(one, opts)
 	if err != nil {
 		return nil, fmt.Errorf("cuda mtp: %w", err)
 	}
