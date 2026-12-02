@@ -386,7 +386,7 @@ func scriptedLoopFailures(t *testing.T, mc *decoder.Model, r *cudaResident, maxN
 	return fails
 }
 
-// TestRecurrentSpec_scriptedLoopKV8 is G1b on an int8 KV cache (#54): on the dense Qwen3.5 hybrids int8 admits, the speculative
+// TestRecurrentSpec_scriptedLoopKV8 is G1b on an int8 KV cache: on the dense Qwen3.5 hybrids int8 admits, the speculative
 // loop's verify rows (rope_kv_batched, kv8_store, the int8 lanes) and its rollback leave the tokens and the recurrent state plain greedy
 // leaves on the same int8 cache. The 0.8B is the 27B's attention shape (head dim 256).
 func TestRecurrentSpec_scriptedLoopKV8(t *testing.T) {

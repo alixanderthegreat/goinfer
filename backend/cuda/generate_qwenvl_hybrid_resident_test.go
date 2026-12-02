@@ -127,7 +127,7 @@ func TestGenerateQwenVL_hybridResidentPrefillMatchesCPU(t *testing.T) {
 	}
 }
 
-// TestGenerateQwenVL_hybridKV8ImagePrefill (#54 S3): on an int8 KV cache the hybrid's image prompt prefills on the device (the m-RoPE
+// TestGenerateQwenVL_hybridKV8ImagePrefill: on an int8 KV cache the hybrid's image prompt prefills on the device (the m-RoPE
 // kernel's int8 twin, then kv8_store), and the first attention layer's cache after it is the f32 build's quantized per (position, head),
 // bit for bit, image rows included: the DeltaNet layers before it run the same f32 arithmetic at either precision. The last-token logits
 // stay within the smoke bar of f32's, and a two-turn image conversation runs on the int8 resident. A planted skip of the store after the

@@ -201,7 +201,7 @@ var ropeMRopePrefillPTX []byte
 var ropeMRopePrefillKV16PTX []byte
 
 // ropeMRopePrefillKV8PTX: rope_mrope_prefill.cu built with the KV cache as int8 (-DKV_I8), at the ambient NVRTC like the f16 twin, bound by
-// kvPTX8 for an int8 cache (#54). Its KV_ST is a no-op there: it rotates Q and K in place, and kv8_store quantizes the rotated K and the V
+// kvPTX8 for an int8 cache. Its KV_ST is a no-op there: it rotates Q and K in place, and kv8_store quantizes the rotated K and the V
 // after it, as for rope_kv_batched.
 //
 //go:embed testdata/rope_mrope_prefill_kv8.ptx

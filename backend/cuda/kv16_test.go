@@ -352,7 +352,7 @@ func TestKV16_everyAttentionPathStaysCloseToF32(t *testing.T) {
 // build allocates (G3), the store wired after the rope kernels, and every attention path an int8 cache takes reading them.
 
 // kv8Fixtures are the layouts the int8 cache is delivered for: a tiny llama (head dim 16), phi3 (fused qkv), a head dim 128 llama,
-// a real 0.5B Qwen2 (head dim 64, GQA 7:1), and the dense Qwen3.5 Gated DeltaNet hybrid (#54): a tiny one (head dim 64, m-RoPE
+// a real 0.5B Qwen2 (head dim 64, GQA 7:1), and the dense Qwen3.5 Gated DeltaNet hybrid: a tiny one (head dim 64, m-RoPE
 // config, gated attention every fourth layer) and a real 0.8B (head dim 256, the 27B's attention shape).
 var kv8Fixtures = []string{"llama-tiny", "phi3-tiny", "llama-attnfa-tiny", "~qwen2.5-coder-0.5b-instruct-q4_k_m.gguf", "qwen35vl-tiny", "~qwen3.5-0.8b-mtp-q8_0.gguf"}
 
@@ -724,7 +724,7 @@ func TestKV8_everyAttentionPathStaysCloseToF32(t *testing.T) {
 	// The 1.5B only. The 0.5B misses the 0.97 bar on every cell (min cosine 0.86 to 0.87) because int8 KV costs that model as much on the
 	// CPU's own int8 cache (min cosine 0.82, top-1 35/65 against f32): a quality reading (G4), not a reader fault; the exact-input G2 holds
 	// the 0.5B's readers (scope.md, "S2", "Readings so far").
-	// And the dense Qwen3.5 hybrid at head dim 256 (#54): every path at the 27B's attention shape, through its gated attention.
+	// And the dense Qwen3.5 hybrid at head dim 256: every path at the 27B's attention shape, through its gated attention.
 	for _, model := range []string{"qwen2.5-coder-1.5b-instruct-q4_k_m.gguf", "qwen3.5-0.8b-mtp-q8_0.gguf"} {
 		for _, c := range cells {
 			t.Run(model[:len("qwen2.5-coder-0.5b")]+"/"+c.name, func(t *testing.T) {
@@ -973,7 +973,7 @@ func TestKV8_verifyIsSequentialDecode(t *testing.T) {
 }
 
 // TestKV8_uploadQuantizes: the CPU-prefill UploadKV bridge (the VL families' path, and any batched prefill's decline) writes an int8 cache
-// through kv8_store (#54): every uploaded row reads back as the f32 row quantized by aikit's QuantizeRowInt8, codes and scale bits, across
+// through kv8_store: every uploaded row reads back as the f32 row quantized by aikit's QuantizeRowInt8, codes and scale bits, across
 // more than one 256-row staging chunk, on a dense layer 0 and on a hybrid's first attention layer.
 func TestKV8_uploadQuantizes(t *testing.T) {
 	requireCUDADevice(t)

@@ -163,7 +163,7 @@ func (r *cudaResident) UseKVSlot(i int) error {
 
 // uploadKV8 writes host rows (post-RoPE K and raw V, [n][kvDim] f32 from absolute position lo) into layer's int8 pools: each chunk is
 // staged on the device and quantized in place by kv8_store, the store the rope kernels' rows take, so an uploaded row holds the codes
-// and scale a device-written row of the same values holds (#54). Runs on the executor, after the slot's table maps the positions.
+// and scale a device-written row of the same values holds. Runs on the executor, after the slot's table maps the positions.
 func (r *cudaResident) uploadKV8(layer, lo int, k, v []float32, kvDim int) error {
 	L := &r.layers[layer]
 	n := len(k) / kvDim

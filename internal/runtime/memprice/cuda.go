@@ -83,9 +83,8 @@ func CUDAF16AutoDecline(f darch.KVFacts) string {
 var cudaKVI8Families = []string{"llama", "mistral", "qwen2", "qwen3", "phi3", "qwen3_5"}
 
 // CUDAI8Decline returns why a CUDA resident cannot hold f's KV cache as int8, or "" when it can. qwen3_5 is the dense Gated DeltaNet
-// hybrid (goinfer #54): its recurrent layers hold no KV, and its gated-attention layers read and write the cache through the same
-// int8-built kernels as the dense families (hd256 included). Its m-RoPE is text rotation until an image arrives; the image prefill's
-// int8 build is #54's S3.
+// hybrid: its recurrent layers hold no KV, and its gated-attention layers read and write the cache through the same
+// int8-built kernels as the dense families (hd256 included). Its m-RoPE image prefill has its own int8 build.
 func CUDAI8Decline(f darch.KVFacts) string {
 	if !slices.Contains(cudaKVI8Families, f.Family) {
 		return "int8 KV on CUDA covers the dense families and the dense Qwen3.5/3.8 hybrid (" + strings.Join(cudaKVI8Families, ", ") + "); " + f.Family + " is not among them (widening to other families is parked)"

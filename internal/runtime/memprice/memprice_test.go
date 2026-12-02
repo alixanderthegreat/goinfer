@@ -111,7 +111,7 @@ func TestMemprice(t *testing.T) {
 	if got := CUDAI8Decline(darch.KVFacts{Family: "llama"}); got != "" {
 		t.Fatalf("CUDAI8Decline(llama) = %q, want empty", got)
 	}
-	// The dense Qwen3.5/3.8 hybrid (#54): its recurrent layers hold no KV and its attention takes the dense int8 kernels.
+	// The dense Qwen3.5/3.8 hybrid: its recurrent layers hold no KV and its attention takes the dense int8 kernels.
 	if got := CUDAI8Decline(darch.KVFacts{Family: "qwen3_5", Hybrid: true, MRoPE: true}); got != "" {
 		t.Fatalf("CUDAI8Decline(qwen3_5 hybrid) = %q, want empty", got)
 	}
