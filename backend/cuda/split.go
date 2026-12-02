@@ -13,6 +13,7 @@ import (
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/fitdecide"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/runtime/logs"
 )
 
 // A layer split runs a model too large for one device across several, the way llama.cpp's layer split does: each device holds
@@ -512,6 +513,8 @@ func (s *splitResident) ResidualAll(ctx context.Context, embeddings [][]float32,
 	for i, p := range s.parts {
 		out, err := p.ResidualAll(ctx, rows, startPos)
 		if err != nil {
+			// The decoder answers a failed resident call from the CPU, without a word: say here that this one left the devices.
+			logs.Warnf("[cuda] layer split: range %d (layers %d-%d) could not return %d residual rows: %v", i, p.part.lo, p.part.hi-1, len(rows), err)
 			if i == 0 && errors.Is(err, errPrefillDeclined) {
 				return nil, err // nothing written yet
 			}
@@ -522,6 +525,38 @@ func (s *splitResident) ResidualAll(ctx context.Context, embeddings [][]float32,
 	return rows, nil
 }
 
+// HiddenLast (decoder.ResidentPrefillSubsystem) is ResidualAll's twin for the last row: every range but the last hands its rows
+// on, and the last returns the final row's post-norm hidden state (PromptHidden, and the head check of an every-position
+// scorer), so it too runs on the devices instead of the CPU. The ranges take the exact kernels, as a whole-model HiddenLast does.
+func (s *splitResident) HiddenLast(ctx context.Context, embeddings [][]float32, startPos int) ([]float32, error) {
+	for i, p := range s.parts {
+		if err := p.prefillStaticDecline(); err != nil {
+			return nil, fmt.Errorf("layer split: range %d: %w", i, err)
+		}
+		if err := p.checkCap(startPos, len(embeddings)); err != nil {
+			return nil, err
+		}
+	}
+	rows := embeddings
+	for i, p := range s.parts[:len(s.parts)-1] {
+		out, err := p.ResidualAll(ctx, rows, startPos)
+		if err != nil {
+			logs.Warnf("[cuda] layer split: range %d (layers %d-%d) could not return %d residual rows: %v", i, p.part.lo, p.part.hi-1, len(rows), err)
+			if i == 0 && errors.Is(err, errPrefillDeclined) {
+				return nil, err // nothing written yet
+			}
+			return nil, fmt.Errorf("layer split: range %d (layers %d-%d) residual rows: %w", i, p.part.lo, p.part.hi-1, err)
+		}
+		rows = out
+	}
+	h, err := s.last().HiddenLast(ctx, rows, startPos)
+	if err != nil {
+		logs.Warnf("[cuda] layer split: the last range could not return the hidden state: %v", err)
+		return nil, fmt.Errorf("layer split: last range hidden state: %w", err)
+	}
+	return h, nil
+}
+
 type splitPrefillSub struct {
 	decoder.NoopResidentPrefill
 	s *splitResident
@@ -530,6 +565,10 @@ type splitPrefillSub struct {
 func (p splitPrefillSub) PrefillAvailable() bool { return true }
 func (p splitPrefillSub) PrefillLast(ctx context.Context, embeddings [][]float32, startPos int) ([]float32, error) {
 	return p.s.PrefillLast(ctx, embeddings, startPos)
+}
+func (p splitPrefillSub) HiddenLastAvailable() bool { return true }
+func (p splitPrefillSub) HiddenLast(ctx context.Context, embeddings [][]float32, startPos int) ([]float32, error) {
+	return p.s.HiddenLast(ctx, embeddings, startPos)
 }
 func (p splitPrefillSub) ResidualAllAvailable() bool { return true }
 func (p splitPrefillSub) ResidualAll(ctx context.Context, embeddings [][]float32, startPos int) ([][]float32, error) {

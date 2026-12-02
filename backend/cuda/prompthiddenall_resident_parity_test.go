@@ -4,6 +4,7 @@ package cuda
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -171,13 +172,15 @@ func TestPromptHiddenAllResidentCUDA_chunked(t *testing.T) {
 // TestPromptHiddenAllResidentCUDA_split: on a layer split, PromptHiddenAll runs on the devices (every range's ResidualAll, the
 // last one's included) and its rows are bit for bit the whole model's on one device: each range runs the single-device exact
 // kernels on its own layers, and the rows cross between devices exactly. The CPU path is only cosine-close, so identity also
-// shows the split did not fall back to it. A prompt in passes of 16 rows gives the same rows. Needs two devices.
+// shows the split did not fall back to it. PromptHidden (the last row, HiddenLast) is held to the same identity. A prompt in
+// passes of 16 rows gives the same rows. Needs two devices. The models are
+// dense: a split range needs a softmax-attention layer, and the tiny Qwen3.5 hybrids have one, in their last layer.
 func TestPromptHiddenAllResidentCUDA_split(t *testing.T) {
 	requireCUDADevice(t)
 	if n, err := DeviceCount(); err != nil || n < 2 {
 		t.Skipf("a split needs two CUDA devices: %d visible (%v)", n, err)
 	}
-	for _, ckpt := range []string{"../../decoder/testdata/qwen3_5-tiny-normw", "../../decoder/testdata/qwen3_5_moe-tiny"} {
+	for _, ckpt := range []string{"../../decoder/testdata/internlm2-tiny", "../../decoder/testdata/internlm3-tiny"} {
 		t.Run(ckpt, func(t *testing.T) {
 			load := func(knobs decoder.Knobs) *decoder.Model {
 				t.Helper()
@@ -225,7 +228,20 @@ func TestPromptHiddenAllResidentCUDA_split(t *testing.T) {
 						}
 					}
 				}
-				t.Logf("%d tokens: the split's rows are the whole model's, in one pass and in passes of 16", n)
+				wantLast, err := whole.PromptHidden(context.Background(), ids)
+				if err != nil {
+					t.Fatalf("%d tokens: whole PromptHidden: %v", n, err)
+				}
+				for name, m := range map[string]*decoder.Model{"split": split, "split, passes of 16": chunked} {
+					got, err := m.PromptHidden(context.Background(), ids)
+					if err != nil {
+						t.Fatalf("%d tokens, %s: PromptHidden: %v", n, name, err)
+					}
+					if !slices.Equal(got, wantLast) {
+						t.Fatalf("%d tokens, %s: PromptHidden differs from the whole model's", n, name)
+					}
+				}
+				t.Logf("%d tokens: the split's rows and last hidden state are the whole model's, in one pass and in passes of 16", n)
 			}
 		})
 	}
