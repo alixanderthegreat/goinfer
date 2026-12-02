@@ -493,7 +493,7 @@ func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPo
 		}
 		ropeErr = r.launch(r.bRopeKV, ropeCfg, append(append([]gpu.KernelArg{}, ropeArgs...), qTemp)...)
 	}
-	if ropeErr == nil {
+	if ropeErr == nil && !(r.kv8PlantForTest == 2 && mropePos != nil) {
 		ropeErr = r.kvStore8(l, kBb, vBb, ropeNKV, hd, startPos, M)
 	}
 	if ropeErr != nil {

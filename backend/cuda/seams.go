@@ -27,7 +27,8 @@ type testSeams struct {
 	// kv8PlantForTest plants a defect in the int8 cache's store for its gates to catch: 1 stores every multi-row batch past position 0
 	// one position late, so a speculative verify's rows land shifted in the int8 cache (a prompt's prefill from 0 and one-row decode
 	// store as they should). A plant that skips the store instead is invisible to a gate that ran plain greedy over the same positions
-	// first: the cache already holds the right rows. Set by tests only.
+	// first: the cache already holds the right rows. 2 skips the store after the m-RoPE rotation, so an image prompt's prefill never
+	// reaches the int8 cache. Set by tests only.
 	kv8PlantForTest int
 	// deepDefectForTest plants a defect for the DeepStack gate to catch: 1 the sets not added, 2 each set one layer late, 3
 	// the sets added to the text rows too.

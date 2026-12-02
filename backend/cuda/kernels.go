@@ -200,6 +200,13 @@ var ropeMRopePrefillPTX []byte
 //go:embed testdata/rope_mrope_prefill_kv16.ptx
 var ropeMRopePrefillKV16PTX []byte
 
+// ropeMRopePrefillKV8PTX: rope_mrope_prefill.cu built with the KV cache as int8 (-DKV_I8), at the ambient NVRTC like the f16 twin, bound by
+// kvPTX8 for an int8 cache (#54). Its KV_ST is a no-op there: it rotates Q and K in place, and kv8_store quantizes the rotated K and the V
+// after it, as for rope_kv_batched.
+//
+//go:embed testdata/rope_mrope_prefill_kv8.ptx
+var ropeMRopePrefillKV8PTX []byte
+
 // ropePairwisePTX: rope_kv_pw / rope_kv_batched_pw / rope_kv_mrope_batched_pw, the GPT-J pairwise (dims 2d, 2d+1) twins
 // of rope_kv / rope_kv_batched / rope_kv_mrope_batched, with the same argument lists and launch geometry, bound in their
 // place when decoder.Model.BackendView().PairwiseRoPE() says so. The NeoX kernels rotate (d, d+half), so a pairwise family run

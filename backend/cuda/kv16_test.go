@@ -972,17 +972,54 @@ func TestKV8_verifyIsSequentialDecode(t *testing.T) {
 	}
 }
 
-// TestKV8_uploadRefused: the CPU-prefill UploadKV bridge (the VL families' path) is refused by name on an int8 cache, never written as floats.
-// A host snapshot carries the scales (TestKV7_restoreFull/i8) and is priced with them: kvDim bytes and 4 B per head for each of K and V a row.
-func TestKV8_uploadRefused(t *testing.T) {
+// TestKV8_uploadQuantizes: the CPU-prefill UploadKV bridge (the VL families' path, and any batched prefill's decline) writes an int8 cache
+// through kv8_store (#54): every uploaded row reads back as the f32 row quantized by aikit's QuantizeRowInt8, codes and scale bits, across
+// more than one 256-row staging chunk, on a dense layer 0 and on a hybrid's first attention layer.
+func TestKV8_uploadQuantizes(t *testing.T) {
 	requireCUDADevice(t)
 	_, r := kv8Load(t, "llama-tiny", "i8", decoder.Options{})
 	Ly := &r.layers[0]
 	if b, want := r.KVSnapshotBytes(decoder.KVBlockRows), int64(decoder.KVBlockRows)*int64(len(r.layers))*2*(int64(Ly.kvDim)+4*int64(Ly.nKV)); b != want {
 		t.Errorf("KVSnapshotBytes of 64 int8 rows: %d, want %d", b, want)
 	}
-	if err := r.UploadKV(0, 0, make([]float32, r.layers[0].kvDim), make([]float32, r.layers[0].kvDim)); err == nil || !strings.Contains(err.Error(), "int8") {
-		t.Errorf("UploadKV into an int8 cache: %v, want a refusal naming int8", err)
+	for _, fx := range []string{"llama-tiny", "qwen35vl-tiny"} {
+		t.Run(fx, func(t *testing.T) {
+			_, r := kv8Load(t, fx, "i8", decoder.Options{ResidentContext: 512})
+			kl := slices.IndexFunc(r.layers, func(L cudaLayer) bool { return !L.noKV() })
+			L := &r.layers[kl]
+			const n = 300
+			k, v := make([]float32, n*L.kvDim), make([]float32, n*L.kvDim)
+			for i := range k {
+				k[i] = float32(math.Sin(float64(i)*0.37)) * float32(1+i%7)
+				v[i] = float32(math.Cos(float64(i)*0.53)) * float32(1+i%5)
+			}
+			if err := r.UploadKV(kl, 0, k, v); err != nil {
+				t.Fatalf("UploadKV into the int8 cache: %v", err)
+			}
+			var k8, v8 []int8
+			var ks, vs []float32
+			if err := r.do(func() (e error) { k8, v8, ks, vs, e = r.kv8RowsForTest(r.kvSlot, kl, 0, n); return e }); err != nil {
+				t.Fatal(err)
+			}
+			q := make([]int8, L.hd)
+			for _, c := range []struct {
+				name string
+				f    []float32
+				q    []int8
+				sc   []float32
+			}{{"K", k, k8, ks}, {"V", v, v8, vs}} {
+				for p := range n {
+					for h := range L.nKV {
+						off := p*L.kvDim + h*L.hd
+						sc := linalg.QuantizeRowInt8(c.f[off:off+L.hd], q)
+						if math.Float32bits(sc) != math.Float32bits(c.sc[p*L.nKV+h]) || !slices.Equal(q, c.q[off:off+L.hd]) {
+							t.Fatalf("layer %d %s, position %d, head %d: the uploaded row is not the f32 row quantized", kl, c.name, p, h)
+						}
+					}
+				}
+			}
+			t.Logf("layer %d: %d uploaded rows read back as the f32 rows quantized", kl, n)
+		})
 	}
 }
 

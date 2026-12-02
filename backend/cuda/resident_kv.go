@@ -13,8 +13,8 @@ import (
 // bridge, rows in the layout the kernels read: [pos*kvDim + head*hd + d], each position's row placed through the slot's table). base
 // is normally 0; a wrapped CPU-side sliding-window ring's live K/V can start later (KVCache.LayerKV's base return).
 func (r *cudaResident) UploadKV(layer, base int, keys, vals []float32) error {
-	if r.kvI8 {
-		return fmt.Errorf("cuda: UploadKV into an int8 KV cache: the host rows would need quantizing with their scales, which no path does yet")
+	if r.kvI8 && r.layers[layer].kvWin {
+		return fmt.Errorf("cuda: UploadKV into an int8 KV cache's windowed layer %d: the ring carries no scales", layer)
 	}
 	if r.layers[layer].kvShared {
 		// Its r.kc/r.vc ARE its source's buffers: an upload here would overwrite the source layer's cache with another layer's rows.
@@ -64,6 +64,17 @@ func (r *cudaResident) UploadKV(layer, base int, keys, vals []float32) error {
 		}
 		if e != nil {
 			return failed(e)
+		}
+		if r.kvI8 {
+			if e := r.uploadKV8(layer, lo, k, v, kvDim); e != nil {
+				return failed(e)
+			}
+			if pass != nil {
+				pass.pass.RecordLayer(layer, base, hi, int(r.layers[layer].window))
+			} else {
+				r.kvWriteDone(w, hi)
+			}
+			return nil
 		}
 		elem := r.kvElem(layer)
 		var kh, vh []uint16
@@ -148,4 +159,38 @@ func (r *cudaResident) UseKVSlot(i int) error {
 		}
 		return nil
 	})
+}
+
+// uploadKV8 writes host rows (post-RoPE K and raw V, [n][kvDim] f32 from absolute position lo) into layer's int8 pools: each chunk is
+// staged on the device and quantized in place by kv8_store, the store the rope kernels' rows take, so an uploaded row holds the codes
+// and scale a device-written row of the same values holds (#54). Runs on the executor, after the slot's table maps the positions.
+func (r *cudaResident) uploadKV8(layer, lo int, k, v []float32, kvDim int) error {
+	L := &r.layers[layer]
+	n := len(k) / kvDim
+	if n == 0 {
+		return nil
+	}
+	chunk := min(n, 256)
+	kb, vb := r.af(chunk*kvDim), r.af(chunk*kvDim)
+	defer func() {
+		r.dev.ReleaseBuf(kb)
+		r.dev.ReleaseBuf(vb)
+	}()
+	for p := 0; p < n; p += chunk {
+		m := min(chunk, n-p)
+		if e := gpu.Upload(kb, k[p*kvDim:(p+m)*kvDim]); e != nil {
+			return e
+		}
+		if e := gpu.Upload(vb, v[p*kvDim:(p+m)*kvDim]); e != nil {
+			return e
+		}
+		if e := r.kvStore8(layer, kb, vb, L.nKV, L.hd, lo+p, m); e != nil {
+			return e
+		}
+		// The next chunk's upload overwrites the staging buffers the store reads; the buffers are released after the last.
+		if e := r.stream.Sync(); e != nil {
+			return e
+		}
+	}
+	return nil
 }
