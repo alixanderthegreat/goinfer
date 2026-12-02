@@ -52,6 +52,9 @@ func W4A8FusedOps(ops []linalg.BatchOp, ws []*linalg.WeightMat, dsts [][]float32
 // logits are bit-identical to that sequence's own m.Forward (TestMC2_decodeMultiStepBitIdentical,
 // TestCPUBatch_everyEligibleFixtureBitIdentical).
 func (m *Engine) DecodeMultiStep(ids []int, caches []*Cache) ([][]float32, error) {
+	if err := m.released(); err != nil {
+		return nil, err
+	}
 	for i, c := range caches {
 		if err := CPUBatchCacheEligible(c); err != nil {
 			return nil, fmt.Errorf("cache %d: %w", i, err)
