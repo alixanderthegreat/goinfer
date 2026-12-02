@@ -141,7 +141,7 @@ func (b *cudaBackend) BuildResident(m *decoder.Model) (rf resident.Forward, ok b
 	return rf, ok, err
 }
 
-// hostReleaseKnob opts a model into dropping its host layer matrices once resident (goinfer #48).
+// hostReleaseKnob opts a model into dropping its host layer matrices once resident.
 const hostReleaseKnob = "GOINFER_RESIDENT_RELEASE_HOST"
 
 // moeActG32DeclineOffForTest lets a MoE model with per-32 activations past its decline (the planted defect of

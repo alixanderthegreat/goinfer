@@ -1190,6 +1190,7 @@
       "internal/runtime/adapter",
       "internal/runtime/batchplan",
       "internal/runtime/blockdraft",
+      "internal/runtime/hostrelease",
       "internal/runtime/kvmgr",
       "internal/runtime/logs",
       "internal/runtime/mem",
@@ -1767,6 +1768,10 @@
       "internal/runtime/cpuengine",
       "internal/runtime/giwcodec"
     ],
+    "internal/runtime/hostrelease": [
+      "decoder/arch",
+      "internal/runtime/memprice"
+    ],
     "internal/runtime/inkling2": [
       "decoder/arch",
       "internal/runtime/normact",
@@ -1909,6 +1914,7 @@
       "internal/guard/memgate",
       "internal/runtime/cpuengine",
       "internal/runtime/giw",
+      "internal/runtime/hostrelease",
       "internal/runtime/mem",
       "internal/runtime/mem/probe",
       "internal/runtime/modelload",
@@ -2301,6 +2307,10 @@
       "decoder/config",
       "internal/runtime/archparts",
       "internal/runtime/program"
+    ],
+    "internal/runtime/hostrelease": [
+      "decoder",
+      "internal/runtime/memprice"
     ],
     "internal/runtime/kvsnap": [
       "internal/runtime/kvmgr"

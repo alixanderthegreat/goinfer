@@ -1,5 +1,5 @@
-// Package hostrelease drops a GPU-resident model's host copy of its per-layer weight matrices once the device holds them
-// (goinfer #48). A direct load reads every tensor into the Go heap, and the resident build uploads its own device copy, so
+// Package hostrelease drops a GPU-resident model's host copy of its per-layer weight matrices once the device holds them.
+// A direct load reads every tensor into the Go heap, and the resident build uploads its own device copy, so
 // the host matrices are read afterwards only by the CPU forward: on a 27B q4k that is ~16 GB of heap kept for a fallback that
 // would run at minutes per token. Released, a CPU forward is refused with ErrReleased instead of run.
 //
@@ -9,7 +9,6 @@
 package hostrelease
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/townsendmerino/aikit/linalg"
@@ -18,13 +17,8 @@ import (
 	"github.com/townsendmerino/goinfer/internal/runtime/memprice"
 )
 
-// ErrReleased is what a CPU forward over a released model returns (wrapped with the reason): the per-layer matrices it
-// would read are gone.
-var ErrReleased = errors.New("the host copy of the layer weights was released after the resident build (GOINFER_RESIDENT_RELEASE_HOST); " +
-	"this call needs the CPU forward")
-
-// Refused wraps ErrReleased with why the host copy went.
-func Refused(why string) error { return fmt.Errorf("%w: %s", ErrReleased, why) }
+// ErrReleased is what a CPU forward over a released model returns (wrapped with the reason); it is darch.ErrHostReleased.
+var ErrReleased = darch.ErrHostReleased
 
 // Refusal is why Release declines w, or "" when it may drop: only dense and Qwen3.5/3.8-hybrid layers (gated MLP,
 // attention, Gated DeltaNet, Qwen gated attention), the shapes the resident build and its tests cover. Routed experts and
