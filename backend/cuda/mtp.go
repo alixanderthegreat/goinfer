@@ -159,12 +159,13 @@ func (h *cudaMTP) run(emb, hid []float32, pos int, head bool, next []float32) (i
 
 // extendRows writes the head's K/V at positions [pos, pos+len(embs)) in batched passes, as len(embs) KV-only steps would: row i
 // pairs embs[i] with hids[i], the hidden state at pos+i-1. The projection runs once over every row, and the block takes the rows as
-// a prefill (ResidualAll), so a prompt costs a few passes rather than a step per token. The batched kernels quantize per row,
-// which a per-32 activation build does not take (errMTPRowsUnbatched): the caller steps instead.
+// a prefill (ResidualAll), so a prompt costs a few passes rather than a step per token. Under per-32 activations the batched
+// quantizer and the rows GEMV are prefill_g32.cu's, each bit-identical to the step's per row; a build without them, or a
+// projection kind they do not take, declines (errMTPRowsUnbatched) and the caller steps instead.
 func (h *cudaMTP) extendRows(embs, hids [][]float32, pos int) error {
 	r := h.r
 	n, m := r.hidden, len(embs)
-	if r.actG32 {
+	if r.actG32 && (!r.prefillG32Ready || !batchableKind(h.proj.kind, true)) {
 		return errMTPRowsUnbatched
 	}
 	in := make([]float32, m*2*n)
@@ -181,7 +182,7 @@ func (h *cudaMTP) extendRows(embs, hids [][]float32, pos int) error {
 					r.dev.ReleaseBuf(b)
 				}
 			}
-			h.bIn, h.bQ, h.bSc, h.bOut = r.af(m*2*n), r.ai(m*(2*n/4)), r.af(m), r.af(m*n)
+			h.bIn, h.bQ, h.bSc, h.bOut = r.af(m*2*n), r.ai(m*(2*n/4)), r.af(m*r.actScaleLen(2*n)), r.af(m*n)
 			h.bCap = m
 		}
 		if e := gpu.Upload(h.bIn, in); e != nil {
@@ -214,7 +215,7 @@ func (h *cudaMTP) extendRows(embs, hids [][]float32, pos int) error {
 }
 
 // errMTPRowsUnbatched is extendRows declining a build its batched kernels do not serve.
-var errMTPRowsUnbatched = errors.New("cuda mtp: per-32 activations: the rows step one at a time")
+var errMTPRowsUnbatched = errors.New("cuda mtp: the per-32 batched kernels do not serve this head: the rows step one at a time")
 
 // =============================================================================
 // The MTP head as the block-drafting loop's drafter (decoder/mtp.Drafter).
