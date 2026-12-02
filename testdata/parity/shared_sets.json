@@ -91,6 +91,7 @@
     "internal/runtime/families/weights_schemas.go",
     "internal/runtime/wbuild/weights_families.go",
     "decoder/gguf.go",
+    "internal/runtime/ggufrw/ggufrw.go",
     "internal/runtime/wbuild/gguf.go",
     "internal/runtime/ggufconfig/bounds.go",
     "internal/runtime/ggufconfig/deepseek.go",
