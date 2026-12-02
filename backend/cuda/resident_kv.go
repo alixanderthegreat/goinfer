@@ -7,6 +7,7 @@ import (
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/wpack"
+	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 )
 
 // UploadKV writes a layer's post-RoPE K and raw V into the bound slot's caches at absolute positions base..base+n-1 (prefill
@@ -171,6 +172,7 @@ func (r *cudaResident) uploadKV8(layer, lo int, k, v []float32, kvDim int) error
 		return nil
 	}
 	chunk := min(n, 256)
+	defer r.onLine(mem.LineScratch)() // the staging rows are a pass's scratch, charged where the plan prices it
 	kb, vb := r.af(chunk*kvDim), r.af(chunk*kvDim)
 	defer func() {
 		r.dev.ReleaseBuf(kb)
