@@ -12,25 +12,56 @@
 # this is one pass of everything without -race. The tests that need a GPU, and the checkpoint tests
 # behind realckpt, are not run here (realckpt is vetted, as upstream's lint does); the CUDA and
 # WebGPU modules are built and vetted, and their tests compiled.
+#
+# A tree that already passed is not tested again (#40). Merging a branch that main has not moved past makes a commit
+# whose tree is the branch head's, which this workflow has just passed; the fetch step finds that run (Gitea's run list,
+# this workflow's successful pushes, matched by tree, never by branch or message), names it, and the job's other steps
+# skip. Only a fully successful run counts, and a run of this same commit never does (a re-run is asked for on purpose).
+# Any failure to look (the API, a commit it cannot fetch) tests in full: the check can only skip, never fail a job.
 name: ci
 on: [push]
 env:
   GOTOOLCHAIN: local
   GOFLAGS: -buildvcs=false
+  # The fetch step's tree check (#40), run from the clone. It writes green=1 to the step's outputs when a successful run of
+  # this workflow already tested this exact tree, and always exits 0.
+  TREE_GREEN: |
+    tree=$(git rev-parse "$GITHUB_SHA^{tree}") || exit 0
+    runs=$(curl -fsS -m 20 -H "Authorization: token $TOKEN" \
+      "$GITEA_API/repos/$GITHUB_REPOSITORY/actions/runs?status=success&limit=50" | python3 -c '
+    import json, sys
+    for r in json.load(sys.stdin).get("workflow_runs", []):
+        if r.get("conclusion") == "success" and r.get("event") == "push" and str(r.get("path", "")).startswith("ci.yml@"):
+            print(r["id"], r["head_sha"])') || { echo "run list unreadable: testing in full"; exit 0; }
+    while read -r id sha; do
+      [ -n "$sha" ] && [ "$sha" != "$GITHUB_SHA" ] || continue
+      t=$(git rev-parse -q --verify "$sha^{tree}") ||
+        { git -c http.extraHeader="Authorization: token $TOKEN" fetch -q --filter=blob:none origin "$sha" 2>/dev/null &&
+          t=$(git rev-parse -q --verify "$sha^{tree}"); } || continue
+      if [ "$t" = "$tree" ]; then
+        echo "tree ${tree:0:12} already passed at ${sha:0:10} (run $id): skipping this job's checks"
+        echo "green=1" >> "$GITHUB_OUTPUT"
+        exit 0
+      fi
+    done <<< "$runs"
+    echo "tree ${tree:0:12} has not passed before: testing in full"
 jobs:
   # decoder and sampling: the two packages whose tests take longest, together.
   decoder:
     runs-on: golang
     steps:
       - name: fetch this commit
+        id: fetch
         run: |
           git clone -q --filter=blob:none --no-checkout \
             -c http.extraHeader="Authorization: token $TOKEN" \
             "${GITEA_API%/api/v1}/$GITHUB_REPOSITORY.git" /tmp/src
           git -C /tmp/src -c http.extraHeader="Authorization: token $TOKEN" checkout -q "$GITHUB_SHA"
+          cd /tmp/src && bash -c "$TREE_GREEN"
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: test decoder and sampling
+        if: steps.fetch.outputs.green != '1'
         working-directory: /tmp/src
         run: go test -count=1 -timeout 28m -tags goinfer_testhooks ./decoder/ ./internal/runtime/sampling/
 
@@ -39,19 +70,23 @@ jobs:
     runs-on: golang
     steps:
       - name: fetch this commit
+        id: fetch
         run: |
           git clone -q --filter=blob:none --no-checkout \
             -c http.extraHeader="Authorization: token $TOKEN" \
             "${GITEA_API%/api/v1}/$GITHUB_REPOSITORY.git" /tmp/src
           git -C /tmp/src -c http.extraHeader="Authorization: token $TOKEN" checkout -q "$GITHUB_SHA"
+          cd /tmp/src && bash -c "$TREE_GREEN"
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: gofmt
+        if: steps.fetch.outputs.green != '1'
         working-directory: /tmp/src
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then echo "gofmt needed on:"; echo "$unformatted"; exit 1; fi
       - name: build and vet
+        if: steps.fetch.outputs.green != '1'
         working-directory: /tmp/src
         run: |
           go build ./...
@@ -59,14 +94,17 @@ jobs:
           go vet -tags 'realckpt goinfer_testhooks' ./...
           GOEXPERIMENT=simd go test -c -o /dev/null ./internal/vision
       - name: quality scan
+        if: steps.fetch.outputs.green != '1'
         working-directory: /tmp/src
         run: go test -count=1 -tags quality_scan ./internal/guard/qualityscan/
       - name: script checks
+        if: steps.fetch.outputs.green != '1'
         working-directory: /tmp/src
         run: |
           python3 -B scripts/comment_census.py tree
           python3 -B scripts/changelog.py render > /dev/null
       - name: test (everything but decoder and sampling)
+        if: steps.fetch.outputs.green != '1'
         working-directory: /tmp/src
         run: |
           pkgs=$(go list ./... | grep -v -e '/goinfer/decoder$' -e '/goinfer/internal/runtime/sampling$')
@@ -74,6 +112,7 @@ jobs:
       # The backend modules resolve the root from this checkout through a workspace (go.work is
       # not committed; upstream's CI makes one the same way).
       - name: backend modules (build, vet, compile tests)
+        if: steps.fetch.outputs.green != '1'
         working-directory: /tmp/src
         run: |
           go work init . ./backend/cuda ./backend/webgpu
