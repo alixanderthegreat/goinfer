@@ -1038,8 +1038,12 @@ type prefillKernels struct {
 	// knob and pass rule (q4kTCPass); w8TCLaunches counts their launches.
 	bW8TC16, bW8TC32, bW8TC64 Pipeline
 	w8TCLaunches              int
-	q4kTC, q4kTCPass          bool
-	q4kTCAll                  bool // GOINFER_CUDA_Q4K_TC=all: the every-row and verify passes too, for measurement only
+	// bIQ3STC16 / 32 / 64 are gemm_iq3s_tc80's token tiles, the same module's GEMM for the file's own IQ3_S blocks, under the same
+	// knob and pass rule; iq3sTCLaunches counts their launches.
+	bIQ3STC16, bIQ3STC32, bIQ3STC64 Pipeline
+	iq3sTCLaunches                  int
+	q4kTC, q4kTCPass                bool
+	q4kTCAll                        bool // GOINFER_CUDA_Q4K_TC=all: the every-row and verify passes too, for measurement only
 	// g32Attn is GOINFER_CUDA_G32_FAST_ATTN: a per-32 load's ordinary prompt prefill may take the fused attention (attn_fused), which
 	// forceExactKernels otherwise keeps off for every per-32 pass. g32AttnPass says this pass may (choosePassKernels); g32AttnAll
 	// (=all) also gives it the decode-identical passes, for measurement only.
