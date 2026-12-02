@@ -974,7 +974,7 @@ func TestKV8_verifyIsSequentialDecode(t *testing.T) {
 
 // TestKV8_uploadQuantizes: the CPU-prefill UploadKV bridge (the VL families' path, and any batched prefill's decline) writes an int8 cache
 // through kv8_store: every uploaded row reads back as the f32 row quantized by aikit's QuantizeRowInt8, codes and scale bits, across
-// more than one 256-row staging chunk, on a dense layer 0 and on a hybrid's first attention layer.
+// more than one 256-row staging chunk where the context allows, on a dense layer 0 and on a hybrid's first attention layer.
 func TestKV8_uploadQuantizes(t *testing.T) {
 	requireCUDADevice(t)
 	_, r := kv8Load(t, "llama-tiny", "i8", decoder.Options{})
@@ -987,7 +987,7 @@ func TestKV8_uploadQuantizes(t *testing.T) {
 			_, r := kv8Load(t, fx, "i8", decoder.Options{ResidentContext: 512})
 			kl := slices.IndexFunc(r.layers, func(L cudaLayer) bool { return !L.noKV() })
 			L := &r.layers[kl]
-			const n = 300
+			n := min(300, r.ctxCap) // llama-tiny's own window is 128; the hybrid crosses the 256-row staging chunk
 			k, v := make([]float32, n*L.kvDim), make([]float32, n*L.kvDim)
 			for i := range k {
 				k[i] = float32(math.Sin(float64(i)*0.37)) * float32(1+i%7)
