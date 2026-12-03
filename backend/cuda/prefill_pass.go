@@ -47,6 +47,8 @@ type prefillPass struct {
 	cctxB               Buffer
 	rag                 *raggedRows // a step's decode and verify rows for the ragged launches
 	psScB, psInvB       Buffer      // the row-batched exact attention's scores and inverses (none: no buffer)
+	skO, skML           Buffer      // the split-key hd256 attention's partial outputs and (max, sum) rows (none: one split, in place)
+	skRows              int         // the rows x splits skO holds
 	psStride, psRows    int
 	cqB, cScB           Buffer
 	mqB, mScB           Buffer
@@ -118,6 +120,9 @@ func (p *prefillPass) allocScratch() error {
 	p.aqB, p.aScB = p.ai(M*hidden/4), p.af(M*r.actScaleLen(hidden))
 	p.qBb, p.kBb, p.vBb = p.af(M*maxQDim), p.af(M*maxKvDim), p.af(M*maxKvDim)
 	p.cctxB = p.af(M * maxQDim)
+	if p.skRows = r.attnSKScratchRows(M); p.skRows > 0 {
+		p.skO, p.skML = p.af(p.skRows*r.nH*256), p.af(p.skRows*r.nH*2)
+	}
 	if p.rows != nil {
 		var e error
 		if p.rag, e = r.raggedRowsFor(p.rows[r.stepChunk.rows:], M, p.ai, p.af); e != nil {
@@ -598,6 +603,9 @@ func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPo
 		} else if hd == 64 {
 			attnErr = r.launch(r.bAttnFused64, fcfg, r.kvScaled(l, attnArgs...)...)
 			r.fastAttnLaunches++
+		} else if hd == 256 && r.bAttnSK256 != (Pipeline{}) && r.bAttnSKCombine != (Pipeline{}) {
+			attnErr = p.attnSK256(l, fcfg, attnArgs, M, startPos+M)
+			r.fastAttnLaunches++
 		} else if hd == 256 {
 			attnErr = r.launch(r.bAttnFused256, fcfg, r.kvScaled(l, attnArgs...)...)
 			r.fastAttnLaunches++
@@ -1061,6 +1069,10 @@ type prefillKernels struct {
 	// treats the zero Pipeline as "use attn_batched".
 	bAttnFused64, bAttnFused128 Pipeline
 	bAttnFused256               Pipeline // attn_fused_hd256: 32-key tiles, no query-tile arms
+	// bAttnSK256 and bAttnSKCombine are attn_fused_sk.cu: attn_fused_hd256's tiles with the keys split across blocks, and the fold of
+	// the splits, for a pass whose (head, query tile) grid leaves the device mostly idle. Loaded beside bAttnFused256.
+	bAttnSK256, bAttnSKCombine Pipeline
+	skSplitLaunches            int // split (more than one) launches of bAttnSK256, for tests
 	// Tile-shape arms of attn_fused (attn_fused_bm.cu): 32x64 and 32x32 (query rows x keys), per head dim.
 	// attnTile: 0 = default (128x64 for hd128 layers without a window, else 64x64), -1 = 64x64 everywhere (GOINFER_CUDA_ATTN_FUSED_TILE=64x64), 1/2/3 = force 32x64 / 32x32 / 128x64 (experiment arms).
 	bAttnBM32x64hd64, bAttnBM32x64hd128, bAttnBM32x32hd64, bAttnBM32x32hd128 Pipeline

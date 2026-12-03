@@ -162,6 +162,9 @@ func (r *cudaResident) PrefillScratchBytes(rows int) int64 {
 			sum += scratchBufBytes(n)
 		}
 	}
+	if n := r.attnSKScratchRows(M); n > 0 {
+		sum += scratchBufBytes(n*r.nH*256) + scratchBufBytes(n*r.nH*2) // skO, skML
+	}
 	if r.sandwich || r.postOnly || r.parallelBlock {
 		sum += scratchBufBytes(M * hidden)
 	}

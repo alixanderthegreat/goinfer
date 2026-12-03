@@ -352,6 +352,15 @@ func (s *buildState) bindFastPrefill(r *cudaResident, m residentModel) {
 			loadF(&r.bAttnFused64, "attn_fused_hd64")
 			loadF(&r.bAttnFused128, "attn_fused_hd128")
 			loadF(&r.bAttnFused256, "attn_fused_hd256")
+			if smod, es := r.compileKV(r.kvPTX8(attnFusedSKPTX, attnFusedSKKV16PTX, attnFusedSKKV8PTX)); es == nil {
+				loadS := func(dst *Pipeline, name string) {
+					if pl, pe := r.dev.NewComputePipeline(smod, name); pe == nil {
+						*dst = pl
+					}
+				}
+				loadS(&r.bAttnSK256, "attn_fused_sk_hd256")
+				loadS(&r.bAttnSKCombine, "attn_sk_combine")
+			}
 			if bmod, eb := r.compileKV(r.kvPTX8(attnFusedBMPTX, attnFusedBMKV16PTX, attnFusedBMKV8PTX)); eb == nil {
 				loadF2 := func(dst *Pipeline, name string) {
 					if pl, pe := r.dev.NewComputePipeline(bmod, name); pe == nil {

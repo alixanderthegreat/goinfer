@@ -285,6 +285,48 @@ func attnFusedShmem(hd int) uint32 {
 // attnFusedHD256BN is attn_fused_hd256's key tile (its BNT).
 const attnFusedHD256BN = 32
 
+// The split-key hd256 attention (attn_fused_sk.cu): a pass of at most attnSKMaxRows rows splits each tile's keys up to attnSKMaxSplits
+// ways, at least attnSKMinKeys keys a split, its partials held in a scratch of attnSKRowSplits rows x splits; a wider pass already fills
+// the device with (head, tile) blocks and runs one split, normalised in place. Measured on a 16 GB sm_120 card at 24 heads x hd 256 over
+// an int8 cache (TestAttnFusedSK_matchesFusedAndIsFaster): 8 splits are the fastest of 2, 4 and 8 at 48 and 256 rows from 2k to 45k keys.
+const (
+	attnSKMaxRows   = 512
+	attnSKMaxSplits = 8
+	attnSKMinKeys   = 512
+	attnSKRowSplits = 2048
+)
+
+// attnSKLoaded reports whether the split-key hd256 attention serves this model: its kernels loaded (while planning, as a build whose
+// modules load under fastAttn) and a layer that attends at hd 256.
+func (r *cudaResident) attnSKLoaded() bool {
+	if !(r.bAttnSK256 != (Pipeline{}) && r.bAttnSKCombine != (Pipeline{}) || r.planning && r.fastAttn) {
+		return false
+	}
+	for l := range r.layers {
+		if r.layers[l].hd == 256 && !r.layers[l].noKV() {
+			return true
+		}
+	}
+	return false
+}
+
+// attnSKScratchRows is the rows x splits a pass of M rows holds partials for: 0 (no scratch) when it runs one split.
+func (r *cudaResident) attnSKScratchRows(M int) int {
+	if M <= 0 || M > attnSKMaxRows || !r.attnSKLoaded() {
+		return 0
+	}
+	return min(M*attnSKMaxSplits, attnSKRowSplits)
+}
+
+// attnSKSplits is the splits a pass of M rows whose last row attends keys keys takes, with room rows x splits of scratch: at most
+// attnSKMaxSplits, at least attnSKMinKeys keys each, and 1 (normalised in place) when the scratch has no room for two.
+func attnSKSplits(M, keys, room int) int {
+	if M <= 0 || room < 2*M {
+		return 1
+	}
+	return max(1, min(attnSKMaxSplits, room/M, keys/attnSKMinKeys))
+}
+
 // attnFusedFor returns the fused pipeline serving this head dim, or the zero Pipeline. hd 64, 128 and 256 are the three
 // instantiations attn_fused.cu emits; any other hd, or a build where the module did not load, is served by attn_batched,
 // which handles every shape, so there is no special case to write.
@@ -523,4 +565,27 @@ func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst
 			n, gpu.ArgValue(int32(wt.K/4)), m, Arg(dst), gpu.ArgValue(accum))
 	}
 	return fmt.Errorf("cuda prefill: the per-32 batched GEMV takes q4k, q5k, q6k, iq3s or int8, got %q", wt.kind)
+}
+
+// attnSK256 runs layer l's hd256 attention on the split-key kernel: fcfg is attn_fused's (head, tile) grid and args attn_fused's
+// argument list (ctx at 11, the sink at 12). One split writes ctx in place; more write partials that attn_sk_combine folds into ctx.
+func (p *prefillPass) attnSK256(l int, fcfg LaunchConfig, args []gpu.KernelArg, M, keys int) error {
+	r := p.r
+	n := attnSKSplits(M, keys, p.skRows)
+	per := ((keys+n-1)/n + attnFusedHD256BN - 1) / attnFusedHD256BN * attnFusedHD256BN
+	ctx, sink := args[11], args[12]
+	a := slices.Clone(args[:11])
+	cfg := fcfg
+	cfg.GridZ = uint32(n)
+	if n == 1 {
+		a = append(a, ctx, ArgNull(), ArgNull(), gpu.ArgValue(int32(per)), sink)
+		return r.launch(r.bAttnSK256, cfg, r.kvScaled(l, a...)...)
+	}
+	a = append(a, ArgNull(), Arg(p.skO), Arg(p.skML), gpu.ArgValue(int32(per)), sink)
+	if e := r.launch(r.bAttnSK256, cfg, r.kvScaled(l, a...)...); e != nil {
+		return e
+	}
+	r.skSplitLaunches++
+	return r.launch(r.bAttnSKCombine, LaunchConfig{GridX: uint32(r.nH), GridY: uint32(M), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+		Arg(p.skO), Arg(p.skML), gpu.ArgValue(int32(n)), gpu.ArgValue(int32(M)), gpu.ArgValue(int32(r.nH)), gpu.ArgValue(int32(256)), ctx)
 }

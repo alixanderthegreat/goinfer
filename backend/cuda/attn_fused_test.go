@@ -5,9 +5,11 @@ package cuda
 import (
 	"fmt"
 	"math"
+	"math/rand"
 	"os"
 	"slices"
 	"testing"
+	"time"
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
@@ -686,4 +688,193 @@ func tilePipeline(r *cudaResident, arm, hd int) Pipeline {
 		return r.bAttnBM32x32hd128
 	}
 	return Pipeline{}
+}
+
+// TestAttnFusedSK_matchesFusedAndIsFaster: attn_fused_sk_hd256 (the keys split across blocks, then attn_sk_combine) against
+// attn_fused_hd256 on the same int8 K/V cache, at a 27B hybrid's attention shape (24 query heads over 4 KV heads, hd 256): every
+// output within attnFusedMaxDeltaVsV of max |V|, in place (one split, normalised by the kernel) and at 1, 2, 3 and 8 splits folded
+// by attn_sk_combine, and at query rows that cross a 64-row tile. A planted
+// defect, one split left out of the fold, must fail the same bar. Under GOINFER_ATTN_SK_SPEED both are timed at 48 and 256 rows
+// on prompts up to 45k keys, the continuation and pass shapes a long prompt's prefill runs.
+func TestAttnFusedSK_matchesFusedAndIsFaster(t *testing.T) {
+	_, rf := prefillG32Rig(t)
+	const nH, nKV, hd = 24, 4, 256
+	const scale = float32(0.0625)
+	qDim, kvDim := nH*hd, nKV*hd
+	var base, sk, comb Pipeline
+	err := rf.do(func() error {
+		bmod, e := rf.dev.CompileLibrary(attnFusedKV8PTX)
+		if e != nil {
+			return e
+		}
+		if base, e = rf.dev.NewComputePipeline(bmod, "attn_fused_hd256"); e != nil {
+			return e
+		}
+		smod, e := rf.dev.CompileLibrary(attnFusedSKKV8PTX)
+		if e != nil {
+			return e
+		}
+		if sk, e = rf.dev.NewComputePipeline(smod, "attn_fused_sk_hd256"); e != nil {
+			return e
+		}
+		comb, e = rf.dev.NewComputePipeline(smod, "attn_sk_combine")
+		return e
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	speed := os.Getenv("GOINFER_ATTN_SK_SPEED") != ""
+	type shape struct{ M, startPos int }
+	shapes := []shape{{7, 0}, {65, 37}, {48, 700}, {130, 1900}}
+	if speed {
+		shapes = []shape{{48, 2000}, {256, 2000}, {48, 10000}, {256, 10000}, {48, 30000}, {256, 30000}, {48, 45000}, {256, 45000}}
+	}
+	rng := rand.New(rand.NewSource(67))
+	for _, sh := range shapes {
+		M, sp := sh.M, sh.startPos
+		nKeys := sp + M
+		q := make([]float32, M*qDim)
+		for i := range q {
+			q[i] = float32(rng.NormFloat64())
+		}
+		cache := func() ([]uint32, []float32) {
+			b := make([]uint32, nKeys*kvDim/4)
+			for i := range b {
+				b[i] = rng.Uint32()
+			}
+			s := make([]float32, nKeys*nKV)
+			for i := range s {
+				s[i] = 0.002 + 0.01*rng.Float32()
+			}
+			return b, s
+		}
+		kq, ks := cache()
+		vq, vs := cache()
+		var vmax float64 // max |V| after dequantisation: the bar's scale
+		for i, w := range vq {
+			for j := range 4 {
+				v := math.Abs(float64(int8(w>>(8*j)))) * float64(vs[(4*i+j)/kvDim*nKV+(4*i+j)%kvDim/hd])
+				vmax = max(vmax, v)
+			}
+		}
+		err := rf.do(func() error {
+			qb, kb, vb := rf.tup32(q), rf.tupu32(kq), rf.tupu32(vq)
+			ksb, vsb := rf.tup32(ks), rf.tup32(vs)
+			kvt := rf.kvIdentityTab(t, nKeys)
+			want, got := rf.tf(M*qDim), rf.tf(M*qDim)
+			tiles := uint32((M + attnFusedBM - 1) / attnFusedBM)
+			args := func(tail ...gpu.KernelArg) []gpu.KernelArg {
+				a := []gpu.KernelArg{Arg(qb), Arg(kb), Arg(vb), Arg(kvt), gpu.ArgValue(int32(nH)), gpu.ArgValue(int32(nKV)),
+					gpu.ArgValue(int32(hd)), gpu.ArgValue(int32(sp)), gpu.ArgValue(scale), gpu.ArgValue(int32(0)), gpu.ArgValue(int32(M))}
+				return append(append(a, tail...), ArgNull(), Arg(ksb), Arg(vsb))
+			}
+			runBase := func() error {
+				return rf.launch(base, LaunchConfig{GridX: nH, GridY: tiles, GridZ: 1, BlockX: attnFusedThreads, BlockY: 1, BlockZ: 1,
+					SharedMemBytes: attnFusedShmem(hd)}, args(Arg(want))...)
+			}
+			const maxSplit = 8
+			partO, partML := rf.tf(maxSplit*M*nH*hd), rf.tf(maxSplit*M*nH*2)
+			// runSK splits the keys nSplit ways and folds `fold` of them (fold < nSplit is the planted defect: a split left out);
+			// nSplit 0 is the in-place mode, one split normalised straight into the output.
+			runSK := func(nSplit, fold int) error {
+				cfg := LaunchConfig{GridX: nH, GridY: tiles, GridZ: uint32(max(nSplit, 1)), BlockX: attnFusedThreads, BlockY: 1, BlockZ: 1,
+					SharedMemBytes: attnFusedShmem(hd)}
+				if nSplit == 0 {
+					return rf.launch(sk, cfg, args(Arg(got), ArgNull(), ArgNull(), gpu.ArgValue(int32(nKeys)))...)
+				}
+				per := ((nKeys+nSplit-1)/nSplit + attnFusedHD256BN - 1) / attnFusedHD256BN * attnFusedHD256BN
+				if e := rf.launch(sk, cfg, args(ArgNull(), Arg(partO), Arg(partML), gpu.ArgValue(int32(per)))...); e != nil {
+					return e
+				}
+				return rf.launch(comb, LaunchConfig{GridX: nH, GridY: uint32(M), GridZ: 1, BlockX: hd, BlockY: 1, BlockZ: 1},
+					Arg(partO), Arg(partML), gpu.ArgValue(int32(fold)), gpu.ArgValue(int32(M)), gpu.ArgValue(int32(nH)),
+					gpu.ArgValue(int32(hd)), Arg(got))
+			}
+			delta := func() (float64, error) {
+				if e := rf.stream.Sync(); e != nil {
+					return 0, e
+				}
+				w, g := make([]float32, M*qDim), make([]float32, M*qDim)
+				if e := gpu.Download(want, w); e != nil {
+					return 0, e
+				}
+				if e := gpu.Download(got, g); e != nil {
+					return 0, e
+				}
+				var worst float64
+				for i := range w {
+					worst = max(worst, math.Abs(float64(g[i]-w[i])))
+				}
+				return worst / vmax, nil
+			}
+			if e := runBase(); e != nil {
+				return e
+			}
+			for _, n := range []int{0, 1, 2, 3, 8} {
+				if e := runSK(n, n); e != nil {
+					return e
+				}
+				d, e := delta()
+				if e != nil {
+					return e
+				}
+				if d > attnFusedMaxDeltaVsV {
+					return fmt.Errorf("M=%d startPos=%d, %d splits: max |delta| %.3g of max |V| (bar %g)", M, sp, n, d, attnFusedMaxDeltaVsV)
+				}
+				if !speed {
+					t.Logf("M=%d startPos=%d, %d splits: max |delta| %.2e of max |V|", M, sp, n, d)
+				}
+			}
+			if nKeys >= 2*attnFusedHD256BN {
+				if e := runSK(2, 1); e != nil {
+					return e
+				}
+				d, e := delta()
+				if e != nil {
+					return e
+				}
+				if d <= attnFusedMaxDeltaVsV {
+					return fmt.Errorf("M=%d startPos=%d: a fold missing one of two splits passed the bar (%.3g)", M, sp, d)
+				}
+			}
+			if !speed {
+				return nil
+			}
+			flops := 4 * float64(nH*hd) * float64(M) * (float64(sp) + float64(M+1)/2)
+			best := map[string]time.Duration{}
+			for range 3 {
+				for _, arm := range []struct {
+					name string
+					run  func() error
+				}{{"fused", runBase}, {"sk2", func() error { return runSK(2, 2) }}, {"sk4", func() error { return runSK(4, 4) }},
+					{"sk8", func() error { return runSK(8, 8) }}} {
+					if e := rf.stream.Sync(); e != nil {
+						return e
+					}
+					t0 := time.Now()
+					const reps = 3
+					for range reps {
+						if e := arm.run(); e != nil {
+							return e
+						}
+					}
+					if e := rf.stream.Sync(); e != nil {
+						return e
+					}
+					if d := time.Since(t0) / reps; best[arm.name] == 0 || d < best[arm.name] {
+						best[arm.name] = d
+					}
+				}
+			}
+			line := fmt.Sprintf("M=%3d keys=%5d:", M, nKeys)
+			for _, name := range []string{"fused", "sk2", "sk4", "sk8"} {
+				line += fmt.Sprintf(" %s %7.2f ms (%4.1f TFLOPS)", name, float64(best[name].Microseconds())/1e3, flops/best[name].Seconds()/1e12)
+			}
+			t.Log(line)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 }
