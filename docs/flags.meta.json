@@ -332,6 +332,11 @@
    "see": "docs/measurements/sp2-2026-10/README.md"
   },
   {
+    "name": "mtp-depth",
+    "group": "Speculative decoding",
+    "summary": "Draft with the model's own multi-token-prediction head (a checkpoint's NextN/MTP block, as Qwen3.5 and Qwen3.8 carry), this many tokens per verify: block speculation with no separate drafter checkpoint, on the path `--drafter` takes, for greedy and sampled requests. 0 (the default) is off. Needs a resident GPU backend and a checkpoint with the head; refused beside `--drafter`."
+  },
+  {
    "name": "addr",
    "group": "Network and security",
    "summary": "Listen address. Loopback by default; bind `0.0.0.0` only with `--api-key` and TLS, or behind a TLS-terminating proxy."

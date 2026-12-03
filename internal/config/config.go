@@ -145,6 +145,7 @@ var Settings = []Setting{
 	{Name: "spec-adaptive", Flag: "spec-adaptive", Apps: Serve, Default: "false", Doc: "docs/flags.md"},
 	{Name: "drafter", Flag: "drafter", Apps: Serve, Option: "Drafter", Doc: "docs/flags.md"},
 	{Name: "drafter-width", Flag: "drafter-width", Apps: Serve, Default: "0", Doc: "docs/flags.md"},
+	{Name: "mtp-depth", Flag: "mtp-depth", Apps: Serve, Default: "0", Doc: "docs/flags.md"},
 	{Name: "addr", Flag: "addr", Apps: Serve, Default: "127.0.0.1:8080", Doc: "docs/flags.md"},
 	{Name: "api-key", Flag: "api-key", Apps: Serve, Env: "GOINFER_API_KEY", EnvRole: EnvStartup, Doc: "docs/flags.md"},
 	{Name: "tls-cert", Flag: "tls-cert", Apps: Serve, Doc: "docs/flags.md"},
