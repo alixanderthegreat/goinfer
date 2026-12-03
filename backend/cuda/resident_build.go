@@ -358,10 +358,16 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 	if attnCap != 0 && mlaOK {
 		return nil, decline(fmt.Errorf("an attention softcap on a latent-attention model: mla_attn has no cap"))
 	}
+	knob := m.Knob
+	if s.headOf != nil {
+		// The head's block is built from a one-layer model of its own, which carries no Options.Knobs: it reads its target's, so
+		// the operator's knobs (the fast prefill levers among them) reach the head that runs beside the target.
+		knob = s.headOf.knob
+	}
 	r := &cudaResident{
 		prog:      m.Program(),
 		loadAbort: loadAbort,
-		knob:      m.Knob,
+		knob:      knob,
 		kvF16:     m.KVCacheF16(),
 		kvI8:      m.KVDeliveredFor("cuda") == mem.KVI8,
 		hidden:    H, nLayers: nLayers, nH: nH, inter: I, vocab: vocab,
