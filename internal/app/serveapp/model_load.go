@@ -131,10 +131,6 @@ func loadDecoder(ctx context.Context, spec modelSpec, cfg config) (*loadedModel,
 		opts.ExtraResidentKVPerPosition = decoder.DrafterKVBytesPerPosition(drafter)
 		opts.Drafter = true // decoder.ResolveKV: auto is f32 on CUDA beside a drafter, and an explicit f16 refuses
 	}
-	// -mtp-depth: the MTP head is dropped at load unless GOINFER_MTP keeps it (decoder/knobs.go), so set it for this model.
-	if cfg.mtpDepth > 0 {
-		opts.Knobs = withKnob(opts.Knobs, "GOINFER_MTP", "1")
-	}
 	// A CUDA vision tower loads after this model and claims VRAM too (tower_reserve.go): price it the same way, so the KV plan leaves room for it.
 	opts.ExtraResidentBytes += towerReserve(cfg, spec.path)
 

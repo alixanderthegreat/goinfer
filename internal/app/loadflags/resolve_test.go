@@ -219,3 +219,19 @@ func TestResolve_flashDecodeHD96Default(t *testing.T) {
 		})
 	}
 }
+
+// TestResolve_mtpKeepsTheHead: serve's --mtp-depth reaches the load as GOINFER_MTP, which keeps the checkpoint's MTP head, and
+// only when asked: without it the knob is absent and the head is dropped as before. The CPU knob Flags.Knobs sets stays beside it.
+func TestResolve_mtpKeepsTheHead(t *testing.T) {
+	off := parsed(t, Serve, nil).OptionsWith(Overrides{Serve: &ServeLoad{KVSessions: 4}})
+	if _, set := (*off.Knobs)["GOINFER_MTP"]; set {
+		t.Errorf("without --mtp-depth: GOINFER_MTP is set (%v), want it absent", *off.Knobs)
+	}
+	on := parsed(t, Serve, nil).OptionsWith(Overrides{Serve: &ServeLoad{KVSessions: 4, MTP: true}})
+	if (*on.Knobs)["GOINFER_MTP"] != "1" {
+		t.Errorf("with --mtp-depth: knobs %v, want GOINFER_MTP=1", *on.Knobs)
+	}
+	if (*on.Knobs)["GOINFER_CPU_FAST_ATTENTION"] != (*off.Knobs)["GOINFER_CPU_FAST_ATTENTION"] {
+		t.Errorf("--mtp-depth changed the CPU knob: %v against %v", *on.Knobs, *off.Knobs)
+	}
+}

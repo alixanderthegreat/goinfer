@@ -123,15 +123,3 @@ func attachMTPHead(lm *loadedModel, depth int) error {
 		lm.name, depth)
 	return nil
 }
-
-// withKnob is k with name set to v, as a copy: Options.Knobs may be shared by every model a server loads.
-func withKnob(k *decoder.Knobs, name, v string) *decoder.Knobs {
-	out := decoder.Knobs{}
-	if k != nil {
-		for key, val := range *k {
-			out[key] = val
-		}
-	}
-	out[name] = v
-	return &out
-}

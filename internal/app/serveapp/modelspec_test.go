@@ -136,19 +136,3 @@ func TestModelSpec_headDefaultsToTheDecisionQuant(t *testing.T) {
 		}
 	}
 }
-
-// TestWithKnob_copies: -mtp-depth sets GOINFER_MTP on one model's load options without writing into the Knobs a server
-// may share across the models it loads.
-func TestWithKnob_copies(t *testing.T) {
-	shared := &decoder.Knobs{"GOINFER_PREFILL_CHUNK": "256"}
-	got := withKnob(shared, "GOINFER_MTP", "1")
-	if (*got)["GOINFER_MTP"] != "1" || (*got)["GOINFER_PREFILL_CHUNK"] != "256" {
-		t.Errorf("withKnob: got %v, want the shared knobs plus GOINFER_MTP=1", *got)
-	}
-	if _, set := (*shared)["GOINFER_MTP"]; set || len(*shared) != 1 {
-		t.Errorf("withKnob wrote into the shared knobs: %v", *shared)
-	}
-	if fresh := withKnob(nil, "GOINFER_MTP", "1"); len(*fresh) != 1 || (*fresh)["GOINFER_MTP"] != "1" {
-		t.Errorf("withKnob(nil): got %v, want only GOINFER_MTP=1", *fresh)
-	}
-}

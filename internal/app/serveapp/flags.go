@@ -139,7 +139,8 @@ func (s *modelSpec) options(cfg *config) decoder.Options {
 	ov := loadflags.Overrides{Quant: s.quant, LoRA: s.lora, KV: s.kvPrec, KVQuant: s.kvQuant, Stream: s.stream,
 		WeightCacheGB: s.weightCache, EmbedInt4: s.embedInt4, Ctx: s.ctxSize, Serve: &loadflags.ServeLoad{
 			KVQuant: cfg.kvQuant, KVSessions: cfg.kvSessions, KVSessionsSet: cfg.kvSessionsSet, PrefillChunk: cfg.prefillChunk,
-			KVShareOff: cfg.kvShareOff, KVHostBytes: cfg.kvHostBytes, KVDemote: cfg.kvDemote, CPUBatch: cfg.cpuBatch}}
+			KVShareOff: cfg.kvShareOff, KVHostBytes: cfg.kvHostBytes, KVDemote: cfg.kvDemote, CPUBatch: cfg.cpuBatch,
+			MTP: cfg.mtpDepth > 0}}
 	if s.head != nil || isClefDir(s.path) { // a decision head (JEV or Clef) loads at the decision models' default unless a quant was chosen
 		q := decide.HeadQuant(s.explicitQuant(cfg), s.quant != nil || cfg.load.QuantSet)
 		ov.Quant = &q

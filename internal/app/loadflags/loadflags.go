@@ -152,6 +152,7 @@ type ServeLoad struct {
 	KVHostBytes   int64  // the prefix-snapshot budget; 0 = off
 	KVDemote      bool   // keep a released conversation's rows under that budget
 	CPUBatch      int    // --cpu-batch: decoder.CPUBatchAuto, CPUBatchOn or CPUBatchOff
+	MTP           bool   // --mtp-depth above 0: keep the checkpoint's MTP head at load (GOINFER_MTP) to draft with
 }
 
 // Resolve is the decoder.Options f describes on m, with ov layered on. It reads nothing but its arguments: the
@@ -215,6 +216,9 @@ func Resolve(f Flags, m Machine, ov Overrides) decoder.Options {
 		o.KVHostBytes = sv.KVHostBytes
 		o.KVDemote = sv.KVDemote
 		o.CPUBatchDecode = sv.CPUBatch
+		if sv.MTP {
+			(*o.Knobs)["GOINFER_MTP"] = "1" // Knobs is this call's own map (Flags.Knobs), so nothing shared is written
+		}
 	}
 	return o
 }
