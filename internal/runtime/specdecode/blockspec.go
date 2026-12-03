@@ -237,6 +237,14 @@ func fuseCaptures(ctx context.Context, rd resident.BlockDrafter, hidden int, cap
 	return nil
 }
 
+// keepHead hands a drafter that keeps its own context (resident.DrafterSnapshotter) the prompt it has just been fed, as far as its context
+// reaches, so a later generation that restores the target's snapshot of this prompt can restore the drafter's context with it.
+func keepHead(rd resident.BlockDrafter, prompt []int) {
+	if ds, ok := rd.(resident.DrafterSnapshotter); ok {
+		ds.KeepContext(prompt[:min(len(prompt), rd.ContextLen())])
+	}
+}
+
 // RunBlockSpec executes the core block-drafting speculative generation loop (after capture setup and resident claim).
 // completed is true only when the generation ran to completion (not stopped early by emit returning false or immediate seed EOS).
 func RunBlockSpec(env BlockSpecEnv, prompt []int) (out []int, rounds int, pos int, seamOff bool, completed bool, err error) {
@@ -262,6 +270,7 @@ func RunBlockSpec(env BlockSpecEnv, prompt []int) (out []int, rounds int, pos in
 	if err := fuseCaptures(env.Ctx, rd, env.HiddenDim, host.BatchedCapture(), len(suffix)); err != nil {
 		return nil, 0, 0, false, false, err
 	}
+	keepHead(rd, prompt)
 	pos = len(prompt)
 	if env.EOS[anchor] {
 		return out, rounds, pos, false, false, nil
@@ -417,6 +426,7 @@ func runBlockSpecSampled(env BlockSpecEnv, prompt []int) (out []int, rounds int,
 		if err := fuseCaptures(env.Ctx, rd, env.HiddenDim, host.BatchedCapture(), len(suffix)); err != nil {
 			return nil, 0, 0, false, false, err
 		}
+		keepHead(rd, prompt)
 	}
 	pos = len(prompt) - 1
 	anchor := prompt[pos]

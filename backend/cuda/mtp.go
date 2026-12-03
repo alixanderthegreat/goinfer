@@ -252,6 +252,8 @@ type mtpDrafter struct {
 	hist    [mtpHist][]float32 // the target's final-normed hidden state at position histPos[i], i = position % mtpHist
 	histPos [mtpHist]int
 	drafted []int
+	// ctxSnaps are the head's kept contexts, newest first (mtp_ctxsnap.go).
+	ctxSnaps []mtpCtxSnap
 }
 
 var _ decoder.ResidentBlockDrafter = (*mtpDrafter)(nil)

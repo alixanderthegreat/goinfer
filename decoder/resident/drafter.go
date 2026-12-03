@@ -83,6 +83,16 @@ type BlockDrafter interface {
 	DraftTokens(trunk [][]float32) ([]int, error)
 }
 
+// DrafterSnapshotter is an optional capability of a BlockDrafter: it keeps its own context's state as it stood at the end of a prompt it
+// was fed, and puts it back. A generation that restores the target's snapshot of that prompt (after another request used the drafter)
+// then keeps the drafter's context too, instead of prefilling the whole prompt cold, which a model with recurrent state must otherwise do.
+type DrafterSnapshotter interface {
+	// KeepContext snapshots the drafter's context through the last whole block of ids, the prompt it was just fed, when it can.
+	KeepContext(ids []int)
+	// RestoreContext puts back a kept context of exactly prompt[:end], so the drafter continues at end; false when none is kept.
+	RestoreContext(prompt []int, end int) bool
+}
+
 // TapInput is the batched-capture tap (DrafterHost.SetBatchedCapture) that records each row's input embedding rather than a
 // layer's residual. It sorts before every layer tap.
 const TapInput = -1
