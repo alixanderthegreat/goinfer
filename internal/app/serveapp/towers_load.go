@@ -68,7 +68,7 @@ func (s *server) loadVisionTower(cfg config) error {
 	}
 	dir := cfg.visionPath
 	if dir == "" {
-		if len(cfg.models) == 1 {
+		if cfg.towerModels() == 1 {
 			cand := s.soleModelSource(cfg)
 			if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
 				if visionModelType(cand) == "qwen2_5_vl" {
@@ -99,8 +99,8 @@ func (s *server) loadVisionTower(cfg config) error {
 	if err := towers.VisionPathError(dir); err != nil {
 		return err
 	}
-	if len(cfg.models) != 1 {
-		return fmt.Errorf("-vision needs exactly one --model (got %d)", len(cfg.models))
+	if n := cfg.towerModels(); n != 1 {
+		return fmt.Errorf("-vision needs exactly one --model besides Whisper speech models (got %d)", n)
 	}
 	if err := webgpuTowerFits(cfg, dir); err != nil {
 		return err
@@ -322,4 +322,17 @@ func gemma4TowerSwap(models map[string]*loadedModel, enc *vision.Gemma4Encoder, 
 		fmt.Fprintf(os.Stderr, "vision: the expert cache grows from %d to %d slots/layer between images; the Gemma 4 tower loads for each encode\n", before.Slots, after)
 	}
 	return towerfit.NewTowerSwap(enc, backend, m, towerfit.TowerVRAMEstimate("gemma4", d, 0))
+}
+
+// towerModels counts the configured models a vision tower could belong to: every --model but a Whisper directory, which
+// serve loads as a speech model with its own route and registry, never as a decoder a tower attaches to. It counts the
+// configuration, not s.models, which --adapter entries inflate (TestLoadVisionTower_countsCfgModelsNotSMap).
+func (cfg config) towerModels() int {
+	n := 0
+	for _, m := range cfg.models {
+		if !isWhisperDir(m.path) {
+			n++
+		}
+	}
+	return n
 }
