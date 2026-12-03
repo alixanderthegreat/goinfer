@@ -231,7 +231,7 @@ func (s *BlockSpec) generate(ctx context.Context, prompt []int, opt BlockSpecOpt
 			return nil, 0, errBlockSpecResidentBusy
 		}
 		defer atomic.StoreInt32(&m.resBusy, 0)
-		reuseFrom, cuts = m.resHost().AcquireSpec(prompt, opt.scope, m.resDrafterSynced == s, s.held)
+		reuseFrom, cuts = m.resHost().AcquireSpec(prompt, opt.scope, m.resDrafterSynced == s, s.held, s.rd)
 		s.reused = reuseFrom
 	}
 	if err := host.SetBatchedCapture(s.taps); err != nil {

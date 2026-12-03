@@ -1902,3 +1902,124 @@ func TestHostRelease_residentKeepsServing(t *testing.T) {
 		t.Fatalf("released: a prompt past the resident context gave %v, want ErrReleased", err)
 	}
 }
+
+// TestMTPContextSnapshot_restoresAfterAnotherFill holds the drafter's kept context (mtp_ctxsnap.go) to the head it was taken from: fed a
+// prompt through a whole block and kept, then refilled with another prompt as a generation for another request does, RestoreContext
+// puts back that block's context so the head's next step drafts the same token from a bit-identical next hidden state, and the refilled
+// head without the restore does not (the plant). A context of other tokens is not restored.
+func TestMTPContextSnapshot_restoresAfterAnotherFill(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+	knobs := decoder.Knobs{"GOINFER_MTP": "1"}
+	if sp := os.Getenv("GOINFER_MTP_TEST_SPLIT"); sp != "" {
+		knobs["GOINFER_CUDA_SPLIT"] = sp
+	}
+	tgt, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, DirectLoad: true, Knobs: &knobs,
+		Quant: os.Getenv("GOINFER_MTP_TEST_QUANT"), ResidentContext: mtpTestCtx(t)})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer tgt.Close()
+	var tr *cudaResident
+	switch r := tgt.ResidentForwardForTest().(type) {
+	case *cudaResident:
+		tr = r
+	case *splitResident:
+		tr = r.last()
+	default:
+		t.Fatalf("the target isn't CUDA-resident: %s", tgt.ResidentDecline())
+	}
+	tok, err := tokenizer.LoadGGUF(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	be, err := decoder.NewBackend("cpu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := cpuengine.Engine{W: tgt.Weights(), Be: be}
+	src, err := mtp.NewDrafter(tgt.Weights(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := attachMTP(src, tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.h.Close()
+	encode := func(text string) ([]int, [][]float32) {
+		seq, err := tok.Encode(text, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs, err := tgt.PromptHiddenAll(t.Context(), seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return seq, hs
+	}
+	// fill feeds rows [0, n) of seq as the loop does: each row is [embedding ‖ final-normed hidden], and the head pairs it with the row before.
+	fill := func(seq []int, hs [][]float32, n int) {
+		rows := make([][]float32, n)
+		for i := range n {
+			rows[i] = append(eng.EmbedN([]int{seq[i]}), hs[i]...)
+		}
+		if err := d.ExtendContext(rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seqA, hsA := encode(strings.Repeat("The library opens at nine and closes at six, except on Sundays, when it stays closed all day. ", 8))
+	seqB, hsB := encode(strings.Repeat("A heron stood in the shallows, still as a post, until a fish moved and the whole bird became one motion. ", 8))
+	end := len(seqA) / mtpCtxSnapRows * mtpCtxSnapRows
+	if end == 0 || end+1 >= len(seqA) || len(seqB) < end {
+		t.Fatalf("prompts of %d and %d tokens are too short for a %d-row block", len(seqA), len(seqB), mtpCtxSnapRows)
+	}
+	step := func() (int, []float32) {
+		next := make([]float32, d.h.r.hidden)
+		id, err := d.h.step(eng.EmbedN([]int{seqA[end]}), d.hiddenAt(end-1), end, next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id, next
+	}
+
+	d.TruncateContext(0)
+	fill(seqA, hsA, end)
+	d.KeepContext(seqA[:end])
+	if len(d.ctxSnaps) != 1 {
+		t.Fatalf("KeepContext kept %d contexts, want 1", len(d.ctxSnaps))
+	}
+	wantID, wantNext := step()
+
+	refill := func() {
+		d.TruncateContext(0)
+		fill(seqB, hsB, end)
+	}
+	refill()
+	if d.RestoreContext(seqB, end) {
+		t.Fatal("RestoreContext restored a context of other tokens")
+	}
+	plantID, plantNext := func() (int, []float32) {
+		d.ctxLen = end
+		d.hist[(end-1)%mtpHist], d.histPos[(end-1)%mtpHist] = hsA[end-1], end-1 // the right hidden state, the other prompt's K/V
+		return step()
+	}()
+	if sameBits32(plantNext, wantNext) < 0 {
+		t.Fatal("the plant: a head holding another prompt's K/V drafted a bit-identical next hidden state, so the check cannot see a restore")
+	}
+	refill()
+	if !d.RestoreContext(seqA, end) {
+		t.Fatal("RestoreContext did not restore the kept context")
+	}
+	if d.ContextLen() != end {
+		t.Fatalf("restored context length %d, want %d", d.ContextLen(), end)
+	}
+	gotID, gotNext := step()
+	t.Logf("%d-row context: drafts %d (kept), %d (restored), %d (another prompt's K/V); restored next hidden first differs at %d, the plant's at %d",
+		end, wantID, gotID, plantID, sameBits32(gotNext, wantNext), sameBits32(plantNext, wantNext))
+	if gotID != wantID || sameBits32(gotNext, wantNext) >= 0 {
+		t.Errorf("the restored head drafts %d, the kept one %d; next hidden first differs at float %d", gotID, wantID, sameBits32(gotNext, wantNext))
+	}
+}
