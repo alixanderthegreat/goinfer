@@ -210,9 +210,20 @@ func (h *cudaMTP) extendRows(embs, hids [][]float32, pos int) error {
 	for i := range rows {
 		rows[i] = host[i*n : (i+1)*n]
 	}
+	// A prompt's fill (fuseCaptures hands it mtpFastFillRows rows or more) is the head's share of an ordinary prompt prefill: its
+	// passes take the class the target's prompt took (splitOrdinary), so the fast levers, when on, serve its attention over the
+	// whole prompt instead of the exact row-batched kernels. The head only drafts and the target's verify decides every token, so
+	// this moves acceptance at most, never the output. A round's few verified rows stay on the exact class, bit for bit the steps.
+	if m >= mtpFastFillRows {
+		r.splitOrdinary, r.splitPromptLen = true, pos+m
+		defer func() { r.splitOrdinary, r.splitPromptLen = false, 0 }()
+	}
 	_, err = r.ResidualAll(context.Background(), rows, pos)
 	return err
 }
+
+// mtpFastFillRows is the fewest rows a head fill takes the ordinary prompt class at: a prompt's, never a round's verified few.
+const mtpFastFillRows = 64
 
 // errMTPRowsUnbatched is extendRows declining a build its batched kernels do not serve.
 var errMTPRowsUnbatched = errors.New("cuda mtp: the per-32 batched kernels do not serve this head: the rows step one at a time")
