@@ -20,6 +20,9 @@ import (
 // 2 KB a position at int8, so 512 MiB keeps three of an 80k-token conversation's.
 const mtpCtxSnapBytes = 512 << 20
 
+// mtpCtxSnapRows is the grain a kept context ends on: the KV manager's block.
+const mtpCtxSnapRows = kvmgr.BlockRows
+
 // mtpCtxSnap is one kept context: the head's K/V rows [0, len(ids)) and the hidden state at position len(ids)-1.
 type mtpCtxSnap struct {
 	ids    []int
@@ -32,7 +35,7 @@ var _ resident.DrafterSnapshotter = (*mtpDrafter)(nil)
 // KeepContext snapshots the head's context through the last whole block of ids, which it has just been fed, when the hidden state at that
 // block's last row is still among those it keeps and the head's resident can hold the rows. A context already kept is not taken again.
 func (d *mtpDrafter) KeepContext(ids []int) {
-	end := len(ids) / kvmgr.BlockRows * kvmgr.BlockRows
+	end := len(ids) / mtpCtxSnapRows * mtpCtxSnapRows
 	if end == 0 || end > d.ctxLen {
 		return
 	}

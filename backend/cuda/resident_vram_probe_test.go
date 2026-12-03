@@ -21,7 +21,6 @@ import (
 	dresident "github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/runtime/cpuengine"
 	"github.com/townsendmerino/goinfer/internal/runtime/hostrelease"
-	"github.com/townsendmerino/goinfer/internal/runtime/kvmgr"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
 
@@ -1973,9 +1972,9 @@ func TestMTPContextSnapshot_restoresAfterAnotherFill(t *testing.T) {
 	}
 	seqA, hsA := encode(strings.Repeat("The library opens at nine and closes at six, except on Sundays, when it stays closed all day. ", 8))
 	seqB, hsB := encode(strings.Repeat("A heron stood in the shallows, still as a post, until a fish moved and the whole bird became one motion. ", 8))
-	end := len(seqA) / kvmgr.BlockRows * kvmgr.BlockRows
+	end := len(seqA) / mtpCtxSnapRows * mtpCtxSnapRows
 	if end == 0 || end+1 >= len(seqA) || len(seqB) < end {
-		t.Fatalf("prompts of %d and %d tokens are too short for a %d-row block", len(seqA), len(seqB), kvmgr.BlockRows)
+		t.Fatalf("prompts of %d and %d tokens are too short for a %d-row block", len(seqA), len(seqB), mtpCtxSnapRows)
 	}
 	step := func() (int, []float32) {
 		next := make([]float32, d.h.r.hidden)
