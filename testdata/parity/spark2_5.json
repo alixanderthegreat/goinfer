@@ -7,11 +7,10 @@
   "own": [
     "decoder/spark25_test.go",
     "decoder/spark25_real_test.go",
-    "scripts/pin_spark2_5_tiny.py",
     "scripts/pin_spark2_5_real.py",
     "internal/runtime/families/arch_spark2_5.go"
   ],
-  "deps_hash": "sha256:c4e03278009798bfc49486cecff74a357454eb7f1f0552cbe1b2faf2f3ffe60e",
+  "deps_hash": "sha256:408eecc320a462d297c83c3c5169037dbb94bcbea2e4dd89ff35b1bbcf2224f5",
   "status": "validated",
   "validated_at": "7b50947a",
   "date": "2026-10-06",

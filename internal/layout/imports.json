@@ -2295,6 +2295,7 @@
       "internal/runtime/archparts",
       "internal/runtime/families",
       "internal/runtime/hybridattn",
+      "internal/runtime/normact",
       "internal/runtime/rope",
       "internal/runtime/wbuild"
     ],
