@@ -3,10 +3,11 @@
 package cuda
 
 // bindQ4KTC binds gemm_q4k_tc80's token tiles when GOINFER_CUDA_Q4K_TC asks (q4kTC) on a per-32 load: the q4k GEMM on the tensor
-// cores for an ordinary prompt's prefill passes (choosePassKernels). An sm_75 device fails to compile the compute_80 module, and a
-// partial load is no load: either way the tiles stay zero and every q4k pass keeps the exact rows GEMV.
+// cores for an ordinary prompt's prefill passes (choosePassKernels). A device below compute 8.0 is not asked to JIT the
+// compute_80 module (as tc80Module), and a partial load is no load: either way the tiles stay zero and every q4k pass keeps
+// the exact rows GEMV.
 func (r *cudaResident) bindQ4KTC() {
-	if !r.q4kTC || !r.actG32 {
+	if !r.q4kTC || !r.actG32 || !r.computeAtLeast(8, 0) {
 		return
 	}
 	mod, e := r.dev.CompileLibrary(gemmQ4KTC80PTX)

@@ -7,11 +7,10 @@
   "own": [
     "internal/runtime/wbuild/internlm2.go",
     "decoder/internlm2_test.go",
-    "scripts/pin_internlm2_tiny.py",
     "internal/runtime/families/arch_internlm2.go",
     "decoder/config/config_llama.go"
   ],
-  "deps_hash": "sha256:ad8548dc26ee4916a265e26a6667531dbf9f3a590934852e548aaffdd6658273",
+  "deps_hash": "sha256:c82ea1a48b4da4d4059c1f1b9b1f570a37e7d34d10d7e904286a17f0b2d6e08d",
   "status": "validated",
   "validated_at": "7b50947a",
   "date": "2026-10-05",

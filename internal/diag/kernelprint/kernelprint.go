@@ -750,6 +750,43 @@ var suite = []kernel{
 			}
 		}
 	}},
+	{"linalg.SoftmaxExpAcc64", func(s *sink, g *gen) {
+		// Rows under four scores take the scalar loop, the rest the vector kernel. A masked tail (-Inf) and a score far under
+		// the maximum, whose exp is zero, make it hand a block to math.Exp.
+		for _, n := range []int{1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64, 100, 513, 1000} {
+			for kind := range 3 {
+				row := g.vec(n, 8)
+				switch kind {
+				case 1:
+					for j := n/2 + 1; j < n; j++ {
+						row[j] = float32(math.Inf(-1))
+					}
+				case 2:
+					row[n/2] = -800
+				}
+				sum := attn.SoftmaxExpAcc64(row, float64(slices.Max(row)))
+				s.tag("smexp", n, kind, int(math.Float64bits(sum)))
+				s.f32(row)
+			}
+		}
+	}},
+	{"linalg.SwiGLUAcc64", func(s *sink, g *gen) {
+		// The decode activation's sizes and short ones, over the gates' working scale and a wide one. Kind 1 puts a value math.Exp handles
+		// off its main path (zero, or one huge enough to overflow) in the middle, so the vector kernel hands a block to the scalar loop.
+		for _, n := range []int{1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64, 100, 811, 4864, 8960} {
+			for _, scale := range []float32{2, 60} {
+				for kind := range 2 {
+					gate, up := g.vec(n, scale), g.vec(n, 1)
+					if kind == 1 {
+						gate[n/2] = []float32{0, -1e30, 1e30}[n%3]
+					}
+					elem.SwiGLUAcc64(gate, up)
+					s.tag("swiglu", n, int(scale), kind)
+					s.f32(gate)
+				}
+			}
+		}
+	}},
 	{"linalg.SoftmaxRowContractInto", func(s *sink, g *gen) {
 		for _, n := range []int{1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 64, 100, 511, 512, 513, 1000} {
 			for masked := range 2 {

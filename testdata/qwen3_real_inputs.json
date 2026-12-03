@@ -1,0 +1,32 @@
+{
+ "meta": {
+  "note": "Qwen3-1.7B. float64 reference logits from refforward v0.6.0 (go generate -tags realckpt -run refforward ./decoder/). refforward's anchor for this checkpoint is HF's float32 output (its docs/anchors.md).",
+  "prompt": "The capital of France is",
+  "prompt_ids": [
+   785,
+   6722,
+   315,
+   9625,
+   374
+  ],
+  "continuation_text": " Paris. The capital of Italy"
+ },
+ "key_order": [
+  "note",
+  "prompt",
+  "prompt_ids",
+  "argmax",
+  "last_logits",
+  "n_new",
+  "continuation_ids",
+  "continuation_text"
+ ],
+ "expect_continuation_ids": [
+  12095,
+  13,
+  576,
+  6722,
+  315,
+  15344
+ ]
+}
