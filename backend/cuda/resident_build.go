@@ -74,6 +74,16 @@ type buildState struct {
 	headOf *cudaResident
 }
 
+// knobFor is the knob lookup this build's resident reads: m's, except for an MTP head's block, which is built from a one-layer model
+// of its own that carries no Options.Knobs and so reads its target's, letting the operator's knobs (the fast prefill levers among them)
+// reach the head that runs beside the target.
+func (s *buildState) knobFor(m residentModel) func(string) (string, bool) {
+	if s.headOf != nil {
+		return s.headOf.knob
+	}
+	return m.Knob
+}
+
 // planProj plans a projection or the head: the file's own Q5_K or Q6_K blocks where the q4k lane uploads them natively
 // (decoder.Model.KQuantNative, which the fit pricing also reads), else planWeight. s.kq reads the file until the build returns.
 // A weight the load already holds as Q5_K or Q6_K (a cuda .giw carries them, decoder.giwCarriesKQuant56) is planned from its
@@ -358,16 +368,10 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 	if attnCap != 0 && mlaOK {
 		return nil, decline(fmt.Errorf("an attention softcap on a latent-attention model: mla_attn has no cap"))
 	}
-	knob := m.Knob
-	if s.headOf != nil {
-		// The head's block is built from a one-layer model of its own, which carries no Options.Knobs: it reads its target's, so
-		// the operator's knobs (the fast prefill levers among them) reach the head that runs beside the target.
-		knob = s.headOf.knob
-	}
 	r := &cudaResident{
 		prog:      m.Program(),
 		loadAbort: loadAbort,
-		knob:      knob,
+		knob:      s.knobFor(m),
 		kvF16:     m.KVCacheF16(),
 		kvI8:      m.KVDeliveredFor("cuda") == mem.KVI8,
 		hidden:    H, nLayers: nLayers, nH: nH, inter: I, vocab: vocab,
