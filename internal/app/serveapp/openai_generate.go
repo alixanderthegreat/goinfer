@@ -86,6 +86,7 @@ type modelSpecConfig struct {
 	spec         bool
 	specAdaptive bool
 	blockSpec    blockDrafter
+	mtpDepth     int // > 0 when blockSpec is the model's own MTP head (-mtp-depth), not a pretrained drafter
 	sampling     *decoder.RecommendedSampling
 }
 

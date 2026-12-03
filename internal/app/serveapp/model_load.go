@@ -177,6 +177,12 @@ func loadDecoder(ctx context.Context, spec modelSpec, cfg config) (*loadedModel,
 			return nil, fmt.Errorf("--drafter %q: %w", cfg.drafter, err)
 		}
 	}
+	// -mtp-depth: the model's own head as its block drafter, under the same startup-refusal rule as --drafter.
+	if cfg.mtpDepth > 0 {
+		if err := attachMTPHead(lm, cfg.mtpDepth); err != nil {
+			return nil, fmt.Errorf("-mtp-depth %d: %w", cfg.mtpDepth, err)
+		}
+	}
 	// --spec ngram: the same startup-refusal rule, for the same reason. The resident branch in
 	// openai.go treats a spec error as "fall back to plain Generate" PER REQUEST, which is right for
 	// a sampler the spec path does not support and wrong for a load-time property: it would leave an

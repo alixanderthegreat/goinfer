@@ -1496,6 +1496,7 @@
       "constrain",
       "decoder",
       "decoder/fit",
+      "decoder/mtp",
       "embeddinggemma2",
       "engine",
       "internal/app/cliutil",

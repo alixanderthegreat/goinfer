@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/decoder/mtp"
 )
 
 // blockDrafter is an attached pretrained block drafter as the shell holds it. Assign one only through drafterOf.
@@ -82,7 +83,7 @@ func attachBlockDrafter(lm *loadedModel, dw *decoder.DFlashDrafter, width int) e
 // drafters are trained on non-thinking output, so acceptance falls sharply and --drafter can turn from a win into a loss. The
 // runtime acceptance guard limits the harm, so this is a warning and not a refusal. Call it after lm.tmpl is set.
 func warnThinkingTemplate(lm *loadedModel) bool {
-	if lm.blockSpec == nil || !lm.tmpl.ThinkingPossible() {
+	if lm.blockSpec == nil || lm.mtpDepth > 0 || !lm.tmpl.ThinkingPossible() {
 		return false
 	}
 	log.Printf("WARNING: %q is served with thinking possible (-thinking %s). "+
@@ -92,4 +93,33 @@ func warnThinkingTemplate(lm *loadedModel) bool {
 		"break-even, but you will not see the speedup. Serve with -thinking off to get it.",
 		lm.name, lm.tmpl.ThinkMode())
 	return true
+}
+
+// attachMTPHead attaches the model's own multi-token-prediction head (-mtp-depth) as its block drafter: the head drafts
+// depth tokens per round and the target verifies them in one pass, on the path a --drafter takes. Unlike a pretrained
+// drafter it learned from the target's own outputs, thinking included, so warnThinkingTemplate does not apply to it.
+// It fails startup for the same reason attachBlockDrafter does: an operator who asked for drafting should not be served
+// at 1x without a word.
+func attachMTPHead(lm *loadedModel, depth int) error {
+	if lm.model == nil || !lm.model.BlockSpecCapable() {
+		return fmt.Errorf("this model has no resident GPU decode path that can host a block " +
+			"drafter. Drafting with the MTP head needs a resident GPU backend (--backend cuda) and a model " +
+			"that actually resolved to it — check the startup banner for a residency decline")
+	}
+	d, err := mtp.NewDrafter(lm.model.Weights(), depth)
+	if err != nil {
+		return err
+	}
+	spec, err := lm.model.NewBlockSpec(d, d.Taps())
+	if err != nil {
+		if decoder.ErrBlockSpecUnsupported(err) {
+			return fmt.Errorf("backend cannot host the MTP head as a block drafter: %w", err)
+		}
+		return err
+	}
+	lm.blockSpec = drafterOf(spec)
+	lm.mtpDepth = depth
+	log.Printf("MTP head attached to %q as its block drafter: %d drafts per verify; greedy and sampled requests take the speculative path",
+		lm.name, depth)
+	return nil
 }

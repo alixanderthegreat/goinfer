@@ -107,8 +107,10 @@ func (d Local) generate(ctx context.Context, req Request) (stream <-chan int, ge
 		if dr := d.Drafter; dr != nil && req.Masker == nil {
 			// Pretrained block drafter (--drafter): a whole block per round, verified in one batched pass.
 			// GenerateStream validates the sampler and returns an error before touching any state, so a request with
-			// temperature or penalties falls back exactly.
-			if s, gn, err := dr.GenerateStream(cost.Off(ctx), req.PromptIDs, req.MaxTokens, req.Sampling); err == nil {
+			// temperature or penalties falls back exactly. It takes gctx, as Generate does: the block-drafting loop binds
+			// the request's KV scope (BlockSpec.GenerateStream's kvScopeOf), and without it a continuing conversation's
+			// warm prefix is not reused and every turn prefills its whole prompt.
+			if s, gn, err := dr.GenerateStream(cost.Off(gctx), req.PromptIDs, req.MaxTokens, req.Sampling); err == nil {
 				stream, gen = s, gn
 			} else {
 				stream, gen = d.Model.Generate(gctx, req.PromptIDs, req.MaxTokens, req.Sampling)

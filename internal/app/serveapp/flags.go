@@ -139,7 +139,8 @@ func (s *modelSpec) options(cfg *config) decoder.Options {
 	ov := loadflags.Overrides{Quant: s.quant, LoRA: s.lora, KV: s.kvPrec, KVQuant: s.kvQuant, Stream: s.stream,
 		WeightCacheGB: s.weightCache, EmbedInt4: s.embedInt4, Ctx: s.ctxSize, Serve: &loadflags.ServeLoad{
 			KVQuant: cfg.kvQuant, KVSessions: cfg.kvSessions, KVSessionsSet: cfg.kvSessionsSet, PrefillChunk: cfg.prefillChunk,
-			KVShareOff: cfg.kvShareOff, KVHostBytes: cfg.kvHostBytes, KVDemote: cfg.kvDemote, CPUBatch: cfg.cpuBatch}}
+			KVShareOff: cfg.kvShareOff, KVHostBytes: cfg.kvHostBytes, KVDemote: cfg.kvDemote, CPUBatch: cfg.cpuBatch,
+			MTP: cfg.mtpDepth > 0}}
 	if s.head != nil || isClefDir(s.path) { // a decision head (JEV or Clef) loads at the decision models' default unless a quant was chosen
 		q := decide.HeadQuant(s.explicitQuant(cfg), s.quant != nil || cfg.load.QuantSet)
 		ov.Quant = &q
@@ -240,6 +241,7 @@ type config struct {
 	specAdaptive      bool          // -spec-adaptive: "speculate when alone, batch under load" (needs -spec ngram and a resident that batches; off has no effect otherwise)
 	drafter           string        // -drafter: dir of a pretrained BLOCK drafter (DFlash); resident GPU backends only
 	drafterWidth      int           // -drafter-width: the verify width a greedy request's block-spec rounds run at; 0 = decoder's default
+	mtpDepth          int           // -mtp-depth: draft with the model's own MTP head, this many tokens per verify; 0 = off
 	allowAdmin        bool          // -allow-admin: enable POST /admin/models/{load,unload}
 	allowedHosts      string        // -allowed-hosts: extra Host names a loopback-bound listener answers (hostGuard)
 	logRequests       bool          // -log-requests: one stderr line per generation request
@@ -354,6 +356,7 @@ func registerFlags(fs *flag.FlagSet) *serveFlags {
 		"(Paths may not contain commas.)")
 	fs.IntVar(&cfg.drafterWidth, "drafter-width", 0, "verify width for --drafter: how many block positions the target verifies per round (the anchor and width-1 drafts). 0 keeps the default of 8; the drafter's block caps it. The best width depends on the pairing and the box: a narrower width can beat the default (docs/measurements/sp2-2026-10/README.md). Widths under 4 are refused (a round then commits too few tokens for the acceptance guard, so most turns fall back to plain decode), and so is a width the target cannot verify (past a recurrent model's fold rows).")
 	fs.StringVar(&cfg.drafter, "drafter", "", "directory of a pretrained BLOCK drafter (z-lab DFlash) paired with --model: the drafter proposes a whole block of tokens per round and the target verifies them in ONE batched pass, measured 1.6-1.8x on code/math and ~0.96x on open chat (docs/spec/08). LOSSLESS — every emitted token is one the target's own argmax produced, so output is identical to plain greedy. Greedy only: a request with temperature, penalties or logit bias falls back to normal decoding automatically. Requires a resident GPU backend (--backend cuda); declines with a reason otherwise serve-only; goinfer-chat offers --spec ngram and --draft instead.")
+	fs.IntVar(&cfg.mtpDepth, "mtp-depth", 0, "draft with the model's own multi-token-prediction head (a checkpoint's NextN/MTP block, as Qwen3.5 and Qwen3.8 carry), this many tokens per verify: block speculation that needs no separate drafter checkpoint, on the path --drafter takes, for greedy and sampled requests alike. 0 (the default) is off. Needs a resident GPU backend and a checkpoint with the head; not with --drafter")
 	sf.showVersion = fs.Bool("version", false, "print version, the backends COMPILED INTO this binary, and the Go toolchain, then exit. `backends:` is the compiled-in truth — --backend accepts names this build cannot run and falls back to cpu")
 	// The model-loading flags goinfer-chat shares — one registration, so the two binaries cannot drift.
 	sf.lf = loadflags.Register(fs, loadflags.Serve)
@@ -417,6 +420,12 @@ func (cfg *config) validate() error {
 	}
 	if cfg.kvIdleDemote > 0 && (cfg.sessionDir == "" || cfg.kvSessions <= 0) {
 		return errors.New("-kv-idle-demote needs -session-dir and -kv-sessions > 0")
+	}
+	if cfg.mtpDepth < 0 {
+		return fmt.Errorf("-mtp-depth %d: want 0 (off) or a positive number of drafts per verify", cfg.mtpDepth)
+	}
+	if cfg.mtpDepth > 0 && cfg.drafter != "" {
+		return fmt.Errorf("-mtp-depth %d with -drafter: a model takes one block drafter, so pass one of them", cfg.mtpDepth)
 	}
 	if cfg.drafterWidth != 0 && cfg.drafter == "" {
 		return fmt.Errorf("-drafter-width %d without -drafter: the width applies only to a block drafter's verify", cfg.drafterWidth)
