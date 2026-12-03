@@ -424,6 +424,18 @@ var attnFusedKV8PTX []byte
 //go:embed testdata/attn_fused_bm_kv8.ptx
 var attnFusedBMKV8PTX []byte
 
+// attnFusedSKPTX, attnFusedSKKV16PTX and attnFusedSKKV8PTX: attn_fused_sk.cu, the hd256 fused prefill attention with its keys split
+// across blocks and the fold of the splits, at each KV build.
+//
+//go:embed testdata/attn_fused_sk.ptx
+var attnFusedSKPTX []byte
+
+//go:embed testdata/attn_fused_sk_kv16.ptx
+var attnFusedSKKV16PTX []byte
+
+//go:embed testdata/attn_fused_sk_kv8.ptx
+var attnFusedSKKV8PTX []byte
+
 // gemvFwdKV8PTX: gemv_fwd.cu built with -DKV_I8, at the pinned NVRTC 12.6.85 beside the audited gemv_fwd modules, which stay byte-identical. Its
 // rope_kv rotates Q and K in place and stores nothing (KV_ST is a no-op in an int8 build); kv8_store then quantizes the rotated K and the V.
 //
