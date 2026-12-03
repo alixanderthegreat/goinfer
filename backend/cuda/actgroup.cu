@@ -671,4 +671,74 @@ __global__ void fused_rms_gu_g32(
 }
 
 #endif // ACTGROUP_DEVICE_ONLY
+
+// The IQ3_S device functions sit outside ACTGROUP_DEVICE_ONLY: prefill_g32.cu's rows GEMV reads them too.
+#include "iq3s.cuh"
+
+// rowIQ3S: row n of GGUF IQ3_S weights in iq3sPlanes' layout (cuda/pack_stream.go) × per-32 int8 activations, the lane's
+// partial. The weight's T = N·nSB blocks sit in five planes of one buffer: qs at 0, qh at 64T, signs at 72T, scales at 104T,
+// d (f16) at 108T; block g = n·nSB + b at g·64, g·8, g·32, g·4 and g·2 within each.
+//
+// LANE MAPPING: lane l on block b0 + (l >> 3), 32-element group j = l & 7: the group's eight qs bytes (one uint2), its qh byte,
+// its four sign bytes (one word) and its scale nibble; chunk c is elements 4c..4c+3 (iq3sWord). One group scale d·(1 + 2·sc)
+// covers all 32, so the group's integer dot times (1 + 2·sc), at most 31·32·15·127 < 2^24, is exact in f32:
+//   facc += ((1 + 2·sc)·idot) · (d·aS_g)
+__device__ __forceinline__ float rowIQ3S(const unsigned char* __restrict__ W, int n, int N, int nSB, const int* __restrict__ a,
+                                         const float* __restrict__ aS, int lane) {
+    long T = (long)N * nSB;
+    const unsigned char* qhp = W + 64 * T;
+    const unsigned char* sgp = W + 72 * T;
+    const unsigned char* scp = W + 104 * T;
+    const unsigned short* dp = reinterpret_cast<const unsigned short*>(W + 108 * T);
+    int sub = lane >> 3, j = lane & 7;
+    float facc = 0.f;
+    for (int b0 = 0; b0 < nSB; b0 += 4) {
+        int b = b0 + sub;
+        if (b >= nSB) continue;
+        const int aw = (b << 6) | (j << 3);
+        int4 a0 = *reinterpret_cast<const int4*>(a + aw);
+        int4 a1 = *reinterpret_cast<const int4*>(a + aw + 4);
+        float s = aS[(b << 3) | j];
+        const long nb = (long)n * nSB + b;
+        uint2 qs = *reinterpret_cast<const uint2*>(W + ((nb << 6) | (j << 3)));
+        unsigned int qh = qhp[(nb << 3) | j];
+        unsigned int sg = *reinterpret_cast<const unsigned int*>(sgp + ((nb << 5) | (j << 2)));
+        unsigned int scb = scp[(nb << 2) | (j >> 1)];
+        int sc = (int)((((scb >> ((j & 1) << 2)) & 15u) << 1) | 1u);
+        float d = __half2float(__ushort_as_half(dp[nb]));
+        int idot = __dp4a(iq3sWord(qs.x & 0xffu, qh, sg, 0), a0.x, 0);
+        idot = __dp4a(iq3sWord((qs.x >> 8) & 0xffu, qh, sg, 1), a0.y, idot);
+        idot = __dp4a(iq3sWord((qs.x >> 16) & 0xffu, qh, sg, 2), a0.z, idot);
+        idot = __dp4a(iq3sWord(qs.x >> 24, qh, sg, 3), a0.w, idot);
+        idot = __dp4a(iq3sWord(qs.y & 0xffu, qh, sg, 4), a1.x, idot);
+        idot = __dp4a(iq3sWord((qs.y >> 8) & 0xffu, qh, sg, 5), a1.y, idot);
+        idot = __dp4a(iq3sWord((qs.y >> 16) & 0xffu, qh, sg, 6), a1.z, idot);
+        idot = __dp4a(iq3sWord(qs.y >> 24, qh, sg, 7), a1.w, idot);
+        facc = __fmaf_rn((float)(sc * idot), __fmul_rn(d, s), facc);
+    }
+    return facc;
+}
+
+#ifndef ACTGROUP_DEVICE_ONLY
+// gemv_iq3s_g32: the file's own IQ3_S blocks in iq3sPlanes (rowIQ3S) × per-32 int8 activations, for the int8 copies of a q4k
+// load; gemv_q6k_g32's arguments and geometry (KQ_ROWS rows a warp, 8 warps a 256-thread block).
+__global__ void gemv_iq3s_g32(
+    const unsigned int* __restrict__ W, const int* __restrict__ a, const float* __restrict__ aS,
+    const float* __restrict__ bias, int N, int nSB, float* __restrict__ dst, int accum)
+{
+    int lane = threadIdx.x & 31;
+    int n0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * KQ_ROWS;
+    for (int r = 0; r < KQ_ROWS; r++) {
+        int n = n0 + r;
+        if (n >= N) return; // warp-uniform
+        float s = warpSum(rowIQ3S(reinterpret_cast<const unsigned char*>(W), n, N, nSB, a, aS, lane));
+        if (lane == 0) {
+            float val = __fadd_rn(s, (bias ? bias[n] : 0.f));
+            dst[n] = accum ? dst[n] + val : val;
+        }
+    }
+}
+
+
+#endif // ACTGROUP_DEVICE_ONLY
 } // extern "C"

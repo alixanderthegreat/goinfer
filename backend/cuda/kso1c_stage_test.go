@@ -5,14 +5,14 @@ package cuda
 import "testing"
 
 // TestKSO1C_stageRowsFitTheScratch: a staging block of kquantStageRows rows asks packStage.bytes for no more than one stage's
-// scratch, for Q5_K and Q6_K rows at every block count up to 64 (an odd count makes a Q6_K row 2 bytes short of a word) and at
+// scratch, for Q5_K, Q6_K and IQ3_S rows at every block count up to 64 (an odd count makes a Q6_K row 2 bytes short of a word) and at
 // both the production and a small stage size, so the scratch never grows past stagePackWords.
 func TestKSO1C_stageRowsFitTheScratch(t *testing.T) {
 	saved := stagePackWords
 	defer func() { stagePackWords = saved }()
 	for _, words := range []int{saved, 997, 64} {
 		stagePackWords = words
-		for _, bb := range []int{176, 210} {
+		for _, bb := range []int{176, 210, 110} {
 			for nSB := 1; nSB <= 64; nSB++ {
 				rb := nSB * bb
 				rows := kquantStageRows(rb)

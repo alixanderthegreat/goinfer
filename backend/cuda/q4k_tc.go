@@ -38,4 +38,17 @@ func (r *cudaResident) bindQ4KTC() {
 		}
 		*t.dst = pl
 	}
+	// And the IQ3_S one, for the file's own IQ3_S blocks on the per-32 lane.
+	iq := []struct {
+		dst  *Pipeline
+		name string
+	}{{&r.bIQ3STC16, "gemm_iq3s_tc80_bm16"}, {&r.bIQ3STC32, "gemm_iq3s_tc80_bm32"}, {&r.bIQ3STC64, "gemm_iq3s_tc80_bm64"}}
+	for _, t := range iq {
+		pl, e := r.dev.NewComputePipeline(mod, t.name)
+		if e != nil {
+			r.bIQ3STC16, r.bIQ3STC32, r.bIQ3STC64 = Pipeline{}, Pipeline{}, Pipeline{}
+			return
+		}
+		*t.dst = pl
+	}
 }

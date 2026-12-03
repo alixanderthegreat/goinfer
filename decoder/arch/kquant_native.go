@@ -12,6 +12,10 @@ import (
 // Q5_K or Q6_K: wm is then an int8 copy whose file blocks a GPU lane can multiply natively (KQuantReader). rowSrc(r) is
 // destination row r's element offset in the tensor, as q4kMat takes it. A source kquantServes rejects is not recorded. The
 // record is metadata only; nothing is copied.
+//
+// A tensor of 110 bytes per 256 weights is recorded as "iq3s" without a location: Q3_K blocks have the same size, and only the
+// file's header tells them apart. LocateIQ3S, run once the load has the file's path, keeps the ones the header calls IQ3_S
+// and drops the rest.
 func (w *Weights) NoteKQuant(g *embed.GGUFFile, name string, wm linalg.WeightMat, in int, rowSrc func(r int) int) {
 	q8, sc, _, ok := wm.Int8()
 	if !ok || len(q8) == 0 || wm.Cols() != in {
@@ -25,10 +29,17 @@ func (w *Weights) NoteKQuant(g *embed.GGUFFile, name string, wm linalg.WeightMat
 		}
 	}
 	if kind == "" {
-		return // another type: no row map is built for it
+		d, _ := g.Dims(name)
+		if n, _ := g.TensorBytes(name); !archparts.IQ3SCandidate(d, n) {
+			return // another type: no row map is built for it
+		}
+		kind, dims, bb = "iq3s", d, int64(archparts.KQuantBlockBytes("iq3s"))
 	}
 	start, perm := archparts.KQuantRows(wm.Rows(), in, rowSrc)
 	src := archparts.KQuantSrc{Tensor: name, Kind: kind, Start: start, Perm: perm}
+	if kind == "iq3s" {
+		src.Dims = dims
+	}
 	if !archparts.KQuantServes(dims, true, wm.Cols(), src, wm.Rows()) {
 		return
 	}
@@ -39,6 +50,12 @@ func (w *Weights) NoteKQuant(g *embed.GGUFFile, name string, wm linalg.WeightMat
 		w.KQuant = map[*int8]archparts.KQuantSrc{}
 	}
 	w.KQuant[unsafe.SliceData(q8)] = src
+}
+
+// LocateIQ3S settles the load's "iq3s" records once found reads where its files put their IQ3_S tensors
+// (archparts.LocateIQ3S). A load that never calls it (one from bytes) keeps them unlocated, and no lane takes those.
+func (w *Weights) LocateIQ3S(found func(name string) (string, int64, bool)) {
+	archparts.LocateIQ3S(w.KQuant, found)
 }
 
 // KQuantOf is wm's recorded source, when it has one.

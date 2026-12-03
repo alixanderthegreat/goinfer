@@ -23,7 +23,7 @@ func (m *Model) kquantSavings(backend string) int64 {
 	return memprice.KQuantSavings(backend, m.w, m.Quant(), m.opts.ActQuantGroup, kquantNativeOff.Load())
 }
 
-// KQuantNative is "q5k" or "q6k" when backend's q4k lane uploads wm as the file's blocks, else "".
+// KQuantNative is "q5k", "q6k" or "iq3s" when backend's q4k lane uploads wm as the file's blocks, else "".
 func (m *Model) KQuantNative(backend string, wm *linalg.WeightMat) string {
 	if m == nil || m.w == nil {
 		return ""
@@ -37,7 +37,8 @@ func (m *Model) KQuantNative(backend string, wm *linalg.WeightMat) string {
 type KQuantReader struct {
 	g     *embed.GGUFFile
 	w     *darch.Weights
-	owned bool // g was opened for this reader (Close unmaps it), not the load's mapping
+	owned bool                  // g was opened for this reader (Close unmaps it), not the load's mapping
+	files archparts.KQuantFiles // IQ3_S blocks, which the load's reader does not serve
 }
 
 // OpenKQuant returns a reader over m's Q5_K and Q6_K blocks: the load's own mapping while the model has not yet released it
@@ -66,7 +67,7 @@ func (m *Model) releaseKQuantFile() {
 	}
 }
 
-// Kind is "q5k" or "q6k" when wm is an int8 copy of a tensor the file stores that way, else "". A nil reader reports "".
+// Kind is "q5k", "q6k" or "iq3s" when wm is an int8 copy of a tensor the file stores that way, else "". A nil reader reports "".
 func (k *KQuantReader) Kind(wm *linalg.WeightMat) string {
 	if k == nil {
 		return ""
@@ -76,7 +77,7 @@ func (k *KQuantReader) Kind(wm *linalg.WeightMat) string {
 }
 
 // Rows calls each with every destination row of wm and that row's raw blocks in the file (176 bytes per 256 columns for
-// Q5_K, 210 for Q6_K), in row order.
+// Q5_K, 210 for Q6_K, 110 for IQ3_S), in row order.
 func (k *KQuantReader) Rows(wm *linalg.WeightMat, each func(r int, raw []byte) error) error {
 	row, err := k.RowSource(wm)
 	if err != nil {
@@ -95,27 +96,24 @@ func (k *KQuantReader) Rows(wm *linalg.WeightMat, each func(r int, raw []byte) e
 func (k *KQuantReader) RowSource(wm *linalg.WeightMat) (func(r int) []byte, error) {
 	src, ok := k.w.KQuantOf(wm)
 	if !ok {
-		return nil, fmt.Errorf("decoder: KQuantReader: weight has no Q5_K/Q6_K source")
+		return nil, fmt.Errorf("decoder: KQuantReader: weight has no native source")
 	}
-	get, bb := k.g.Q5KRaw, 176
-	if src.Kind == "q6k" {
-		get, bb = k.g.Q6KRaw, 210
-	}
-	dims, raw, ok, err := get(src.Tensor)
+	dims, raw, ok, err := k.files.Raw(src, k.g.Q5KRaw, k.g.Q6KRaw)
 	if err != nil {
 		return nil, err
 	}
 	if !archparts.KQuantServes(dims, ok, wm.Cols(), src, wm.Rows()) {
 		return nil, fmt.Errorf("decoder: KQuantReader: %q is not %s covering %d rows of %d columns (dims %v)", src.Tensor, src.Kind, wm.Rows(), wm.Cols(), dims)
 	}
-	rb := dims[0] / 256 * bb
+	rb := dims[0] / 256 * archparts.KQuantBlockBytes(src.Kind)
 	return func(r int) []byte { s := src.Src(r); return raw[s*rb : (s+1)*rb] }, nil
 }
 
-// Close unmaps the file when the reader mapped it; the load's own mapping stays for releaseKQuantFile.
+// Close unmaps the file when the reader mapped it, and the files it mapped for IQ3_S; the load's own mapping stays for
+// releaseKQuantFile.
 func (k *KQuantReader) Close() error {
-	if k == nil || !k.owned {
+	if k == nil {
 		return nil
 	}
-	return k.g.Close()
+	return k.files.Close(k.owned, k.g)
 }

@@ -40,6 +40,7 @@ const (
 const (
 	TypeF32   uint32 = 0
 	TypeF16   uint32 = 1
+	TypeIQ3S  uint32 = 21
 	TypeBF16  uint32 = 30
 	TypeNVFP4 uint32 = 40
 )
@@ -105,6 +106,45 @@ func (g *File) Close() error {
 // Data returns a reader over a tensor's bytes, n of them from its start.
 func (g *File) Data(t Tensor, n uint64) io.Reader {
 	return io.NewSectionReader(g.r, g.dataStart+int64(t.Offset), int64(n))
+}
+
+// Offset is the byte offset of a tensor's data from the start of the file.
+func (g *File) Offset(t Tensor) int64 { return g.dataStart + int64(t.Offset) }
+
+// Located is where a tensor's data sits: its file and the byte offset from that file's start.
+type Located struct {
+	File   string
+	Offset int64
+}
+
+// Locate reads the headers of paths (a model's files, a split set's shards in order) and returns where every tensor of type
+// typ starts.
+func Locate(paths []string, typ uint32) (map[string]Located, error) {
+	out := map[string]Located{}
+	for _, p := range paths {
+		f, err := Open(p)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range f.Tensors {
+			if t.Type == typ {
+				out[t.Name] = Located{p, f.Offset(t)}
+			}
+		}
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// Finder is Locate as a lookup: name's file and offset when it is of type typ in paths. An unreadable header finds nothing.
+func Finder(paths []string, typ uint32) func(name string) (file string, offset int64, ok bool) {
+	found, err := Locate(paths, typ)
+	if err != nil {
+		found = nil
+	}
+	return func(name string) (string, int64, bool) { l, ok := found[name]; return l.File, l.Offset, ok }
 }
 
 // Lookup returns the tensor of that name.

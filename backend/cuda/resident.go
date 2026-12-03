@@ -1139,13 +1139,9 @@ func (r *cudaResident) doG(wt cudaWQ, a Buffer, as Buffer, bias KernelArg, dst B
 		return r.launch(r.gemvQ4K, cfg, Arg(wt.W), Arg(a), Arg(as), bias,
 			gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/256)), Arg(dst), gpu.ArgValue(accum))
 	}
-	if wt.kind == "q5k" || wt.kind == "q6k" {
+	if pl, ok := map[string]Pipeline{"q5k": r.gemvQ5K, "q6k": r.gemvQ6K, "iq3s": r.gemvIQ3S}[wt.kind]; ok {
 		cfg.GridX = uint32(launchgeom.KQuantGemvGridX(wt.N))
-		args := []KernelArg{Arg(wt.W), Arg(a), Arg(as), bias, gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K / 256)), Arg(dst), gpu.ArgValue(accum)}
-		if wt.kind == "q6k" {
-			return r.launch(r.gemvQ6K, cfg, args...)
-		}
-		return r.launch(r.gemvQ5K, cfg, args...)
+		return r.launch(pl, cfg, Arg(wt.W), Arg(a), Arg(as), bias, gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/256)), Arg(dst), gpu.ArgValue(accum))
 	}
 	if wt.kind == "int4" {
 		return r.launch(r.gemvW4, cfg, Arg(wt.W), Arg(a), Arg(wt.ws16), Arg(as), bias,

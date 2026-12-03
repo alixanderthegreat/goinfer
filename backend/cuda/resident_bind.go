@@ -113,7 +113,7 @@ func (s *buildState) bindSideKernels(r *cudaResident) error {
 		}{
 			{&r.fRms, "rmsnorm_quant_g32"}, {&r.fQ, "quant_vec_g32"}, {&r.fSw, "glu_quant_g32"},
 			{&r.gemvW4, "gemv_w4a8_g32"}, {&r.gemvW8, "gemv_w8a8_g32"}, {&r.gemvQ4K, "gemv_q4k_g32"},
-			{&r.gemvQ5K, "gemv_q5k_g32"}, {&r.gemvQ6K, "gemv_q6k_g32"},
+			{&r.gemvQ5K, "gemv_q5k_g32"}, {&r.gemvQ6K, "gemv_q6k_g32"}, {&r.gemvIQ3S, "gemv_iq3s_g32"},
 			{&r.fQKVg32, "fused_rms_qkv_g32"}, {&r.fGUg32, "fused_rms_gu_g32"},
 		} {
 			if *f.dst, e = r.dev.NewComputePipeline(agmod, f.name); e != nil {

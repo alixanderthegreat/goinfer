@@ -18,6 +18,7 @@ import (
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/chat"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 	"github.com/townsendmerino/goinfer/internal/testgate"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
@@ -166,7 +167,8 @@ func prefillG32Rig(t *testing.T) (*decoder.Model, *cudaResident) {
 }
 
 // g32TestWeight builds an N x K weight of the given kind in the layout the resident uploads: Q4_K's 144-byte and Q5_K's
-// 176-byte blocks with sane f16 d/dmin, Q6_K in q6kPlanes' planes with sane f16 d, int8 words with f32 row scales.
+// 176-byte blocks with sane f16 d/dmin, Q6_K in q6kPlanes' and IQ3_S in iq3sPlanes' planes with sane f16 d, int8 words with f32
+// row scales.
 func g32TestWeight(rf *cudaResident, rng *rand.Rand, kind string, N, K int) cudaWQ {
 	nSB := K / 256
 	half := func() uint32 { return uint32(0x1400 + rng.Intn(0x0c00)) } // positive f16 in about [0.001, 0.03]
@@ -191,6 +193,15 @@ func g32TestWeight(rf *cudaResident, rng *rand.Rand, kind string, N, K int) cuda
 		w := words((210*T + 3) / 4)
 		for g := range T {
 			byteOff := 208*T + 2*g
+			sh := uint(byteOff%4) * 8
+			w[byteOff/4] = w[byteOff/4]&^(0xffff<<sh) | half()<<sh
+		}
+		wt.W = rf.tupu32(w)
+	case "iq3s":
+		T := N * nSB
+		w := words((110*T + 3) / 4)
+		for g := range T {
+			byteOff := 108*T + 2*g
 			sh := uint(byteOff%4) * 8
 			w[byteOff/4] = w[byteOff/4]&^(0xffff<<sh) | half()<<sh
 		}
@@ -227,7 +238,7 @@ func sameBits32(a, b []float32) int {
 }
 
 // TestPrefillG32_rowsMatchDecode: each per-32 rows GEMV (prefill_g32.cu) equals its decode kernel (doG, one launch per activation
-// row) bit for bit, for Q4_K, Q5_K, Q6_K and int8, at M = 1..33 (inside and across the MT tile), N with a ragged last warp and
+// row) bit for bit, for Q4_K, Q5_K, Q6_K, IQ3_S and int8, at M = 1..33 (inside and across the MT tile), N with a ragged last warp and
 // block, K from one super-block to the FFN width, with and without a bias, writing and accumulating. The batched quantizer
 // produces both arms' activations, so a quantizer difference cannot hide here; TestPrefillG32_quantizersMatchDecode checks it.
 func TestPrefillG32_rowsMatchDecode(t *testing.T) {
@@ -240,7 +251,7 @@ func TestPrefillG32_rowsMatchDecode(t *testing.T) {
 		for _, N := range []int{1, 15, 1001} {
 			bias := g32Floats(rng, N, 0.5)
 			init := g32Floats(rng, maxM*N, 1)
-			for _, kind := range []string{"q4k", "q5k", "q6k", "int8"} {
+			for _, kind := range []string{"q4k", "q5k", "q6k", "iq3s", "int8"} {
 				err := rf.do(func() error {
 					wt := g32TestWeight(rf, rng, kind, N, K)
 					xb, aq, as := rf.tup32(x), rf.ti(maxM*K/4), rf.tf(maxM*rf.actScaleLen(K))
@@ -1029,7 +1040,7 @@ func TestG32Levers_takeOnlyOrdinaryPrefill(t *testing.T) {
 		launches func(r *cudaResident) int
 		bound    func(r *cudaResident) bool
 	}{
-		{"GOINFER_CUDA_Q4K_TC", func(r *cudaResident) int { return r.q4kTCLaunches + r.w8TCLaunches }, func(r *cudaResident) bool { return r.bQ4KTC64 != (Pipeline{}) }},
+		{"GOINFER_CUDA_Q4K_TC", func(r *cudaResident) int { return r.q4kTCLaunches + r.w8TCLaunches + r.iq3sTCLaunches }, func(r *cudaResident) bool { return r.bQ4KTC64 != (Pipeline{}) }},
 		{"GOINFER_CUDA_G32_FAST_ATTN", func(r *cudaResident) int { return r.fastAttnLaunches },
 			func(r *cudaResident) bool { return r.g32Attn && r.bAttnFused256 != (Pipeline{}) }},
 	}
@@ -1118,16 +1129,16 @@ func TestG32Levers_takeOnlyOrdinaryPrefill(t *testing.T) {
 
 // TestW8G32TC80_closeToRowsAndFaster: gemm_w8a8_g32_tc80, through bGemvRowsG32's own dispatch, against the rows GEMV
 // (gemv_w8a8_g32_rows) on the same per-32 int8 weights and activations: every output within rounding (only the fp32 folding
-// differs: per group against per four elements), K a multiple of the 256-element pass or not. Under GOINFER_G32_SHAPE_SPEED, both
-// are timed at a 27B's shapes.
+// differs: per group against per four elements), K a multiple of the 256-element pass or not; and gemm_iq3s_tc80 the same way
+// against gemv_iq3s_g32_rows on IQ3_S blocks. Under GOINFER_G32_SHAPE_SPEED, each pair is timed at a 27B's shapes.
 func TestW8G32TC80_closeToRowsAndFaster(t *testing.T) {
 	_, rf := prefillG32Rig(t)
 	rf.q4kTC = true
 	if err := rf.do(func() error { rf.bindQ4KTC(); return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if rf.bW8TC64 == (Pipeline{}) {
-		t.Skip("gemm_w8a8_g32_tc80 does not load here (an sm_80+ module)")
+	if rf.bW8TC64 == (Pipeline{}) || rf.bIQ3STC64 == (Pipeline{}) {
+		t.Skip("gemm_w8a8_g32_tc80 / gemm_iq3s_tc80 do not load here (an sm_80+ module)")
 	}
 	defer func() { rf.q4kTCPass = false }()
 	run := func(tc bool, wt cudaWQ, aq, as, dst Buffer, M int) error {
@@ -1140,82 +1151,148 @@ func TestW8G32TC80_closeToRowsAndFaster(t *testing.T) {
 	if speed {
 		sizes = append(sizes, struct{ N, K int }{17408, 5120}, struct{ N, K int }{5120, 17408}, struct{ N, K int }{6144, 5120})
 	}
-	for _, sz := range sizes {
-		err := rf.do(func() error {
-			const maxM = 256
-			wt := g32TestWeight(rf, rng, "int8", sz.N, sz.K)
-			xb, aq, as := rf.tup32(g32Floats(rng, maxM*sz.K, 1)), rf.ti(maxM*sz.K/4), rf.tf(maxM*rf.actScaleLen(sz.K))
-			if e := rf.launch(rf.bQuant, LaunchConfig{GridX: maxM, GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 4},
-				Arg(xb), gpu.ArgValue(int32(sz.K)), Arg(aq), Arg(as), gpu.ArgValue(int32(maxM))); e != nil {
-				return e
+	// The int8 weights' GEMM and the IQ3_S blocks' (whose K is whole 256-element blocks), each against its own rows GEMV.
+	launches := map[string]*int{"int8": &rf.w8TCLaunches, "iq3s": &rf.iq3sTCLaunches}
+	for _, kind := range []string{"int8", "iq3s"} {
+		for _, sz := range sizes {
+			if kind == "iq3s" {
+				sz.K -= sz.K % 256
 			}
-			want, got := rf.tf(maxM*sz.N), rf.tf(maxM*sz.N)
-			for _, M := range []int{1, 7, 16, 33, 64, 200, 256} {
-				if e := run(false, wt, aq, as, want, M); e != nil {
+			err := rf.do(func() error {
+				const maxM = 256
+				wt := g32TestWeight(rf, rng, kind, sz.N, sz.K)
+				xb, aq, as := rf.tup32(g32Floats(rng, maxM*sz.K, 1)), rf.ti(maxM*sz.K/4), rf.tf(maxM*rf.actScaleLen(sz.K))
+				if e := rf.launch(rf.bQuant, LaunchConfig{GridX: maxM, GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 4},
+					Arg(xb), gpu.ArgValue(int32(sz.K)), Arg(aq), Arg(as), gpu.ArgValue(int32(maxM))); e != nil {
 					return e
 				}
-				before := rf.w8TCLaunches
-				if e := run(true, wt, aq, as, got, M); e != nil {
-					return e
+				want, got := rf.tf(maxM*sz.N), rf.tf(maxM*sz.N)
+				for _, M := range []int{1, 7, 16, 33, 64, 200, 256} {
+					if e := run(false, wt, aq, as, want, M); e != nil {
+						return e
+					}
+					before := *launches[kind]
+					if e := run(true, wt, aq, as, got, M); e != nil {
+						return e
+					}
+					if *launches[kind] == before {
+						return fmt.Errorf("M=%d: the dispatch took no tensor-core launch", M)
+					}
+					if e := rf.stream.Sync(); e != nil { // a download does not wait for the stream
+						return e
+					}
+					w, g := make([]float32, M*sz.N), make([]float32, M*sz.N)
+					if e := gpu.Download(want, w); e != nil {
+						return e
+					}
+					if e := gpu.Download(got, g); e != nil {
+						return e
+					}
+					var worst, scale float64
+					for k := range w {
+						scale = max(scale, math.Abs(float64(w[k])))
+						worst = max(worst, math.Abs(float64(g[k]-w[k])))
+					}
+					if c := cosine64(w, g); c < 0.999999 || worst > 1e-4*scale {
+						return fmt.Errorf("%s N=%d K=%d M=%d: cosine %.9f, worst |diff| %.3g against max |out| %.3g", kind, sz.N, sz.K, M, c, worst, scale)
+					}
 				}
-				if rf.w8TCLaunches == before {
-					return fmt.Errorf("M=%d: the dispatch took no tensor-core launch", M)
+				t.Logf("%s N=%d K=%d: within rounding of the rows GEMV at M = 1..256", kind, sz.N, sz.K)
+				if !speed || sz.N < 4096 {
+					return nil
 				}
-				if e := rf.stream.Sync(); e != nil { // a download does not wait for the stream
-					return e
-				}
-				w, g := make([]float32, M*sz.N), make([]float32, M*sz.N)
-				if e := gpu.Download(want, w); e != nil {
-					return e
-				}
-				if e := gpu.Download(got, g); e != nil {
-					return e
-				}
-				var worst, scale float64
-				for k := range w {
-					scale = max(scale, math.Abs(float64(w[k])))
-					worst = max(worst, math.Abs(float64(g[k]-w[k])))
-				}
-				if c := cosine64(w, g); c < 0.999999 || worst > 1e-4*scale {
-					return fmt.Errorf("N=%d K=%d M=%d: cosine %.9f, worst |diff| %.3g against max |out| %.3g", sz.N, sz.K, M, c, worst, scale)
-				}
-			}
-			t.Logf("N=%d K=%d: within rounding of the rows GEMV at M = 1..256", sz.N, sz.K)
-			if !speed || sz.N < 4096 {
-				return nil
-			}
-			for _, M := range []int{16, 64, 256} {
-				best := [2]time.Duration{}
-				for range 5 {
-					for i, tc := range []bool{false, true} {
-						if e := run(tc, wt, aq, as, got, M); e != nil {
-							return e
-						}
-						if e := rf.stream.Sync(); e != nil {
-							return e
-						}
-						reps := max(4, 1600/M)
-						t0 := time.Now()
-						for range reps {
+				for _, M := range []int{16, 64, 256} {
+					best := [2]time.Duration{}
+					for range 5 {
+						for i, tc := range []bool{false, true} {
 							if e := run(tc, wt, aq, as, got, M); e != nil {
 								return e
 							}
-						}
-						if e := rf.stream.Sync(); e != nil {
-							return e
-						}
-						if d := time.Since(t0) / time.Duration(reps); best[i] == 0 || d < best[i] {
-							best[i] = d
+							if e := rf.stream.Sync(); e != nil {
+								return e
+							}
+							reps := max(4, 1600/M)
+							t0 := time.Now()
+							for range reps {
+								if e := run(tc, wt, aq, as, got, M); e != nil {
+									return e
+								}
+							}
+							if e := rf.stream.Sync(); e != nil {
+								return e
+							}
+							if d := time.Since(t0) / time.Duration(reps); best[i] == 0 || d < best[i] {
+								best[i] = d
+							}
 						}
 					}
+					t.Logf("%s N=%d K=%d M=%3d: rows %7.1f µs | tensor cores %7.1f µs", kind, sz.N, sz.K, M,
+						float64(best[0].Nanoseconds())/1e3, float64(best[1].Nanoseconds())/1e3)
 				}
-				t.Logf("N=%d K=%d M=%3d: rows %7.1f µs | tensor cores %7.1f µs", sz.N, sz.K, M,
-					float64(best[0].Nanoseconds())/1e3, float64(best[1].Nanoseconds())/1e3)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
-			return nil
+		}
+	}
+}
+
+// iq3sPlanesRef lays out IQ3_S blocks (T = len(raw)/110) as iq3sPlanes does, written independently of streamKQuant: qs, qh,
+// signs, scales, d, each over the whole weight. cuda/kernels' kso1c_kernels_test.go keeps the same layout.
+func iq3sPlanesRef(raw []byte) []uint8 {
+	T := len(raw) / 110
+	out := make([]uint8, T*110)
+	for g := range T {
+		b := raw[g*110 : (g+1)*110]
+		copy(out[g*64:], b[2:66])
+		copy(out[T*64+g*8:], b[66:74])
+		copy(out[T*72+g*32:], b[74:106])
+		copy(out[T*104+g*4:], b[106:110])
+		copy(out[T*108+g*2:], b[0:2])
+	}
+	return out
+}
+
+// streamKQuant's device bytes for a native Q6_K and IQ3_S weight are kso1cPlanes' and iq3sPlanesRef's for the same file rows,
+// byte for byte, with a stage small enough that the rows land in several staging blocks (and a last, partial one).
+func TestKQuantPlanes_streamLayout(t *testing.T) {
+	_, rf := prefillG32Rig(t)
+	testgate.SetForTest(t, &stagePackWords, 4096)
+	rng := rand.New(rand.NewSource(62))
+	for _, c := range []struct {
+		kind string
+		bb   int
+		ref  func([]byte) []uint8
+	}{{"q6k", 210, kso1cPlanes}, {"iq3s", 110, iq3sPlanesRef}} {
+		const N, nSB = 301, 5
+		raw := make([]byte, N*nSB*c.bb)
+		rng.Read(raw)
+		rb := nSB * c.bb
+		if kquantStageRows(rb) >= N {
+			t.Fatalf("%s: %d rows a stage, want several stages for %d rows", c.kind, kquantStageRows(rb), N)
+		}
+		got := make([]uint8, len(raw))
+		err := rf.do(func() error {
+			defer rf.onLine(mem.LineTest)()
+			w := rf.streamKQuant(hostW{kind: c.kind, N: N, K: 256 * nSB, row: func(r int) []byte { return raw[r*rb : (r+1)*rb] }, nBytes: len(raw)})
+			if rf.setupErr != nil {
+				return rf.setupErr
+			}
+			if e := rf.stream.Sync(); e != nil {
+				return e
+			}
+			return gpu.Download(w.W, got)
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if want := c.ref(raw); !slices.Equal(got, want) {
+			i := 0
+			for i < len(got) && got[i] == want[i] {
+				i++
+			}
+			t.Errorf("%s: device bytes differ from the plane layout from byte %d of %d", c.kind, i, len(got))
 		}
 	}
 }

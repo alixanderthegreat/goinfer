@@ -431,4 +431,83 @@ __global__ void gemv_q4k_g32_rows_r4m16(const unsigned int* __restrict__ W, cons
     q4kRows<4, 16>(W, A, aS, bias, N, nSB, M, dst, accum);
 }
 
+
+// gemv_iq3s_g32_rows: gemv_iq3s_g32 over M activation rows (rowIQ3S's lane map and iq3sPlanes' layout: lane l on block
+// b0 + (l >> 3), 32-element group l & 7). A block's eight code words and group scale are decoded once per weight row and shared
+// by the tile's activation rows; each (n, m) element runs decode's dp4a chain and fold, so it equals gemv_iq3s_g32 to the bit.
+__global__ void gemv_iq3s_g32_rows(const unsigned int* __restrict__ Wu, const int* __restrict__ A, const float* __restrict__ aS,
+                                   const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    const unsigned char* W = reinterpret_cast<const unsigned char*>(Wu);
+    int lane = threadIdx.x & 31;
+    int n0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RN;
+    if (n0 >= N) return;
+    long T = (long)N * nSB;
+    const unsigned char* qhp = W + 64 * T;
+    const unsigned char* sgp = W + 72 * T;
+    const unsigned char* scp = W + 104 * T;
+    const unsigned short* dp = reinterpret_cast<const unsigned short*>(W + 108 * T);
+    int sub = lane >> 3, j = lane & 7;
+    int Kw = nSB * 64, nG = nSB * 8;
+    for (int m0 = 0; m0 < M; m0 += MT) {
+        int mcnt = min(MT, M - m0);
+        float facc[RN][MT];
+        #pragma unroll
+        for (int r = 0; r < RN; r++)
+            #pragma unroll
+            for (int t = 0; t < MT; t++) facc[r][t] = 0.f;
+        for (int b0 = 0; b0 < nSB; b0 += 4) {
+            int b = b0 + sub;
+            if (b >= nSB) continue;
+            int v[RN][8], c[RN];
+            float dd[RN];
+            #pragma unroll
+            for (int r = 0; r < RN; r++) {
+                int n = min(n0 + r, N - 1);
+                const long nb = (long)n * nSB + b;
+                uint2 qs = *reinterpret_cast<const uint2*>(W + ((nb << 6) | (j << 3)));
+                unsigned int qh = qhp[(nb << 3) | j];
+                unsigned int sg = *reinterpret_cast<const unsigned int*>(sgp + ((nb << 5) | (j << 2)));
+                unsigned int scb = scp[(nb << 2) | (j >> 1)];
+                c[r] = (int)((((scb >> ((j & 1) << 2)) & 15u) << 1) | 1u);
+                dd[r] = __half2float(__ushort_as_half(dp[nb]));
+                v[r][0] = iq3sWord(qs.x & 0xffu, qh, sg, 0);
+                v[r][1] = iq3sWord((qs.x >> 8) & 0xffu, qh, sg, 1);
+                v[r][2] = iq3sWord((qs.x >> 16) & 0xffu, qh, sg, 2);
+                v[r][3] = iq3sWord(qs.x >> 24, qh, sg, 3);
+                v[r][4] = iq3sWord(qs.y & 0xffu, qh, sg, 4);
+                v[r][5] = iq3sWord((qs.y >> 8) & 0xffu, qh, sg, 5);
+                v[r][6] = iq3sWord((qs.y >> 16) & 0xffu, qh, sg, 6);
+                v[r][7] = iq3sWord(qs.y >> 24, qh, sg, 7);
+            }
+            const int g = (b << 3) | j;
+            const int aw = (b << 6) | (j << 3);
+            #pragma unroll
+            for (int t = 0; t < MT; t++) {
+                if (t < mcnt) {
+                    int m = m0 + t;
+                    const long arow = (long)m * Kw;
+                    const long srow = (long)m * (2 * nG);
+                    const int* ab = A + arow + aw;
+                    int4 a0 = *reinterpret_cast<const int4*>(ab);
+                    int4 a1 = *reinterpret_cast<const int4*>(ab + 4);
+                    float s = aS[srow + g];
+                    #pragma unroll
+                    for (int r = 0; r < RN; r++) {
+                        int idot = __dp4a(v[r][0], a0.x, 0);
+                        idot = __dp4a(v[r][1], a0.y, idot);
+                        idot = __dp4a(v[r][2], a0.z, idot);
+                        idot = __dp4a(v[r][3], a0.w, idot);
+                        idot = __dp4a(v[r][4], a1.x, idot);
+                        idot = __dp4a(v[r][5], a1.y, idot);
+                        idot = __dp4a(v[r][6], a1.z, idot);
+                        idot = __dp4a(v[r][7], a1.w, idot);
+                        facc[r][t] = __fmaf_rn((float)(c[r] * idot), __fmul_rn(dd[r], s), facc[r][t]);
+                    }
+                }
+            }
+        }
+        rowsEpilogue(facc, n0, N, m0, mcnt, lane, (const float*)0, bias, dst, accum);
+    }
+}
+
 } // extern "C"

@@ -1,4 +1,5 @@
 #include <cuda_fp16.h>
+#include "iq3s.cuh"
 
 // gemm_q4k_tc80: a prefill pass's q4k weight GEMM on the tensor cores (sm_80 and newer), for passes of tens to hundreds of
 // token rows, where the per-32 rows GEMVs (prefill_g32.cu) read every weight block once per few token rows:
@@ -342,4 +343,158 @@ extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32) gemm_w8a8_g32_tc80_b
     const int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ wScale, const float* __restrict__ aS,
     const float* __restrict__ bias, int N, int Kdiv4, int M, float* __restrict__ dst, int accum) {
     gemm_w8a8_g32_tc80_impl<64>(W, A, wScale, aS, bias, N, Kdiv4, M, dst, accum);
+}
+
+// gemm_iq3s_tc80: the same tiling for the file's own IQ3_S blocks in iq3sPlanes' layout (cuda/pack_stream.go: qs, qh, signs, scales
+// and d planes; block n*nSB + b), where the rows GEMV is gemv_iq3s_g32_rows. A group of 32 is int8 codes (iq3sSigned) times one
+// scale d*(1 + 2*sc), so each pass stages the codes unpacked to int8, one m16n8k32 a group gives the exact integer dot, and the fold
+// is the rows GEMV's per-group formula, in group order:
+//
+//   acc = fma(float((1 + 2*sc) * dot), d * aS, acc)        ((1 + 2*sc) * dot is at most 31*32*15*127 < 2^22: exact)
+//
+// The rows GEMV splits a row's groups over lanes and reduces them at the end, so the two agree to rounding, not to the bit. The grid
+// (2 KiB) is copied to shared memory once a block, for the staging's gathers.
+template <int BM>
+__device__ __forceinline__ void gemm_iq3s_tc80_impl(const unsigned char* __restrict__ W, const int* __restrict__ A,
+                                                    const float* __restrict__ aS, const float* __restrict__ bias, int N, int nSB,
+                                                    int M, float* __restrict__ dst, int accum) {
+    static_assert(BM % 16 == 0, "token tiles go in ldmatrix.x4 pairs of 8");
+    constexpr int NT = BM / 8;
+    constexpr int T = TQ_WARPS * 32;
+    __shared__ __align__(16) unsigned char Ws[TQ_BN * TQ_RS];
+    __shared__ __align__(16) unsigned char As[BM * TQ_RS];
+    __shared__ unsigned int grid[512];
+    __shared__ int Sc[TQ_BN][TQ_G + 1];  // a weight row's group multiplier 1 + 2*sc
+    __shared__ float Dw[TQ_BN];          // and its block scale d
+    __shared__ float Sa[BM][TQ_G + 1];
+
+    const int n0 = blockIdx.x * TQ_BN;
+    const int m0 = blockIdx.y * BM;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int lr = lane >> 2, tig = lane & 3;
+    const int nG = nSB * 8;
+    const int aWords = nSB * 64;
+    const long nBlk = (long)N * nSB;
+    const unsigned char* qhp = W + 64 * nBlk;
+    const unsigned char* sgp = W + 72 * nBlk;
+    const unsigned char* scp = W + 104 * nBlk;
+    const unsigned short* dp = reinterpret_cast<const unsigned short*>(W + 108 * nBlk);
+    const unsigned wsBase = q4tc_smem_u32(Ws), asBase = q4tc_smem_u32(As);
+
+    for (int i = threadIdx.x; i < 512; i += T) grid[i] = iq3sGrid[i];
+
+    float acc[NT][4];
+#pragma unroll
+    for (int j = 0; j < NT; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+
+    for (int b = 0; b < nSB; b++) {
+        __syncthreads();
+        // Weights: work item (r, j) unpacks group j of row r (its eight qs bytes, qh byte, sign word and scale nibble) to 32 int8
+        // at bytes 32j.. of the row; a row past N stages zeros.
+        for (int c = threadIdx.x; c < TQ_BN * TQ_G; c += T) {
+            const int r = c >> 3, j = c & 7;
+            uint4 lo = make_uint4(0, 0, 0, 0), hi = lo;
+            int sc = 0;
+            float d = 0.f;
+            if (n0 + r < N) {
+                const long nb = (long)(n0 + r) * nSB + b;
+                const uint2 qs = *reinterpret_cast<const uint2*>(W + ((nb << 6) | (j << 3)));
+                const unsigned qh = qhp[(nb << 3) | j];
+                const unsigned sg = *reinterpret_cast<const unsigned int*>(sgp + ((nb << 5) | (j << 2)));
+                const unsigned scb = scp[(nb << 2) | (j >> 1)];
+                sc = (int)((((scb >> ((j & 1) << 2)) & 15u) << 1) | 1u);
+                d = __half2float(__ushort_as_half(dp[nb]));
+                lo.x = iq3sSigned(grid[(qs.x & 0xffu) | ((qh & 1u) << 8)], sg, 0);
+                lo.y = iq3sSigned(grid[((qs.x >> 8) & 0xffu) | (((qh >> 1) & 1u) << 8)], sg, 1);
+                lo.z = iq3sSigned(grid[((qs.x >> 16) & 0xffu) | (((qh >> 2) & 1u) << 8)], sg, 2);
+                lo.w = iq3sSigned(grid[(qs.x >> 24) | (((qh >> 3) & 1u) << 8)], sg, 3);
+                hi.x = iq3sSigned(grid[(qs.y & 0xffu) | (((qh >> 4) & 1u) << 8)], sg, 4);
+                hi.y = iq3sSigned(grid[((qs.y >> 8) & 0xffu) | (((qh >> 5) & 1u) << 8)], sg, 5);
+                hi.z = iq3sSigned(grid[((qs.y >> 16) & 0xffu) | (((qh >> 6) & 1u) << 8)], sg, 6);
+                hi.w = iq3sSigned(grid[(qs.y >> 24) | (((qh >> 7) & 1u) << 8)], sg, 7);
+            }
+            uint4* dw = reinterpret_cast<uint4*>(Ws + r * TQ_RS + j * 32);
+            dw[0] = lo;
+            dw[1] = hi;
+            Sc[r][j] = sc;
+            if (j == 0) Dw[r] = d;
+        }
+        for (int c = threadIdx.x; c < BM * 16; c += T) {
+            const int r = c >> 4, q = c & 15;
+            uint4 a = make_uint4(0, 0, 0, 0);
+            if (m0 + r < M) a = *reinterpret_cast<const uint4*>(A + (long)(m0 + r) * aWords + b * 64 + q * 4);
+            *reinterpret_cast<uint4*>(As + r * TQ_RS + q * 16) = a;
+        }
+        for (int c = threadIdx.x; c < BM * TQ_G; c += T) {
+            const int r = c >> 3, g = c & 7;
+            Sa[r][g] = m0 + r < M ? aS[(long)(m0 + r) * 2 * nG + b * 8 + g] : 0.f;
+        }
+        __syncthreads();
+
+        const int w0 = warp * 16 + lr, w1 = w0 + 8;
+        const float d0 = Dw[w0], d1 = Dw[w1];
+#pragma unroll
+        for (int g = 0; g < TQ_G; g++) {
+            unsigned a0, a1, a2, a3;
+            {
+                const int row = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int kb = g * 32 + (lane >> 4) * 16;
+                q4tc_ldsm_x4(a0, a1, a2, a3, wsBase + row * TQ_RS + kb);
+            }
+            const int sc0 = Sc[w0][g], sc1 = Sc[w1][g];
+#pragma unroll
+            for (int j = 0; j < NT; j += 2) {
+                unsigned b0, b1, b2, b3;
+                {
+                    const int row = (j + (lane >> 4)) * 8 + (lane & 7);
+                    const int kb = g * 32 + ((lane >> 3) & 1) * 16;
+                    q4tc_ldsm_x4(b0, b1, b2, b3, asBase + row * TQ_RS + kb);
+                }
+                int c0[4], c1[4];
+                q4tc_mma(c0, a0, a1, a2, a3, b0, b1);
+                q4tc_mma(c1, a0, a1, a2, a3, b2, b3);
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    const int jj = j + h;
+                    const int* c = h ? c1 : c0;
+                    const int t0 = jj * 8 + tig * 2, t1 = t0 + 1;
+                    const float sa0 = Sa[t0][g], sa1 = Sa[t1][g];
+                    acc[jj][0] = __fmaf_rn(q4tc_i2f(sc0 * c[0]), __fmul_rn(d0, sa0), acc[jj][0]);
+                    acc[jj][1] = __fmaf_rn(q4tc_i2f(sc0 * c[1]), __fmul_rn(d0, sa1), acc[jj][1]);
+                    acc[jj][2] = __fmaf_rn(q4tc_i2f(sc1 * c[2]), __fmul_rn(d1, sa0), acc[jj][2]);
+                    acc[jj][3] = __fmaf_rn(q4tc_i2f(sc1 * c[3]), __fmul_rn(d1, sa1), acc[jj][3]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < NT; j++) {
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int n = n0 + warp * 16 + lr + (e >> 1) * 8;
+            const int m = m0 + j * 8 + tig * 2 + (e & 1);
+            if (n >= N || m >= M) continue;
+            const float val = __fadd_rn(acc[j][e], bias ? bias[n] : 0.f);
+            dst[(long)m * N + n] = accum ? dst[(long)m * N + n] + val : val;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32) gemm_iq3s_tc80_bm16(
+    const unsigned char* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS, const float* __restrict__ bias,
+    int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    gemm_iq3s_tc80_impl<16>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
+
+extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32) gemm_iq3s_tc80_bm32(
+    const unsigned char* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS, const float* __restrict__ bias,
+    int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    gemm_iq3s_tc80_impl<32>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
+
+extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32) gemm_iq3s_tc80_bm64(
+    const unsigned char* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS, const float* __restrict__ bias,
+    int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    gemm_iq3s_tc80_impl<64>(W, A, aS, bias, N, nSB, M, dst, accum);
 }

@@ -114,7 +114,7 @@ func planKQuantHeld(w *linalg.WeightMat) (hostW, error) {
 
 func planKQuant(w *linalg.WeightMat, kind string, row func(r int) []byte) (hostW, error) {
 	N, K := w.Rows(), w.Cols()
-	bb := map[string]int{"q5k": 176, "q6k": 210}[kind]
+	bb := map[string]int{"q5k": 176, "q6k": 210, "iq3s": 110}[kind]
 	if bb == 0 || K%256 != 0 || N <= 0 {
 		return hostW{}, fmt.Errorf("cuda: native %s weight %dx%d", kind, N, K)
 	}
@@ -126,6 +126,17 @@ func planKQuant(w *linalg.WeightMat, kind string, row func(r int) []byte) (hostW
 // Block g of the weight (row n, super-block b: g = n·K/256 + b) sits at g·128, T·128 + g·64, T·192 + g·16 and T·208 + g·2, so
 // every plane is 16-byte aligned for any T. q6kPlaneOffsets gives the four planes' starts.
 func q6kPlaneOffsets(T int) [4]int { return [4]int{0, T * 128, T * 192, T * 208} }
+
+// iq3sPlanes is the IQ3_S layout the q4k lane's kernels read (rowIQ3S): the 110-byte GGUF blocks (d, qs[64], qh[8], signs[32],
+// scales[4]) of a weight of T blocks split into five planes in one buffer, T·64 bytes of qs, then T·8 of qh, T·32 of signs, T·4
+// of scales and T·2 of d, block g at g·64, 64T + g·8, 72T + g·32, 104T + g·4 and 108T + g·2. A block's qs is 8-byte aligned and
+// its signs 4-byte aligned for any T, where the file's 110-byte blocks would leave both unaligned.
+//
+// kquantPlanes is each plane kind's split: a plane's [start, start+width) bytes of every block, in buffer order.
+var kquantPlanes = map[string][][2]int{
+	"q6k":  {{0, 128}, {128, 64}, {192, 16}, {208, 2}},
+	"iq3s": {{2, 64}, {66, 8}, {74, 32}, {106, 4}, {0, 2}},
+}
 
 // packStage is one staging block of the build: scratch for the packed words and scales of a run of rows, and the slices the upload reads. The build keeps a
 // small pool of them (packPool), reused for every tensor and dropped when the build's setup job ends (cudaResident.pk).
@@ -349,9 +360,9 @@ func (r *cudaResident) streamW(h hostW) cudaWQ {
 // scratch (stagePackWords). A Q6_K row of an odd block count is not a whole number of words, so the row is counted rounded up.
 func kquantStageRows(rowBytes int) int { return max(1, stagePackWords/((rowBytes+3)/4)) }
 
-// streamKQuant is streamW for a native Q5_K or Q6_K weight (planKQuant): one byte buffer of the file's size, filled from the file's
-// rows in staging blocks. Q5_K rows are copied verbatim; Q6_K blocks are split into q6kPlanes, a block of rows landing in four
-// contiguous runs, one per plane.
+// streamKQuant is streamW for a native Q5_K, Q6_K or IQ3_S weight (planKQuant): one byte buffer of the file's size, filled from the
+// file's rows in staging blocks. Q5_K rows are copied verbatim; Q6_K and IQ3_S blocks are split into their planes (kquantPlanes),
+// a block of rows landing in one contiguous run a plane.
 func (r *cudaResident) streamKQuant(h hostW) cudaWQ {
 	w := cudaWQ{kind: h.kind, N: h.N, K: h.K, W: wbuf[uint8](r, h.nBytes)}
 	nSB := h.K / 256
@@ -366,27 +377,26 @@ func (r *cudaResident) streamKQuant(h hostW) cudaWQ {
 		}, func(st *packStage, r0, rows int) { r.recordUpload(gpu.Upload(w.W.At(r0*rb), st.outB)) })
 		return w
 	}
-	off := q6kPlaneOffsets(h.N * nSB)
-	width := [4]int{128, 64, 16, 2}
-	r.streamBlocks(h.N, kquantStageRows(nSB*210), func(st *packStage, r0, rows int) {
+	planes, bb, T := kquantPlanes[h.kind], map[string]int{"q6k": 210, "iq3s": 110}[h.kind], h.N*nSB
+	r.streamBlocks(h.N, kquantStageRows(nSB*bb), func(st *packStage, r0, rows int) {
 		nb := rows * nSB
-		b := st.bytes(nb * 210)
+		b := st.bytes(nb * bb)
 		for i := range rows {
 			src := h.row(r0 + i)
 			for k := range nSB {
-				blk, g := src[k*210:(k+1)*210], i*nSB+k
-				copy(b[g*128:], blk[:128])
-				copy(b[nb*128+g*64:], blk[128:192])
-				copy(b[nb*192+g*16:], blk[192:208])
-				copy(b[nb*208+g*2:], blk[208:210])
+				blk, g, at := src[k*bb:(k+1)*bb], i*nSB+k, 0
+				for _, p := range planes {
+					copy(b[at+g*p[1]:], blk[p[0]:p[0]+p[1]])
+					at += nb * p[1]
+				}
 			}
 		}
 		st.outB = b
 	}, func(st *packStage, r0, rows int) {
-		g0, nb, at := r0*nSB, rows*nSB, 0
-		for p := range 4 {
-			r.recordUpload(gpu.Upload(w.W.At(off[p]+g0*width[p]), st.outB[at:at+nb*width[p]]))
-			at += nb * width[p]
+		g0, nb, at, dst := r0*nSB, rows*nSB, 0, 0
+		for _, p := range planes {
+			r.recordUpload(gpu.Upload(w.W.At(dst+g0*p[1]), st.outB[at:at+nb*p[1]]))
+			at, dst = at+nb*p[1], dst+T*p[1]
 		}
 	})
 	return w
