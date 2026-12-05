@@ -17,7 +17,9 @@ func (r *cudaResident) bindQ4KTC() {
 	tiles := []struct {
 		dst  *Pipeline
 		name string
-	}{{&r.bQ4KTC16, "gemm_q4k_tc80_bm16"}, {&r.bQ4KTC32, "gemm_q4k_tc80_bm32"}, {&r.bQ4KTC64, "gemm_q4k_tc80_bm64"}}
+		// The 64-token tile is gemm_q4k_tc80v2: the same fold to the bit, its staging double-buffered (cp.async), 9% faster on a
+		// 27B's 17408x5120 and 33% on 5120x17408 at a 256-row pass (TestQ4KTC80v2_matchesV1). At 16 and 32 tokens v1 was faster.
+	}{{&r.bQ4KTC16, "gemm_q4k_tc80_bm16"}, {&r.bQ4KTC32, "gemm_q4k_tc80_bm32"}, {&r.bQ4KTC64, "gemm_q4k_tc80v2_bm64"}}
 	for _, t := range tiles {
 		pl, e := r.dev.NewComputePipeline(mod, t.name)
 		if e != nil {
