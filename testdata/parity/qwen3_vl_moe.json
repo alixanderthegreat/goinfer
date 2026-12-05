@@ -15,7 +15,7 @@
   "programs": [
     "testdata/qwen3vlmoe-tiny"
   ],
-  "deps_hash": "sha256:631a98d2f62e3664936018deae7cd5b6d796c507c91e33a84833f59d9c49ae21",
+  "deps_hash": "sha256:519aaac13cf0040e77ee80d015e7969d282e5d0d2f9ae0da0f2f97d43b1908b6",
   "status": "experimental",
   "validated_at": "936d2f49",
   "date": "2026-10-09",
