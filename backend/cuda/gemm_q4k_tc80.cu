@@ -514,6 +514,9 @@ extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32) gemm_iq3s_tc80_bm64(
 __device__ __forceinline__ void q4tc_cp16(unsigned dst, const void* src, bool ok) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(ok ? 16 : 0));
 }
+__device__ __forceinline__ void q4tc_cp4(unsigned dst, const void* src, bool ok) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(dst), "l"(src), "r"(ok ? 4 : 0));
+}
 __device__ __forceinline__ void q4tc_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N_>
 __device__ __forceinline__ void q4tc_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N_)); }
@@ -830,3 +833,209 @@ Q4TC5(gemm_q4k_tc80v5_bm64, 64, 3)
 Q4TC5(gemm_q4k_tc80v5_bm64b2, 64, 2)
 Q4TC5(gemm_q4k_tc80v5_bm32, 32, 4)
 #undef Q4TC5
+
+// ---- K256: per-256 activations for the q4k prefill GEMM (#86's open step) ----
+//
+// gemm_q4k_tc80v5 spends ~52% of its instructions folding each 32-group's exact int32 dot into fp32 (ncu: IMMA 2.3%): the
+// per-32 activation scale makes every group's dot a float of its own. Quantizing a token's activations per 256 (one scale a
+// Q4_K block, llama.cpp's q8_K for these weights) moves the group's weight scale into the integer domain:
+//
+//   dst[m,n] = sum_b s_b[m] * ( d_b[n] * sum_g sc_g[n]*dot_g  -  dmin_b[n] * sum_g mn_g[n]*isum_g[m] )
+//
+// with isum_g the group's int8 code sum. Per output and group: one IMAD for the dot, one for the minimum; one float fold a block.
+// It is a fidelity change against the per-32 path (coarser activations), so it is its own kernel, gated on its own.
+
+// quant_k256_batched: row m of x [M, K] (K a multiple of 256) to int8 codes q [M, K/4 words], one scale a 256-block
+// s [M, K/256], and each 32-group's code sum isum [M, K/32]. grid.x = M, blockDim 256: thread t holds element 256·b + t.
+extern "C" __global__ void __launch_bounds__(256) quant_k256_batched(const float* __restrict__ x, int K, int* __restrict__ q,
+                                                                    float* __restrict__ s, int* __restrict__ isum, int M) {
+    __shared__ float red[8];
+    const int m = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int nSB = K / 256;
+    const float* xr = x + (long)m * K;
+    for (int b = 0; b < nSB; b++) {
+        const float v = xr[b * 256 + t];
+        float ma = fabsf(v);
+        for (int o = 16; o > 0; o >>= 1) ma = fmaxf(ma, __shfl_xor_sync(0xffffffffu, ma, o));
+        if (lane == 0) red[w] = ma;
+        __syncthreads();
+        float bm = red[0];
+        for (int i = 1; i < 8; i++) bm = fmaxf(bm, red[i]);
+        __syncthreads();
+        const float sc = bm / 127.f;
+        const float inv = sc > 0.f ? 1.f / sc : 0.f;
+        int c = __float2int_rn(v * inv);
+        c = max(-127, min(127, c));
+        int sum = c;
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        int packed = 0;
+        for (int k = 0; k < 4; k++) packed |= (__shfl_sync(0xffffffffu, c, (4 * lane + k) & 31) & 0xff) << (8 * k);
+        if (lane < 8) q[(long)m * (K / 4) + b * 64 + w * 8 + lane] = packed;
+        if (lane == 0) isum[(long)m * (K / 32) + b * 8 + w] = sum;
+        if (t == 0) s[(long)m * nSB + b] = sc;
+    }
+}
+
+template <int BM>
+__device__ __forceinline__ void gemm_q4k_tc80k_impl(const unsigned int* __restrict__ W, const int* __restrict__ A,
+                                                    const float* __restrict__ aS256, const int* __restrict__ aSum,
+                                                    const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst,
+                                                    int accum) {
+    static_assert(BM % 16 == 0, "token tiles go in ldmatrix.x4 pairs of 8");
+    constexpr int NT = BM / 8;
+    constexpr int T = TQ_WARPS * 32;
+    __shared__ __align__(128) unsigned char Ws[2][TQ_BN * TQ5_WS];
+    __shared__ __align__(128) unsigned char As[2][BM * TQ5_AS];
+    __shared__ __align__(16) uint4 Hs[2][TQ_BN];
+    __shared__ __align__(16) int Is[2][BM][4];  // a stage's four group code sums a token
+    __shared__ __align__(16) float Sb[2][BM];   // a block's scale a token, by block parity
+
+    const int n0 = blockIdx.x * TQ_BN;
+    const int m0 = blockIdx.y * BM;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int lr = lane >> 2, tig = lane & 3;
+    const int nG = nSB * 8;
+    const int S = nSB * 2;
+    const int w0 = warp * 16 + lr, w1 = w0 + 8;
+
+    float acc[NT][4];
+    int idot[NT][4], imin[NT][4];
+#pragma unroll
+    for (int j = 0; j < NT; j++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) acc[j][e] = 0.f, idot[j][e] = 0, imin[j][e] = 0;
+
+    auto issue = [&](int s) {
+        const int buf = s & 1, b = s >> 1, half = s & 1;
+        for (int c = threadIdx.x; c < TQ_BN * 4; c += T) {
+            const int r = c >> 2, q = c & 3;
+            const bool ok = n0 + r < N;
+            q4tc_cp16(q4tc_smem_u32(&Ws[buf][q4tc5_wsw(r, q)]), W + ((long)(ok ? n0 + r : 0) * nSB + b) * 36 + 4 + half * 16 + q * 4, ok);
+        }
+        if (half == 0) {
+            for (int r = threadIdx.x; r < TQ_BN; r += T) {
+                const bool ok = n0 + r < N;
+                q4tc_cp16(q4tc_smem_u32(&Hs[b & 1][r]), W + ((long)(ok ? n0 + r : 0) * nSB + b) * 36, ok);
+            }
+            for (int r = threadIdx.x; r < BM; r += T) {
+                const bool ok = m0 + r < M;
+                q4tc_cp4(q4tc_smem_u32(&Sb[b & 1][r]), aS256 + (long)(ok ? m0 + r : 0) * nSB + b, ok);
+            }
+        }
+        for (int c = threadIdx.x; c < BM * 8; c += T) {
+            const int r = c >> 3, q = c & 7;
+            const bool ok = m0 + r < M;
+            q4tc_cp16(q4tc_smem_u32(&As[buf][q4tc5_asw(r, q)]), A + (long)(ok ? m0 + r : 0) * (nSB * 64) + b * 64 + half * 32 + q * 4, ok);
+        }
+        for (int r = threadIdx.x; r < BM; r += T) {
+            const bool ok = m0 + r < M;
+            q4tc_cp16(q4tc_smem_u32(&Is[buf][r][0]), aSum + (long)(ok ? m0 + r : 0) * nG + b * 8 + half * 4, ok);
+        }
+        q4tc_commit();
+    };
+
+    issue(0);
+#pragma unroll 1
+    for (int s = 0; s < S; s++) {
+        const int buf = s & 1, b = s >> 1, half = s & 1;
+        if (s + 1 < S) {
+            issue(s + 1);
+            q4tc_wait<1>();
+        } else {
+            q4tc_wait<0>();
+        }
+        __syncthreads();
+        const uint4 h0 = Hs[b & 1][w0], h1 = Hs[b & 1][w1];
+        const unsigned wsBase = q4tc_smem_u32(&Ws[buf][0]), asBase = q4tc_smem_u32(&As[buf][0]);
+        int mq0[4], mq1[4];
+#pragma unroll 1
+        for (int gg = 0; gg < 4; gg++) {
+            const int g = half * 4 + gg;
+            int sc0, sc1, mm;
+            q4tc_scale_min(g, h0.y, h0.z, h0.w, &sc0, &mm);
+            mq0[0] = mm;
+            q4tc_scale_min(g, h1.y, h1.z, h1.w, &sc1, &mm);
+            mq1[0] = mm;
+            unsigned a0, a1, a2, a3;
+            {
+                const int row = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int chunk = (gg >> 1) * 2 + (lane >> 4);
+                q4tc_ldsm_x4(a0, a1, a2, a3, wsBase + q4tc5_wsw(row, chunk));
+                const int sh = (gg & 1) * 4;
+                a0 = (a0 >> sh) & 0x0F0F0F0Fu;
+                a1 = (a1 >> sh) & 0x0F0F0F0Fu;
+                a2 = (a2 >> sh) & 0x0F0F0F0Fu;
+                a3 = (a3 >> sh) & 0x0F0F0F0Fu;
+            }
+#pragma unroll
+            for (int j = 0; j < NT; j += 2) {
+                unsigned b0, b1, b2, b3;
+                {
+                    const int row = (j + (lane >> 4)) * 8 + (lane & 7);
+                    const int chunk = gg * 2 + ((lane >> 3) & 1);
+                    q4tc_ldsm_x4(b0, b1, b2, b3, asBase + q4tc5_asw(row, chunk));
+                }
+                int c0[4], c1[4];
+                q4tc_mma(c0, a0, a1, a2, a3, b0, b1);
+                q4tc_mma(c1, a0, a1, a2, a3, b2, b3);
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    const int jj = j + h;
+                    const int* c = h ? c1 : c0;
+                    const int t0 = jj * 8 + tig * 2;
+                    const int i0 = Is[buf][t0][gg], i1 = Is[buf][t0 + 1][gg];
+                    idot[jj][0] += c[0] * sc0;
+                    idot[jj][1] += c[1] * sc0;
+                    idot[jj][2] += c[2] * sc1;
+                    idot[jj][3] += c[3] * sc1;
+                    imin[jj][0] += mq0[0] * i0;
+                    imin[jj][1] += mq0[0] * i1;
+                    imin[jj][2] += mq1[0] * i0;
+                    imin[jj][3] += mq1[0] * i1;
+                }
+            }
+        }
+        if (half == 1) {
+            // the block's fold: one float step a block for each output
+            const float d0 = __half2float(__ushort_as_half((unsigned short)(h0.x & 0xffffu)));
+            const float dm0 = __half2float(__ushort_as_half((unsigned short)(h0.x >> 16)));
+            const float d1 = __half2float(__ushort_as_half((unsigned short)(h1.x & 0xffffu)));
+            const float dm1 = __half2float(__ushort_as_half((unsigned short)(h1.x >> 16)));
+#pragma unroll
+            for (int jj = 0; jj < NT; jj++) {
+                const int t0 = jj * 8 + tig * 2;
+                const float s0 = Sb[b & 1][t0], s1 = Sb[b & 1][t0 + 1];
+                acc[jj][0] = __fmaf_rn(__int2float_rn(idot[jj][0]), d0 * s0, __fmaf_rn(__int2float_rn(imin[jj][0]), -(dm0 * s0), acc[jj][0]));
+                acc[jj][1] = __fmaf_rn(__int2float_rn(idot[jj][1]), d0 * s1, __fmaf_rn(__int2float_rn(imin[jj][1]), -(dm0 * s1), acc[jj][1]));
+                acc[jj][2] = __fmaf_rn(__int2float_rn(idot[jj][2]), d1 * s0, __fmaf_rn(__int2float_rn(imin[jj][2]), -(dm1 * s0), acc[jj][2]));
+                acc[jj][3] = __fmaf_rn(__int2float_rn(idot[jj][3]), d1 * s1, __fmaf_rn(__int2float_rn(imin[jj][3]), -(dm1 * s1), acc[jj][3]));
+#pragma unroll
+                for (int e = 0; e < 4; e++) idot[jj][e] = 0, imin[jj][e] = 0;
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int j = 0; j < NT; j++) {
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int n = n0 + warp * 16 + lr + (e >> 1) * 8;
+            const int m = m0 + j * 8 + tig * 2 + (e & 1);
+            if (n >= N || m >= M) continue;
+            const float val = acc[j][e] + (bias ? bias[n] : 0.f);
+            dst[(long)m * N + n] = accum ? dst[(long)m * N + n] + val : val;
+        }
+    }
+}
+
+#define Q4TCK(name, BM, MINB)                                                                                               \
+    extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32, MINB) name(                                                \
+        const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS256,                    \
+        const int* __restrict__ aSum, const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst,      \
+        int accum) {                                                                                                         \
+        gemm_q4k_tc80k_impl<BM>(W, A, aS256, aSum, bias, N, nSB, M, dst, accum);                                           \
+    }
+Q4TCK(gemm_q4k_tc80k_bm64, 64, 2)
+Q4TCK(gemm_q4k_tc80k_bm32, 32, 3)
+#undef Q4TCK

@@ -1444,3 +1444,227 @@ func TestQ4KTC80v2_matchesV1(t *testing.T) {
 		}
 	}
 }
+
+// q4kHostWeight is g32TestWeight's q4k weight kept on the host as well: N rows of K/256 Q4_K blocks (36 words each).
+func q4kHostWeight(rf *cudaResident, rng *rand.Rand, N, K int) (cudaWQ, []uint32) {
+	nSB := K / 256
+	w := make([]uint32, N*nSB*36)
+	for i := range w {
+		w[i] = rng.Uint32()
+	}
+	half := func() uint32 { return uint32(0x1400 + rng.Intn(0x0c00)) }
+	for b := 0; b < N*nSB; b++ {
+		w[b*36] = half() | half()<<16
+	}
+	return cudaWQ{kind: "q4k", N: N, K: K, W: rf.tupu32(w)}, w
+}
+
+func f16ToF64(h uint32) float64 {
+	sign, exp, frac := (h>>15)&1, (h>>10)&0x1f, h&0x3ff
+	var v float64
+	switch exp {
+	case 0:
+		v = float64(frac) / 1024 * math.Pow(2, -14)
+	default:
+		v = (1 + float64(frac)/1024) * math.Pow(2, float64(exp)-15)
+	}
+	if sign == 1 {
+		v = -v
+	}
+	return v
+}
+
+// q4kRowF64 dequantizes weight row n (ggml's Q4_K: w = d·sc·q − dmin·m by 32-group).
+func q4kRowF64(w []uint32, n, K int) []float64 {
+	nSB := K / 256
+	out := make([]float64, K)
+	for b := 0; b < nSB; b++ {
+		blk := w[(n*nSB+b)*36 : (n*nSB+b)*36+36]
+		d, dmin := f16ToF64(blk[0]&0xffff), f16ToF64(blk[0]>>16)
+		byteAt := func(i int) uint32 { return (blk[1+i/4] >> (8 * uint(i%4))) & 0xff }
+		for g := 0; g < 8; g++ {
+			var sc, m uint32
+			if g < 4 {
+				sc, m = byteAt(g)&63, byteAt(g+4)&63
+			} else {
+				hi := byteAt(g + 4)
+				sc = (hi & 0x0f) | ((byteAt(g-4) >> 6) << 4)
+				m = (hi >> 4) | ((byteAt(g) >> 6) << 4)
+			}
+			j, upper := g/2, g%2
+			for i := 0; i < 32; i++ {
+				qb := (blk[4+(32*j+i)/4] >> (8 * uint((32*j+i)%4))) & 0xff
+				q := qb & 0x0f
+				if upper == 1 {
+					q = qb >> 4
+				}
+				out[b*256+g*32+i] = d*float64(sc)*float64(q) - dmin*float64(m)
+			}
+		}
+	}
+	return out
+}
+
+// TestQ4KTC80K256_fidelityAndSpeed (GOINFER_K256=1): the per-256 activation path (quant_k256_batched + gemm_q4k_tc80k) against a
+// float64 reference of the same Q4_K weights and float activations, beside today's per-32 path (quantG32 + gemm_q4k_tc80v5):
+// each path's relative RMS and worst error, with and without activation outliers; then both timed at a 27B's shapes.
+func TestQ4KTC80K256_fidelityAndSpeed(t *testing.T) {
+	if os.Getenv("GOINFER_K256") == "" {
+		t.Skip("GOINFER_K256 is not set")
+	}
+	_, rf := prefillG32Rig(t)
+	var v5, k64, kq Pipeline
+	if err := rf.do(func() error {
+		mod, e := rf.dev.CompileLibrary(gemmQ4KTC80PTX)
+		if e != nil {
+			return e
+		}
+		for _, p := range []struct {
+			dst  *Pipeline
+			name string
+		}{{&v5, "gemm_q4k_tc80v5_bm64"}, {&k64, "gemm_q4k_tc80k_bm64"}, {&kq, "quant_k256_batched"}} {
+			if *p.dst, e = rf.dev.NewComputePipeline(mod, p.name); e != nil {
+				return fmt.Errorf("%s: %w", p.name, e)
+			}
+			regs, _ := rawFunc(*p.dst).Attribute(gc.FuncAttrNumRegs)
+			local, _ := rawFunc(*p.dst).Attribute(gc.FuncAttrLocalSizeBytes)
+			t.Logf("%-22s %3d registers, %d bytes local", p.name, regs, local)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rng := rand.New(rand.NewSource(41))
+	type shape struct{ N, K int }
+	for _, sz := range []shape{{1024, 5120}, {17408, 5120}, {5120, 17408}, {6144, 5120}} {
+		err := rf.do(func() error {
+			const M = 256
+			wt, host := q4kHostWeight(rf, rng, sz.N, sz.K)
+			nSB, nG := sz.K/256, sz.K/32
+			run := func(x []float32) (p32, pk []float32, err error) {
+				xb := rf.tup32(x)
+				aq, as := rf.ti(M*sz.K/4), rf.tf(M*rf.actScaleLen(sz.K))
+				if e := rf.launch(rf.bQuant, LaunchConfig{GridX: M, GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 4},
+					Arg(xb), gpu.ArgValue(int32(sz.K)), Arg(aq), Arg(as), gpu.ArgValue(int32(M))); e != nil {
+					return nil, nil, e
+				}
+				kq8, ks, ksum := rf.ti(M*sz.K/4), rf.tf(M*nSB), rf.ti(M*nG)
+				if e := rf.launch(kq, LaunchConfig{GridX: M, GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+					Arg(xb), gpu.ArgValue(int32(sz.K)), Arg(kq8), Arg(ks), Arg(ksum), gpu.ArgValue(int32(M))); e != nil {
+					return nil, nil, e
+				}
+				d32, dk := rf.tf(M*sz.N), rf.tf(M*sz.N)
+				cfg := LaunchConfig{GridX: uint32((sz.N + 63) / 64), GridY: M / 64, GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1}
+				if e := rf.launch(v5, cfg, Arg(wt.W), Arg(aq), Arg(as), ArgNull(), gpu.ArgValue(int32(sz.N)), gpu.ArgValue(int32(nSB)),
+					gpu.ArgValue(int32(M)), Arg(d32), gpu.ArgValue(int32(0))); e != nil {
+					return nil, nil, e
+				}
+				if e := rf.launch(k64, cfg, Arg(wt.W), Arg(kq8), Arg(ks), Arg(ksum), ArgNull(), gpu.ArgValue(int32(sz.N)), gpu.ArgValue(int32(nSB)),
+					gpu.ArgValue(int32(M)), Arg(dk), gpu.ArgValue(int32(0))); e != nil {
+					return nil, nil, e
+				}
+				if e := rf.stream.Sync(); e != nil {
+					return nil, nil, e
+				}
+				p32, pk = make([]float32, M*sz.N), make([]float32, M*sz.N)
+				if e := gpu.Download(d32, p32); e != nil {
+					return nil, nil, e
+				}
+				return p32, pk, gpu.Download(dk, pk)
+			}
+			if sz.N <= 1024 {
+				rows := make([][]float64, sz.N)
+				for n := range rows {
+					rows[n] = q4kRowF64(host, n, sz.K)
+				}
+				for _, c := range []struct {
+					name string
+					x    []float32
+				}{{"normal activations", func() []float32 {
+					f := make([]float32, M*sz.K)
+					for i := range f {
+						f[i] = float32(rng.NormFloat64())
+					}
+					return f
+				}()}, {"with 1-in-97 outliers x40", g32Floats(rng, M*sz.K, 1)}} {
+					p32, pk, e := run(c.x)
+					if e != nil {
+						return e
+					}
+					// float64 reference on 64 token rows (all N): sum over k of w·x
+					var se32, sek, sref, w32, wk float64
+					for m := 0; m < M; m += 4 {
+						for n := 0; n < sz.N; n++ {
+							row := rows[n]
+							var ref float64
+							for k := 0; k < sz.K; k++ {
+								ref += row[k] * float64(c.x[m*sz.K+k])
+							}
+							e32, ek := float64(p32[m*sz.N+n])-ref, float64(pk[m*sz.N+n])-ref
+							se32, sek, sref = se32+e32*e32, sek+ek*ek, sref+ref*ref
+							w32, wk = math.Max(w32, math.Abs(e32)), math.Max(wk, math.Abs(ek))
+						}
+					}
+					rms := math.Sqrt(sref / float64(M/4*sz.N))
+					t.Logf("N=%d K=%d, %s: relative RMS error per-32 %.3e, per-256 %.3e (%.2fx); worst |err|/RMS(ref) per-32 %.3f, per-256 %.3f",
+						sz.N, sz.K, c.name, math.Sqrt(se32/sref), math.Sqrt(sek/sref), math.Sqrt(sek/se32), w32/rms, wk/rms)
+				}
+				return nil
+			}
+			// speed at a 27B's shapes
+			xb := rf.tup32(g32Floats(rng, M*sz.K, 1))
+			aq, as := rf.ti(M*sz.K/4), rf.tf(M*rf.actScaleLen(sz.K))
+			kq8, ks, ksum := rf.ti(M*sz.K/4), rf.tf(M*nSB), rf.ti(M*nG)
+			dst := rf.tf(M * sz.N)
+			cfg := LaunchConfig{GridX: uint32((sz.N + 63) / 64), GridY: M / 64, GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1}
+			arms := []func() error{
+				func() error {
+					return rf.launch(rf.bQuant, LaunchConfig{GridX: M, GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 4},
+						Arg(xb), gpu.ArgValue(int32(sz.K)), Arg(aq), Arg(as), gpu.ArgValue(int32(M)))
+				},
+				func() error {
+					return rf.launch(kq, LaunchConfig{GridX: M, GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+						Arg(xb), gpu.ArgValue(int32(sz.K)), Arg(kq8), Arg(ks), Arg(ksum), gpu.ArgValue(int32(M)))
+				},
+				func() error {
+					return rf.launch(v5, cfg, Arg(wt.W), Arg(aq), Arg(as), ArgNull(), gpu.ArgValue(int32(sz.N)), gpu.ArgValue(int32(nSB)),
+						gpu.ArgValue(int32(M)), Arg(dst), gpu.ArgValue(int32(0)))
+				},
+				func() error {
+					return rf.launch(k64, cfg, Arg(wt.W), Arg(kq8), Arg(ks), Arg(ksum), ArgNull(), gpu.ArgValue(int32(sz.N)), gpu.ArgValue(int32(nSB)),
+						gpu.ArgValue(int32(M)), Arg(dst), gpu.ArgValue(int32(0)))
+				},
+			}
+			best := make([]time.Duration, len(arms))
+			for range 5 {
+				for i, f := range arms {
+					if e := f(); e != nil {
+						return e
+					}
+					if e := rf.stream.Sync(); e != nil {
+						return e
+					}
+					t0 := time.Now()
+					for range 20 {
+						if e := f(); e != nil {
+							return e
+						}
+					}
+					if e := rf.stream.Sync(); e != nil {
+						return e
+					}
+					if d := time.Since(t0) / 20; best[i] == 0 || d < best[i] {
+						best[i] = d
+					}
+				}
+			}
+			us := func(d time.Duration) float64 { return float64(d.Nanoseconds()) / 1e3 }
+			t.Logf("N=%5d K=%5d M=256: quant per-32 %.1f µs, per-256 %.1f µs | gemm v5 %.1f µs, k256 %.1f µs (%.2fx)",
+				sz.N, sz.K, us(best[0]), us(best[1]), us(best[2]), us(best[3]), float64(best[2])/float64(best[3]))
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
