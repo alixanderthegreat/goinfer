@@ -17,7 +17,7 @@
   "programs": [
     "testdata/bailing_hybrid-tiny"
   ],
-  "deps_hash": "sha256:c911bc92a78fa2de4d30a55c071fb6a1029c8c0b90fad2d6ce6b714de30abe4f",
+  "deps_hash": "sha256:d714ad17e8ab74c61b83597dec1cbb47862cfc8b4d7738bcb33fce58f54c1316",
   "status": "validated",
   "validated_at": "909f42803",
   "date": "2026-12-05",
