@@ -1444,3 +1444,144 @@ func TestQ4KTC80v2_matchesV1(t *testing.T) {
 		}
 	}
 }
+
+// TestDeltaRuleSmem_matchesDeltaRule: delta_rule_smem (state rows staged through shared memory) runs delta_rule's FMA chains per
+// row unchanged, so the updated state and the output are bit-identical to delta_rule's, at a 27B's 48x128x128 and at small
+// shapes, for each rows-a-block. With GOINFER_G32_SHAPE_SPEED set it times both at the 27B's shape.
+func TestDeltaRuleSmem_matchesDeltaRule(t *testing.T) {
+	_, rf := prefillG32Rig(t)
+	var old, smem Pipeline
+	if err := rf.do(func() error {
+		mod, e := rf.dev.CompileLibrary(deltaNetPTX)
+		if e != nil {
+			return e
+		}
+		if old, e = rf.dev.NewComputePipeline(mod, "delta_rule"); e != nil {
+			return e
+		}
+		smem, e = rf.dev.NewComputePipeline(mod, "delta_rule_smem")
+		return e
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rng := rand.New(rand.NewSource(53))
+	for _, sh := range []struct{ nv, nk, hk, hv int }{{48, 16, 128, 128}, {4, 2, 64, 64}, {6, 6, 32, 128}} {
+		err := rf.do(func() error {
+			rep := sh.nv / sh.nk
+			keyDim, valueDim := sh.nk*sh.hk, sh.nv*sh.hv
+			vBase := 2 * keyDim
+			unit := func(n int) []float32 {
+				f := make([]float32, n)
+				for i := range f {
+					f[i] = float32(rng.NormFloat64()) / float32(math.Sqrt(float64(sh.hk)))
+				}
+				return f
+			}
+			qn, kn := rf.tup32(unit(keyDim)), rf.tup32(unit(keyDim))
+			conv := make([]float32, vBase+valueDim)
+			copy(conv[vBase:], g32Floats(rng, valueDim, 1))
+			cv := rf.tup32(conv)
+			hp := make([]float32, 2*sh.nv)
+			for h := 0; h < sh.nv; h++ {
+				hp[2*h], hp[2*h+1] = float32(rng.Float64()), float32(0.5+0.5*rng.Float64())
+			}
+			headP := rf.tup32(hp)
+			st0 := g32Floats(rng, valueDim*sh.hk, 0.1)
+			args := func(state, y Buffer) []KernelArg {
+				return []KernelArg{Arg(qn), Arg(kn), Arg(cv), Arg(headP), Arg(state), Arg(y), gpu.ArgValue(int32(sh.nv)),
+					gpu.ArgValue(int32(sh.hk)), gpu.ArgValue(int32(sh.hv)), gpu.ArgValue(int32(rep)), gpu.ArgValue(int32(vBase))}
+			}
+			sA, yA := rf.tup32(st0), rf.tf(valueDim)
+			for step := 0; step < 3; step++ { // three steps: the state carries
+				if e := rf.launch(old, g1cfg(valueDim, 128), args(sA, yA)...); e != nil {
+					return e
+				}
+			}
+			wantS, wantY := make([]float32, len(st0)), make([]float32, valueDim)
+			if e := rf.stream.Sync(); e != nil {
+				return e
+			}
+			if e := gpu.Download(sA, wantS); e != nil {
+				return e
+			}
+			if e := gpu.Download(yA, wantY); e != nil {
+				return e
+			}
+			smemCfg := func(rb int) LaunchConfig {
+				return LaunchConfig{GridX: uint32(valueDim / rb), GridY: 1, GridZ: 1, BlockX: uint32(rb), BlockY: 1, BlockZ: 1,
+					SharedMemBytes: uint32((rb*(sh.hk+1) + 2*sh.hk) * 4)}
+			}
+			for _, rb := range []int{16, 32, 64, 128} {
+				if sh.hv%rb != 0 || (rb*(sh.hk+1)+2*sh.hk)*4 > 48<<10 {
+					continue // the default dynamic shared memory limit
+				}
+				sB, yB := rf.tup32(st0), rf.tf(valueDim)
+				for step := 0; step < 3; step++ {
+					if e := rf.launch(smem, smemCfg(rb), args(sB, yB)...); e != nil {
+						return e
+					}
+				}
+				gotS, gotY := make([]float32, len(st0)), make([]float32, valueDim)
+				if e := rf.stream.Sync(); e != nil {
+					return e
+				}
+				if e := gpu.Download(sB, gotS); e != nil {
+					return e
+				}
+				if e := gpu.Download(yB, gotY); e != nil {
+					return e
+				}
+				if j := sameBits32(wantS, gotS); j >= 0 {
+					t.Errorf("nv=%d hk=%d hv=%d rows %d: state[%d] delta_rule %v, smem %v", sh.nv, sh.hk, sh.hv, rb, j, wantS[j], gotS[j])
+				}
+				if j := sameBits32(wantY, gotY); j >= 0 {
+					t.Errorf("nv=%d hk=%d hv=%d rows %d: y[%d] delta_rule %v, smem %v", sh.nv, sh.hk, sh.hv, rb, j, wantY[j], gotY[j])
+				}
+			}
+			t.Logf("nv=%d nk=%d hk=%d hv=%d: delta_rule_smem equals delta_rule to the bit over three steps", sh.nv, sh.nk, sh.hk, sh.hv)
+			if os.Getenv("GOINFER_G32_SHAPE_SPEED") == "" || sh.nv != 48 {
+				return nil
+			}
+			timeIt := func(cfg LaunchConfig, pl Pipeline) (time.Duration, error) {
+				s := rf.tup32(st0)
+				best := time.Duration(0)
+				for range 5 {
+					if e := rf.stream.Sync(); e != nil {
+						return 0, e
+					}
+					t0 := time.Now()
+					for range 100 {
+						if e := rf.launch(pl, cfg, args(s, yA)...); e != nil {
+							return 0, e
+						}
+					}
+					if e := rf.stream.Sync(); e != nil {
+						return 0, e
+					}
+					if d := time.Since(t0) / 100; best == 0 || d < best {
+						best = d
+					}
+				}
+				return best, nil
+			}
+			line := "nv=48 hk=128 hv=128 µs:"
+			d, e := timeIt(g1cfg(valueDim, 128), old)
+			if e != nil {
+				return e
+			}
+			line += fmt.Sprintf(" delta_rule %.1f", float64(d.Nanoseconds())/1e3)
+			for _, rb := range []int{16, 32, 64} {
+				d, e := timeIt(smemCfg(rb), smem)
+				if e != nil {
+					return e
+				}
+				line += fmt.Sprintf(" | smem rows %d: %.1f", rb, float64(d.Nanoseconds())/1e3)
+			}
+			t.Log(line)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
