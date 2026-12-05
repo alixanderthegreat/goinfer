@@ -654,6 +654,8 @@ func (s *buildState) bindFamilyState(r *cudaResident) error {
 		loadD(&r.dnGates, "delta_gates")
 		loadD(&r.dnNorm, "delta_norm")
 		loadD(&r.dnRule, "delta_rule")
+		// Optional: without it (a zero pipeline) decode keeps delta_rule, the same bits slower.
+		r.dnRuleSmem, _ = r.dev.NewComputePipeline(dmod, "delta_rule_smem")
 		loadD(&r.dnGNorm, "delta_gnorm")
 		// Row-batched twins for prompt prefill.
 		loadD(&r.dnConvRows, "delta_conv_rows")

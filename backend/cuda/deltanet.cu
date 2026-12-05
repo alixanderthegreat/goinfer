@@ -597,3 +597,54 @@ extern "C" __global__ void __launch_bounds__(128) delta_rule_rows_128_spec(
         }
     }
 }
+
+// delta_rule_smem: delta_rule with its state rows staged through shared memory. delta_rule gives each thread a contiguous row
+// of hk floats, so a warp's loads land hk·4 bytes apart (512 at hk=128: 32 cache lines a load), and it reads and writes the
+// whole state twice (one pass for the decay and kv dot, one for the update and the output); at a 27B's 48x128x128 state it
+// ran ~63 µs a layer, ~100 GB/s. Here a block of RB = blockDim.x threads owns RB consecutive rows of one value head: it loads
+// them coalesced into shared memory (row stride hk+1, so a thread walking its own row hits its own bank), with the head's k
+// and q, runs delta_rule's two FMA chains per row unchanged from shared memory, and stores the rows back coalesced: the state
+// is read and written once. Every operation and its order per row is delta_rule's, so state and output are bit-identical to it.
+// Needs hv % blockDim.x == 0; dynamic shared memory (blockDim.x·(hk+1) + 2·hk) floats.
+extern "C" __global__ void delta_rule_smem(const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+                                           const float* __restrict__ headP, float* __restrict__ state, float* __restrict__ yout,
+                                           int nv, int hk, int hv, int rep, int vBase) {
+    extern __shared__ float sm[];
+    const int RB = blockDim.x, tid = threadIdx.x;
+    const int row0 = blockIdx.x * RB;
+    if (row0 >= nv * hv) return;
+    const int headV = row0 / hv, headK = headV / rep;
+    const int stride = hk + 1;
+    float* Ss = sm;
+    float* ks = sm + RB * stride;
+    float* qs = ks + hk;
+    float* slab = state + (size_t)row0 * hk;
+    for (int i = tid; i < RB * hk; i += RB) Ss[(i / hk) * stride + (i % hk)] = slab[i];
+    for (int i = tid; i < hk; i += RB) {
+        ks[i] = kn[headK * hk + i];
+        qs[i] = qn[headK * hk + i];
+    }
+    __syncthreads();
+    const int vd = row0 + tid - headV * hv;
+    const float beta = headP[headV * 2 + 0];
+    const float gt = headP[headV * 2 + 1];
+    float* S = Ss + tid * stride;
+    float kvdot = 0.f;
+#pragma unroll 8
+    for (int kd = 0; kd < hk; kd++) {
+        float s = __fmul_rn(S[kd], gt);
+        S[kd] = s;
+        kvdot = __fmaf_rn(s, ks[kd], kvdot);
+    }
+    const float delta = __fmul_rn(__fadd_rn(v[vBase + headV * hv + vd], -kvdot), beta);
+    float o = 0.f;
+#pragma unroll 8
+    for (int kd = 0; kd < hk; kd++) {
+        float s = __fmaf_rn(ks[kd], delta, S[kd]);
+        S[kd] = s;
+        o = __fmaf_rn(s, qs[kd], o);
+    }
+    yout[headV * hv + vd] = o;
+    __syncthreads();
+    for (int i = tid; i < RB * hk; i += RB) slab[i] = Ss[(i / hk) * stride + (i % hk)];
+}

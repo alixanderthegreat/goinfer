@@ -104,11 +104,18 @@ func (r *cudaResident) deltaNetMixer(Ly *cudaLayer, l int) error {
 		return e
 	}
 	// v is the conv output's third slice; vBase points at it rather than copying it out.
-	if e := r.launch(r.dnRule, g1cfg(dp.valueDim, 128),
-		Arg(r.dnQn), Arg(r.dnKn), Arg(r.dnConvOut), Arg(r.dnHeadP), Arg(Ly.dnState), Arg(r.dnCore),
+	ruleArgs := []KernelArg{Arg(r.dnQn), Arg(r.dnKn), Arg(r.dnConvOut), Arg(r.dnHeadP), Arg(Ly.dnState), Arg(r.dnCore),
 		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(int32(dp.hk)), gpu.ArgValue(int32(dp.hv)),
-		gpu.ArgValue(int32(dp.rep)), gpu.ArgValue(int32(2*dp.keyDim))); e != nil {
-		return e
+		gpu.ArgValue(int32(dp.rep)), gpu.ArgValue(int32(2 * dp.keyDim))}
+	var ruleErr error
+	if r.dnRuleSmemOK(dp.hk, dp.hv) {
+		ruleErr = r.launch(r.dnRuleSmem, LaunchConfig{GridX: uint32(dp.valueDim / dnRuleSmemRows), GridY: 1, GridZ: 1,
+			BlockX: dnRuleSmemRows, BlockY: 1, BlockZ: 1, SharedMemBytes: uint32(dnRuleSmemBytes(dp.hk))}, ruleArgs...)
+	} else {
+		ruleErr = r.launch(r.dnRule, g1cfg(dp.valueDim, 128), ruleArgs...)
+	}
+	if ruleErr != nil {
+		return ruleErr
 	}
 	if e := r.launch(r.dnGNorm, LaunchConfig{GridX: uint32(dp.nv), GridY: 1, GridZ: 1,
 		BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 128 * 4},
@@ -237,6 +244,9 @@ type dnetState struct {
 	// Gated-DeltaNet mixer (deltanet.ptx, its own module). Loaded only for that family; every other model leaves
 	// these zero and never dispatches them.
 	dnConv, dnGates, dnNorm, dnRule, dnGNorm Pipeline
+	// dnRuleSmem is delta_rule with its state rows staged through shared memory: bit-identical to dnRule and ~2.8x faster at a
+	// 27B's 48x128x128 state (65.5 -> 23.5 µs a layer); decode takes it when dnRuleSmemRows divides hv (dnRuleSmemOK).
+	dnRuleSmem Pipeline
 	// Row-batched twins of the five, for prompt prefill (prefillDeltaNetRows): one launch per layer covers M rows.
 	dnConvRows, dnGatesRows, dnNormRows, dnRuleRows, dnGNormRows Pipeline
 	dnRuleRows128                                                Pipeline // the scan with its state row in registers (hk == hv == 128)
@@ -254,4 +264,17 @@ type dnetState struct {
 	dnGq, dnGSc                                                                  Buffer // int8 activation + scale for the gated output's out_proj GEMV
 	dnQg                                                                         Buffer // [2*qDim] the fused [query ‖ gate] q_proj output, before the split
 	dnAGate                                                                      Buffer // [qDim] attention output gate (qGate layers)
+}
+
+// dnRuleSmemRows is delta_rule_smem's rows a block (state rows of one value head): 32 measured best at a 27B's 48x128x128 (16:
+// 26.0 µs, 32: 23.5, 64: 24.2; delta_rule 65.5).
+const dnRuleSmemRows = 32
+
+// dnRuleSmemBytes is delta_rule_smem's dynamic shared memory at hk: the block's rows at stride hk+1, then the head's k and q.
+func dnRuleSmemBytes(hk int) int { return (dnRuleSmemRows*(hk+1) + 2*hk) * 4 }
+
+// dnRuleSmemOK says decode's recurrence may take delta_rule_smem: it is bound, a block's rows stay in one value head, and its
+// shared memory fits the default 48 KB launch limit.
+func (r *cudaResident) dnRuleSmemOK(hk, hv int) bool {
+	return r.dnRuleSmem != (Pipeline{}) && hv%dnRuleSmemRows == 0 && dnRuleSmemBytes(hk) <= 48<<10
 }
