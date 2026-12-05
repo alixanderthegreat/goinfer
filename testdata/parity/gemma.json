@@ -11,11 +11,11 @@
   "programs": [
     "testdata/gemma1-tiny"
   ],
-  "deps_hash": "sha256:a40160b24fd8aa1bc0656b8dbc76fe3c459512a9a9aab8bc4b9b0d567808d214",
+  "deps_hash": "sha256:57911bf6d5d5c1dd54b359cba40adc82bfef713ff24d4fe6cc76c04ed4adc949",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 eager (gemma-2b-it; codegemma-2b and the Q8_0 GGUFs also checked)",
+  "validated_at": "9369452a6",
+  "date": "2026-12-05",
+  "reference": "refforward float64 (gemma-2b-it; codegemma-2b and the Q8_0 GGUFs also checked)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

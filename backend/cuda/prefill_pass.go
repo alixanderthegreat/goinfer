@@ -1033,17 +1033,16 @@ type prefillKernels struct {
 	// The per-32 rows GEMVs (prefill_g32.cu), bound with the per-32 quantizers into bRms/bQuant/bSw under actG32;
 	// prefillG32Ready says all of them loaded, and without it a per-32 load's prefill declines.
 	bQ5KRows, bQ6KRows, bIQ3SRows, bW8G32Rows Pipeline
-	// bQ4KRowsR1M8 / R4M4 / R4M8 are gemv_q4k_g32_rows at other tile shapes (rows a warp, activation rows a tile): the same
-	// per-element arithmetic, chosen by a pass's width (q4kRowsShape).
-	bQ4KRowsR1M8, bQ4KRowsR4M4, bQ4KRowsR4M8 Pipeline
-	// bQ4KRowsR4M16 is the same at 4 rows a warp and 16-row activation tiles: a pass from 9 rows on (q4kRowsShape).
+	// bQ4KRowsR4M16 is gemv_q4k_g32_rows at 4 rows a warp in 16-row tiles, for a pass from 9 rows (q4kRowsShape).
 	bQ4KRowsR4M16 Pipeline
-	// bQ4KRowsPF4 / PF8 are q4kRowsPF (the next pass's weights prefetched) at 2 rows a warp and 4- / 8-row tiles: a pass of 1 to 4
-	// and of 5 to 8 rows, a speculative verify's widths (q4kRowsShape, #82).
+	// bQ4KRowsPF4 / PF8 are the prefetching shapes (q4kRowsPF) at 2 rows a warp in 4- and 8-row tiles, for a pass of 1 to 4 and
+	// of 5 to 8 rows (q4kRowsShape).
 	bQ4KRowsPF4, bQ4KRowsPF8 Pipeline
 	// bQ4KRowsPP4 is q4kRowsPP, the persistent prefetching shape (2 rows a warp, 4-row tiles), launched as ppBlocksPerSM
-	// blocks a SM: a pass of 1 to 4 rows when the SM count is known (q4kRowsShape, #82).
+	// blocks a SM: a pass of 1 to 4 rows on a weight of at least ppMinWeights, when the SM count is known (q4kRowsShape).
 	bQ4KRowsPP4 Pipeline
+	// ppMin is the smallest weight (N·K) bQ4KRowsPP4 takes: ppMinWeightsFor(GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS), read when the shapes bind.
+	ppMin int
 	// bQ4KTC16 / 32 / 64 are gemm_q4k_tc80's token tiles, the q4k GEMM on the tensor cores (sm_80 and newer): bound only when
 	// GOINFER_CUDA_Q4K_TC asks (q4kTC) and the module loads. q4kTCPass says this pass may take them (choosePassKernels), and
 	// q4kTCLaunches counts their launches, so a test can prove which kernel a pass used.

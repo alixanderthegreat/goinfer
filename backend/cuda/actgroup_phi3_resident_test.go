@@ -242,25 +242,27 @@ func sameBits32(a, b []float32) int {
 // block, K from one super-block to the FFN width, with and without a bias, writing and accumulating. The batched quantizer
 // produces both arms' activations, so a quantizer difference cannot hide here; TestPrefillG32_quantizersMatchDecode checks it.
 //
-// Q4_K also runs at walkN rows, where a pass of 1 to 4 rows takes the persistent shape (q4kRowsShape) and its grid is too small
-// for one unit a warp: each warp walks two units or more, and its prefetch crosses from one unit to the next.
+// Q4_K also runs at walkN(K) rows, where a pass of 1 to 4 rows takes the persistent shape (q4kRowsShape: the weight is at least
+// ppMinWeights) and its grid is too small for one unit a warp: each warp walks two units or more, and its prefetch crosses from
+// one unit to the next.
 func TestPrefillG32_rowsMatchDecode(t *testing.T) {
 	_, rf := prefillG32Rig(t)
-	if pl, _, grid := rf.q4kRowsShape(4); pl != rf.bQ4KRowsPP4 || pl == (Pipeline{}) || grid == 0 {
-		t.Fatalf("a 4-row q4k pass does not take the persistent shape here (SM count %d): the walk below would not test it", rf.smCount)
-	}
-	// Two rows a warp, 8 warps a 256-thread block: walkN gives each warp of the persistent grid more than two units.
-	walkN := 2*(2*ppBlocksPerSM*rf.smCount*8) + 13
+	// Two rows a warp, 8 warps a 256-thread block: walkN gives each warp of the persistent grid more than two units, on a weight
+	// the persistent shape takes.
+	walkN := func(K int) int { return max(2*(2*ppBlocksPerSM*rf.smCount*8), (rf.ppMin+K-1)/K) + 13 }
 	rng := rand.New(rand.NewSource(7))
 	const maxM = 33
 	cases := 0
 	for _, K := range []int{256, 768, 3072, 8192} {
+		if pl, _, grid := rf.q4kRowsShape(4, walkN(K), K); pl != rf.bQ4KRowsPP4 || pl == (Pipeline{}) || grid == 0 {
+			t.Fatalf("a 4-row q4k pass at %dx%d does not take the persistent shape here (SM count %d): the walk would not test it", walkN(K), K, rf.smCount)
+		}
 		x := g32Floats(rng, maxM*K, 1)
-		for _, N := range []int{1, 15, 1001, walkN} {
+		for _, N := range []int{1, 15, 1001, walkN(K)} {
 			bias := g32Floats(rng, N, 0.5)
 			init := g32Floats(rng, maxM*N, 1)
 			for _, kind := range []string{"q4k", "q5k", "q6k", "iq3s", "int8"} {
-				if N == walkN && kind != "q4k" {
+				if N == walkN(K) && kind != "q4k" {
 					continue
 				}
 				err := rf.do(func() error {
@@ -320,20 +322,48 @@ func TestPrefillG32_rowsMatchDecode(t *testing.T) {
 // pass's default, gemv_q4k_g32_rows.
 var q4kRowsShapes = []struct {
 	name       string
-	R, T, grid int // grid: a persistent shape's block count (0: N at 8·R rows a block)
+	R, T, grid int // grid: a persistent shape's block count; 0: N at 8·R rows a block; ppGridProd: production's (q4kRowsShape)
 }{
-	{"gemv_q4k_g32_rows", 2, 8, 0}, {"gemv_q4k_g32_rows_r1m8", 1, 8, 0}, {"gemv_q4k_g32_rows_r4m4", 4, 4, 0},
-	{"gemv_q4k_g32_rows_r4m8", 4, 8, 0},
-	{"gemv_q4k_g32_rows_r1m16", 1, 16, 0}, {"gemv_q4k_g32_rows_r1m32", 1, 32, 0}, {"gemv_q4k_g32_rows_r2m16", 2, 16, 0},
-	{"gemv_q4k_g32_rows_r2m32", 2, 32, 0}, {"gemv_q4k_g32_rows_r4m16", 4, 16, 0},
+	{"gemv_q4k_g32_rows", 2, 8, 0}, {"gemv_q4k_g32_rows_r4m16", 4, 16, 0},
 	{"gemv_q4k_g32_rows_pf_r2m4", 2, 4, 0}, {"gemv_q4k_g32_rows_pf_r2m8", 2, 8, 0},
-	// pp_r2m4 at production's grid on a 36-SM card, and at 3 blocks, where each warp walks many units: the cross-unit prefetch.
-	{"gemv_q4k_g32_rows_pp_r2m4", 2, 4, 72}, {"gemv_q4k_g32_rows_pp_r2m4", 2, 4, 3},
+	// pp_r2m4 at production's grid, and at 3 blocks, where each warp walks many units: the cross-unit prefetch.
+	{"gemv_q4k_g32_rows_pp_r2m4", 2, 4, ppGridProd}, {"gemv_q4k_g32_rows_pp_r2m4", 2, 4, 3},
+}
+
+// ppGridProd marks a q4kRowsShapes entry that runs at the grid q4kRowsShape gives a persistent shape: ppBlocksPerSM a SM.
+const ppGridProd = -1
+
+// shapeGrid is the grid shape i of q4kRowsShapes launches over N rows on rf's device.
+func shapeGrid(rf *cudaResident, i, N int) int {
+	switch g := q4kRowsShapes[i].grid; {
+	case g == ppGridProd:
+		return ppBlocksPerSM * rf.smCount
+	case g > 0:
+		return g
+	}
+	rows := 8 * q4kRowsShapes[i].R
+	return (N + rows - 1) / rows
+}
+
+// shapeLabel is shape i's name without the common prefix, with its grid when it has one of its own.
+func shapeLabel(rf *cudaResident, i int) string {
+	sh := q4kRowsShapes[i]
+	name := strings.TrimPrefix(strings.TrimPrefix(sh.name, "gemv_q4k_g32_rows"), "_")
+	if name == "" {
+		name = "base"
+	}
+	if sh.grid != 0 {
+		name += fmt.Sprintf("@%d", shapeGrid(rf, i, 0))
+	}
+	return name
 }
 
 // q4kShapeLauncher loads every q4kRows shape from the embedded module and returns a launcher for shape i over M rows.
 func q4kShapeLauncher(t *testing.T, rf *cudaResident) func(i int, wt cudaWQ, aq, as Buffer, bias KernelArg, dst Buffer, M int, accum int32) error {
 	t.Helper()
+	if rf.smCount == 0 {
+		t.Fatal("the SM count is unread: the persistent shape's production grid (ppGridProd) is unknown")
+	}
 	var pl []Pipeline
 	err := rf.do(func() error {
 		mod, e := rf.dev.CompileLibrary(prefillG32PTX)
@@ -353,12 +383,7 @@ func q4kShapeLauncher(t *testing.T, rf *cudaResident) func(i int, wt cudaWQ, aq,
 		t.Fatal(err)
 	}
 	return func(i int, wt cudaWQ, aq, as Buffer, bias KernelArg, dst Buffer, M int, accum int32) error {
-		rows := 8 * q4kRowsShapes[i].R
-		grid := uint32((wt.N + rows - 1) / rows)
-		if g := q4kRowsShapes[i].grid; g > 0 {
-			grid = uint32(g)
-		}
-		cfg := LaunchConfig{GridX: grid, GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
+		cfg := LaunchConfig{GridX: uint32(shapeGrid(rf, i, wt.N)), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
 		return rf.launch(pl[i], cfg, Arg(wt.W), Arg(aq), Arg(as), bias, gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/256)),
 			gpu.ArgValue(int32(M)), Arg(dst), gpu.ArgValue(accum))
 	}
@@ -435,8 +460,110 @@ func TestPrefillG32_q4kShapesMatchDecode(t *testing.T) {
 	t.Logf("%d cases, every output bit-equal to the decode kernel's", cases)
 }
 
-// TestPrefillG32_q4kShapesSpeed is a diagnostic (GOINFER_G32_SHAPE_SPEED=1): each q4kRows shape's time at a 27B's projection
-// shapes for M = 1..8 and 16, against M launches of decode's gemv_q4k_g32, the floor a verify of M rows starts from.
+// TestPrefillG32_q4kRowsShapeTable pins q4kRowsShape's choice at each boundary: the pipeline, its rows a warp and its grid.
+// Every shape is bit-identical, so the equality tests cannot see a wrong boundary; this can.
+func TestPrefillG32_q4kRowsShapeTable(t *testing.T) {
+	_, rf := prefillG32Rig(t)
+	if rf.smCount == 0 {
+		t.Fatal("the SM count is unread: the persistent shape's rows cannot be checked")
+	}
+	pp, pf4, pf8, r16 := rf.bQ4KRowsPP4, rf.bQ4KRowsPF4, rf.bQ4KRowsPF8, rf.bQ4KRowsR4M16
+	for _, p := range []Pipeline{pp, pf4, pf8, r16} {
+		if p == (Pipeline{}) {
+			t.Fatal("a q4k rows shape is not bound")
+		}
+	}
+	if pp == pf4 || pp == pf8 || pp == r16 || pf4 == pf8 || pf4 == r16 || pf8 == r16 {
+		t.Fatal("two q4k rows shapes share a pipeline: the table below could not tell them apart")
+	}
+	// The table is the default floor's; the floor's knob has its own cases below.
+	floor := rf.ppMin
+	defer func() { rf.ppMin = floor }()
+	rf.ppMin = ppMinWeights
+	big, side := 17408, 5120 // a weight above ppMinWeights
+	wave := ppBlocksPerSM * rf.smCount
+	for _, c := range []struct {
+		name       string
+		M, N, K    int
+		sms        int
+		want       Pipeline
+		rows, grid int
+	}{
+		{"1 row, a large weight", 1, big, side, rf.smCount, pp, 2, wave},
+		{"4 rows, a large weight", 4, big, side, rf.smCount, pp, 2, wave},
+		{"4 rows, exactly ppMinWeights", 4, 8192, ppMinWeights / 8192, rf.smCount, pp, 2, wave},
+		{"4 rows, one row of K under ppMinWeights", 4, 8192, ppMinWeights/8192 - 1, rf.smCount, pf4, 2, 0},
+		{"1 row, a small weight", 1, 1024, side, rf.smCount, pf4, 2, 0},
+		{"4 rows, the SM count unread", 4, big, side, 0, pf4, 2, 0},
+		{"5 rows", 5, big, side, rf.smCount, pf8, 2, 0},
+		{"8 rows", 8, 1024, side, rf.smCount, pf8, 2, 0},
+		{"9 rows", 9, big, side, rf.smCount, r16, 4, 0},
+		{"16 rows, a small weight", 16, 1, 256, rf.smCount, r16, 4, 0},
+		{"256 rows", 256, big, side, rf.smCount, r16, 4, 0},
+	} {
+		sms := rf.smCount
+		rf.smCount = c.sms
+		pl, rows, grid := rf.q4kRowsShape(c.M, c.N, c.K)
+		rf.smCount = sms
+		if pl != c.want || rows != c.rows || grid != c.grid {
+			t.Errorf("%s (M=%d, %dx%d, %d SMs): rows %d, grid %d, the expected pipeline %v; want rows %d, grid %d",
+				c.name, c.M, c.N, c.K, c.sms, rows, grid, pl == c.want, c.rows, c.grid)
+		}
+	}
+	// GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS moves the floor: at 0 a 1-row pass on the smallest weight is persistent; at the largest
+	// test weight plus one, a large weight is not; 9 rows is never persistent.
+	for _, c := range []struct {
+		name       string
+		floor, M   int
+		want       Pipeline
+		rows, grid int
+	}{
+		{"floor 0, 1 row, a small weight", 0, 1, pp, 2, wave},
+		{"floor 0, 9 rows", 0, 9, r16, 4, 0},
+		{"floor above the weight, 4 rows", 1024*side + 1, 4, pf4, 2, 0},
+	} {
+		rf.ppMin = c.floor
+		if pl, rows, grid := rf.q4kRowsShape(c.M, 1024, side); pl != c.want || rows != c.rows || grid != c.grid {
+			t.Errorf("%s: rows %d, grid %d, the expected pipeline %v; want rows %d, grid %d", c.name, rows, grid, pl == c.want, c.rows, c.grid)
+		}
+	}
+}
+
+// TestPrefillG32_ppMinKnobReachesShapes: GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS, set for one model, is the floor its shapes bind with.
+func TestPrefillG32_ppMinKnobReachesShapes(t *testing.T) {
+	prefillG32Rig(t) // skips without a device
+	for v, want := range map[string]int{"0": 0, "4096": 4096, "": ppMinWeights} {
+		m, err := decoder.Load("../../testdata/phi3-tiny", decoder.Options{Backend: "cuda", Quant: "int8int8", ActQuantGroup: 32,
+			Knobs: &decoder.Knobs{"GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS": v}})
+		if err != nil {
+			t.Fatalf("load phi3-tiny: %v", err)
+		}
+		rf, ok := m.ResidentForwardForTest().(*cudaResident)
+		if !ok || !rf.prefillG32Ready {
+			m.Close()
+			t.Fatalf("phi3-tiny at int8int8/per-32 did not bind the per-32 shapes (resident %T)", m.ResidentForwardForTest())
+		}
+		if rf.ppMin != want {
+			t.Errorf("knob %q: the shapes bound with floor %d, want %d", v, rf.ppMin, want)
+		}
+		m.Close()
+	}
+}
+
+// TestPPMinWeightsFor: GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS takes a whole number of weights, and anything else keeps the default.
+func TestPPMinWeightsFor(t *testing.T) {
+	for v, want := range map[string]int{"": ppMinWeights, "0": 0, "1048576": 1 << 20, "-1": ppMinWeights, "1e6": ppMinWeights, "big": ppMinWeights} {
+		if got := ppMinWeightsFor(v); got != want {
+			t.Errorf("ppMinWeightsFor(%q) = %d, want %d", v, got, want)
+		}
+	}
+}
+
+// TestPrefillG32_q4kShapesSpeed is a diagnostic: each q4kRows shape's time at a large model's projection shapes for M = 1 to
+// 16, against M launches of decode's gemv_q4k_g32 (the floor a verify of M rows starts from), and which shape q4kRowsShape
+// picks at each M. A timed run: hold the timing lock.
+//
+//	GOINFER_G32_SHAPE_SPEED=1 python3 scripts/timing_lock.py run --label q4k-rows-shapes -- go test -count=1 -tags 'cuda goinfer_testhooks' -run '^TestPrefillG32_q4kShapesSpeed$' -v ./backend/cuda/
 func TestPrefillG32_q4kShapesSpeed(t *testing.T) {
 	if os.Getenv("GOINFER_G32_SHAPE_SPEED") == "" {
 		t.Skip("GOINFER_G32_SHAPE_SPEED is not set")
@@ -444,9 +571,13 @@ func TestPrefillG32_q4kShapesSpeed(t *testing.T) {
 	_, rf := prefillG32Rig(t)
 	launch := q4kShapeLauncher(t, rf)
 	rng := rand.New(rand.NewSource(17))
-	const maxM = 256
-	reps := 100
-	for _, sz := range []struct{ N, K int }{{17408, 5120}, {5120, 17408}, {6144, 5120}} {
+	const maxM, reps = 16, 100
+	labels := "decode×M"
+	for i := range q4kRowsShapes {
+		labels += " | " + shapeLabel(rf, i)
+	}
+	t.Logf("µs a pass, best of five interleaved rounds; columns: %s | picked (q4kRowsShape)", labels)
+	for _, sz := range []struct{ N, K int }{{17408, 5120}, {5120, 17408}, {6144, 5120}, {5120, 6144}, {1024, 5120}} {
 		err := rf.do(func() error {
 			wt := g32TestWeight(rf, rng, "q4k", sz.N, sz.K)
 			xb, aq, as := rf.tup32(g32Floats(rng, maxM*sz.K, 1)), rf.ti(maxM*sz.K/4), rf.tf(maxM*rf.actScaleLen(sz.K))
@@ -469,10 +600,9 @@ func TestPrefillG32_q4kShapesSpeed(t *testing.T) {
 					}
 				}
 				e := rf.stream.Sync()
-				return time.Since(t0) / time.Duration(reps), e
+				return time.Since(t0) / reps, e
 			}
-			for _, M := range []int{1, 2, 3, 4, 5, 6, 8, 16, 32, 64, 128, 256} {
-				reps = max(4, 1600/max(M, 16)) // a 256-row arm runs a decode GEMV per row: fewer reps keep the test in minutes
+			for M := 1; M <= maxM; M++ {
 				// Best of five interleaved rounds per arm: a round's mean tracks whatever else the card did, the minimum least.
 				arms := []func() error{func() error {
 					for m := range M {
@@ -497,9 +627,16 @@ func TestPrefillG32_q4kShapesSpeed(t *testing.T) {
 						}
 					}
 				}
-				line := fmt.Sprintf("N=%d K=%d M=%2d: decode×M %6.1f µs |", sz.N, sz.K, M, float64(best[0].Nanoseconds())/1e3)
+				line := fmt.Sprintf("N=%d K=%d M=%2d: %7.1f", sz.N, sz.K, M, float64(best[0].Nanoseconds())/1e3)
+				for i := range q4kRowsShapes {
+					line += fmt.Sprintf(" | %7.1f", float64(best[i+1].Nanoseconds())/1e3)
+				}
+				picked, _, grid := rf.q4kRowsShape(M, sz.N, sz.K)
 				for i, sh := range q4kRowsShapes {
-					line += fmt.Sprintf(" r%dm%d %6.1f", sh.R, sh.T, float64(best[i+1].Nanoseconds())/1e3)
+					if p, ok := shapePipeline(rf, sh.name); ok && p == picked && (grid == 0) == (sh.grid == 0) {
+						line += fmt.Sprintf(" | %s %.1f", shapeLabel(rf, i), float64(best[i+1].Nanoseconds())/1e3)
+						break
+					}
 				}
 				t.Log(line)
 			}
@@ -899,7 +1036,7 @@ func TestOP6C_q4kPassSpeed(t *testing.T) {
 	}
 }
 
-// TestQ4KTC80_closeToRowsAndFaster: gemm_q4k_tc80 against the exact rows GEMV (gemv_q4k_g32_rows_r4m8) on the same q4k weights and
+// TestQ4KTC80_closeToRowsAndFaster: gemm_q4k_tc80 against the exact rows GEMV (gemv_q4k_g32_rows) on the same q4k weights and
 // per-32 activations. Each 32-group's dot is exact on both; only the fp32 folding order differs, so every output must sit within
 // a tight relative bound of the rows kernel's. Then both are timed at a 27B's shapes, at the pass widths a prefill runs.
 func TestQ4KTC80_closeToRowsAndFaster(t *testing.T) {
@@ -930,7 +1067,7 @@ func TestQ4KTC80_closeToRowsAndFaster(t *testing.T) {
 		name       string
 		R, T, grid int
 	}) bool {
-		return s.name == "gemv_q4k_g32_rows_r4m8"
+		return s.name == "gemv_q4k_g32_rows"
 	})
 	rng := rand.New(rand.NewSource(23))
 	speed := os.Getenv("GOINFER_G32_SHAPE_SPEED") != ""
@@ -1595,4 +1732,13 @@ func TestDeltaRuleSmem_matchesDeltaRule(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+// shapePipeline is the resident's pipeline for the q4kRows kernel named name, as q4kRowsShape returns it.
+func shapePipeline(rf *cudaResident, name string) (Pipeline, bool) {
+	p, ok := map[string]Pipeline{
+		"gemv_q4k_g32_rows_r4m16": rf.bQ4KRowsR4M16, "gemv_q4k_g32_rows_pf_r2m4": rf.bQ4KRowsPF4,
+		"gemv_q4k_g32_rows_pf_r2m8": rf.bQ4KRowsPF8, "gemv_q4k_g32_rows_pp_r2m4": rf.bQ4KRowsPP4,
+	}[name]
+	return p, ok
 }

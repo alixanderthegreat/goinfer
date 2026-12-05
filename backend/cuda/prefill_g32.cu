@@ -21,11 +21,9 @@
 #define MT 8
 #endif
 
-// rowsEpilogueT / q4kRows are the rows GEMV's templates: R output rows a warp, a tile of T activation rows. Every (n, m) element
-// runs the same lane map and arithmetic order at any R and T, so each instantiation equals decode's to the bit; R and T only
-// decide how many weight rows share an activation load and how many activation rows share a weight load (#41).
-// rowsEpilogue reduces facc[r][t] and writes dst[m, n] for this warp's R rows and the tile's rows: decode's epilogue per element.
-// wScale is the int8 row scales (finish = sum·wScale[n] + bias) or null (sum + bias).
+// rowsEpilogueT reduces facc[r][t] and writes dst[m, n] for this warp's R output rows and the tile's T activation rows:
+// decode's epilogue per element. wScale is the int8 row scales (finish = sum·wScale[n] + bias) or null (sum + bias).
+// rowsEpilogue is the RN x MT instance the other rows kernels use.
 template <int R, int T>
 __device__ __forceinline__ void rowsEpilogueT(float (&facc)[R][T], int n0, int N, int m0, int mcnt, int lane,
                                              const float* __restrict__ wScale, const float* __restrict__ bias,
@@ -47,8 +45,10 @@ __device__ __forceinline__ void rowsEpilogueT(float (&facc)[R][T], int n0, int N
     }
 }
 
-// gemv_q4k_g32_rows: gemv_q4k_g32 over M activation rows (rowQ4K's lane map: lane l on sub-block pair j = l & 3 of block
-// b0 + (l >> 2), 8 blocks a pass). R rows a warp, 8 warps a 256-thread block.
+// q4kRows is gemv_q4k_g32 over M activation rows (rowQ4K's lane map: lane l on sub-block pair j = l & 3 of block b0 + (l >> 2),
+// 8 blocks a pass): R output rows a warp, 8 warps a 256-thread block, T-row activation tiles. Every (n, m) element runs the
+// same lane map and arithmetic order at any R and T, so each instance equals decode's to the bit; R and T only decide how many
+// weight rows share an activation load and how many activation rows share a weight load.
 template <int R, int T>
 __device__ __forceinline__ void q4kRows(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
                                         const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
@@ -135,7 +135,7 @@ __device__ __forceinline__ void q4kRows(const unsigned int* __restrict__ W, cons
 }
 
 
-// q4kRowsPF is q4kRows with the next pass's weight loads issued before this pass's arithmetic (#82): each lane holds the raw
+// q4kRowsPF is q4kRows with the next pass's weight loads issued before this pass's arithmetic: each lane holds the raw
 // header and nibbles of its block for the pass after the current one, so a warp always has a weight load in flight while it
 // runs the dot products. The lane map, the per-lane fold order and the epilogue are q4kRows' exactly, so every (n, m) element
 // still equals decode's to the bit; only when each load is issued moves.
@@ -243,12 +243,11 @@ __device__ __forceinline__ void q4kRowsPF(const unsigned int* __restrict__ W, co
     }
 }
 
-// q4kRowsPP is q4kRowsPF made persistent (#82): a grid of whole waves (two 256-thread blocks a SM) walks the (row group,
-// activation tile) units in turn, each warp taking every warps-th, and the prefetch runs across units: a unit's last pass loads
-// the next unit's first, so a warp's weight stream doesn't stop for its epilogue. At 4 rows of a 27B's FFN the dot products
-// alone take ~75% of the weights' read time, and q4kRowsPF, whose warps each live ~3 passes, overlapped them poorly: 1.26x a
-// single row on 17408x5120, against 1.08x here. The lane map, the per-lane fold order and the epilogue are q4kRows'
-// exactly, so every (n, m) element still equals decode's to the bit.
+// q4kRowsPP is q4kRowsPF made persistent: a grid of whole waves (two 256-thread blocks a SM) walks the (row group, activation
+// tile) units in turn, each warp taking every warps-th, and the prefetch runs across units: a unit's last pass loads the next
+// unit's first, so a warp's weight stream doesn't stop for its epilogue. At a few rows the dot products take most of the
+// weights' read time, and a warp of q4kRowsPF lives only a few passes, too few to hide them. The lane map, the per-lane fold
+// order and the epilogue are q4kRows' exactly, so every (n, m) element still equals decode's to the bit.
 template <int R, int T>
 __device__ __forceinline__ void q4kRowsPP(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
                                           const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
@@ -424,23 +423,11 @@ __device__ __forceinline__ void rowsEpilogue(float (&facc)[RN][MT], int n0, int 
     rowsEpilogueT<RN, MT>(facc, n0, N, m0, mcnt, lane, wScale, bias, dst, accum);
 }
 
-// gemv_q4k_g32_rows: q4kRows at RN rows a warp and MT-row tiles, the pass's default. The _rRmT instantiations are the
-// shapes a pass picks by its width (q4kRowsShape); their grids hold 8·R output rows a block.
+// gemv_q4k_g32_rows: q4kRows at RN rows a warp and MT-row tiles. No pass takes it (q4kRowsShape picks the shapes below); it
+// is the reference shape TestPrefillG32_q4kShapesMatchDecode and TestPrefillG32_q4kShapesSpeed compare the others with.
 __global__ void gemv_q4k_g32_rows(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
                                   const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
     q4kRows<RN, MT>(W, A, aS, bias, N, nSB, M, dst, accum);
-}
-__global__ void gemv_q4k_g32_rows_r1m8(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
-                                       const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
-    q4kRows<1, 8>(W, A, aS, bias, N, nSB, M, dst, accum);
-}
-__global__ void gemv_q4k_g32_rows_r4m4(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
-                                       const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
-    q4kRows<4, 4>(W, A, aS, bias, N, nSB, M, dst, accum);
-}
-__global__ void gemv_q4k_g32_rows_r4m8(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
-                                       const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
-    q4kRows<4, 8>(W, A, aS, bias, N, nSB, M, dst, accum);
 }
 
 
@@ -640,30 +627,11 @@ __global__ void gemv_w8a8_g32_rows(const int* __restrict__ W, const int* __restr
 }
 
 
-// The wide-tile shapes, for a prefill pass's tens to hundreds of rows: a weight block is loaded once per T activation rows, so a
-// 256-row pass reads the weights 256/T times. Bit for bit decode's like the others.
-__global__ void gemv_q4k_g32_rows_r1m16(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
-                                        const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
-    q4kRows<1, 16>(W, A, aS, bias, N, nSB, M, dst, accum);
-}
-__global__ void gemv_q4k_g32_rows_r1m32(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
-                                        const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
-    q4kRows<1, 32>(W, A, aS, bias, N, nSB, M, dst, accum);
-}
-__global__ void gemv_q4k_g32_rows_r2m16(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
-                                        const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
-    q4kRows<2, 16>(W, A, aS, bias, N, nSB, M, dst, accum);
-}
-__global__ void gemv_q4k_g32_rows_r2m32(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
-                                        const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
-    q4kRows<2, 32>(W, A, aS, bias, N, nSB, M, dst, accum);
-}
+// gemv_q4k_g32_rows_r4m16 is the 16-row tile for a pass of 9 rows and more: a weight block is read once per 16 activation rows.
 __global__ void gemv_q4k_g32_rows_r4m16(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
                                         const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
     q4kRows<4, 16>(W, A, aS, bias, N, nSB, M, dst, accum);
 }
-
-
 
 // gemv_iq3s_g32_rows: gemv_iq3s_g32 over M activation rows (rowIQ3S's lane map and iq3sPlanes' layout: lane l on block
 // b0 + (l >> 3), 32-element group l & 7). A block's eight code words and group scale are decoded once per weight row and shared
@@ -743,10 +711,8 @@ __global__ void gemv_iq3s_g32_rows(const unsigned int* __restrict__ Wu, const in
     }
 }
 
-
-// The verify-width shapes (#82): a speculative verify passes 2 to 8 rows. Two rows a warp, tiles sized to the pass (fewer
-// accumulators than the 16-row ones), and the next pass's weights prefetched (q4kRowsPF): at 4 rows on a 27B's FFN, 1.25x a
-// single row's time where r4m4 took 1.54x, and at 1 row decode's own.
+// The prefetching shapes, for a speculative verify's 1 to 8 rows: two rows a warp, a tile sized to the pass, and the next
+// pass's weights loaded before this pass's arithmetic (q4kRowsPF); pp_r2m4 is the persistent one (q4kRowsPP).
 __global__ void gemv_q4k_g32_rows_pf_r2m4(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
                                           const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
     q4kRowsPF<2, 4>(W, A, aS, bias, N, nSB, M, dst, accum);
@@ -759,6 +725,4 @@ __global__ void gemv_q4k_g32_rows_pp_r2m4(const unsigned int* __restrict__ W, co
                                           const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
     q4kRowsPP<2, 4>(W, A, aS, bias, N, nSB, M, dst, accum);
 }
-
-
 } // extern "C"

@@ -337,6 +337,16 @@
         },
         {
           "vars": [
+            "GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS"
+          ],
+          "cells": [
+            "`2^26` (67108864)",
+            "`=0`",
+            "On a CUDA q4k load, the smallest weight (N·K, in weights) that a 1 to 4 row pass of the per-32 q4k rows GEMV runs on the persistent shape (gemv_q4k_g32_rows_pp_r2m4); a smaller weight takes the prefetching shape (pf_r2m4). A whole number; `=0` gives every 1 to 4 row pass the persistent shape. Every shape is bit-identical to decode, so only speed changes. The default was measured one kernel at a time; on a 27B q4k hybrid with a 3-token MTP drafter, `=0` decoded 400 tokens 1.8% faster, output byte-identical."
+          ]
+        },
+        {
+          "vars": [
             "GOINFER_CUDA_G32_FAST_ATTN"
           ],
           "cells": [

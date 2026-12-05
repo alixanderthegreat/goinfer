@@ -16,16 +16,16 @@
     "internal/runtime/wbuild/gguf_build_laguna.go",
     "decoder/config/config_laguna.go"
   ],
-  "deps_hash": "sha256:d680a9fc646c511c471da3788272b582ffc2ea655d8ee6f995d94906fee2f01e",
+  "deps_hash": "sha256:407d5cfb7ae1bc8f54b22cd28c4b70edd941153c9ce7b5c271710e46ea88707d",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF bf16 (poolside Laguna-XS.2, 33B-A3B; full model via accelerate disk offload; int8 weights, f32 activations)",
+  "validated_at": "f635f0566",
+  "date": "2026-12-05",
+  "reference": "refforward float64 (poolside Laguna-XS.2, 33B-A3B; int8 weights, f32 activations)",
   "machine": "linux-amd64",
   "method": "real-model-oracle",
   "metrics": {
     "argmax_pct": 100.0,
-    "cosine_min": 0.99884,
-    "cosine_mean": 0.99884
+    "cosine_min": 0.9939,
+    "cosine_mean": 0.9939
   }
 }

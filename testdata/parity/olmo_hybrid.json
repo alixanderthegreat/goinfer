@@ -16,7 +16,7 @@
   "programs": [
     "testdata/olmo_hybrid-tiny"
   ],
-  "deps_hash": "sha256:a3b83d47b048c80f2a4ef2f699bdee0c1719d47e4441ae71587406452439342f",
+  "deps_hash": "sha256:339145c3de1b13f833c3a492b879383414f825b7285f869cd9a3130300934ecd",
   "status": "validated",
   "validated_at": "47e6915f0",
   "date": "2026-12-04",

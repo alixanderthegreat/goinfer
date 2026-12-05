@@ -13,16 +13,16 @@
     "testdata/qwen3moe-tiny",
     "testdata/qwen3moe-tiny-k3"
   ],
-  "deps_hash": "sha256:4c0a2aa535a1991f311902b228258c91de83d2034ae21f0e369706324bd7e4f3",
+  "deps_hash": "sha256:a3ca426b16280c0b03cdd6430437ff41d8c9d4f64176df556d84699ad7ca1e98",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-06",
-  "reference": "HF bf16 (Qwen/Qwen3-30B-A3B; int8 weights, f32 activations)",
+  "validated_at": "b419e7519",
+  "date": "2026-12-05",
+  "reference": "refforward float64 (Qwen/Qwen3-30B-A3B; int8 weights, f32 activations)",
   "machine": "linux-amd64",
   "method": "real-model-oracle",
   "metrics": {
     "argmax_pct": 100.0,
-    "cosine_min": 0.99834,
-    "cosine_mean": 0.99834
+    "cosine_min": 0.9991,
+    "cosine_mean": 0.9991
   }
 }
