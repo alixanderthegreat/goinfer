@@ -487,12 +487,17 @@ func (r *cudaResident) bGemvRows(wt cudaWQ, a, as Buffer, bias KernelArg, dst Bu
 }
 
 // q4kRowsShape is the gemv_q4k_g32_rows tile shape a pass of M rows takes, and its output rows a warp. Measured on 16 GB
-// sm_120 cards at a 27B's FFN and attention shapes (TestPrefillG32_q4kShapesSpeed, #41, #51): one row a warp up to 3 rows,
-// where weight bandwidth binds and more warps keep more of it in flight (decode's speed at one row); four rows a warp from 4,
-// sharing each activation load across them, with 4-row tiles at 4, 8-row tiles to 8, and 16-row tiles above (10-13% faster
-// than 8 at 16 to 256 rows). Every shape's arithmetic is decode's.
+// sm_120 cards at a 27B's FFN and attention shapes (TestPrefillG32_q4kShapesSpeed, #41, #51, #82): up to 8 rows, a
+// speculative verify's widths, two rows a warp with the next pass's weights prefetched, in 4-row tiles to 4 and 8-row tiles to
+// 8 (at 4 rows 19% faster than r4m4 on the FFN's 17408x5120 and 16% on its 5120x17408; at 1 row decode's own speed); four
+// rows a warp in 16-row tiles above (10-13% faster than 8-row tiles at 16 to 256 rows). Without the prefetch shapes, one row a
+// warp up to 3 rows and r4m4 / r4m8 to 8, as before. Every shape's arithmetic is decode's.
 func (r *cudaResident) q4kRowsShape(M int) (Pipeline, int) {
 	switch {
+	case M <= 4 && r.bQ4KRowsPF4 != (Pipeline{}):
+		return r.bQ4KRowsPF4, 2
+	case M <= 8 && r.bQ4KRowsPF8 != (Pipeline{}):
+		return r.bQ4KRowsPF8, 2
 	case M <= 3:
 		return r.bQ4KRowsR1M8, 1
 	case M == 4:
