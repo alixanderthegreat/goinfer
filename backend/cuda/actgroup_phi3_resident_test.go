@@ -249,7 +249,7 @@ func TestPrefillG32_rowsMatchDecode(t *testing.T) {
 	_, rf := prefillG32Rig(t)
 	// Two rows a warp, 8 warps a 256-thread block: walkN gives each warp of the persistent grid more than two units, on a weight
 	// the persistent shape takes.
-	walkN := func(K int) int { return max(2*(2*ppBlocksPerSM*rf.smCount*8), (ppMinWeights+K-1)/K) + 13 }
+	walkN := func(K int) int { return max(2*(2*ppBlocksPerSM*rf.smCount*8), (rf.ppMin+K-1)/K) + 13 }
 	rng := rand.New(rand.NewSource(7))
 	const maxM = 33
 	cases := 0
@@ -476,6 +476,10 @@ func TestPrefillG32_q4kRowsShapeTable(t *testing.T) {
 	if pp == pf4 || pp == pf8 || pp == r16 || pf4 == pf8 || pf4 == r16 || pf8 == r16 {
 		t.Fatal("two q4k rows shapes share a pipeline: the table below could not tell them apart")
 	}
+	// The table is the default floor's; the floor's knob has its own cases below.
+	floor := rf.ppMin
+	defer func() { rf.ppMin = floor }()
+	rf.ppMin = ppMinWeights
 	big, side := 17408, 5120 // a weight above ppMinWeights
 	wave := ppBlocksPerSM * rf.smCount
 	for _, c := range []struct {
@@ -504,6 +508,53 @@ func TestPrefillG32_q4kRowsShapeTable(t *testing.T) {
 		if pl != c.want || rows != c.rows || grid != c.grid {
 			t.Errorf("%s (M=%d, %dx%d, %d SMs): rows %d, grid %d, the expected pipeline %v; want rows %d, grid %d",
 				c.name, c.M, c.N, c.K, c.sms, rows, grid, pl == c.want, c.rows, c.grid)
+		}
+	}
+	// GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS moves the floor: at 0 a 1-row pass on the smallest weight is persistent; at the largest
+	// test weight plus one, a large weight is not; 9 rows is never persistent.
+	for _, c := range []struct {
+		name       string
+		floor, M   int
+		want       Pipeline
+		rows, grid int
+	}{
+		{"floor 0, 1 row, a small weight", 0, 1, pp, 2, wave},
+		{"floor 0, 9 rows", 0, 9, r16, 4, 0},
+		{"floor above the weight, 4 rows", 1024*side + 1, 4, pf4, 2, 0},
+	} {
+		rf.ppMin = c.floor
+		if pl, rows, grid := rf.q4kRowsShape(c.M, 1024, side); pl != c.want || rows != c.rows || grid != c.grid {
+			t.Errorf("%s: rows %d, grid %d, the expected pipeline %v; want rows %d, grid %d", c.name, rows, grid, pl == c.want, c.rows, c.grid)
+		}
+	}
+}
+
+// TestPrefillG32_ppMinKnobReachesShapes: GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS, set for one model, is the floor its shapes bind with.
+func TestPrefillG32_ppMinKnobReachesShapes(t *testing.T) {
+	prefillG32Rig(t) // skips without a device
+	for v, want := range map[string]int{"0": 0, "4096": 4096, "": ppMinWeights} {
+		m, err := decoder.Load("../../testdata/phi3-tiny", decoder.Options{Backend: "cuda", Quant: "int8int8", ActQuantGroup: 32,
+			Knobs: &decoder.Knobs{"GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS": v}})
+		if err != nil {
+			t.Fatalf("load phi3-tiny: %v", err)
+		}
+		rf, ok := m.ResidentForwardForTest().(*cudaResident)
+		if !ok || !rf.prefillG32Ready {
+			m.Close()
+			t.Fatalf("phi3-tiny at int8int8/per-32 did not bind the per-32 shapes (resident %T)", m.ResidentForwardForTest())
+		}
+		if rf.ppMin != want {
+			t.Errorf("knob %q: the shapes bound with floor %d, want %d", v, rf.ppMin, want)
+		}
+		m.Close()
+	}
+}
+
+// TestPPMinWeightsFor: GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS takes a whole number of weights, and anything else keeps the default.
+func TestPPMinWeightsFor(t *testing.T) {
+	for v, want := range map[string]int{"": ppMinWeights, "0": 0, "1048576": 1 << 20, "-1": ppMinWeights, "1e6": ppMinWeights, "big": ppMinWeights} {
+		if got := ppMinWeightsFor(v); got != want {
+			t.Errorf("ppMinWeightsFor(%q) = %d, want %d", v, got, want)
 		}
 	}
 }

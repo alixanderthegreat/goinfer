@@ -1041,6 +1041,8 @@ type prefillKernels struct {
 	// bQ4KRowsPP4 is q4kRowsPP, the persistent prefetching shape (2 rows a warp, 4-row tiles), launched as ppBlocksPerSM
 	// blocks a SM: a pass of 1 to 4 rows on a weight of at least ppMinWeights, when the SM count is known (q4kRowsShape).
 	bQ4KRowsPP4 Pipeline
+	// ppMin is the smallest weight (N·K) bQ4KRowsPP4 takes: ppMinWeightsFor(GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS), read when the shapes bind.
+	ppMin int
 	// bQ4KTC16 / 32 / 64 are gemm_q4k_tc80's token tiles, the q4k GEMM on the tensor cores (sm_80 and newer): bound only when
 	// GOINFER_CUDA_Q4K_TC asks (q4kTC) and the module loads. q4kTCPass says this pass may take them (choosePassKernels), and
 	// q4kTCLaunches counts their launches, so a test can prove which kernel a pass used.

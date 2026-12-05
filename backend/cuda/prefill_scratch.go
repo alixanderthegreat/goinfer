@@ -183,6 +183,7 @@ func (r *cudaResident) bindPrefillG32() {
 	if !r.prefillReady || !r.actG32 {
 		return
 	}
+	r.ppMin = ppMinWeightsFor(r.knobValue("GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS"))
 	mod, e := r.dev.CompileLibrary(prefillG32PTX)
 	if e != nil {
 		return

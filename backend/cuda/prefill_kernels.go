@@ -491,11 +491,11 @@ func (r *cudaResident) bGemvRows(wt cudaWQ, a, as Buffer, bias KernelArg, dst Bu
 // to 8. Above 8: four rows a warp in 16-row tiles. TestPrefillG32_q4kShapesSpeed times the shapes. Every shape's arithmetic is
 // decode's. The shapes load with the rest of the per-32 set (bindPrefillG32), all or none, so each is bound whenever this runs.
 //
-// To 4 rows, on a weight of at least ppMinWeights (N·K) and when the SM count is known, the persistent shape pp_r2m4 takes over
+// To 4 rows, on a weight of at least r.ppMin (N·K, ppMinWeights unless GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS sets it) and when the SM count is known, the persistent shape pp_r2m4 takes over
 // from pf_r2m4, and grid is its block count: whole waves of ppBlocksPerSM a SM. grid 0 is the usual grid, N at 8·rows a block.
 func (r *cudaResident) q4kRowsShape(M, N, K int) (pl Pipeline, rows, grid int) {
 	switch {
-	case M <= 4 && N*K >= ppMinWeights && r.smCount > 0:
+	case M <= 4 && N*K >= r.ppMin && r.smCount > 0:
 		return r.bQ4KRowsPP4, 2, ppBlocksPerSM * r.smCount
 	case M <= 4:
 		return r.bQ4KRowsPF4, 2, 0
@@ -513,6 +513,18 @@ const ppBlocksPerSM = 2
 // ppMinWeights is the smallest weight (N·K) the persistent shape takes. Its grid is a fixed wave, so it pays only when each warp
 // walks many units: on a smaller weight pf_r2m4's grid of one block per 16 rows does better (TestPrefillG32_q4kShapesSpeed).
 const ppMinWeights = 1 << 26
+
+// ppMinWeightsFor is the persistent shape's weight floor for the GOINFER_CUDA_Q4K_PP_MIN_WEIGHTS value v: a whole number of weights, 0 for
+// every 1 to 4 row pass, and ppMinWeights when v is unset or not a whole number. The floor was measured one kernel at a time;
+// inside a model's verify pass the persistent shape can lead on smaller weights too.
+func ppMinWeightsFor(v string) int {
+	if v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return ppMinWeights
+}
 
 // bGemvRowsG32 is bGemvRows under per-32 activations: prefill_g32.cu's rows GEMV for the weight's kind, each output bit for bit
 // its decode kernel's (doG). a and as hold M activation rows of K/4 ints and actScaleLen(K) floats.
