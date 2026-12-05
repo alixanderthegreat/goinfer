@@ -364,7 +364,7 @@ func kquantStageRows(rowBytes int) int { return max(1, stagePackWords/((rowBytes
 // file's rows in staging blocks. Q5_K rows are copied verbatim; Q6_K and IQ3_S blocks are split into their planes (kquantPlanes),
 // a block of rows landing in one contiguous run a plane.
 func (r *cudaResident) streamKQuant(h hostW) cudaWQ {
-	w := cudaWQ{kind: h.kind, N: h.N, K: h.K, W: wbuf[uint8](r, h.nBytes), colTile: h.colTile}
+	w := cudaWQ{kind: h.kind, N: h.N, K: h.K, W: wbuf[uint8](r, h.nBytes), tiledCols: h.tiledCols}
 	nSB := h.K / 256
 	if h.kind == "q5k" || h.kind == "q4k" { // the file's blocks verbatim: a q4k row is what planWeight's q4k uploads
 		rb := nSB * map[string]int{"q4k": 144, "q5k": 176}[h.kind]

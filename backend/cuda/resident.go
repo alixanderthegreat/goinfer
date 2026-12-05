@@ -108,9 +108,9 @@ type cudaWQ struct {
 	ws16 Buffer // int4 group scales as f16 (N*K/32) — f32 would be 20% of the
 	//              int4 byte stream; f16 halves that (decode is byte-bound).
 	N, K int
-	// colTile is a native q4k DeltaNet out_proj's column tiling ({numKHeads, numVPerK, headDim}, archparts.KQuantSrc.ColTile):
-	// its input must be in the file's V-head-tiled order (delta_gnorm_t). Zero for every other weight.
-	colTile [3]int
+	// tiledCols marks a native q4k DeltaNet out_proj whose columns are the file's V-head-tiled order (archparts.KQuantSrc.ColTile):
+	// its input is written tiled (delta_gnorm_t). False for every other weight.
+	tiledCols bool
 	// C′ VRAM expert cache: srcW/srcS are the FULL expert stack in pinned host memory (the DMA
 	// source); W/ws16 are then small nSlots-deep DEVICE slot buffers the GEMV reads. perExpertW /
 	// perExpertS are the per-expert strides (uint32 words / uint16 scales) for the H2D fill.
@@ -1319,9 +1319,9 @@ type hostW struct {
 
 	// A planned native Q5_K or Q6_K weight (planKQuant) reads its rows from the file: row(r) is destination row r's blocks, and
 	// nBytes is the one device buffer's size, the file's bytes for the weight.
-	row     func(r int) []byte
-	nBytes  int
-	colTile [3]int // the source's column tiling (cudaWQ.colTile)
+	row       func(r int) []byte
+	nBytes    int
+	tiledCols bool // the source's columns are V-head tiled (cudaWQ.tiledCols)
 	// alt is the same weight's int8 plan, uploaded beside the native one only under kquantKeepInt8ForTest (KS-O1's A/B).
 	alt *hostW
 

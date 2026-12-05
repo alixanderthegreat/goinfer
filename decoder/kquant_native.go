@@ -58,16 +58,6 @@ func (m *Model) OpenKQuant() (*KQuantReader, error) {
 	return &KQuantReader{g: g, w: m.w, owned: true}, nil
 }
 
-// KQuantColTile is a native source's column tiling (archparts.KQuantSrc.ColTile): {numKHeads, numVPerK, headDim} for a q4k
-// DeltaNet out_proj whose file columns are V-head tiled, else zero.
-func (m *Model) KQuantColTile(wm *linalg.WeightMat) [3]int {
-	if m.w == nil {
-		return [3]int{}
-	}
-	s, _ := m.w.KQuantOf(wm)
-	return s.ColTile
-}
-
 // releaseKQuantFile unmaps the load's GGUF once the resident build that reads it has run. A later OpenKQuant maps the
 // file again.
 func (m *Model) releaseKQuantFile() {

@@ -111,7 +111,8 @@ func (s *buildState) planProj(src *linalg.WeightMat) (hostW, error) {
 		return hostW{}, e
 	}
 	h, e := planKQuant(src, kind, row)
-	h.colTile = m.KQuantColTile(src)
+	// CUDA's lane admits a Q4_K source only as a V-head-tiled DeltaNet out_proj (memprice.laneTakes): its input goes tiled.
+	h.tiledCols = kind == "q4k"
 	if e == nil && kquantKeepInt8ForTest {
 		alt, e2 := planWeight(src)
 		if e2 != nil {
@@ -786,8 +787,8 @@ func (s *buildState) uploadLayer(r *cudaResident, l int) error {
 		// build and re-zeroed per generation: the recurrence compounds, so unlike a KV cache the next sequence cannot overwrite
 		// it.
 		L.dnQKV, L.dnZ, L.dnOut = r.upW(h.dnQKV), r.upW(h.dnZ), r.upW(h.dnOut)
-		if t := L.dnOut.colTile; t != ([3]int{}) && (r.dnet == nil || t != [3]int{r.dnet.nk, r.dnet.rep, r.dnet.hv}) {
-			return fmt.Errorf("cuda: layer %d: the native out_proj's column tiling %v is not this layer's heads", l, t)
+		if L.dnOut.tiledCols && r.dnet == nil {
+			return fmt.Errorf("cuda: layer %d: a V-head-tiled out_proj outside a DeltaNet model", l)
 		}
 		L.dnB, L.dnA = r.upW(h.dnB), r.upW(h.dnA)
 		L.dnConvW, L.dnDtBias = r.up32(h.dnConvW), r.up32(h.dnDtBias)

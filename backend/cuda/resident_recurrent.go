@@ -121,7 +121,7 @@ func (r *cudaResident) deltaNetMixer(Ly *cudaLayer, l int) error {
 	gnArgs := []KernelArg{Arg(r.dnCore), Arg(r.dnZOut), Arg(Ly.dnNormW), Arg(r.dnGated),
 		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(int32(dp.hv)), gpu.ArgValue(Ly.dnGNormEps)}
 	var gnErr error
-	if Ly.dnOut.colTile != ([3]int{}) {
+	if Ly.dnOut.tiledCols {
 		// The native Q4_K out_proj reads the file's column order: write the gated heads tiled.
 		gnErr = r.launch(r.dnGNormT, gnCfg, append(gnArgs, gpu.ArgValue(int32(dp.nk)), gpu.ArgValue(int32(dp.rep)))...)
 	} else {

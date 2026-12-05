@@ -82,7 +82,7 @@ func (r *cudaResident) prefillDeltaNetRows(Ly *cudaLayer, xB, aqB, aScB Buffer, 
 	gnArgs := []KernelArg{Arg(b.core), Arg(b.z), Arg(Ly.dnNormW), Arg(b.g),
 		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(int32(dp.hv)), gpu.ArgValue(Ly.dnGNormEps)}
 	var gnErr error
-	if Ly.dnOut.colTile != ([3]int{}) {
+	if Ly.dnOut.tiledCols {
 		gnErr = r.launch(r.dnGNormRowsT, gnCfg, append(gnArgs, gpu.ArgValue(int32(dp.nk)), gpu.ArgValue(int32(dp.rep)))...)
 	} else {
 		gnErr = r.launch(r.dnGNormRows, gnCfg, gnArgs...)
