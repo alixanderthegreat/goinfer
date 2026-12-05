@@ -1038,6 +1038,9 @@ type prefillKernels struct {
 	bQ4KRowsR1M8, bQ4KRowsR4M4, bQ4KRowsR4M8 Pipeline
 	// bQ4KRowsR4M16 is the same at 4 rows a warp and 16-row activation tiles: a pass from 9 rows on (q4kRowsShape).
 	bQ4KRowsR4M16 Pipeline
+	// bQ4KRowsPF4 / PF8 are q4kRowsPF (the next pass's weights prefetched) at 2 rows a warp and 4- / 8-row tiles: a pass of 1 to 4
+	// and of 5 to 8 rows, a speculative verify's widths (q4kRowsShape, #82).
+	bQ4KRowsPF4, bQ4KRowsPF8 Pipeline
 	// bQ4KTC16 / 32 / 64 are gemm_q4k_tc80's token tiles, the q4k GEMM on the tensor cores (sm_80 and newer): bound only when
 	// GOINFER_CUDA_Q4K_TC asks (q4kTC) and the module loads. q4kTCPass says this pass may take them (choosePassKernels), and
 	// q4kTCLaunches counts their launches, so a test can prove which kernel a pass used.

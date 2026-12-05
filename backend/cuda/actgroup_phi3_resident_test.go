@@ -315,6 +315,7 @@ var q4kRowsShapes = []struct {
 	{"gemv_q4k_g32_rows_r4m8", 4, 8},
 	{"gemv_q4k_g32_rows_r1m16", 1, 16}, {"gemv_q4k_g32_rows_r1m32", 1, 32}, {"gemv_q4k_g32_rows_r2m16", 2, 16},
 	{"gemv_q4k_g32_rows_r2m32", 2, 32}, {"gemv_q4k_g32_rows_r4m16", 4, 16},
+	{"gemv_q4k_g32_rows_pf_r2m4", 2, 4}, {"gemv_q4k_g32_rows_pf_r2m8", 2, 8},
 }
 
 // q4kShapeLauncher loads every q4kRows shape from the embedded module and returns a launcher for shape i over M rows.
