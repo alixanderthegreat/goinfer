@@ -17,15 +17,35 @@ import (
 // file's header tells them apart. LocateIQ3S, run once the load has the file's path, keeps the ones the header calls IQ3_S
 // and drops the rest.
 func (w *Weights) NoteKQuant(g *embed.GGUFFile, name string, wm linalg.WeightMat, in int, rowSrc func(r int) int) {
+	w.noteKQuant(g, name, wm, in, rowSrc, [3]int{})
+}
+
+// NoteKQuantTiled is NoteKQuant for a Q4_K tensor whose int8 copy un-tiled its columns by V head (a Qwen3.5 DeltaNet out_proj,
+// tile = {numKHeads, numVPerK, headDim}): it records the file's Q4_K blocks with the tiling, so a lane that uploads them feeds
+// the weight its input in the file's column order (KQuantSrc.ColTile). A tensor stored as anything else is not recorded.
+func (w *Weights) NoteKQuantTiled(g *embed.GGUFFile, name string, wm linalg.WeightMat, in int, rowSrc func(r int) int, tile [3]int) {
+	w.noteKQuant(g, name, wm, in, rowSrc, tile)
+}
+
+func (w *Weights) noteKQuant(g *embed.GGUFFile, name string, wm linalg.WeightMat, in int, rowSrc func(r int) int, tile [3]int) {
 	q8, sc, _, ok := wm.Int8()
 	if !ok || len(q8) == 0 || wm.Cols() != in {
 		return
 	}
 	kind, bb := "", int64(0)
 	var dims []int
-	for k, get := range map[string]func(string) ([]int, []byte, bool, error){"q5k": g.Q5KRaw, "q6k": g.Q6KRaw} {
-		if d, _, ok, err := get(name); err == nil && ok {
-			kind, dims, bb = k, d, map[string]int64{"q5k": 176, "q6k": 210}[k]
+	if tile != ([3]int{}) {
+		// Only a tiled out_proj records Q4_K: every other Q4_K tensor a q4k load keeps as its own blocks already.
+		d, _, ok, err := g.Q4KRaw(name)
+		if err != nil || !ok || tile[2]%32 != 0 {
+			return
+		}
+		kind, dims, bb = "q4k", d, 144
+	} else {
+		for k, get := range map[string]func(string) ([]int, []byte, bool, error){"q5k": g.Q5KRaw, "q6k": g.Q6KRaw} {
+			if d, _, ok, err := get(name); err == nil && ok {
+				kind, dims, bb = k, d, map[string]int64{"q5k": 176, "q6k": 210}[k]
+			}
 		}
 	}
 	if kind == "" {
@@ -36,7 +56,7 @@ func (w *Weights) NoteKQuant(g *embed.GGUFFile, name string, wm linalg.WeightMat
 		kind, dims, bb = "iq3s", d, int64(archparts.KQuantBlockBytes("iq3s"))
 	}
 	start, perm := archparts.KQuantRows(wm.Rows(), in, rowSrc)
-	src := archparts.KQuantSrc{Tensor: name, Kind: kind, Start: start, Perm: perm}
+	src := archparts.KQuantSrc{Tensor: name, Kind: kind, Start: start, Perm: perm, ColTile: tile}
 	if kind == "iq3s" {
 		src.Dims = dims
 	}

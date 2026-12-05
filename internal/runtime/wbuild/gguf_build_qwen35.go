@@ -253,6 +253,11 @@ func (b *ggufBuild) loadQwen35Delta(q *archparts.Qwen35Params, p string) (*archp
 		return nil, err
 	}
 	d.OutProj = b.wrapQ(UntileVHeads(op, hidden, numK, vpk, hvd, 1), hidden, valueDim)
+	if b.quant == QuantQ4K && b.sink == nil && b.h.Q4KTiledOut {
+		// The file's Q4_K blocks for a GPU lane that feeds them a tiled input (GOINFER_CUDA_Q4K_NATIVE_SSM_OUT): the int8 copy
+		// above stays the CPU's.
+		b.w.NoteKQuantTiled(b.g, p+"ssm_out.weight", d.OutProj, valueDim, func(r int) int { return r * valueDim }, [3]int{numK, vpk, hvd})
+	}
 	return d, nil
 }
 

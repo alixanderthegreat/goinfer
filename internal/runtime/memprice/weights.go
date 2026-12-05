@@ -309,6 +309,9 @@ func KQuantLane(backend string, w *darch.Weights, quant string, actQuantGroup in
 				ps = []*linalg.WeightMat{&lw.QProj, &lw.KProj, &lw.OProj, &lw.GateProj, &lw.UpProj, &lw.DownProj}
 			}
 		}
+		if backend == "cuda" && lw.Delta != nil {
+			ps = append(ps, &lw.Delta.OutProj) // recorded only as a tiled Q4_K source (NoteKQuantTiled)
+		}
 		for _, wm := range ps {
 			if s, ok := w.KQuantOf(wm); ok && laneTakes(backend, s) {
 				ws = append(ws, wm)
@@ -333,6 +336,8 @@ func laneTakes(backend string, s archparts.KQuantSrc) bool {
 		return true
 	case "iq3s":
 		return backend == "cuda" && CUDAIQ3SNative && s.File != ""
+	case "q4k":
+		return backend == "cuda" && s.ColTile != [3]int{} // a tiled out_proj's own blocks (NoteKQuantTiled)
 	}
 	return false
 }

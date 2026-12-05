@@ -44,6 +44,10 @@ const (
 	// Forces genNgramInto's adaptive round loop to never yield to a batch: a diagnostic for the "spec inside a batch"
 	// measurement, not a shipped policy.
 	knobSpecAdaptiveNeverYield = "GOINFER_SPEC_ADAPTIVE_NEVER_YIELD"
+
+	// knobQ4KNativeSSMOut=1 keeps a q4k load's Q4_K Qwen3.5 DeltaNet out_proj as the file's blocks on CUDA (fed its input in
+	// the file's V-head-tiled column order) instead of an int8 copy: 0.56 against 1 byte a weight read each token. Off by default.
+	knobQ4KNativeSSMOut = "GOINFER_CUDA_Q4K_NATIVE_SSM_OUT"
 )
 
 // cudaKnobs are the CUDA backend's operator knobs, snapshotted here with the rest so one mechanism (Load-time read,
@@ -57,7 +61,7 @@ var cudaKnobs = []string{
 	"GOINFER_SPLITKV_MIN_KEYS", "GOINFER_RESIDENT_RELEASE_HOST", "GOINFER_CUDA_Q4K_TC", "GOINFER_CUDA_G32_FAST_ATTN",
 	// Rollback switches for default-on paths.
 	"GOINFER_CUDA_MOE_EXPERT_MAJOR", "GOINFER_CUDA_ATTN_FUSED_TILE", "GOINFER_MOE_DMA_OVERLAP",
-	"GOINFER_MOE_PIN_REGISTER",
+	"GOINFER_MOE_PIN_REGISTER", knobQ4KNativeSSMOut,
 }
 
 var cpuKnobs = []string{

@@ -114,7 +114,7 @@ func planKQuantHeld(w *linalg.WeightMat) (hostW, error) {
 
 func planKQuant(w *linalg.WeightMat, kind string, row func(r int) []byte) (hostW, error) {
 	N, K := w.Rows(), w.Cols()
-	bb := map[string]int{"q5k": 176, "q6k": 210, "iq3s": 110}[kind]
+	bb := map[string]int{"q4k": 144, "q5k": 176, "q6k": 210, "iq3s": 110}[kind]
 	if bb == 0 || K%256 != 0 || N <= 0 {
 		return hostW{}, fmt.Errorf("cuda: native %s weight %dx%d", kind, N, K)
 	}
@@ -364,10 +364,10 @@ func kquantStageRows(rowBytes int) int { return max(1, stagePackWords/((rowBytes
 // file's rows in staging blocks. Q5_K rows are copied verbatim; Q6_K and IQ3_S blocks are split into their planes (kquantPlanes),
 // a block of rows landing in one contiguous run a plane.
 func (r *cudaResident) streamKQuant(h hostW) cudaWQ {
-	w := cudaWQ{kind: h.kind, N: h.N, K: h.K, W: wbuf[uint8](r, h.nBytes)}
+	w := cudaWQ{kind: h.kind, N: h.N, K: h.K, W: wbuf[uint8](r, h.nBytes), colTile: h.colTile}
 	nSB := h.K / 256
-	if h.kind == "q5k" {
-		rb := nSB * 176
+	if h.kind == "q5k" || h.kind == "q4k" { // the file's blocks verbatim: a q4k row is what planWeight's q4k uploads
+		rb := nSB * map[string]int{"q4k": 144, "q5k": 176}[h.kind]
 		r.streamBlocks(h.N, kquantStageRows(rb), func(st *packStage, r0, rows int) {
 			b := st.bytes(rows * rb)
 			for i := range rows {

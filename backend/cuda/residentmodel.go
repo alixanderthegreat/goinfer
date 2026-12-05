@@ -27,6 +27,7 @@ type residentModel interface {
 	FlashDecodeHD96Default() bool
 	FlashDecodeSoftcap() bool
 	KQuantNative(backend string, wm *linalg.WeightMat) string
+	KQuantColTile(wm *linalg.WeightMat) [3]int
 	KVCacheF16() bool
 	KVDeliveredFor(backend string) string
 	Knob(name string) (string, bool)

@@ -24,11 +24,17 @@ type KQuantSrc struct {
 	// int8Bytes and nativeBytes are the weight's int8 copy (rows and per-row scales) and the file's blocks for it: what a lane
 	// that uploads the blocks saves on the device (kquantSavings).
 	Int8Bytes, NativeBytes int64
+	// ColTile is a q4k source's column tiling: {numKHeads, numVPerK, headDim} when the file's columns are a Qwen3.5 DeltaNet
+	// out_proj's V-head-tiled order (the int8 copy's are un-tiled), so a lane that uploads the blocks must feed the weight its
+	// input in tiled order (V head h at (h % numVPerK)·numKHeads + h / numVPerK). Zero for every other source.
+	ColTile [3]int
 }
 
 // KQuantBlockBytes is a native kind's bytes per 256 weights: a Q5_K, Q6_K or IQ3_S block. Any other kind is 0.
 func KQuantBlockBytes(kind string) int {
 	switch kind {
+	case "q4k":
+		return 144
 	case "q5k":
 		return 176
 	case "q6k":
@@ -125,8 +131,10 @@ type KQuantFiles struct {
 
 // Raw is src's blocks, every row of its tensor, and the tensor's GGUF dims: Q5_K and Q6_K from q5 and q6 (the load's reader),
 // IQ3_S from its file, mapped here.
-func (k *KQuantFiles) Raw(src KQuantSrc, q5, q6 func(string) ([]int, []byte, bool, error)) (dims []int, raw []byte, ok bool, err error) {
+func (k *KQuantFiles) Raw(src KQuantSrc, q4, q5, q6 func(string) ([]int, []byte, bool, error)) (dims []int, raw []byte, ok bool, err error) {
 	switch src.Kind {
+	case "q4k":
+		return q4(src.Tensor)
 	case "q5k":
 		return q5(src.Tensor)
 	case "q6k":
