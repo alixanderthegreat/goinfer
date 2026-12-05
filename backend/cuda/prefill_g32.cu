@@ -747,15 +747,18 @@ __global__ void gemv_iq3s_g32_rows(const unsigned int* __restrict__ Wu, const in
 // The verify-width shapes (#82): a speculative verify passes 2 to 8 rows. Two rows a warp, tiles sized to the pass (fewer
 // accumulators than the 16-row ones), and the next pass's weights prefetched (q4kRowsPF): at 4 rows on a 27B's FFN, 1.25x a
 // single row's time where r4m4 took 1.54x, and at 1 row decode's own.
-#define Q4K_ROWS_SHAPE(name, tmpl, R, T)                                                                                       \
-    __global__ void name(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,          \
-                         const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {         \
-        tmpl<R, T>(W, A, aS, bias, N, nSB, M, dst, accum);                                                                     \
-    }
-Q4K_ROWS_SHAPE(gemv_q4k_g32_rows_pf_r2m4, q4kRowsPF, 2, 4)
-Q4K_ROWS_SHAPE(gemv_q4k_g32_rows_pf_r2m8, q4kRowsPF, 2, 8)
-Q4K_ROWS_SHAPE(gemv_q4k_g32_rows_pp_r2m4, q4kRowsPP, 2, 4)
-#undef Q4K_ROWS_SHAPE
+__global__ void gemv_q4k_g32_rows_pf_r2m4(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
+                                          const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    q4kRowsPF<2, 4>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
+__global__ void gemv_q4k_g32_rows_pf_r2m8(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
+                                          const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    q4kRowsPF<2, 8>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
+__global__ void gemv_q4k_g32_rows_pp_r2m4(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
+                                          const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    q4kRowsPP<2, 4>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
 
 
 } // extern "C"

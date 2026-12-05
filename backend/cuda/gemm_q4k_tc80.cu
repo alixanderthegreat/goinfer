@@ -820,13 +820,18 @@ __device__ __forceinline__ void gemm_q4k_tc80v5_impl(const unsigned int* __restr
     }
 }
 
-#define Q4TC5(name, BM, MINB)                                                                                               \
-    extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32, MINB) name(                                                \
-        const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,                        \
-        const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {                       \
-        gemm_q4k_tc80v5_impl<BM>(W, A, aS, bias, N, nSB, M, dst, accum);                                                   \
-    }
-Q4TC5(gemm_q4k_tc80v5_bm64, 64, 3)
-Q4TC5(gemm_q4k_tc80v5_bm64b2, 64, 2)
-Q4TC5(gemm_q4k_tc80v5_bm32, 32, 4)
-#undef Q4TC5
+extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32, 3) gemm_q4k_tc80v5_bm64(
+    const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
+    const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    gemm_q4k_tc80v5_impl<64>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
+extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32, 2) gemm_q4k_tc80v5_bm64b2(
+    const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
+    const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    gemm_q4k_tc80v5_impl<64>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
+extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32, 4) gemm_q4k_tc80v5_bm32(
+    const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
+    const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    gemm_q4k_tc80v5_impl<32>(W, A, aS, bias, N, nSB, M, dst, accum);
+}

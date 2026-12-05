@@ -529,23 +529,49 @@ func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst
 		if r.q4kTCPass && r.bQ4KTC64 != (Pipeline{}) {
 			// The tensor-core GEMM (gemm_q4k_tc80), for every row of a pass that may take it: rounding-close to the rows GEMV,
 			// not bit-identical, so only an ordinary prompt's prefill (choosePassKernels) and only on request.
-			pl, bm := r.bQ4KTC64, 64
+			bm := 64
 			switch {
 			case M <= 16:
-				pl, bm = r.bQ4KTC16, 16
+				bm = 16
 			case M <= 32:
-				pl, bm = r.bQ4KTC32, 32
+				bm = 32
 			}
 			r.q4kTCLaunches++
 			tc := LaunchConfig{GridX: uint32((wt.N + 63) / 64), GridY: uint32((M + bm - 1) / bm), GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1}
-			return r.launch(pl, tc, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
+			args := []KernelArg{Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum)}
+			// Each tile is launched by name, so TestPipelineLint_boundKernelsAreLaunched sees every bound one launched.
+			switch bm {
+			case 16:
+				return r.launch(r.bQ4KTC16, tc, args...)
+			case 32:
+				return r.launch(r.bQ4KTC32, tc, args...)
+			}
+			return r.launch(r.bQ4KTC64, tc, args...)
 		}
 		pl, rows, grid := r.q4kRowsShape(M)
 		cfg.GridX = uint32((wt.N + 8*rows - 1) / (8 * rows))
 		if grid > 0 {
 			cfg.GridX = uint32(grid)
 		}
-		return r.launch(pl, cfg, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
+		args := []KernelArg{Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum)}
+		// Each shape is launched by name, so TestPipelineLint_boundKernelsAreLaunched sees every bound one launched.
+		switch pl {
+		case r.bQ4KRowsPP4:
+			return r.launch(r.bQ4KRowsPP4, cfg, args...)
+		case r.bQ4KRowsPF4:
+			return r.launch(r.bQ4KRowsPF4, cfg, args...)
+		case r.bQ4KRowsPF8:
+			return r.launch(r.bQ4KRowsPF8, cfg, args...)
+		case r.bQ4KRowsR1M8:
+			return r.launch(r.bQ4KRowsR1M8, cfg, args...)
+		case r.bQ4KRowsR4M4:
+			return r.launch(r.bQ4KRowsR4M4, cfg, args...)
+		case r.bQ4KRowsR4M8:
+			return r.launch(r.bQ4KRowsR4M8, cfg, args...)
+		case r.bQ4KRowsR4M16:
+			return r.launch(r.bQ4KRowsR4M16, cfg, args...)
+		}
+		return fmt.Errorf("cuda prefill: q4kRowsShape picked a pipeline that has no launch here")
 	case "q5k":
 		return r.launch(r.bQ5KRows, cfg, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
 	case "q6k":
@@ -553,31 +579,47 @@ func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst
 	case "iq3s":
 		if r.q4kTCPass && r.bIQ3STC64 != (Pipeline{}) {
 			// gemm_iq3s_tc80: the IQ3_S blocks' tensor-core GEMM, under the same rule as the q4k one above.
-			pl, bm := r.bIQ3STC64, 64
+			bm := 64
 			switch {
 			case M <= 16:
-				pl, bm = r.bIQ3STC16, 16
+				bm = 16
 			case M <= 32:
-				pl, bm = r.bIQ3STC32, 32
+				bm = 32
 			}
 			r.iq3sTCLaunches++
 			tc := LaunchConfig{GridX: uint32((wt.N + 63) / 64), GridY: uint32((M + bm - 1) / bm), GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1}
-			return r.launch(pl, tc, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
+			args := []KernelArg{Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum)}
+			// Each tile is launched by name, so TestPipelineLint_boundKernelsAreLaunched sees every bound one launched.
+			switch bm {
+			case 16:
+				return r.launch(r.bIQ3STC16, tc, args...)
+			case 32:
+				return r.launch(r.bIQ3STC32, tc, args...)
+			}
+			return r.launch(r.bIQ3STC64, tc, args...)
 		}
 		return r.launch(r.bIQ3SRows, cfg, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
 	case "int8":
 		if r.q4kTCPass && r.bW8TC64 != (Pipeline{}) {
 			// gemm_w8a8_g32_tc80: the int8 weights' tensor-core GEMM, under the same rule as the q4k one above.
-			pl, bm := r.bW8TC64, 64
+			bm := 64
 			switch {
 			case M <= 16:
-				pl, bm = r.bW8TC16, 16
+				bm = 16
 			case M <= 32:
-				pl, bm = r.bW8TC32, 32
+				bm = 32
 			}
 			r.w8TCLaunches++
 			tc := LaunchConfig{GridX: uint32((wt.N + 63) / 64), GridY: uint32((M + bm - 1) / bm), GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1}
-			return r.launch(pl, tc, Arg(wt.W), Arg(a), Arg(wt.ws), Arg(as), bias, n, gpu.ArgValue(int32(wt.K/4)), m, Arg(dst), gpu.ArgValue(accum))
+			args := []KernelArg{Arg(wt.W), Arg(a), Arg(wt.ws), Arg(as), bias, n, gpu.ArgValue(int32(wt.K / 4)), m, Arg(dst), gpu.ArgValue(accum)}
+			// Each tile is launched by name, so TestPipelineLint_boundKernelsAreLaunched sees every bound one launched.
+			switch bm {
+			case 16:
+				return r.launch(r.bW8TC16, tc, args...)
+			case 32:
+				return r.launch(r.bW8TC32, tc, args...)
+			}
+			return r.launch(r.bW8TC64, tc, args...)
 		}
 		return r.launch(r.bW8G32Rows, cfg, Arg(wt.W), Arg(a), Arg(wt.ws), Arg(as), bias,
 			n, gpu.ArgValue(int32(wt.K/4)), m, Arg(dst), gpu.ArgValue(accum))

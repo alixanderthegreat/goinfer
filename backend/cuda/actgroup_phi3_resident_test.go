@@ -241,17 +241,28 @@ func sameBits32(a, b []float32) int {
 // row) bit for bit, for Q4_K, Q5_K, Q6_K, IQ3_S and int8, at M = 1..33 (inside and across the MT tile), N with a ragged last warp and
 // block, K from one super-block to the FFN width, with and without a bias, writing and accumulating. The batched quantizer
 // produces both arms' activations, so a quantizer difference cannot hide here; TestPrefillG32_quantizersMatchDecode checks it.
+//
+// Q4_K also runs at walkN rows, where a pass of 1 to 4 rows takes the persistent shape (q4kRowsShape) and its grid is too small
+// for one unit a warp: each warp walks two units or more, and its prefetch crosses from one unit to the next.
 func TestPrefillG32_rowsMatchDecode(t *testing.T) {
 	_, rf := prefillG32Rig(t)
+	if pl, _, grid := rf.q4kRowsShape(4); pl != rf.bQ4KRowsPP4 || pl == (Pipeline{}) || grid == 0 {
+		t.Fatalf("a 4-row q4k pass does not take the persistent shape here (SM count %d): the walk below would not test it", rf.smCount)
+	}
+	// Two rows a warp, 8 warps a 256-thread block: walkN gives each warp of the persistent grid more than two units.
+	walkN := 2*(2*ppBlocksPerSM*rf.smCount*8) + 13
 	rng := rand.New(rand.NewSource(7))
 	const maxM = 33
 	cases := 0
 	for _, K := range []int{256, 768, 3072, 8192} {
 		x := g32Floats(rng, maxM*K, 1)
-		for _, N := range []int{1, 15, 1001} {
+		for _, N := range []int{1, 15, 1001, walkN} {
 			bias := g32Floats(rng, N, 0.5)
 			init := g32Floats(rng, maxM*N, 1)
 			for _, kind := range []string{"q4k", "q5k", "q6k", "iq3s", "int8"} {
+				if N == walkN && kind != "q4k" {
+					continue
+				}
 				err := rf.do(func() error {
 					wt := g32TestWeight(rf, rng, kind, N, K)
 					xb, aq, as := rf.tup32(x), rf.ti(maxM*K/4), rf.tf(maxM*rf.actScaleLen(K))
