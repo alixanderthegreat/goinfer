@@ -1309,7 +1309,19 @@ func TestKQuantPlanes_streamLayout(t *testing.T) {
 // and without a bias, writing and accumulating. With GOINFER_G32_SHAPE_SPEED set it times both at a 27B's shapes.
 func TestQ4KTC80v2_matchesV1(t *testing.T) {
 	_, rf := prefillG32Rig(t)
-	names := []string{"gemm_q4k_tc80_bm16", "gemm_q4k_tc80_bm32", "gemm_q4k_tc80_bm64", "gemm_q4k_tc80v2_bm16", "gemm_q4k_tc80v2_bm32", "gemm_q4k_tc80v2_bm64"}
+	// v1's three tiles, then each later kernel with the v1 tile it must equal (ref).
+	kernels := []struct {
+		name    string
+		bm, ref int
+	}{
+		{"gemm_q4k_tc80_bm16", 16, 0}, {"gemm_q4k_tc80_bm32", 32, 1}, {"gemm_q4k_tc80_bm64", 64, 2},
+		{"gemm_q4k_tc80v2_bm16", 16, 0}, {"gemm_q4k_tc80v2_bm32", 32, 1}, {"gemm_q4k_tc80v2_bm64", 64, 2},
+		{"gemm_q4k_tc80v5_bm64", 64, 2}, {"gemm_q4k_tc80v5_bm64b2", 64, 2}, {"gemm_q4k_tc80v5_bm32", 32, 1},
+	}
+	names := make([]string, len(kernels))
+	for i, k := range kernels {
+		names[i] = k.name
+	}
 	pl := make([]Pipeline, len(names))
 	if err := rf.do(func() error {
 		mod, e := rf.dev.CompileLibrary(gemmQ4KTC80PTX)
@@ -1320,13 +1332,17 @@ func TestQ4KTC80v2_matchesV1(t *testing.T) {
 			if pl[i], e = rf.dev.NewComputePipeline(mod, n); e != nil {
 				return fmt.Errorf("%s: %w", n, e)
 			}
+			regs, _ := rawFunc(pl[i]).Attribute(gc.FuncAttrNumRegs)
+			local, _ := rawFunc(pl[i]).Attribute(gc.FuncAttrLocalSizeBytes)
+			shared, _ := rawFunc(pl[i]).Attribute(gc.FuncAttrSharedSizeBytes)
+			t.Logf("%-24s %3d registers, %d bytes local, %d bytes shared", n, regs, local, shared)
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	launch := func(i int, wt cudaWQ, aq, as Buffer, bias KernelArg, dst Buffer, M int, accum int32) error {
-		bm := 16 << (i % 3)
+		bm := kernels[i].bm
 		cfg := LaunchConfig{GridX: uint32((wt.N + 63) / 64), GridY: uint32((M + bm - 1) / bm), GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1}
 		return rf.launch(pl[i], cfg, Arg(wt.W), Arg(aq), Arg(as), bias, gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/256)),
 			gpu.ArgValue(int32(M)), Arg(dst), gpu.ArgValue(accum))
@@ -1356,9 +1372,9 @@ func TestQ4KTC80v2_matchesV1(t *testing.T) {
 						if withBias {
 							ba = Arg(bb)
 						}
-						for v := 0; v < 3; v++ {
+						for v := 3; v < len(kernels); v++ {
 							outs := [2][]float32{}
-							for k, i := range []int{v, v + 3} {
+							for k, i := range []int{kernels[v].ref, v} {
 								got := rf.tup32(init[:M*sz.N])
 								if e := launch(i, wt, aq, as, ba, got, M, accum); e != nil {
 									return e
@@ -1372,15 +1388,15 @@ func TestQ4KTC80v2_matchesV1(t *testing.T) {
 								}
 							}
 							if j := sameBits32(outs[0], outs[1]); j >= 0 {
-								t.Errorf("%s N=%d K=%d M=%d bias=%v accum=%d: element (m=%d, n=%d) v1 %v, v2 %v",
-									names[v+3], sz.N, sz.K, M, withBias, accum, j/sz.N, j%sz.N, outs[0][j], outs[1][j])
+								t.Errorf("%s N=%d K=%d M=%d bias=%v accum=%d: element (m=%d, n=%d) v1 %v, it %v",
+									names[v], sz.N, sz.K, M, withBias, accum, j/sz.N, j%sz.N, outs[0][j], outs[1][j])
 							}
 							cases++
 						}
 					}
 				}
 			}
-			t.Logf("N=%d K=%d: v2 equals v1 to the bit in %d cases", sz.N, sz.K, cases)
+			t.Logf("N=%d K=%d: each later kernel equals v1 to the bit in %d cases", sz.N, sz.K, cases)
 			if !speed || sz.N < 4096 {
 				return nil
 			}
