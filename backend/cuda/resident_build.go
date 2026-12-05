@@ -398,9 +398,8 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 		act: int32(bv.GatedAct()), sandwich: sandwich, postOnly: postOnly,
 		layerNorm: layerNorm, parallelBlock: parallelBlock, logitScale: logitScale, actG32: actG32,
 		moe: isMoE, nE: nE, topK: topK, moeInter: moeInter,
-		moeScale: float32(moeScale), nGroup: nGroup, topkGroup: topkGroup,
-		sharedInter: sharedInter,
-		gemma4Moe:   isG4MoE, gemma4Dense: isGemma4, g4cap: os.Getenv("GOINFER_G4_CAPTURE") != "",
+		moeScale: float32(moeScale), nGroup: nGroup, topkGroup: topkGroup, sharedInter: sharedInter,
+		gemma4Moe: isG4MoE, gemma4Dense: isGemma4, g4cap: os.Getenv("GOINFER_G4_CAPTURE") != "",
 		// C′: DMA the routed int4 experts host→VRAM slots per token (device read, correct). The
 		// path to running a model whose experts exceed VRAM. Off by default; byte-identical when off.
 		cacheExperts: m.MoECacheExperts(),
