@@ -11,7 +11,7 @@
   "programs": [
     "testdata/mistral-tiny-window"
   ],
-  "deps_hash": "sha256:30df4f33dd609d1fd3b23f6a1dcddfc5d715c0f86fd813a3f203f44bb55dc0e7",
+  "deps_hash": "sha256:43992d5edd890c74debdf6ed3930323e87c29b22567ebe1c7688c3b5a5fa4a61",
   "status": "validated",
   "validated_at": "7b50947a",
   "date": "2026-10-05",
