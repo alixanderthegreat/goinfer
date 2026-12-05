@@ -1032,7 +1032,7 @@ type prefillKernels struct {
 	bGemvTile Pipeline
 	// The per-32 rows GEMVs (prefill_g32.cu), bound with the per-32 quantizers into bRms/bQuant/bSw under actG32;
 	// prefillG32Ready says all of them loaded, and without it a per-32 load's prefill declines.
-	bQ4KRows, bQ5KRows, bQ6KRows, bIQ3SRows, bW8G32Rows Pipeline
+	bQ5KRows, bQ6KRows, bIQ3SRows, bW8G32Rows Pipeline
 	// bQ4KRowsR1M8 / R4M4 / R4M8 are gemv_q4k_g32_rows at other tile shapes (rows a warp, activation rows a tile): the same
 	// per-element arithmetic, chosen by a pass's width (q4kRowsShape).
 	bQ4KRowsR1M8, bQ4KRowsR4M4, bQ4KRowsR4M8 Pipeline
