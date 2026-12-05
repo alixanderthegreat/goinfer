@@ -11,11 +11,11 @@
   "programs": [
     "testdata/mistral-tiny-window"
   ],
-  "deps_hash": "sha256:43992d5edd890c74debdf6ed3930323e87c29b22567ebe1c7688c3b5a5fa4a61",
+  "deps_hash": "sha256:87e8dd0e402aa646ec328f38782abd3381d26d9a2bc96d2138f95cef2ba7133a",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (TinyMistral-248M)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (TinyMistral-248M)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

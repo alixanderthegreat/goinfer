@@ -13,11 +13,11 @@
   "programs": [
     "testdata/lfm2-tiny"
   ],
-  "deps_hash": "sha256:8f00c4c3f24ca99173b7fec60fdbb50235f5c0aebc5de761cb7a9b66028cb395",
+  "deps_hash": "sha256:1dc0ca9e0840fdfebdd337a5372228b62caba98e2018d2fe6fb44214183f8396",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (LFM2.5-2.6B, Lfm2ForCausalLM)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (LFM2.5-2.6B, Lfm2ForCausalLM)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

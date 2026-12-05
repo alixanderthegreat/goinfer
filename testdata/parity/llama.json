@@ -12,11 +12,11 @@
     "testdata/llama-attnfa-tiny",
     "testdata/llama-tiny"
   ],
-  "deps_hash": "sha256:bba8911a003189606a5c844d19720394b3c574a40aca53e101032ef653bb0b25",
+  "deps_hash": "sha256:567408beaf34b5d9762d3ca93c3b19e938ece7527ac52b2c6dc9617d116613f3",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (TinyLlama-1.1B-Chat)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (TinyLlama-1.1B-Chat)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

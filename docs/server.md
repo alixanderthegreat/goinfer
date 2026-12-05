@@ -1010,7 +1010,8 @@ to ignore.**
   pageable pages of a packed-experts file written beside the model, unlinked while mapped and never on tmpfs, instead of a pinned copy.
   It saves that copy's host memory, about 12 GiB on Gemma 4 26B, and is slower by design: measured at 0.82x decode at short context and
   0.75x at 4,096 keys (`docs/measurements/mem10-2026-11/ab-registration.md`). Off by default. The load's memory refusal names it only when the
-  pinned copy is what does not fit (`docs/bigger-than-memory.md`).
+  pinned copy is what does not fit (`docs/bigger-than-memory.md`). An Inkling 2 model loaded from its `.giw` sidecar uploads from the
+  sidecar's own mapping instead and writes no file.
 - **Prefix snapshots in host memory** (`-kv-host-bytes`). A GPU card with one KV slot loses the previous session's prompt the moment
   the next session starts, and a coding agent's sessions share almost all of their first prompt (the system prompt, the tool
   definitions, the environment). After a **cold first prefill of 2,048 ids or more**, a GPU-resident model copies the prompt's full
@@ -1205,10 +1206,12 @@ for one, so it takes a non-standard field:
 - with neither, **no prompt is applied**, which is what sentence-transformers does by default, so an unmodified OpenAI
   client gets the reference model's own output.
 
-A text input may be up to 8,192 tokens, the prompt and `<bos>`/`<eos>` included, or fewer with `--embed-max-tokens`
-(`513` keeps every input on the CUDA path). A longer input is a 400, since a silently cut input embeds a different text
+A text input may be up to 8,192 tokens, the prompt and `<bos>`/`<eos>` included, or fewer with `--embed-max-tokens`.
+A longer input is a 400, since a silently cut input embeds a different text
 than the one sent, unless the request sends `"truncate": true` (TEI's and Ollama's field): then it is cut to the limit,
-the prompt and the text's first tokens kept, and `usage` counts the tokens embedded. The other encoders cut at their
+the prompt and the text's first tokens kept, and `usage` counts the tokens embedded; a limit too low to keep any of the
+text after the task prompt is still a 400. In a request mixing text and images, `truncate` cuts the text inputs; an
+image's caption is not cut. The per-input byte cap (1 MiB) still applies before any cut. The other encoders cut at their
 own max length and ignore `truncate`.
 
 **Images.** EmbeddingGemma 2 also embeds images into the same space as text, so text can find images and the other

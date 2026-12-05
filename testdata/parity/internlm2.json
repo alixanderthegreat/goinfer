@@ -10,11 +10,11 @@
     "internal/runtime/families/arch_internlm2.go",
     "decoder/config/config_llama.go"
   ],
-  "deps_hash": "sha256:276bf5a574e773d5bde9772feb46faa49c0180eed1f9b952293176e029bf544f",
+  "deps_hash": "sha256:ce632ea9360eb904ce56b12d72ab36f9cca27a9722d7e107d9724309ba62afaa",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (internlm2_5-1_8b-chat, InternLM2ForCausalLM)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (internlm2_5-1_8b-chat, InternLM2ForCausalLM)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

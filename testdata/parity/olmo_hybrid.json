@@ -9,8 +9,6 @@
     "internal/runtime/cpuengine/forward_qwen35.go",
     "decoder/olmo_hybrid_real_test.go",
     "decoder/olmo_hybrid_test.go",
-    "scripts/pin_olmo_hybrid_real.py",
-    "scripts/pin_olmo_hybrid_tiny.py",
     "internal/runtime/families/arch_olmo_hybrid.go",
     "internal/runtime/wbuild/gguf_build_qwen35.go",
     "decoder/config/config_olmohybrid.go"
@@ -18,11 +16,11 @@
   "programs": [
     "testdata/olmo_hybrid-tiny"
   ],
-  "deps_hash": "sha256:6005da74cb18fe7db8e8c7aad45406fef911aff719702599c2c77611fe7ca644",
+  "deps_hash": "sha256:a3b83d47b048c80f2a4ef2f699bdee0c1719d47e4441ae71587406452439342f",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (allenai/Olmo-Hybrid-7B, OlmoHybridForCausalLM)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (allenai/Olmo-Hybrid-7B, OlmoHybridForCausalLM)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

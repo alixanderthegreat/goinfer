@@ -12,11 +12,11 @@
   "programs": [
     "testdata/granite-dense-tiny"
   ],
-  "deps_hash": "sha256:8474d6dc9b432e2bfd216423f625348e78a90452ec9a1988619348ea13da835d",
+  "deps_hash": "sha256:88e64e1ebd82c307876aaf2efde75301cca1facc16336f20ba2ade2dbd5a4940",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (ibm-granite/granite-4.2-3b, GraniteForCausalLM)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (ibm-granite/granite-4.2-3b, GraniteForCausalLM)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

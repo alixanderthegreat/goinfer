@@ -553,6 +553,9 @@ func printServing(srv *server, cfg config, addr *string, authKey string, useTLS 
 // template, and KV sessions) and/or an encoder (with its tokenizer for token
 // counting). At least one must be configured.
 func newServer(cfg config) (*server, error) {
+	if err := embedFlagsErr(cfg); err != nil { // before any model loads
+		return nil, err
+	}
 	if cfg.unloadDrainWait <= 0 {
 		cfg.unloadDrainWait = 5 * time.Second // floor; the flag defaults here too. ?wait=false is the per-request path to an immediate 202.
 	}
