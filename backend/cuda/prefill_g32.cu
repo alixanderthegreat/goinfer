@@ -243,6 +243,130 @@ __device__ __forceinline__ void q4kRowsPF(const unsigned int* __restrict__ W, co
     }
 }
 
+// q4kRowsPP is q4kRowsPF made persistent (#82): a grid of whole waves (two 256-thread blocks a SM) walks the (row group,
+// activation tile) units in turn, each warp taking every warps-th, and the prefetch runs across units: a unit's last pass loads
+// the next unit's first, so a warp's weight stream doesn't stop for its epilogue. At 4 rows of a 27B's FFN the dot products
+// alone take ~75% of the weights' read time, and q4kRowsPF, whose warps each live ~3 passes, overlapped them poorly: 1.26x a
+// single row on 17408x5120, against 1.08x here. The lane map, the per-lane fold order and the epilogue are q4kRows'
+// exactly, so every (n, m) element still equals decode's to the bit.
+template <int R, int T>
+__device__ __forceinline__ void q4kRowsPP(const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS,
+                                          const float* __restrict__ bias, int N, int nSB, int M, float* __restrict__ dst, int accum) {
+    int lane = threadIdx.x & 31;
+    int warps = gridDim.x * (blockDim.x >> 5);
+    int rg = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int nRG = (N + R - 1) / R;
+    if (rg >= nRG) return;
+    int j = lane & 3, sub = lane >> 2;
+    int Kw = nSB * 64, nG = nSB * 8;
+    int nPass = (nSB + 7) >> 3;
+    uint4 nh[R], nq0[R], nq1[R];
+    auto fetch = [&](int n0, int b) {
+        if (b < nSB) {
+            #pragma unroll
+            for (int r = 0; r < R; r++) {
+                int n = min(n0 + r, N - 1);
+                const unsigned int* blk = W + ((long)n * nSB + b) * 36;
+                nh[r] = *reinterpret_cast<const uint4*>(blk);
+                const uint4* qv = reinterpret_cast<const uint4*>(blk + 4 + (j << 3));
+                nq0[r] = qv[0];
+                nq1[r] = qv[1];
+            }
+        }
+    };
+    int m0 = 0;
+    fetch(rg * R, sub);
+    for (;;) {
+        int n0 = rg * R;
+        int mcnt = min(T, M - m0);
+        int nrg = rg, nm0 = m0 + T;
+        if (nm0 >= M) {
+            nrg = rg + warps;
+            nm0 = 0;
+        }
+        float facc[R][T];
+        #pragma unroll
+        for (int r = 0; r < R; r++)
+            #pragma unroll
+            for (int t = 0; t < T; t++) facc[r][t] = 0.f;
+        for (int pass = 0; pass < nPass; pass++) {
+            int b = (pass << 3) + sub;
+            uint4 hh[R], h0[R], h1[R];
+            #pragma unroll
+            for (int r = 0; r < R; r++) {
+                hh[r] = nh[r];
+                h0[r] = nq0[r];
+                h1[r] = nq1[r];
+            }
+            if (pass + 1 < nPass) fetch(n0, b + 8);
+            else if (nrg < nRG) fetch(nrg * R, sub);
+            if (b >= nSB) continue;
+            int lo[R][8], hi[R][8];
+            float sLo[R], sHi[R], mnLo[R], mnHi[R];
+            #pragma unroll
+            for (int r = 0; r < R; r++) {
+                uint4 hdr = hh[r];
+                float d = __half2float(__ushort_as_half((unsigned short)(hdr.x & 0xffffu)));
+                float dmin = __half2float(__ushort_as_half((unsigned short)(hdr.x >> 16)));
+                int scLo, mLo, scHi, mHi;
+                q4kScaleMin(j << 1, hdr.y, hdr.z, hdr.w, &scLo, &mLo);
+                q4kScaleMin((j << 1) | 1, hdr.y, hdr.z, hdr.w, &scHi, &mHi);
+                sLo[r] = __fmul_rn(d, (float)scLo);
+                sHi[r] = __fmul_rn(d, (float)scHi);
+                mnLo[r] = -__fmul_rn(dmin, (float)mLo);
+                mnHi[r] = -__fmul_rn(dmin, (float)mHi);
+                unsigned int c[8] = {h0[r].x, h0[r].y, h0[r].z, h0[r].w, h1[r].x, h1[r].y, h1[r].z, h1[r].w};
+                #pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    lo[r][i] = (int)(c[i] & 0x0F0F0F0Fu);
+                    hi[r][i] = (int)((c[i] >> 4) & 0x0F0F0F0Fu);
+                }
+            }
+            int g = (b << 3) + (j << 1);
+            #pragma unroll
+            for (int t = 0; t < T; t++) {
+                if (t < mcnt) {
+                    int m = m0 + t;
+                    const int4* av = reinterpret_cast<const int4*>(A + (long)m * Kw + (b << 6) + (j << 4));
+                    int4 l0 = av[0], l1 = av[1], hA = av[2], hB = av[3];
+                    const float* as = aS + (long)m * 2 * nG;
+                    float a0 = as[g], a1 = as[g + 1], u0 = as[nG + g], u1 = as[nG + g + 1];
+                    #pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        int pLo = 0, pHi = 0;
+                        pLo = __dp4a(lo[r][0], l0.x, pLo);
+                        pLo = __dp4a(lo[r][1], l0.y, pLo);
+                        pLo = __dp4a(lo[r][2], l0.z, pLo);
+                        pLo = __dp4a(lo[r][3], l0.w, pLo);
+                        pLo = __dp4a(lo[r][4], l1.x, pLo);
+                        pLo = __dp4a(lo[r][5], l1.y, pLo);
+                        pLo = __dp4a(lo[r][6], l1.z, pLo);
+                        pLo = __dp4a(lo[r][7], l1.w, pLo);
+                        pHi = __dp4a(hi[r][0], hA.x, pHi);
+                        pHi = __dp4a(hi[r][1], hA.y, pHi);
+                        pHi = __dp4a(hi[r][2], hA.z, pHi);
+                        pHi = __dp4a(hi[r][3], hA.w, pHi);
+                        pHi = __dp4a(hi[r][4], hB.x, pHi);
+                        pHi = __dp4a(hi[r][5], hB.y, pHi);
+                        pHi = __dp4a(hi[r][6], hB.z, pHi);
+                        pHi = __dp4a(hi[r][7], hB.w, pHi);
+                        float f = facc[r][t];
+                        f = __fmaf_rn((float)pLo, __fmul_rn(sLo[r], a0), f);
+                        f = __fmaf_rn((float)pHi, __fmul_rn(sHi[r], a1), f);
+                        f = __fmaf_rn(mnLo[r], u0, f);
+                        f = __fmaf_rn(mnHi[r], u1, f);
+                        facc[r][t] = f;
+                    }
+                }
+            }
+        }
+        rowsEpilogueT<R, T>(facc, n0, N, m0, mcnt, lane, (const float*)0, bias, dst, accum);
+        if (nrg >= nRG) break;
+        rg = nrg;
+        m0 = nm0;
+    }
+}
+
 extern "C" {
 
 // rmsnorm_quant_g32_batched: rmsnorm_quant_g32 per row, grid.x = M (blockDim 256, the decode ladder). Shared: N + blockDim floats.
@@ -630,6 +754,8 @@ __global__ void gemv_iq3s_g32_rows(const unsigned int* __restrict__ Wu, const in
     }
 Q4K_ROWS_SHAPE(gemv_q4k_g32_rows_pf_r2m4, q4kRowsPF, 2, 4)
 Q4K_ROWS_SHAPE(gemv_q4k_g32_rows_pf_r2m8, q4kRowsPF, 2, 8)
+Q4K_ROWS_SHAPE(gemv_q4k_g32_rows_pp_r2m4, q4kRowsPP, 2, 4)
 #undef Q4K_ROWS_SHAPE
+
 
 } // extern "C"

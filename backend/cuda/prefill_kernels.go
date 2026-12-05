@@ -492,22 +492,32 @@ func (r *cudaResident) bGemvRows(wt cudaWQ, a, as Buffer, bias KernelArg, dst Bu
 // 8 (at 4 rows 19% faster than r4m4 on the FFN's 17408x5120 and 16% on its 5120x17408; at 1 row decode's own speed); four
 // rows a warp in 16-row tiles above (10-13% faster than 8-row tiles at 16 to 256 rows). Without the prefetch shapes, one row a
 // warp up to 3 rows and r4m4 / r4m8 to 8, as before. Every shape's arithmetic is decode's.
-func (r *cudaResident) q4kRowsShape(M int) (Pipeline, int) {
+//
+// To 4 rows, when the SM count is known, the persistent shape pp_r2m4 takes over from pf_r2m4: grid is its block count, whole
+// waves of ppBlocksPerSM a SM (4 rows: 152 -> 131 µs on 17408x5120, 140 -> 132 on 5120x17408, against decode's 121; 1 and 2
+// rows unchanged). grid 0 is the usual grid, N at 8·rows a block.
+func (r *cudaResident) q4kRowsShape(M int) (pl Pipeline, rows, grid int) {
 	switch {
+	case M <= 4 && r.bQ4KRowsPP4 != (Pipeline{}) && r.smCount > 0:
+		return r.bQ4KRowsPP4, 2, ppBlocksPerSM * r.smCount
 	case M <= 4 && r.bQ4KRowsPF4 != (Pipeline{}):
-		return r.bQ4KRowsPF4, 2
+		return r.bQ4KRowsPF4, 2, 0
 	case M <= 8 && r.bQ4KRowsPF8 != (Pipeline{}):
-		return r.bQ4KRowsPF8, 2
+		return r.bQ4KRowsPF8, 2, 0
 	case M <= 3:
-		return r.bQ4KRowsR1M8, 1
+		return r.bQ4KRowsR1M8, 1, 0
 	case M == 4:
-		return r.bQ4KRowsR4M4, 4
+		return r.bQ4KRowsR4M4, 4, 0
 	case M <= 8 || r.bQ4KRowsR4M16 == (Pipeline{}):
-		return r.bQ4KRowsR4M8, 4
+		return r.bQ4KRowsR4M8, 4, 0
 	default:
-		return r.bQ4KRowsR4M16, 4
+		return r.bQ4KRowsR4M16, 4, 0
 	}
 }
+
+// ppBlocksPerSM is pp_r2m4's blocks a SM: two 256-thread blocks of its ~128 registers fill a 64K-register SM. One wave of
+// them measured best (#82); a grid that isn't whole waves (1.5) ran 15% slower, one too large for a smaller SM only queues.
+const ppBlocksPerSM = 2
 
 // bGemvRowsG32 is bGemvRows under per-32 activations: prefill_g32.cu's rows GEMV for the weight's kind, each output bit for bit
 // its decode kernel's (doG). a and as hold M activation rows of K/4 ints and actScaleLen(K) floats.
@@ -530,8 +540,11 @@ func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst
 			tc := LaunchConfig{GridX: uint32((wt.N + 63) / 64), GridY: uint32((M + bm - 1) / bm), GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1}
 			return r.launch(pl, tc, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
 		}
-		pl, rows := r.q4kRowsShape(M)
+		pl, rows, grid := r.q4kRowsShape(M)
 		cfg.GridX = uint32((wt.N + 8*rows - 1) / (8 * rows))
+		if grid > 0 {
+			cfg.GridX = uint32(grid)
+		}
 		return r.launch(pl, cfg, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))
 	case "q5k":
 		return r.launch(r.bQ5KRows, cfg, Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum))

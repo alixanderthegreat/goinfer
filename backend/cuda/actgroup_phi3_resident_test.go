@@ -308,14 +308,16 @@ func TestPrefillG32_rowsMatchDecode(t *testing.T) {
 // q4kRowsShapes are prefill_g32.cu's q4kRows instantiations: R output rows a warp, T-row activation tiles. The first is the
 // pass's default, gemv_q4k_g32_rows.
 var q4kRowsShapes = []struct {
-	name string
-	R, T int
+	name       string
+	R, T, grid int // grid: a persistent shape's block count (0: N at 8·R rows a block)
 }{
-	{"gemv_q4k_g32_rows", 2, 8}, {"gemv_q4k_g32_rows_r1m8", 1, 8}, {"gemv_q4k_g32_rows_r4m4", 4, 4},
-	{"gemv_q4k_g32_rows_r4m8", 4, 8},
-	{"gemv_q4k_g32_rows_r1m16", 1, 16}, {"gemv_q4k_g32_rows_r1m32", 1, 32}, {"gemv_q4k_g32_rows_r2m16", 2, 16},
-	{"gemv_q4k_g32_rows_r2m32", 2, 32}, {"gemv_q4k_g32_rows_r4m16", 4, 16},
-	{"gemv_q4k_g32_rows_pf_r2m4", 2, 4}, {"gemv_q4k_g32_rows_pf_r2m8", 2, 8},
+	{"gemv_q4k_g32_rows", 2, 8, 0}, {"gemv_q4k_g32_rows_r1m8", 1, 8, 0}, {"gemv_q4k_g32_rows_r4m4", 4, 4, 0},
+	{"gemv_q4k_g32_rows_r4m8", 4, 8, 0},
+	{"gemv_q4k_g32_rows_r1m16", 1, 16, 0}, {"gemv_q4k_g32_rows_r1m32", 1, 32, 0}, {"gemv_q4k_g32_rows_r2m16", 2, 16, 0},
+	{"gemv_q4k_g32_rows_r2m32", 2, 32, 0}, {"gemv_q4k_g32_rows_r4m16", 4, 16, 0},
+	{"gemv_q4k_g32_rows_pf_r2m4", 2, 4, 0}, {"gemv_q4k_g32_rows_pf_r2m8", 2, 8, 0},
+	// pp_r2m4 at production's grid on a 36-SM card, and at 3 blocks, where each warp walks many units: the cross-unit prefetch.
+	{"gemv_q4k_g32_rows_pp_r2m4", 2, 4, 72}, {"gemv_q4k_g32_rows_pp_r2m4", 2, 4, 3},
 }
 
 // q4kShapeLauncher loads every q4kRows shape from the embedded module and returns a launcher for shape i over M rows.
@@ -341,7 +343,11 @@ func q4kShapeLauncher(t *testing.T, rf *cudaResident) func(i int, wt cudaWQ, aq,
 	}
 	return func(i int, wt cudaWQ, aq, as Buffer, bias KernelArg, dst Buffer, M int, accum int32) error {
 		rows := 8 * q4kRowsShapes[i].R
-		cfg := LaunchConfig{GridX: uint32((wt.N + rows - 1) / rows), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
+		grid := uint32((wt.N + rows - 1) / rows)
+		if g := q4kRowsShapes[i].grid; g > 0 {
+			grid = uint32(g)
+		}
+		cfg := LaunchConfig{GridX: grid, GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
 		return rf.launch(pl[i], cfg, Arg(wt.W), Arg(aq), Arg(as), bias, gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/256)),
 			gpu.ArgValue(int32(M)), Arg(dst), gpu.ArgValue(accum))
 	}
@@ -910,8 +916,8 @@ func TestQ4KTC80_closeToRowsAndFaster(t *testing.T) {
 			gpu.ArgValue(int32(M)), Arg(dst), gpu.ArgValue(int32(0)))
 	}
 	rowsShape := slices.IndexFunc(q4kRowsShapes, func(s struct {
-		name string
-		R, T int
+		name       string
+		R, T, grid int
 	}) bool {
 		return s.name == "gemv_q4k_g32_rows_r4m8"
 	})
