@@ -133,7 +133,7 @@
     "loaders": "safetensors, GGUF",
     "modality": "text",
     "gpu_residency_eligible": true,
-    "parity": "real-oracle 100.0%/0.99924"
+    "parity": "real-oracle 100.0%/0.99908"
   },
   {
     "name": "deepseek_v3",
@@ -157,7 +157,7 @@
     "loaders": "safetensors, GGUF",
     "modality": "text",
     "gpu_residency_eligible": true,
-    "parity": "real-oracle 100.0%/0.99951"
+    "parity": "real-oracle 100.0%/0.99969"
   },
   {
     "name": "kimi_k2",
@@ -500,7 +500,7 @@
       "inkling2_loop"
     ],
     "display_name": "Inkling 2 Mini",
-    "description": "thinkingmachines Inkling-2-Mini (26B-A1.8B): attention-residual blocks, relative-bias attention with per-token sinks and short convolutions, sigmoid-routed SITU MoE, a core of layers run three passes; CPU only",
+    "description": "thinkingmachines Inkling-2-Mini (26B-A1.8B): attention-residual blocks, relative-bias attention with per-token sinks and short convolutions, sigmoid-routed SITU MoE, a core of layers run three passes; resident on CUDA and Metal",
     "summary": "Thinking Machines' Inkling-2-Mini, a looped mixture-of-experts (24 layers, 48 layer visits a token), text only, on the CPU.",
     "tasks": [
       "chat",
@@ -516,7 +516,7 @@
     "tied_lm_head": false,
     "loaders": "GGUF",
     "modality": "text",
-    "gpu_residency_eligible": false,
+    "gpu_residency_eligible": true,
     "parity": "experimental: tiny-oracle 100.0%/1.00000"
   },
   {
@@ -859,7 +859,7 @@
     "loaders": "safetensors, GGUF",
     "modality": "text",
     "gpu_residency_eligible": true,
-    "parity": "real-oracle 100.0%/0.99954"
+    "parity": "real-oracle 100.0%/0.99953"
   },
   {
     "name": "qwen2_5_vl",
@@ -1152,7 +1152,7 @@
     "loaders": "safetensors, GGUF",
     "modality": "text",
     "gpu_residency_eligible": false,
-    "parity": "real-oracle 100.0%/0.99566",
+    "parity": "real-oracle 100.0%/0.99591",
     "checkpoint": {
       "name": "granite-4.0-h-tiny",
       "label": "Granite 4.0-H Tiny",

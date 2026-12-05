@@ -3,9 +3,13 @@
 package cuda
 
 import (
+	"compress/gzip"
+	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -383,5 +387,337 @@ func TestMambaHostCopy_deviceBytesIdenticalToPackWeight(t *testing.T) {
 	}
 	if r.setupErr != nil {
 		t.Fatalf("upload error: %v", r.setupErr)
+	}
+}
+
+func TestInkling2_cudaResidentParity(t *testing.T) {
+	if dev, err := CreateSystemDefaultDevice(); err != nil {
+		t.Skipf("no cuda device: %v", err)
+	} else {
+		dev.ReleaseObjects()
+	}
+	const gguf = "../../decoder/testdata/inkling2-loop-tiny/inkling2-loop-tiny.gguf"
+	f, err := os.Open("../../decoder/testdata/inkling2-loop-tiny/golden.json.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var golden struct {
+		InputIDs []int       `json:"input_ids"`
+		Logits   [][]float32 `json:"logits"`
+	}
+	if err := json.NewDecoder(gz).Decode(&golden); err != nil {
+		t.Fatal(err)
+	}
+
+	cos := func(a, b []float32) float64 {
+		var ab, aa, bb float64
+		for i := range a {
+			ab += float64(a[i]) * float64(b[i])
+			aa += float64(a[i]) * float64(a[i])
+			bb += float64(b[i]) * float64(b[i])
+		}
+		return ab / math.Sqrt(aa*bb)
+	}
+	embedRow := func(m *decoder.Model, id int) []float32 {
+		h := make([]float32, m.Weights().Arch.HiddenDim)
+		m.Weights().Embed.Row(id, h)
+		return h
+	}
+	runSeq := func(t *testing.T, m *decoder.Model, ids []int) [][]float32 {
+		t.Helper()
+		rf := m.ResidentForwardForTest()
+		if rf == nil {
+			t.Fatalf("expected CUDA resident forward, got nil (path=%s)", m.DecodePath())
+		}
+		out := make([][]float32, len(ids))
+		for i, id := range ids {
+			lg, err := rf.Forward(embedRow(m, id), i)
+			if err != nil {
+				t.Fatalf("Forward pos %d: %v", i, err)
+			}
+			out[i] = slices.Clone(lg)
+		}
+		return out
+	}
+
+	var int4Resident [][]float32
+	for _, tc := range []struct {
+		name  string
+		quant string
+		cache bool
+	}{
+		{"int8int8", "int8int8", false},
+		{"int4", "int4", false},
+		{"int4_cache2", "int4", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := decoder.Options{Backend: "cuda", Quant: tc.quant}
+			if tc.cache {
+				opts.MoECacheExperts = true
+				opts.MoECacheSlots = 2
+			}
+			m, err := decoder.Load(gguf, opts)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			defer m.Close()
+			if !strings.Contains(m.DecodePath(), "cuda-resident") {
+				t.Fatalf("expected cuda-resident, got %s", m.DecodePath())
+			}
+
+			// CPU reference at same quant.
+			mCPU, err := decoder.Load(gguf, decoder.Options{Backend: "cpu", Quant: tc.quant})
+			if err != nil {
+				t.Fatalf("Load CPU: %v", err)
+			}
+			defer mCPU.Close()
+			cCPU := mCPU.NewCache(len(golden.InputIDs) + 4)
+			cpuLogits := make([][]float32, len(golden.InputIDs))
+			for i, id := range golden.InputIDs {
+				lg, _, err := mCPU.ForwardCapture(id, cCPU, nil)
+				if err != nil {
+					t.Fatalf("CPU pos %d: %v", i, err)
+				}
+				cpuLogits[i] = slices.Clone(lg)
+			}
+
+			got := runSeq(t, m, golden.InputIDs)
+			var sumCPU, sumGPU float64
+			for i := range golden.InputIDs {
+				cCPU := cos(cpuLogits[i], golden.Logits[i])
+				cGPU := cos(got[i], golden.Logits[i])
+				cPair := cos(got[i], cpuLogits[i])
+				sumCPU += cCPU
+				sumGPU += cGPU
+				t.Logf("pos %d: cos(gpu,cpu)=%.6f cos(gpu,f32)=%.6f cos(cpu,f32)=%.6f", i, cPair, cGPU, cCPU)
+				if i == 0 && tc.quant == "int8int8" && cPair < 0.99 {
+					t.Errorf("pos 0 cos(gpu,cpu) = %.6f < 0.99", cPair)
+				}
+			}
+			meanCPU := sumCPU / float64(len(golden.InputIDs))
+			meanGPU := sumGPU / float64(len(golden.InputIDs))
+			if meanGPU < 0.5 || meanGPU < meanCPU-0.1 {
+				t.Errorf("mean cos(gpu,f32)=%.4f vs cpu=%.4f", meanGPU, meanCPU)
+			}
+
+			// Reset + determinism check.
+			m.ResidentForwardForTest().Reset()
+			got2 := runSeq(t, m, golden.InputIDs)
+			for i := range got {
+				if !slices.Equal(got[i], got2[i]) {
+					t.Fatalf("pos %d: reset+rerun not bit-identical", i)
+				}
+			}
+
+			if tc.name == "int4" {
+				int4Resident = got
+			}
+			if tc.cache {
+				r := m.ResidentForwardForTest().(*cudaResident)
+				if !r.cacheExperts || r.cacheSlots != 2 {
+					t.Fatalf("expected C' cache with 2 slots, got cacheExperts=%v cacheSlots=%d", r.cacheExperts, r.cacheSlots)
+				}
+				cached := 0
+				for i := range r.layers {
+					if r.layers[i].expCache != nil {
+						cached++
+					}
+				}
+				if want := m.Weights().Arch.Inkling2.PhysLayers; cached != want {
+					t.Fatalf("expected %d physical-layer expert caches, got %d", want, cached)
+				}
+				if len(int4Resident) > 0 {
+					for i := range got {
+						if !slices.Equal(got[i], int4Resident[i]) {
+							t.Fatalf("pos %d: C' cache (2 slots) not bit-identical to resident int4", i)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestInkling2_cudaGIWSidecar checks that the tiny Inkling 2 fixture loaded on CUDA from its sidecar .giw (the CUDA
+// target, as serve builds it) decodes bit-identically to the direct .gguf load, resident and through the C' expert cache.
+// Under --moe-experts-unpinned the sidecar load fills the cache's slots from the .giw mapping itself, with no packed-experts file
+// (every stack is a giwStack, none a pageableStack), on the overlapped and the batched fill alike, and is still bit-identical.
+func TestInkling2_cudaGIWSidecar(t *testing.T) {
+	if dev, err := CreateSystemDefaultDevice(); err != nil {
+		t.Skipf("no cuda device: %v", err)
+	} else {
+		dev.ReleaseObjects()
+	}
+	const gguf = "../../decoder/testdata/inkling2-loop-tiny/inkling2-loop-tiny.gguf"
+	ids := []int{3, 17, 42, 5, 88, 23, 7, 61}
+	var check func(t *testing.T, r *cudaResident) // checks a load's resident before it decodes, when set
+	run := func(t *testing.T, path string, opts decoder.Options) [][]float32 {
+		t.Helper()
+		m, err := decoder.Load(path, opts)
+		if err != nil {
+			t.Fatalf("Load(%s): %v", filepath.Base(path), err)
+		}
+		defer m.Close()
+		if check != nil {
+			check(t, m.ResidentForwardForTest().(*cudaResident))
+		}
+		if !strings.Contains(m.DecodePath(), "cuda-resident") {
+			t.Fatalf("Load(%s): expected cuda-resident, got %s", filepath.Base(path), m.DecodePath())
+		}
+		if opts.MoECacheExperts {
+			if r := m.ResidentForwardForTest().(*cudaResident); !r.cacheExperts || r.cacheSlots != opts.MoECacheSlots {
+				t.Fatalf("Load(%s): expected a C' cache of %d slots, got cacheExperts=%v slots=%d", filepath.Base(path), opts.MoECacheSlots, r.cacheExperts, r.cacheSlots)
+			}
+		}
+		rf := m.ResidentForwardForTest()
+		out := make([][]float32, len(ids))
+		for i, id := range ids {
+			h := make([]float32, m.Weights().Arch.HiddenDim)
+			m.Weights().Embed.Row(id, h)
+			lg, err := rf.Forward(h, i)
+			if err != nil {
+				t.Fatalf("Load(%s): Forward pos %d: %v", filepath.Base(path), i, err)
+			}
+			out[i] = slices.Clone(lg)
+		}
+		return out
+	}
+	for _, quant := range []string{"int8", "int4"} {
+		giwPath := filepath.Join(t.TempDir(), "inkling2-cuda-"+quant+".giw") // a temp bundle of the tiny fixture
+		if err := decoder.TranscodeGIW(t.Context(), gguf, giwPath, quant, false, decoder.GIWTargetForBackend("cuda")); err != nil {
+			t.Fatalf("TranscodeGIW(%s): %v", quant, err)
+		}
+		for _, cache := range []bool{false, true} {
+			if quant == "int8" && cache {
+				continue // the C' cache does not take int8 Inkling 2 experts from either load
+			}
+			t.Run(fmt.Sprintf("%s_cache%v", quant, cache), func(t *testing.T) {
+				opts := decoder.Options{Backend: "cuda", Quant: quant, DirectLoad: true}
+				if cache {
+					opts.MoECacheExperts, opts.MoECacheSlots = true, 2
+				}
+				want := run(t, gguf, opts)
+				opts.Quant = ""
+				got := run(t, giwPath, opts)
+				for i := range want {
+					for v := range want[i] {
+						if math.Float32bits(got[i][v]) != math.Float32bits(want[i][v]) {
+							t.Fatalf("pos %d vocab %d: .giw %g, direct %g", i, v, got[i][v], want[i][v])
+						}
+					}
+				}
+				if quant != "int4" || !cache {
+					return
+				}
+				opts.MoEExpertsUnpinned = true
+				for _, overlap := range []bool{true, false} {
+					check = func(t *testing.T, r *cudaResident) {
+						if r.pageableStacks != 0 || r.giwStacks == 0 {
+							t.Fatalf("unpinned .giw load: %d stacks from a packed-experts file, %d from the mapping; want 0 and every stack", r.pageableStacks, r.giwStacks)
+						}
+						if !r.SetOverlapForTest(overlap) && overlap {
+							t.Fatal("the load has no overlapped fill to test")
+						}
+					}
+					got := run(t, giwPath, opts)
+					check = nil
+					for i := range want {
+						for v := range want[i] {
+							if math.Float32bits(got[i][v]) != math.Float32bits(want[i][v]) {
+								t.Fatalf("unpinned from the mapping, overlap %v: pos %d vocab %d: %g, pinned direct %g", overlap, i, v, got[i][v], want[i][v])
+							}
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestInkling2_cudaKVF16 checks f16 KV on the tiny Inkling 2 fixture: `--kv-precision f16` is delivered (the resident holds f16 KV and its
+// device KV is half the f32 load's, give or take a few bytes of block table), the logits differ from the f32 KV load's, and with the
+// default on as serve ships it, no `--kv` loads f16 and gives the explicit f16 load's logits bit for bit (the family's auto is f16 by
+// decision; docs/kv-precision-matrix.md). The fixture's random weights amplify any rounding through its W4A8 activations (its int4 logits sit at cosine 0.53-0.85 to its own
+// f32 golden), so the cosine bar here only tells a working f16 read from a broken one; fidelity is the real-checkpoint gate's
+// (goinfer-notes measurements/inkling2-small-card-2026-12/is2b-kv16-registration.md).
+func TestInkling2_cudaKVF16(t *testing.T) {
+	if dev, err := CreateSystemDefaultDevice(); err != nil {
+		t.Skipf("no cuda device: %v", err)
+	} else {
+		dev.ReleaseObjects()
+	}
+	kvF16Auto.Store(true)
+	t.Cleanup(func() { kvF16Auto.Store(false) })
+	const gguf = "../../decoder/testdata/inkling2-loop-tiny/inkling2-loop-tiny.gguf"
+	ids := []int{3, 17, 42, 5, 88, 23, 7, 61, 9, 72, 33, 2}
+	run := func(t *testing.T, kv string, cache bool) (logits [][]float32, f16 bool, kvBytes int64, prec string) {
+		t.Helper()
+		opts := decoder.Options{Backend: "cuda", Quant: "int4", KVPrecision: kv, ResidentContext: 256}
+		if cache {
+			opts.MoECacheExperts, opts.MoECacheSlots = true, 2
+		}
+		m, err := decoder.Load(gguf, opts)
+		if err != nil {
+			t.Fatalf("Load(kv %q): %v", kv, err)
+		}
+		defer m.Close()
+		r, ok := m.ResidentForwardForTest().(*cudaResident)
+		if !ok {
+			t.Fatalf("Load(kv %q): expected the CUDA resident, got %s", kv, m.DecodePath())
+		}
+		if l, ok := r.dev.Leaser().(*deviceLedger); ok {
+			kvBytes = l.Usage().ByLine["kv"]
+		}
+		for i, id := range ids {
+			h := make([]float32, m.Weights().Arch.HiddenDim)
+			m.Weights().Embed.Row(id, h)
+			lg, err := r.Forward(h, i)
+			if err != nil {
+				t.Fatalf("kv %q: Forward pos %d: %v", kv, i, err)
+			}
+			logits = append(logits, slices.Clone(lg))
+		}
+		return logits, r.kvF16, kvBytes, m.ResidentKVPrecision()
+	}
+	for _, cache := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cache%v", cache), func(t *testing.T) {
+			ref, refF16, refBytes, refPrec := run(t, "f32", cache)
+			got, f16, f16Bytes, prec := run(t, "f16", cache)
+			auto, autoF16, _, autoPrec := run(t, "", cache)
+			if refF16 || !f16 || !autoF16 || refPrec != "f32" || prec != "f16" || autoPrec != "f16" {
+				t.Fatalf("KV precision: f32 load f16=%v (%s), f16 load f16=%v (%s), auto f16=%v (%s); want false, true, true", refF16, refPrec, f16, prec, autoF16, autoPrec)
+			}
+			for i := range got {
+				if !slices.Equal(auto[i], got[i]) {
+					t.Fatalf("pos %d: the default load's logits differ from the explicit f16 load's", i)
+				}
+			}
+			if d := f16Bytes*2 - refBytes; refBytes == 0 || d < -64 || d > 64 {
+				t.Errorf("device KV: f16 %d bytes, f32 %d bytes; want half", f16Bytes, refBytes)
+			}
+			differ := 0
+			for i := range ref {
+				if !slices.Equal(ref[i], got[i]) {
+					differ++
+				}
+				var ab, aa, bb float64
+				for v := range ref[i] {
+					ab += float64(ref[i][v]) * float64(got[i][v])
+					aa += float64(ref[i][v]) * float64(ref[i][v])
+					bb += float64(got[i][v]) * float64(got[i][v])
+				}
+				if c := ab / math.Sqrt(aa*bb); c < 0.9 {
+					t.Errorf("pos %d: cosine(f16 KV, f32 KV) = %.6f < 0.9", i, c)
+				}
+			}
+			if differ == 0 {
+				t.Error("f16 KV logits equal f32's at every position: the f16 path did not run")
+			}
+		})
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/townsendmerino/goinfer/chat"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/runtime/modelload"
 	"github.com/townsendmerino/goinfer/internal/testgate"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
@@ -620,4 +622,841 @@ func TestMXRouteTrace(t *testing.T) {
 func TestMXFit(t *testing.T) {
 	g := mxLoad(t)
 	fmt.Fprintf(os.Stderr, "[mx] fit: loaded, %d slots per layer, recurrent spec rows %d\n", g.r.cacheSlots, g.r.RecurrentSpecRows())
+}
+
+// The IS0 harness (goinfer-notes, tasks/task-inkling2-small-card-2026-12.md §1) reads a real Inkling 2 checkpoint loaded the way
+// serve loads it with -direct-load -quant int4 [-backend cuda -moe-cache-experts [-moe-cache-slots N]]: decode cells of
+// GOINFER_INK0_COMPLETIONS greedy completions x 64 tokens at depth 128, one warm-up first, each cell printing its box state at
+// the start and marked VOID above the load bar. Exploratory readings, not a published number.
+//
+//	go test -c -tags 'cuda goinfer_testhooks' -o ink0.test ./backend/cuda/
+//	cd backend/cuda && GOINFER_HEAVY_TESTS=1 GOINFER_INK0_MODEL=$HOME/models/<dir>/<file>.gguf ../../ink0.test -test.v -test.run '^TestInk0CUDA$' -test.timeout 60m
+//
+// GOINFER_INK0_MODEL is the .gguf; the tests skip without it, so the heavy tier never runs them. GOINFER_INK0_OUT is the output
+// directory (default ~/goinfer-bench/ink0), GOINFER_INK0_SLOTS a -moe-cache-slots value (0: serve's default), GOINFER_INK0_PHASES
+// a comma list of correct, gen, cells, prof, trace (default all), GOINFER_INK0_TRACE_TOKENS the routing trace's decoded tokens.
+// GOINFER_INK0_LOAD=sidecar drops -direct-load, so the load opens (and first builds) serve's sidecar .giw; GOINFER_INK0_UNPINNED=1
+// adds -moe-experts-unpinned on CUDA. Either one is named in the output tag. GOINFER_INK0_KV_DEFAULT=serve turns on CUDA's auto f16 KV
+// as serve ships it (this test binary runs with it off), so a load with no GOINFER_INK0_KV takes serve's default KV.
+
+const (
+	ink0DecodeN = 64
+	ink0Depth   = 128
+)
+
+func ink0Env(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
+}
+
+func ink0EnvInt(t *testing.T, name string, def int) int {
+	v := ink0Env(name, strconv.Itoa(def))
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		t.Fatalf("%s=%q: %v", name, v, err)
+	}
+	return n
+}
+
+func ink0Phase(name string) bool {
+	ph := ink0Env("GOINFER_INK0_PHASES", "correct,gen,cells,prof,trace")
+	return slices.Contains(strings.Split(ph, ","), name)
+}
+
+type ink0Rig struct {
+	res   *modelload.Result
+	mc    *decoder.Model
+	tmpl  *chat.Template
+	eos   map[int]bool
+	stops []int
+	out   string
+	tag   string
+}
+
+func ink0Load(t *testing.T, backend string) *ink0Rig {
+	t.Helper()
+	testgate.RequireHeavy(t)
+	home, _ := os.UserHomeDir()
+	path := os.Getenv("GOINFER_INK0_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_INK0_MODEL unset: the IS0 harness is a by-hand measurement, not a gate")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("no model at %s", path)
+	}
+	direct := ink0Env("GOINFER_INK0_LOAD", "direct") != "sidecar"
+	flags := []string{"-backend", backend, "-quant", "int4"}
+	tag := backend
+	if direct {
+		flags = append(flags, "-direct-load")
+	}
+	if backend == "cuda" {
+		if err := gc.Init(); err != nil {
+			t.Skipf("cuInit: %v", err)
+		}
+		flags = append(flags, "-moe-cache-experts")
+		if s := ink0EnvInt(t, "GOINFER_INK0_SLOTS", 0); s > 0 {
+			flags = append(flags, "-moe-cache-slots", strconv.Itoa(s))
+			tag = fmt.Sprintf("cuda-slots%d", s)
+		}
+		if ink0Env("GOINFER_INK0_UNPINNED", "") == "1" {
+			flags = append(flags, "-moe-experts-unpinned")
+			tag += "-unpinned"
+		}
+	}
+	if !direct {
+		tag += "-giw"
+	}
+	opts := serveOptions(t, flags...)
+	requireServeShaped(t, t, opts, flags...)
+	if kv := ink0Env("GOINFER_INK0_KV", ""); kv != "" { // GOINFER_INK0_KV is a -kv-precision value, named in the output tag
+		opts.KVPrecision = kv
+		tag += "-kv" + kv
+	}
+	if ink0Env("GOINFER_INK0_KV_DEFAULT", "") == "serve" {
+		kvF16Auto.Store(true)
+		t.Cleanup(func() { kvF16Auto.Store(false) })
+		tag += "-kvserve"
+	}
+	out := ink0Env("GOINFER_INK0_OUT", filepath.Join(home, "goinfer-bench", "ink0"))
+	if err := os.MkdirAll(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(os.Stderr, "[ink0] loading %s flags %v (%s)\n", path, flags, boxState())
+	t0 := time.Now()
+	res, err := modelload.Load(context.Background(), modelload.Request{Spec: path, Opts: opts, DirectLoad: direct, ExplicitQuant: "int4"})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	t.Cleanup(func() { res.Model.Close() })
+	fmt.Fprintf(os.Stderr, "[ink0] loaded %s in %v (decoder.Load %v), quant %s, resident KV %q (%s)\n", res.LoadPath, time.Since(t0).Round(time.Millisecond), res.LoadTime.Round(time.Millisecond), res.Opts.Quant, res.Model.ResidentKVPrecision(), boxState())
+	tmpl, err := chat.Detect(chat.Meta{ChatTemplate: res.Tokenizer.ChatTemplate(), HasToken: res.Tokenizer.Has})
+	if err != nil {
+		t.Fatalf("chat template: %v", err)
+	}
+	stops := tmpl.StopIDs(res.Tokenizer)
+	eos := map[int]bool{}
+	for _, id := range stops {
+		eos[id] = true
+	}
+	fmt.Fprintf(os.Stderr, "[ink0] chat template stop ids %v\n", stops)
+	return &ink0Rig{res: res, mc: res.Model, tmpl: tmpl, eos: eos, stops: stops, out: out, tag: tag}
+}
+
+func (g *ink0Rig) encode(t *testing.T, user string) []int {
+	t.Helper()
+	ids, err := g.res.Tokenizer.Encode(g.tmpl.Render("", []chat.Turn{{Role: "user", Content: user}}), false)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	return ids
+}
+
+// depthPrompt is a chat prompt of want-8..want tokens: an instruction over a prefix of a fixed repo document.
+func (g *ink0Rig) depthPrompt(t *testing.T, want int) []int {
+	t.Helper()
+	src, err := os.ReadFile(filepath.Join("..", "..", "docs", "completed", "task-moe-streaming.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	n := len(text)
+	for range 12 {
+		ids := g.encode(t, "Summarize the following engineering notes as a numbered list of findings.\n\n"+text[:n])
+		if len(ids) <= want && len(ids) >= want-8 {
+			return ids
+		}
+		n = min(len(text), int(float64(n)*float64(want-4)/float64(len(ids))))
+	}
+	t.Fatalf("no prompt of about %d tokens", want)
+	return nil
+}
+
+func (g *ink0Rig) writeJSON(t *testing.T, name string, v any) {
+	t.Helper()
+	b, err := json.MarshalIndent(v, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(g.out, name)
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(os.Stderr, "[ink0] wrote %s\n", p)
+}
+
+// genCell is one greedy completion through decoder.Model.Generate (serve's path, sampler included): the first token comes
+// from the prefill, and decode is timed from its arrival to the last token's.
+type genCell struct {
+	Gen      []int   `json:"gen"`
+	PrefillS float64 `json:"prefill_s"`
+	DecodeS  float64 `json:"decode_s"`
+	DecodeN  int     `json:"decode_n"`
+	TokS     float64 `json:"tok_s"`
+	Box      string  `json:"box"`
+	Void     bool    `json:"void"`
+}
+
+func (g *ink0Rig) generate(t *testing.T, ids []int, n int) genCell {
+	t.Helper()
+	c := genCell{Box: boxState(), Void: load1() > mxVoidLoad}
+	t0 := time.Now()
+	ch, gen := g.mc.Generate(context.Background(), ids, n, decoder.SamplingParams{StopIDs: g.stops})
+	var t1, tl time.Time
+	for id := range ch {
+		if len(c.Gen) == 0 {
+			t1 = time.Now()
+		}
+		tl = time.Now()
+		c.Gen = append(c.Gen, id)
+	}
+	if err := gen.Err(); err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	c.PrefillS = t1.Sub(t0).Seconds()
+	c.DecodeN = len(c.Gen) - 1
+	c.DecodeS = tl.Sub(t1).Seconds()
+	if c.DecodeN > 0 {
+		c.TokS = float64(c.DecodeN) / c.DecodeS
+	}
+	return c
+}
+
+// correctAndGen runs the correctness completion (prompt 0 of mxPrompts, 64 greedy tokens) and, with phase gen, the
+// Generate-path decode cells at depth 128. Both arms (CPU and CUDA) run it, so the two are the same instrument.
+func (g *ink0Rig) correctAndGen(t *testing.T) {
+	if ink0Phase("correct") {
+		ids := g.encode(t, mxPrompts[0].text)
+		c := g.generate(t, ids, ink0DecodeN)
+		fmt.Fprintf(os.Stderr, "[ink0] correctness (%s): %d prompt tokens, %d generated: %v\n", g.tag, len(ids), len(c.Gen), c.Gen)
+		text, _ := g.res.Tokenizer.Decode(c.Gen)
+		g.writeJSON(t, "correct-"+g.tag+".json", map[string]any{"prompt": mxPrompts[0].text, "prompt_ids": ids, "gen_ids": c.Gen, "text": text})
+	}
+	if !ink0Phase("gen") {
+		return
+	}
+	ids := g.depthPrompt(t, ink0Depth)
+	n := ink0EnvInt(t, "GOINFER_INK0_COMPLETIONS", 8)
+	var cells []genCell
+	for i := range n + 1 {
+		c := g.generate(t, ids, ink0DecodeN+1)
+		fmt.Fprintf(os.Stderr, "[ink0] gen cell %d/%d (%s, depth %d)%s: start %s; prefill %.2f s, %d decode tokens in %.3f s = %.3f tok/s\n",
+			i, n, g.tag, len(ids), map[bool]string{true: " WARM-UP", false: ""}[i == 0], c.Box, c.PrefillS, c.DecodeN, c.DecodeS, c.TokS)
+		if c.Void {
+			fmt.Fprintf(os.Stderr, "[ink0] VOID gen cell %d (load above %.1f)\n", i, mxVoidLoad)
+		}
+		cells = append(cells, c)
+	}
+	var rates []float64
+	for _, c := range cells[1:] {
+		if !c.Void {
+			rates = append(rates, c.TokS)
+		}
+	}
+	sort.Float64s(rates)
+	med := 0.0
+	if len(rates) > 0 {
+		med = rates[len(rates)/2]
+		if len(rates)%2 == 0 {
+			med = (rates[len(rates)/2-1] + rates[len(rates)/2]) / 2
+		}
+	}
+	fmt.Fprintf(os.Stderr, "[ink0] GEN %s depth %d: median %.3f tok/s over %d non-void cells, sorted %v\n", g.tag, len(ids), med, len(rates), rates)
+	g.writeJSON(t, "gen-"+g.tag+".json", map[string]any{"depth": len(ids), "prompt_ids": ids, "cells": cells, "median_tok_s": med})
+}
+
+// TestInk0CPU is the do-nothing arm: the same file at int4 on the CPU, the correctness completion and the Generate cells.
+func TestInk0CPU(t *testing.T) {
+	g := ink0Load(t, "cpu")
+	g.correctAndGen(t)
+}
+
+type ink0DecodeCell struct {
+	Gen              []int   `json:"gen"`
+	WallS            float64 `json:"wall_s"`
+	TokS             float64 `json:"tok_s"`
+	Hits             uint64  `json:"hits"`
+	Misses           uint64  `json:"misses"`
+	Launches, Syncs  int64   `json:"-"`
+	LaunchesPerTok   float64 `json:"launches_per_tok"`
+	SyncsPerTok      float64 `json:"syncs_per_tok"`
+	Box              string  `json:"box"`
+	Void             bool    `json:"void"`
+	Arm              string  `json:"arm"`
+	ProfStallMsTok   float64 `json:"prof_stall_ms_tok,omitempty"`
+	ProfHostMsTok    float64 `json:"prof_host_ms_tok,omitempty"`
+	ProfDMAMsTok     float64 `json:"prof_dma_ms_tok,omitempty"`
+	ProfCopies       int     `json:"prof_expert_copies,omitempty"`
+	ProfBytes        int64   `json:"prof_bytes,omitempty"`
+	ProfUsPerExpert  float64 `json:"prof_dma_us_per_expert,omitempty"`
+	ProfMBPerExpert  float64 `json:"prof_mb_per_expert,omitempty"`
+	ProfUsPerMiss    float64 `json:"prof_dma_us_per_miss,omitempty"`
+	ProfMBPerMiss    float64 `json:"prof_mb_per_miss,omitempty"`
+	PerPhysMissesTok []float64
+}
+
+// ink0Prefill resets the sequence and runs the prompt token by token (Inkling 2's CUDA prefill is sequential), returning the
+// first generated token.
+func ink0Prefill(t *testing.T, g *ink0Rig, r *cudaResident, ids []int) int {
+	t.Helper()
+	r.Reset()
+	tok := 0
+	for pos, id := range ids {
+		nxt, err := r.ForwardArgmax(slices.Clone(g.mc.EmbedResidentForTest(id)), pos)
+		if err != nil {
+			t.Fatalf("prefill pos %d: %v", pos, err)
+		}
+		tok = nxt
+	}
+	return tok
+}
+
+func ink0Decode(t *testing.T, g *ink0Rig, r *cudaResident, ids []int, arm string, prof bool) ink0DecodeCell {
+	t.Helper()
+	c := ink0DecodeCell{Arm: arm, Box: boxState(), Void: load1() > mxVoidLoad}
+	r.SetOverlapForTest(arm != "drain")
+	r.SetCacheProfForTest(false)
+	tok := ink0Prefill(t, g, r, ids)
+	if prof {
+		r.ResetDecodeProfForTest()
+		r.SetCacheProfForTest(true)
+	}
+	h0, m0 := r.CacheStatsForTest()
+	_, pm0 := r.PerLayerCacheStatsForTest()
+	l0, w0 := r.dev.Activity()
+	pos := len(ids)
+	c.Gen = []int{tok}
+	w := time.Now()
+	for range ink0DecodeN {
+		nxt, err := r.ForwardArgmax(slices.Clone(g.mc.EmbedResidentForTest(tok)), pos)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		pos++
+		tok = nxt
+		c.Gen = append(c.Gen, tok)
+	}
+	c.WallS = time.Since(w).Seconds()
+	l1, w1 := r.dev.Activity()
+	r.SetCacheProfForTest(false)
+	h1, m1 := r.CacheStatsForTest()
+	_, pm1 := r.PerLayerCacheStatsForTest()
+	c.Hits, c.Misses = h1-h0, m1-m0
+	c.Launches, c.Syncs = l1-l0, w1-w0
+	c.TokS = ink0DecodeN / c.WallS
+	c.LaunchesPerTok, c.SyncsPerTok = float64(c.Launches)/ink0DecodeN, float64(c.Syncs)/ink0DecodeN
+	for i := range pm1 {
+		if d := pm1[i] - pm0[i]; d > 0 || r.layers[i].expCache != nil {
+			c.PerPhysMissesTok = append(c.PerPhysMissesTok, float64(d)/ink0DecodeN)
+		}
+	}
+	if prof {
+		stall, host, dma, _ := r.CacheProfForTest()
+		wB, sB, wC, _ := r.UploadProfForTest()
+		ms := func(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 / ink0DecodeN }
+		c.ProfStallMsTok, c.ProfHostMsTok, c.ProfDMAMsTok = ms(stall), ms(host), ms(dma)
+		c.ProfCopies, c.ProfBytes = int(wC), int64(wB+sB)
+		if c.Misses > 0 {
+			c.ProfUsPerMiss = float64(dma.Microseconds()) / float64(c.Misses)
+			c.ProfMBPerMiss = float64(wB+sB) / 1e6 / float64(c.Misses)
+		}
+		if wC > 0 {
+			c.ProfUsPerExpert = float64(dma.Microseconds()) / float64(wC)
+			c.ProfMBPerExpert = float64(wB+sB) / 1e6 / float64(wC)
+		}
+	}
+	return c
+}
+
+// TestInk0CUDA loads the checkpoint on CUDA with the C' expert cache and runs the phases GOINFER_INK0_PHASES names.
+func TestInk0CUDA(t *testing.T) {
+	g := ink0Load(t, "cuda")
+	r, ok := g.mc.ResidentForwardForTest().(*cudaResident)
+	if !ok || !r.cacheExperts || r.ink == nil {
+		t.Fatalf("the C' Inkling 2 resident did not engage (ok %v)", ok)
+	}
+	nPhys := 0
+	for i := range r.layers {
+		if r.layers[i].expCache != nil {
+			nPhys++
+		}
+	}
+	if l, ok := r.dev.Leaser().(*deviceLedger); ok {
+		u := l.Usage()
+		var lines []string
+		for k, v := range u.ByLine {
+			lines = append(lines, fmt.Sprintf("%s=%.3f GiB", k, float64(v)/(1<<30)))
+		}
+		sort.Strings(lines)
+		var tiers []string
+		for k, v := range u.ByTier {
+			tiers = append(tiers, fmt.Sprintf("%v=%.3f GiB", k, float64(v)/(1<<30)))
+		}
+		sort.Strings(tiers)
+		fmt.Fprintf(os.Stderr, "[ink0] ledger by line: %s\n[ink0] ledger by tier: %s\n", strings.Join(lines, " "), strings.Join(tiers, " "))
+		g.writeJSON(t, "ledger-"+g.tag+".json", map[string]any{"by_line": u.ByLine, "by_tier": fmt.Sprint(u.ByTier)})
+	}
+	fmt.Fprintf(os.Stderr, "[ink0] resident: %d visits, %d physical layers with an expert cache, %d slots per physical layer, top-%d of %d experts, hidden %d, overlap %v\n",
+		r.nLayers, nPhys, r.cacheSlots, r.topK, r.nE, r.hidden, r.overlap)
+
+	g.correctAndGen(t)
+
+	if ink0Phase("cells") {
+		ids := g.depthPrompt(t, ink0Depth)
+		n := ink0EnvInt(t, "GOINFER_INK0_COMPLETIONS", 8)
+		var cells []ink0DecodeCell
+		for i := range n + 1 {
+			c := ink0Decode(t, g, r, ids, "on", false)
+			fmt.Fprintf(os.Stderr, "[ink0] cell %d/%d (%s, depth %d)%s: start %s; %d tokens %.3f s = %.3f tok/s, hits %d misses %d (%.2f%% hit, %.2f misses/tok), %.1f launches/tok, %.2f host syncs/tok\n",
+				i, n, g.tag, len(ids), map[bool]string{true: " WARM-UP", false: ""}[i == 0], c.Box, ink0DecodeN, c.WallS, c.TokS, c.Hits, c.Misses,
+				100*float64(c.Hits)/float64(max(1, c.Hits+c.Misses)), float64(c.Misses)/ink0DecodeN, c.LaunchesPerTok, c.SyncsPerTok)
+			if c.Void {
+				fmt.Fprintf(os.Stderr, "[ink0] VOID cell %d (load above %.1f)\n", i, mxVoidLoad)
+			}
+			cells = append(cells, c)
+		}
+		for _, c := range cells[1:] {
+			if !slices.Equal(c.Gen, cells[0].Gen) {
+				t.Errorf("a decode cell generated a different sequence than the warm-up")
+			}
+		}
+		fmt.Fprintf(os.Stderr, "[ink0] per-physical-layer misses/token (last cell): %.2f\n", cells[len(cells)-1].PerPhysMissesTok)
+		g.writeJSON(t, "cells-"+g.tag+".json", map[string]any{"depth": len(ids), "prompt_ids": ids, "slots": r.cacheSlots, "cells": cells})
+	}
+
+	if ink0Phase("prof") {
+		ids := g.depthPrompt(t, ink0Depth)
+		var cells []ink0DecodeCell
+		for range 2 {
+			c := ink0Decode(t, g, r, ids, "drain", true)
+			fmt.Fprintf(os.Stderr, "[ink0] PROF (draining, sync-bounded) %s: start %s; %.3f tok/s; ms/tok stall %.3f host %.3f dma %.3f; %d weight copies (%.3f MB, %.1f us DMA each); per missed expert %.3f MB, %.1f us DMA; %.2f misses/tok\n",
+				g.tag, c.Box, c.TokS, c.ProfStallMsTok, c.ProfHostMsTok, c.ProfDMAMsTok, c.ProfCopies, c.ProfMBPerExpert, c.ProfUsPerExpert, c.ProfMBPerMiss, c.ProfUsPerMiss, float64(c.Misses)/ink0DecodeN)
+			cells = append(cells, c)
+		}
+		g.writeJSON(t, "prof-"+g.tag+".json", cells)
+		r.SetOverlapForTest(true)
+	}
+
+	if ink0Phase("trace") {
+		ink0Trace(t, g, r)
+	}
+}
+
+type ink0TracePrompt struct {
+	ID          int    `json:"id"`
+	Suite       string `json:"suite"`
+	PromptIDs   []int  `json:"prompt_ids"`
+	GenIDs      []int  `json:"gen_ids"`
+	RoutesB64   string `json:"routes_b64"`
+	RouteTokens int    `json:"route_tokens"`
+	EOSAt       int    `json:"eos_at"`
+	Hits        uint64 `json:"decode_hits"`
+	Misses      uint64 `json:"decode_misses"`
+}
+
+// ink0Trace records, for every decode forward, every visit's routed expert ids in rank order (the C' hook fires once per
+// visit, in visit order, with the visit that owns the physical layer's cache), over mxPrompts in order until the trace holds
+// GOINFER_INK0_TRACE_TOKENS decoded tokens. Writes route-trace-<tag>.json.gz.
+func ink0Trace(t *testing.T, g *ink0Rig, r *cudaResident) {
+	want := ink0EnvInt(t, "GOINFER_INK0_TRACE_TOKENS", 2000)
+	perPrompt := ink0EnvInt(t, "GOINFER_INK0_TRACE_PER_PROMPT", 256)
+	V, K := r.nLayers, r.topK
+	if r.nE > 256 {
+		t.Fatalf("%d experts do not fit the uint8 trace", r.nE)
+	}
+	visitPhys := make([]int, V)
+	visitOwner := make([]int, V)
+	for l := range V {
+		visitPhys[l] = r.ink.params.visits[l].phys
+		visitOwner[l] = r.layers[l].ink.phys.ownerVisit
+	}
+	var cur []byte
+	var owners []int
+	hook := func(layer int, ids []uint32) {
+		owners = append(owners, layer)
+		for _, id := range ids {
+			cur = append(cur, byte(id))
+		}
+	}
+	defer r.SetRouteRecordForTest(nil)
+	r.SetOverlapForTest(true)
+	var out []ink0TracePrompt
+	total := 0
+	t0 := time.Now()
+	// GOINFER_INK0_TRACE_ORDER=suites (the default) takes the prompts code, math, chat in turn; sequential takes mxPrompts in order.
+	order := make([]int, len(mxPrompts))
+	for i := range order {
+		order[i] = i
+		if ink0Env("GOINFER_INK0_TRACE_ORDER", "suites") == "suites" {
+			order[i] = (i%3)*(len(mxPrompts)/3) + i/3
+		}
+	}
+	for _, i := range order {
+		if total >= want {
+			break
+		}
+		p := mxPrompts[i]
+		ids := g.encode(t, p.text)
+		tp := ink0TracePrompt{ID: i, Suite: p.suite, PromptIDs: ids, EOSAt: -1}
+		r.SetRouteRecordForTest(nil)
+		tok := ink0Prefill(t, g, r, ids)
+		r.SetRouteRecordForTest(hook)
+		tp.GenIDs = []int{tok}
+		var routes []byte
+		h0, m0 := r.CacheStatsForTest()
+		pos := len(ids)
+		for k := 0; k < perPrompt && total+tp.RouteTokens < want; k++ {
+			cur, owners = cur[:0], owners[:0]
+			nxt, err := r.ForwardArgmax(slices.Clone(g.mc.EmbedResidentForTest(tok)), pos)
+			if err != nil {
+				t.Fatalf("prompt %d decode %d: %v", i, k, err)
+			}
+			if len(owners) != V || len(cur) != V*K {
+				t.Fatalf("prompt %d decode %d: %d visits recorded (%d ids), want %d", i, k, len(owners), len(cur), V)
+			}
+			for l := range V {
+				if owners[l] != visitOwner[l] {
+					t.Fatalf("visit %d recorded the cache of visit %d, want %d", l, owners[l], visitOwner[l])
+				}
+			}
+			routes = append(routes, cur...)
+			tp.RouteTokens++
+			pos++
+			tok = nxt
+			tp.GenIDs = append(tp.GenIDs, tok)
+			if g.eos[tok] {
+				tp.EOSAt = len(tp.GenIDs) - 1
+				break
+			}
+		}
+		h1, m1 := r.CacheStatsForTest()
+		tp.Hits, tp.Misses = h1-h0, m1-m0
+		tp.RoutesB64 = base64.StdEncoding.EncodeToString(routes)
+		total += tp.RouteTokens
+		out = append(out, tp)
+		fmt.Fprintf(os.Stderr, "[ink0] trace prompt %d (%s): %d prompt tokens, %d traced (eos at %d), hit %.2f%%; %d of %d traced, elapsed %v (%s)\n",
+			i, p.suite, len(ids), tp.RouteTokens, tp.EOSAt, 100*float64(tp.Hits)/float64(max(1, tp.Hits+tp.Misses)), total, want,
+			time.Since(t0).Round(time.Second), boxState())
+	}
+	meta := map[string]any{
+		"model": filepath.Base(os.Getenv("GOINFER_INK0_MODEL")), "quant": "int4", "backend": "cuda",
+		"layers": V, "top_k": K, "experts": r.nE, "slots_per_layer": r.cacheSlots, "hidden": r.hidden,
+		"visit_phys": visitPhys, "visit_cache_owner": visitOwner, "prompts": out,
+		"routes_layout": "uint8 [route_tokens][layers=visits][top_k], rank order; row k is the decode forward of gen_ids[k]; " +
+			"visits sharing visit_phys share one expert cache (owned by visit_cache_owner)",
+	}
+	f, err := os.Create(filepath.Join(g.out, "route-trace-"+g.tag+".json.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := gzip.NewWriter(f)
+	if err := json.NewEncoder(zw).Encode(meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(os.Stderr, "[ink0] wrote %s: %d prompts, %d traced tokens in %v\n", f.Name(), len(out), total, time.Since(t0).Round(time.Second))
+}
+
+// TestInk2KV16Gate is IS2 Part B's f16 KV gate for a real Inkling 2 checkpoint (goinfer-notes,
+// measurements/inkling2-small-card-2026-12/is2b-kv16-registration.md): GOINFER_INK2_KV=f32 writes the reference (prefill each depth
+// prompt, then 64 greedy positions, full logits saved); GOINFER_INK2_KV=f16 replays the reference's tokens teacher-forced and scores
+// argmax flips and KL(p_f32 || p_f16) per position, running prompt 0 twice for the A/A check. A by-hand measurement: it skips without
+// GOINFER_INK0_MODEL.
+//
+//	cd backend/cuda && GOINFER_HEAVY_TESTS=1 GOINFER_INK0_MODEL=<.gguf> GOINFER_INK2_KV=f32 ../../ink0.test -test.v -test.run '^TestInk2KV16Gate$' -test.timeout 90m
+func TestInk2KV16Gate(t *testing.T) {
+	testgate.RequireHeavy(t)
+	path := os.Getenv("GOINFER_INK0_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_INK0_MODEL unset: the IS2 f16 KV gate is a by-hand measurement, not a gate the suite runs")
+	}
+	kv := ink0Env("GOINFER_INK2_KV", "")
+	if kv != "f32" && kv != "f16" {
+		t.Fatalf("GOINFER_INK2_KV=%q: want f32 (the reference) or f16", kv)
+	}
+	if err := gc.Init(); err != nil {
+		t.Skipf("cuInit: %v", err)
+	}
+	home, _ := os.UserHomeDir()
+	out := ink0Env("GOINFER_INK0_OUT", filepath.Join(home, "goinfer-bench", "ink2", "kv16gate"))
+	if err := os.MkdirAll(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nPrompts, depth := ink0EnvInt(t, "GOINFER_INK2_PROMPTS", 4), ink0EnvInt(t, "GOINFER_INK2_DEPTH", 3900)
+	flags := []string{"-backend", "cuda", "-quant", "int4", "-direct-load", "-moe-cache-experts", "-moe-cache-slots", "38", "-kv", kv}
+	opts := serveOptions(t, flags...)
+	requireServeShaped(t, t, opts, flags...)
+	fmt.Fprintf(os.Stderr, "[ink2kv] loading %s flags %v (%s)\n", path, flags, boxState())
+	res, err := modelload.Load(context.Background(), modelload.Request{Spec: path, Opts: opts, DirectLoad: true, ExplicitQuant: "int4"})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer res.Model.Close()
+	mc := res.Model
+	r, ok := mc.ResidentForwardForTest().(*cudaResident)
+	if !ok || r.ink == nil || !r.cacheExperts {
+		t.Fatalf("the C' Inkling 2 resident did not engage (ok %v)", ok)
+	}
+	if r.kvF16 != (kv == "f16") {
+		t.Fatalf("VOID (precondition 1): asked for %s KV, the resident holds f16=%v", kv, r.kvF16)
+	}
+	var kvBytes int64
+	if l, ok := r.dev.Leaser().(*deviceLedger); ok {
+		kvBytes = l.Usage().ByLine["kv"]
+	}
+	p := r.ink.params
+	fmt.Fprintf(os.Stderr, "[ink2kv] %s KV: ledger kv %d bytes (%.3f GiB); K rows L2-clipped to %g (|k| <= %g), V unit-RMS over hd %d (|v| <= %.2f); f16 max 65504\n",
+		kv, kvBytes, float64(kvBytes)/(1<<30), p.qkClip, p.qkClip, p.hd, math.Sqrt(float64(p.hd)))
+	// The ledger's kv line also scales with the pool the plan sized from free VRAM (slots, cap), so the per-position bytes are what
+	// halve under f16; the registration's precondition 1 reads both.
+	poolRows := int64(r.kvPools[kvGroupFull].Blocks()) * kvBlock
+	var perPos int64
+	for l := range r.layers {
+		if Ly := &r.layers[l]; !Ly.noKV() && !Ly.kvShared {
+			perPos += 2 * int64(Ly.kvDim) * int64(r.kvElem(l))
+		}
+	}
+	fmt.Fprintf(os.Stderr, "[ink2kv] %s KV pool: %d conversation slots, cap %d, share %d positions, full pool %d rows (null block included), windowed %v; %d bytes per position over the KV layers\n",
+		kv, r.kvSlotsN, r.ctxCap, r.kvShareCtx, poolRows, r.kvWin, perPos)
+	if os.Getenv("GOINFER_INK2_PROBE") == "1" {
+		return
+	}
+
+	tmpl, err := chat.Detect(chat.Meta{ChatTemplate: res.Tokenizer.ChatTemplate(), HasToken: res.Tokenizer.Has})
+	if err != nil {
+		t.Fatalf("chat template: %v", err)
+	}
+	docs := []string{"task-moe-streaming.md", "task-subsystems-2026-10.md", "task-forward-architecture-2026-10.md", "audit-2026-09-10.md"}
+	if nPrompts > len(docs) {
+		t.Fatalf("GOINFER_INK2_PROMPTS=%d: %d documents", nPrompts, len(docs))
+	}
+	prompt := func(doc string) []int {
+		src, err := os.ReadFile(filepath.Join("..", "..", "docs", "completed", doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(src)
+		n := min(len(text), depth*4)
+		for range 16 {
+			ids, err := res.Tokenizer.Encode(tmpl.Render("", []chat.Turn{{Role: "user", Content: "Summarize the following engineering notes as a numbered list of findings.\n\n" + text[:n]}}), false)
+			if err != nil {
+				t.Fatalf("encode: %v", err)
+			}
+			if len(ids) <= depth && len(ids) >= depth-8 {
+				return ids
+			}
+			n = min(len(text), int(float64(n)*float64(depth-4)/float64(len(ids))))
+		}
+		t.Fatalf("%s: no prompt of %d-%d tokens", doc, depth-8, depth)
+		return nil
+	}
+	const nPos = 64
+	t0 := time.Now()
+	// run prefills ids and returns the logits at the 64 positions after it: the greedy continuation when feed is nil, else feed's tokens.
+	run := func(label string, ids, feed []int) (rows [][]float32, toks []int) {
+		r.Reset()
+		w := time.Now()
+		for pos, id := range ids[:len(ids)-1] {
+			if _, err := r.ForwardArgmax(slices.Clone(mc.EmbedResidentForTest(id)), pos); err != nil {
+				t.Fatalf("%s: prefill pos %d: %v", label, pos, err)
+			}
+			if pos > 0 && pos%1000 == 0 {
+				el := time.Since(w).Seconds()
+				fmt.Fprintf(os.Stderr, "[ink2kv] %s: prefill %d/%d, %.0f s, about %.0f s left in this prompt\n", label, pos, len(ids), el, el/float64(pos)*float64(len(ids)-pos))
+			}
+		}
+		pos, id := len(ids)-1, ids[len(ids)-1]
+		for i := range nPos {
+			lg, err := r.Forward(slices.Clone(mc.EmbedResidentForTest(id)), pos)
+			if err != nil {
+				t.Fatalf("%s: pos %d: %v", label, pos, err)
+			}
+			rows = append(rows, slices.Clone(lg))
+			if feed != nil {
+				id = feed[i]
+			} else {
+				id = hostArgmax(lg)
+			}
+			toks = append(toks, id)
+			pos++
+		}
+		fmt.Fprintf(os.Stderr, "[ink2kv] %s: %d prompt tokens + %d positions in %.0f s (run total %.0f s)\n", label, len(ids), nPos, time.Since(w).Seconds(), time.Since(t0).Seconds())
+		return rows, toks
+	}
+	refPath := func(i int) string { return filepath.Join(out, fmt.Sprintf("ref-p%d.bin.gz", i)) }
+	type refFile struct {
+		Doc    string `json:"doc"`
+		Prompt []int  `json:"prompt"`
+		Tokens []int  `json:"tokens"`
+		Vocab  int    `json:"vocab"`
+	}
+	if kv == "f32" {
+		for i, doc := range docs[:nPrompts] {
+			ids := prompt(doc)
+			rows, toks := run(fmt.Sprintf("ref %d/%d (%s)", i+1, nPrompts, doc), ids, nil)
+			f, err := os.Create(refPath(i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			zw := gzip.NewWriter(f)
+			for _, row := range rows {
+				if err := binary.Write(zw, binary.LittleEndian, row); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := zw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			f.Close()
+			b, _ := json.Marshal(refFile{Doc: doc, Prompt: ids, Tokens: toks, Vocab: len(rows[0])})
+			if err := os.WriteFile(filepath.Join(out, fmt.Sprintf("ref-p%d.json", i)), b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b, _ := json.Marshal(map[string]any{"kv": kv, "ledger_kv_bytes": kvBytes, "qk_clip": p.qkClip, "hd": p.hd, "flags": flags})
+		if err := os.WriteFile(filepath.Join(out, "ref-meta.json"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	// The f16 arm: score against the reference.
+	logSoftmax := func(v []float32) []float64 {
+		m := math.Inf(-1)
+		for _, x := range v {
+			m = math.Max(m, float64(x))
+		}
+		var s float64
+		for _, x := range v {
+			s += math.Exp(float64(x) - m)
+		}
+		ls := m + math.Log(s)
+		o := make([]float64, len(v))
+		for i, x := range v {
+			o[i] = float64(x) - ls
+		}
+		return o
+	}
+	kl := func(ref, got []float32) float64 {
+		lp, lq := logSoftmax(ref), logSoftmax(got)
+		var d float64
+		for i := range lp {
+			if pi := math.Exp(lp[i]); pi > 0 {
+				d += pi * (lp[i] - lq[i])
+			}
+		}
+		return d
+	}
+	type promptScore struct {
+		Doc     string    `json:"doc"`
+		Depth   int       `json:"depth"`
+		Flips   int       `json:"flips"`
+		MeanKL  float64   `json:"mean_kl"`
+		KL      []float64 `json:"kl"`
+		FlipAt  []int     `json:"flip_at"`
+		Differs int       `json:"positions_differing"`
+	}
+	var scores []promptScore
+	var aaOK bool
+	var flips, differAll int
+	var klSum float64
+	vacuous := false
+	for i := range nPrompts {
+		var ref refFile
+		b, err := os.ReadFile(filepath.Join(out, fmt.Sprintf("ref-p%d.json", i)))
+		if err != nil {
+			t.Fatalf("no reference for prompt %d (run GOINFER_INK2_KV=f32 first): %v", i, err)
+		}
+		if err := json.Unmarshal(b, &ref); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(refPath(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		zr, err := gzip.NewReader(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refRows := make([][]float32, nPos)
+		for k := range refRows {
+			refRows[k] = make([]float32, ref.Vocab)
+			if err := binary.Read(zr, binary.LittleEndian, refRows[k]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.Close()
+		rows, _ := run(fmt.Sprintf("f16 %d/%d (%s)", i+1, nPrompts, ref.Doc), ref.Prompt, ref.Tokens)
+		if i == 0 {
+			again, _ := run("f16 A/A repeat of prompt 1", ref.Prompt, ref.Tokens)
+			aaOK = true
+			for k := range rows {
+				for v := range rows[k] {
+					if math.Float32bits(rows[k][v]) != math.Float32bits(again[k][v]) {
+						aaOK = false
+					}
+				}
+			}
+		}
+		s := promptScore{Doc: ref.Doc, Depth: len(ref.Prompt)}
+		for k := range rows {
+			d := kl(refRows[k], rows[k])
+			s.KL = append(s.KL, d)
+			s.MeanKL += d / nPos
+			klSum += d
+			if hostArgmax(rows[k]) != hostArgmax(refRows[k]) {
+				s.Flips++
+				s.FlipAt = append(s.FlipAt, k)
+			}
+			if !slices.Equal(rows[k], refRows[k]) {
+				s.Differs++
+			}
+		}
+		if s.Differs == 0 {
+			vacuous = true
+		}
+		flips += s.Flips
+		differAll += s.Differs
+		fmt.Fprintf(os.Stderr, "[ink2kv] prompt %d (%s, depth %d): flips %d/%d at %v, mean KL %.6f nats, %d/%d positions differ\n",
+			i+1, s.Doc, s.Depth, s.Flips, nPos, s.FlipAt, s.MeanKL, s.Differs, nPos)
+		scores = append(scores, s)
+	}
+	meanKL := klSum / float64(nPrompts*nPos)
+	verdict := func(v, pass, fail float64) string {
+		switch {
+		case v <= pass:
+			return "PASS"
+		case v > fail:
+			return "FAIL"
+		}
+		return "parked"
+	}
+	// The registered rule: flips <= 7 of 256 PASS, >= 13 FAIL; mean KL <= 0.005 PASS, > 0.010 FAIL; scaled to the prompts run.
+	scale := float64(nPrompts*nPos) / 256
+	a, c := verdict(float64(flips), 7*scale, 12*scale), verdict(meanKL, 0.005, 0.010)
+	overall := "parked"
+	switch {
+	case a == "FAIL" || c == "FAIL":
+		overall = "FAIL"
+	case a == "PASS" && c == "PASS":
+		overall = "PASS"
+	}
+	if vacuous || !aaOK {
+		overall = "VOID"
+	}
+	fmt.Fprintf(os.Stderr, "[ink2kv] VERDICT %s: (a) flips %d of %d -> %s; (b) mean KL %.6f nats -> %s; A/A bit-identical %v; every prompt differs %v; ledger kv %d bytes\n",
+		overall, flips, nPrompts*nPos, a, meanKL, c, aaOK, !vacuous, kvBytes)
+	b, _ := json.MarshalIndent(map[string]any{"verdict": overall, "flips": flips, "positions": nPrompts * nPos, "flips_verdict": a, "mean_kl": meanKL,
+		"kl_verdict": c, "aa_bit_identical": aaOK, "vacuous": vacuous, "ledger_kv_bytes_f16": kvBytes, "prompts": scores, "flags": flags,
+		"qk_clip": p.qkClip, "hd": p.hd, "positions_differing": differAll}, "", " ")
+	if err := os.WriteFile(filepath.Join(out, "verdict.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
 }

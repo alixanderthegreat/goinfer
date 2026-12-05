@@ -9,7 +9,7 @@ cross-compile it like anything else. No Python, no llama.cpp, no C toolchain, no
 - **Output your types guarantee** — constrain generation to a Go struct or a JSON Schema; an
   invalid token is unreachable, not retried.
 - **One static binary** — and, if you want, the model baked into it.
-- **45 model families**, each behind a HuggingFace logit-parity gate.
+- **45 model families**, each behind a [logit-parity gate](docs/what-parity-gated-means.md) against a reference forward.
 - **CPU, CUDA and Metal**, cgo-free; **WebGPU** as an opt-in cgo build.
 - **Runs offline** — no telemetry, no update check, no account. The one thing that reaches the network is fetching a
   model when you ask for one, from HuggingFace: `pull`, an `hf:` or `demo:` model reference, or the web UI's search and
@@ -323,8 +323,12 @@ Every row is a dated record on one machine, not a promise for yours.
 | Greedy decode, Apple Metal (M1 Pro), depth 128, like for like | 1.37× / 1.10× / 1.20× Ollama on the 0.5B / 1.5B / 7B | 2026-10-17 | [benchmarks §B11](docs/benchmarks.md#b11--peer-decode-like-for-like-2026-10-1718) |
 
 Where it is behind: Phi-3 mini decode on CUDA (0.79–0.91× Ollama, 0.88× llama.cpp at depth 128), the 7B against llama.cpp on CUDA from
-3,900 tokens (0.97× / 0.91×), and x86 CPU decode on the 1.5B (0.93× Ollama) and on two vetted checkpoints (phi3-mini 0.83×, gpt-oss 20B 0.96×). The x86 CPU 0.5B is level with Ollama (1.02×). The CPU figures are v0.25.0's, 2026-11-22. On Metal it is behind mlx-lm's single-request path, 0.67× on the 1.5B and 0.75× on the 7B
-(2026-10-18). CPU decode on a Mac against llama.cpp was 0.84× on the 0.5B (2026-09-25). Long-prompt prefill on Metal read level with Ollama at a
+3,900 tokens (0.97× / 0.91×), and most of the CPU path on both machines.
+On x86 (Ryzen 9 5900XT, clock boost off, so a 3.3 GHz ceiling; goinfer on 32 threads, the peers on 16; [2026-12-03](docs/measurements/ks10-x86-peers-2026-12-03/README.md)) decode at depth 128 is 0.89× Ollama on the 0.5B, 0.82× on the 1.5B, 0.92× on the 7B,
+0.73× on phi3-mini and 0.90× on gpt-oss 20B, and 0.70–0.90× llama.cpp. Reading a prompt is further behind: at 512 tokens the first token comes at 0.64–0.73× Ollama's speed on the three Qwens and 0.23× on phi3-mini, and at 3,900 tokens at 0.27–0.43×.
+It is ahead of Ollama there only on the 0.5B's first token at 128 tokens (1.29×), and ahead of llama.cpp nowhere.
+On Metal it is behind mlx-lm's single-request path, 0.67× on the 1.5B and 0.75× on the 7B
+(2026-10-18). CPU decode on a Mac (M1 Pro, [2026-12-03](docs/measurements/ks0-m1pro-peers-2026-12-03/README.md)) at depth 128 is 0.79× llama.cpp on the 0.5B and 0.69× on the 1.5B; against Ollama it is 1.21× on the 0.5B and 0.82× on the 1.5B, and phi3-mini reads 0.37× llama.cpp and 0.47× Ollama. Long-prompt prefill on Metal read level with Ollama at a
 3,900-token prompt on 2026-10-06 (0.98×, 1.5B, [peer refresh](docs/measurements/peer-refresh-2026-10-06.md)) and 0.90× behind mlx-lm there. The Metal decode figures are for the resident GPU path. `--embed-int4` defaults off on
 Metal, because that path does not take an int4 embedding table yet
 ([docs/quantization.md](docs/quantization.md)).
@@ -336,7 +340,7 @@ cell.
 
 ## What it has been run on
 
-goinfer is built, measured and checked on three machines: a MacBook Pro (M1 Pro, 16 GB, Metal), a desktop with an RTX 2070 SUPER (8 GB, CUDA), and the Ryzen 7 3700X in that same desktop (CPU only).
+goinfer is built, measured and checked on three machines: a MacBook Pro (M1 Pro, 16 GB, Metal), a desktop with an RTX 2070 SUPER (8 GB, CUDA), and the CPU in that same desktop (a Ryzen 9 5900XT since 2026-11-30, a Ryzen 7 3700X before).
 Every speed in this README came from one of them and does not carry over to other hardware. Other machines, other GPU generations and other operating systems have mostly not been run by us:
 [the generated hardware matrix](docs/hardware-matrix.md#verified-on-what-has-actually-run) lists which hardware-selected paths have executed, on what, and how (real hardware, a CI runner, a build tag that forces a
 narrower path, or emulation), and which have never executed at all.
@@ -362,14 +366,15 @@ in-process. Longer form: [docs/positioning.md](docs/positioning.md).
 
 - **45 model families** — Gemma 1/2/3/4 (and CodeGemma), the Qwen line (Qwen2, Qwen2.5, Qwen3, Qwen3-MoE, Qwen3-Next, Qwen3.5-MoE, Qwen3.8, Qwen2.5-VL,
   Qwen3-VL and its MoE, Qwen3-ASR), Llama, Mistral, Mixtral, Phi-3, DeepSeek/MLA,
-  GLM, Kimi, Granite, Nemotron, Mellum, Olmo 3, Olmo Hybrid (on Metal at `int4` only; on WebGPU read only on the M1 Pro's adapter), Flint, Inkling-2-Mini (CPU only) and more; one page each at
+  GLM, Kimi, Granite, Nemotron, Mellum, Olmo 3, Olmo Hybrid (on Metal at `int4` only; on WebGPU read only on the M1 Pro's adapter), Flint, Inkling-2-Mini (resident on CUDA and Metal) and more; one page each at
   [goinfer.dev/models](https://goinfer.dev/models/), generated from the `decoder` registry
   ([capability-matrix.md](docs/capability-matrix.md)).
 - **All four sequence-mixing families** — softmax·GQA, gated-linear (DeltaNet), state-space
   (Mamba-2), latent-KV (MLA) — plus dense and sparse-MoE.
 - **Loaders** — GGUF, safetensors, GPTQ, AWQ, and prequantized [`.giw` bundles](docs/giw-bundles.md).
 - **Quantization** — f32, int8, int8int8, int4 (W4A8) and int4mix, with a
-  [HuggingFace logit-parity gate per family](docs/what-parity-gated-means.md). A parity run proves
+  [logit-parity gate per family](docs/what-parity-gated-means.md) against a reference forward (HuggingFace
+  `transformers` or [refforward](https://github.com/townsendmerino/refforward)). A parity run proves
   what its fixtures cover, and a missing fixture skips rather than fails, so quote a run's counts
   (`28 ran / 20 skipped / 0 failed`): see `docs/parity-coverage-policy.md`.
 - **GPU** — CUDA and Metal are cgo-free: at runtime they open the vendor's own driver API

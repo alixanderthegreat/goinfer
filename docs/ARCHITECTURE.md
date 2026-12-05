@@ -199,6 +199,29 @@ verifies drafts without rewinding at all, folding only the rows a verify commits
 `specRollbackSafe` refuses a sliding-window ring for the same reason: a wrapped ring cannot rewind
 exactly.
 
+### The sequence mixer on five axes
+
+The two sections above, as one table. Every axis is a property of a layer, not of a model: one checkpoint
+can alternate windowed and full layers, softmax and recurrent mixers, or two KV-head counts.
+
+| Axis | The question | Values in the tree | Where it is decided |
+|---|---|---|---|
+| Mask | which positions a query may read | causal (the default); a causal sliding window on the local layers (Gemma 3 and 4, gpt-oss's even layers); chunked, from the start of the query's chunk (Llama 4's RoPE layers); bidirectional inside an image block of an otherwise causal sequence (Gemma 4 26B/31B vision) | `decoder/arch/arch.go:Architecture` (its `SlidingWindow` field), `decoder/arch/arch.go:Architecture.AttnChunkStart`, `internal/runtime/cpuengine/cache_vision.go:CacheVision` (its `ImgBlocks` field) |
+| KV sharing | how many key/value heads serve the query heads | one count per layer, from one per query head (MHA) to one for all (MQA), GQA between; Gemma 4's global layers take their own count, and its KV-shared layers store none of their own | `decoder/arch/arch.go:Architecture.KVHeadsAt` |
+| Position | how a position enters the scores | RoPE (full or partial, one or two bases, per-layer tables, m-RoPE on image positions), NoPE layers, or learned embeddings added at the input | the descriptor's position fields (above) |
+| Mixer | what combines the sequence | softmax attention, MLA, Gated DeltaNet, KDA, Mamba-2, short convolution, or none (an FFN-only block) | `internal/runtime/program/mixer.go:Mixer` |
+| Cached state | what a layer keeps per sequence | appended K/V rows; a ring the size of the window; one MLA latent per position; a recurrent state overwritten in place (DeltaNet, KDA, Mamba-2, short conv) | `internal/runtime/cpuengine/kvcache.go:CacheAttn`, and [The KV cache](#the-kv-cache) for the residents |
+
+The last axis sets what a cache can do. Appended rows truncate to any position, a wrapped ring rewinds
+one position at most, and a recurrent state rewinds only to a kept copy; prefix reuse, speculative
+rollback and the KV manager's skip count all follow from that.
+
+Outside the decoder, two more shapes appear. Cross-attention, where the keys and values come from another
+sequence and are computed once per request, is in the Whisper decoder (`internal/runtime/whisper`) and the
+`internal/clef` head. Fully bidirectional attention with no KV cache is the EmbeddingGemma 2 encoder
+(`embeddinggemma2`), whose windowed layers use a symmetric window. No family uses a strided-sparse or a
+global-token mask.
+
 ### One decode step
 
 Each generated token runs the whole stack once.
@@ -1122,8 +1145,8 @@ file, held against the tree by `TestLayout_arrows` and against this file by `Tes
 
 ## The contract
 
-Numerics (the forward pass and quantization) are **parity-gated against Hugging Face** and are the
-stable surface:
+Numerics (the forward pass and quantization) are **parity-gated against a reference forward**
+([what that means](what-parity-gated-means.md)) and are the stable surface:
 - Every family carries its strongest validation in its parity record, `testdata/parity/<family>.json`,
   surfaced as the Parity column of `capability-matrix.md`.
 - That entry goes stale when a file its forward depends on changes (`TestParityManifest_fresh`).
@@ -1152,15 +1175,15 @@ Every import from one goinfer package to another, by repository-relative directo
 | `apps/examples/structured` | `chat`, `constrain`, `decoder`, `tokenizer` |  |
 | `apps/sdktest` |  | `server` |
 | `apps/site/cmd/build` | `site/internal/site` |  |
-| `backend/cuda` | `backend/cuda/internal/eg2cuda`, `backend/cuda/internal/fitdecide`, `backend/cuda/internal/gpudev`, `backend/cuda/internal/launchgeom`, `backend/cuda/internal/towers`, `backend/cuda/internal/wpack`, `decoder`, `decoder/arch`, `decoder/fit`, `decoder/mtp`, `decoder/resident`, `embeddinggemma2`, `internal/audio`, `internal/cost`, `internal/runtime/adapter`, `internal/runtime/batchplan`, `internal/runtime/blockdraft`, `internal/runtime/hostrelease`, `internal/runtime/kvmgr`, `internal/runtime/logs`, `internal/runtime/mem`, `internal/runtime/moecache`, `internal/runtime/program`, `internal/runtime/residency`, `internal/runtime/sampling`, `internal/vision`, `multimodal` | `chat`, `internal/app/fitcmd`, `internal/app/loadflags`, `internal/clef`, `internal/diag/sb2census`, `internal/diag/towerid`, `internal/fidelity`, `internal/guard/memgate`, `internal/runtime/cpuengine`, `internal/runtime/giw`, `internal/runtime/mem/probe`, `internal/runtime/modelload`, `internal/testgate`, `internal/wrappedupload`, `tokenizer` |
+| `backend/cuda` | `backend/cuda/internal/fitdecide`, `backend/cuda/internal/gpudev`, `backend/cuda/internal/launchgeom`, `backend/cuda/internal/towers`, `backend/cuda/internal/wpack`, `decoder`, `decoder/arch`, `decoder/fit`, `decoder/resident`, `internal/audio`, `internal/cost`, `internal/runtime/adapter`, `internal/runtime/archparts`, `internal/runtime/batchplan`, `internal/runtime/blockdraft`, `internal/runtime/kvmgr`, `internal/runtime/logs`, `internal/runtime/mem`, `internal/runtime/moecache`, `internal/runtime/normact`, `internal/runtime/program`, `internal/runtime/residency`, `internal/runtime/sampling`, `internal/vision`, `multimodal` | `chat`, `embeddinggemma2`, `internal/app/fitcmd`, `internal/app/loadflags`, `internal/clef`, `internal/diag/sb2census`, `internal/diag/towerid`, `internal/fidelity`, `internal/guard/memgate`, `internal/runtime/giw`, `internal/runtime/mem/probe`, `internal/runtime/modelload`, `internal/testgate`, `internal/wrappedupload`, `tokenizer` |
 | `backend/cuda/cmd/chat` | `backend/cuda`, `internal/app/chatapp` |  |
 | `backend/cuda/cmd/kl` | `backend/cuda`, `internal/app/klapp` |  |
 | `backend/cuda/cmd/serve` | `backend/cuda`, `internal/app/serveapp` |  |
 | `backend/cuda/internal/eg2cuda` | `backend/cuda/internal/towers`, `embeddinggemma2` |  |
 | `backend/cuda/internal/fitdecide` | `internal/runtime/mem` |  |
 | `backend/cuda/internal/towers` | `backend/cuda/internal/gpudev`, `backend/cuda/internal/wpack`, `internal/audio`, `internal/runtime/mem`, `internal/vision` | `internal/runtime/whisper`, `internal/testgate`, `multimodal` |
-| `backend/cuda/kernels` |  | `backend/cuda/internal/gpudev`, `backend/cuda/internal/launchgeom`, `backend/cuda/internal/wpack`, `internal/runtime/hybridattn`, `internal/runtime/mamba2`, `internal/runtime/mem`, `internal/runtime/sampling`, `internal/testgate` |
-| `backend/metal` | `backend/metal/internal/gpudev`, `backend/metal/internal/towers`, `backend/metal/kernels`, `decoder`, `decoder/arch`, `decoder/resident`, `embeddinggemma2`, `internal/audio`, `internal/cost`, `internal/runtime/adapter`, `internal/runtime/batchplan`, `internal/runtime/f16`, `internal/runtime/kvmgr`, `internal/runtime/logs`, `internal/runtime/mem`, `internal/runtime/mem/probe`, `internal/runtime/memprice`, `internal/runtime/moecache`, `internal/runtime/program`, `internal/runtime/residency`, `internal/runtime/specdecode`, `internal/vision`, `multimodal` | `chat`, `constrain`, `decoder/fit`, `internal/app/loadflags`, `internal/confidence`, `internal/diag/sb2census`, `internal/diag/towerid`, `internal/fidelity`, `internal/guard/memgate`, `internal/guard/swapguard`, `internal/runtime/giw`, `internal/runtime/modelload`, `internal/runtime/prequant`, `internal/testgate`, `internal/wrappedupload`, `tokenizer` |
+| `backend/cuda/kernels` |  | `backend/cuda/internal/gpudev`, `backend/cuda/internal/launchgeom`, `backend/cuda/internal/wpack`, `internal/runtime/hybridattn`, `internal/runtime/inkling2`, `internal/runtime/mamba2`, `internal/runtime/mem`, `internal/runtime/sampling`, `internal/testgate` |
+| `backend/metal` | `backend/metal/internal/gpudev`, `backend/metal/internal/towers`, `backend/metal/kernels`, `decoder`, `decoder/arch`, `decoder/resident`, `embeddinggemma2`, `internal/audio`, `internal/cost`, `internal/runtime/adapter`, `internal/runtime/archparts`, `internal/runtime/batchplan`, `internal/runtime/f16`, `internal/runtime/kvmgr`, `internal/runtime/logs`, `internal/runtime/mem`, `internal/runtime/mem/probe`, `internal/runtime/memprice`, `internal/runtime/moecache`, `internal/runtime/normact`, `internal/runtime/program`, `internal/runtime/residency`, `internal/runtime/specdecode`, `internal/vision`, `multimodal` | `chat`, `constrain`, `decoder/fit`, `internal/app/loadflags`, `internal/confidence`, `internal/diag/sb2census`, `internal/diag/towerid`, `internal/fidelity`, `internal/guard/memgate`, `internal/guard/swapguard`, `internal/runtime/giw`, `internal/runtime/giwcodec`, `internal/runtime/modelload`, `internal/runtime/prequant`, `internal/testgate`, `internal/wrappedupload`, `tokenizer` |
 | `backend/metal/cmd/chat` | `backend/metal`, `internal/app/chatapp` |  |
 | `backend/metal/cmd/serve` | `backend/metal`, `internal/app/serveapp` |  |
 | `backend/metal/internal/towers` | `backend/metal/internal/gpudev`, `backend/metal/kernels`, `embeddinggemma2`, `internal/audio`, `internal/runtime/f16`, `internal/runtime/mem`, `internal/vision` | `internal/testgate`, `multimodal` |

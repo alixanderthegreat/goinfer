@@ -290,6 +290,12 @@ var moePTX []byte
 //go:embed testdata/router_f32.ptx
 var routerF32PTX []byte
 
+// w4permPTX: w4_nibble_permute, which rewrites an int4 expert slot filled from a .giw mapping from the canonical nibble order into the
+// one the int4 GEMVs read. See cuda/w4perm.cu.
+//
+//go:embed testdata/w4perm.ptx
+var w4permPTX []byte
+
 // gemvW4F32PTX: int4-weight GEMVs over f32 activations (gemv_w4f32, gemv_w4f32_moe, gemv_w4f32_moe_wacc) and glu_f32, for
 // a decode that does not round its activations to int8. See cuda/gemv_w4f32.cu.
 //
@@ -471,6 +477,16 @@ var mambaPTX []byte
 //
 //go:embed testdata/nongated_act.ptx
 var nongatedActPTX []byte
+
+// inkling2PTX and inkling2KV16PTX: the Inkling 2 decode visit's steps that are not a GEMV (depth mixes, controllers, clip, short
+// convolutions, the relative-bias attention over the paged cache, the SITU activation), ported from metal/kernels/inkling2_msl.go. The
+// module reads the KV cache, so it has an f16 twin; it has no int8 twin, and an int8 cache fails to load it by name.
+//
+//go:embed testdata/inkling2.ptx
+var inkling2PTX []byte
+
+//go:embed testdata/inkling2_kv16.ptx
+var inkling2KV16PTX []byte
 
 // kvPTX is the module a KV-touching pipeline loads: the f16 twin when the resident's cache is f16, else the f32 module. A module with no
 // int8 twin is nil on an int8 cache, so it fails to load rather than reading int8 bytes as floats: an optional module (the tensor-core

@@ -10,11 +10,11 @@
   "programs": [
     "testdata/phi3-tiny"
   ],
-  "deps_hash": "sha256:9eba8dc5a9ad5c6451fc959d0aef1104cc73c2fa5ed4870804f6088e2ff5a5e5",
+  "deps_hash": "sha256:a7fc86746acbabd10b3905a507d59a1e1da34e26b00198ecf5f0e866c11bb2f9",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-05",
-  "reference": "HF f32 (Phi-3-mini-4k-instruct 3.8B)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (Phi-3-mini-4k-instruct 3.8B)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {

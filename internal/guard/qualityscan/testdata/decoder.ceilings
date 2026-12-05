@@ -4,4 +4,4 @@
 # lines of the Model knot, methods folded into their types; censusOf states the terms.
 lines 19607 -- the upstream sync: upstream's 19533 (MOD3/MOD8 lowered it) plus this fork's MTP draft head and image-turn drafting, and its GOINFER_CUDA_Q4K_NATIVE_SSM_OUT knob threaded into the GGUF load
 model_methods 338 -- raised by one: Model.MoECacheExpertsDefault, which the Metal build reads to page a MoE that does not fit resident
-model_knot_lines 7770 -- raised by the upstream sync: upstream's 7722 (Options.attnSoftcapOff, giwF32Kind1) plus this fork's MTP image-turn drafting (BlockSpec.GenerateQwenVLDeepstackSpans, vlSpecOf, vlSpecDecode)
+model_knot_lines 7721 -- lowered by one: tightened BackendModelView.Layer and ResidentLayerView.Ops in decoder/backend_view.go

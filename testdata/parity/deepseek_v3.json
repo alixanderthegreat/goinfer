@@ -15,16 +15,16 @@
   "programs": [
     "testdata/deepseek-tiny"
   ],
-  "deps_hash": "sha256:52ba4817d4b527ee4678bff8fd52408b179a46c5c0994cd6043de2ff98d93020",
+  "deps_hash": "sha256:56ac8b23ad39e7df763ec84a3655696982eac9562c37c298d002771e923e98ea",
   "status": "validated",
-  "validated_at": "d5c5a1d53",
-  "date": "2026-10-23",
-  "reference": "HF bf16 (Moonlight-16B-A3B; int8 resident)",
+  "validated_at": "e3abf6f5a",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (Moonlight-16B-A3B; int8 resident)",
   "machine": "linux-amd64",
   "method": "real-model-oracle",
   "metrics": {
     "argmax_pct": 100.0,
-    "cosine_min": 0.99951,
-    "cosine_mean": 0.99951
+    "cosine_min": 0.99969,
+    "cosine_mean": 0.99969
   }
 }

@@ -94,8 +94,9 @@ func (e *Encoder) PromptText(name string) (string, error) {
 }
 
 // SetMaxTokens lowers the most tokens a text input may have, <bos> and <eos> included, from MaxTokens to n (3 to
-// MaxTokens). A server sets it to keep every input on a path that has a bound: the CUDA accelerator runs an input
-// longer than the sliding window plus one (513 tokens) on the CPU. Call it before the encoder is shared.
+// MaxTokens). A server sets it to keep every text input under a bound of its own, such as an accelerator that runs an
+// input longer than the sliding window on the CPU. Image and audio inputs, and their captions, keep the model's own limit.
+// Call it before the encoder is shared.
 func (e *Encoder) SetMaxTokens(n int) error {
 	if n < 3 || n > MaxTokens {
 		return fmt.Errorf("a text input's token limit must be 3 to %d (<bos>, at least one token, <eos>), not %d", MaxTokens, n)
@@ -134,17 +135,41 @@ func (e *Encoder) tokenize(text, prompt string, truncate bool) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fitIDs(ids, e.bos, e.eos, e.TokenLimit(), truncate)
+	keep := 0
+	if truncate && p != "" {
+		alone, err := e.tok.Encode(p, false)
+		if err != nil {
+			return nil, err
+		}
+		keep = promptPrefix(ids, alone)
+	}
+	return fitIDs(ids, keep, e.bos, e.eos, e.TokenLimit(), truncate)
+}
+
+// promptPrefix is how many leading ids of a prompt-and-text encoding are the prompt's: the ids it shares with the prompt
+// encoded alone. A tokenizer may merge the prompt's trailing space into the text's first word, so the prompt alone can
+// end in an id the joint encoding does not have; that id is the text's, not the prompt's.
+func promptPrefix(joint, alone []int) int {
+	n := 0
+	for n < len(joint) && n < len(alone) && joint[n] == alone[n] {
+		n++
+	}
+	return n
 }
 
 // fitIDs wraps a text's ids in bos and eos within limit tokens: cut to limit when truncate, else refused when over.
-func fitIDs(ids []int, bos, eos, limit int, truncate bool) ([]int, error) {
+// The first prompt ids are the task prompt's: a cut keeps them and at least one id of the text after them, or the
+// input is refused, since a cut that left only the prompt would embed every long input as the same vector.
+func fitIDs(ids []int, prompt, bos, eos, limit int, truncate bool) ([]int, error) {
 	if n := len(ids) + 2; n > limit {
 		if !truncate {
 			if limit == MaxTokens {
 				return nil, fmt.Errorf("input is %d tokens, over the model's %d-token context", n, MaxTokens)
 			}
 			return nil, fmt.Errorf("input is %d tokens, over this encoder's %d-token limit", n, limit)
+		}
+		if limit-2 <= prompt {
+			return nil, fmt.Errorf("input is %d tokens: a cut to this encoder's %d-token limit would keep none of the text after the %d-token task prompt", n, limit, prompt)
 		}
 		ids = ids[:limit-2]
 	}

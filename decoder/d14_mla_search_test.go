@@ -26,8 +26,8 @@ func TestD14_mlaProjSearch(t *testing.T) {
 		t.Skip("GOINFER_D14_ARMS unset")
 	}
 	models := []struct{ env, golden, arch, ref string }{
-		{"GOINFER_DEEPSEEK_MOONLIGHT", "../testdata/deepseek_moonlight_golden.json.gz", "deepseek_v3", "HF bf16 (Moonlight-16B-A3B; int8 resident)"},
-		{"GOINFER_DEEPSEEK_V2LITE", "../testdata/deepseek_v2lite_golden.json", "deepseek_v2", "HF bf16 (DeepSeek-V2-Lite 15.7B; int8 resident)"},
+		{"GOINFER_DEEPSEEK_MOONLIGHT", "../testdata/deepseek_moonlight_golden.json.gz", "deepseek_v3", "refforward float64 (Moonlight-16B-A3B; int8 resident)"},
+		{"GOINFER_DEEPSEEK_V2LITE", "../testdata/deepseek_v2lite_golden.json.gz", "deepseek_v2", "refforward float64 (DeepSeek-V2-Lite 15.7B; int8 resident)"},
 	}
 	only := os.Getenv("GOINFER_D14_MODEL") // "deepseek_v3" or "deepseek_v2"; empty runs both
 	for arm := range strings.SplitSeq(arms, ";") {
@@ -36,7 +36,7 @@ func TestD14_mlaProjSearch(t *testing.T) {
 				continue
 			}
 			t.Run(md.arch+"/"+arm, func(t *testing.T) {
-				seams := &loadSeams{MLAInt8: true, MLAProjF32: map[string]bool{}}
+				seams := &loadSeams{MLAProjF32: map[string]bool{}}
 				for p := range strings.SplitSeq(arm, "+") {
 					if p != "all8" {
 						seams.MLAProjF32[p] = true
@@ -114,7 +114,7 @@ func TestD14_mlaSpeedAB(t *testing.T) {
 		t.Fatal(err)
 	}
 	load := func(int8MLA bool) *Model {
-		m, err := Load(ckpt, Options{Quant: "int8int8", ResidentContext: 256, seams: &loadSeams{MLAInt8: int8MLA}})
+		m, err := Load(ckpt, Options{Quant: "int8int8", ResidentContext: 256, seams: &loadSeams{MLAKeepF32: !int8MLA}})
 		if err != nil {
 			t.Fatal(err)
 		}

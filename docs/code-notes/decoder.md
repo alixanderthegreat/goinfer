@@ -12907,12 +12907,12 @@ Gated DeltaNet but with a PER-CHANNEL decay (batch 1 F4's rehearsal, decoder/kda
 already proved this against fla-org/flash-linear-attention's actual reference,
 maxAbsDiff 2.98e-08).
 
-Regenerate (hand-assembled tiny checkpoint + golden, both reproducible — see
-scripts/pin_bailing_hybrid_tiny.py's own docstring for why the real BailingMoeV3ForCausalLM
-can't be instantiated on this Mac: its modeling file imports fla.ops.kda at module top level,
-which transitively imports Triton, unavailable on this platform):
+The hand-assembled tiny checkpoint is committed (refforward's docs/anchors.md names the
+bailing_hybrid_tiny pin script, whose docstring explains why the real BailingMoeV3ForCausalLM
+cannot be instantiated without Triton: its modeling file imports fla.ops.kda at module top level).
+Regenerate the golden with refforward:
 
-	~/.venv-nemotron3/bin/python scripts/pin_bailing_hybrid_tiny.py
+	GOWORK=off go generate -run refforward ./decoder/
 ```
 
 ## TestBlockSpecGenerate_commitsResIDsOnFullCompletion
@@ -15563,13 +15563,13 @@ Moved from `decoder/granite_real_test.go` (the comment above `TestGraniteReal_or
 
 ```text
 TestGraniteReal_oracle is the T3 row: the released bf16 safetensors loaded at int8 and
-matched against an HF bf16 forward of the SAME weights. The gate above runs on a
+matched against a refforward float64 forward of the SAME weights. The gate above runs on a
 DIFFERENT artifact (a llama.cpp Q8_0 convert), and until this golden existed it had no
 reference to compare against at all — which is why granitemoehybrid sat at `pending`
 while having a passing "real gate": coherent-generation is not a T3 method. The row is
-recorded here, on the weights HF actually ran.
+recorded here, on the weights the reference ran.
 
-Fixture: scripts/pin_granite_real.py.
+Fixture: the go:generate line in decoder/refforward_goldens_realckpt_test.go.
 ```
 
 ## TestGraniteResidentBridge
@@ -17247,7 +17247,7 @@ Moved from `decoder/olmo_hybrid_test.go` (the comment above `olmo_hybrid_test.go
 VERIFIED AGAINST A REAL Olmo-Hybrid-7B CHECKPOINT (HTTP Range on its safetensors header), not
 just modeling_olmo_hybrid.py's source — the source alone, and even a local save_pretrained
 round-trip through this transformers version's own conversion_mapping.py, both produced tensor
-names/splits that do NOT match the real release; see scripts/pin_olmo_hybrid_tiny.py's own
+names/splits that do NOT match the real release; see the olmo_hybrid_tiny pin script's own
 docstring for the full account.
 ```
 
@@ -18814,7 +18814,7 @@ there, but a regression read against a denominator at its fast extreme (~0.9 ms)
 That residual blind spot is the cost of a ratio gate over a parallel baseline; a gate on the filtered arm
 against a SERIAL baseline would remove it and is not built.
 
-REBUILT SERIAL 2026-12-01 (#43), 6.5x -> 3.5x. The blind spot was the gate's failure too: on a 16-core CI
+REBUILT SERIAL 2026-12-01, 6.5x -> 3.5x. The blind spot was the gate's failure too: on a 16-core CI
 runner the parallel denominator reached 0.66 ms, below every logged reading, and the gate failed at 6.59x
 with the filtered arm at 4.35 ms, FASTER than every logged run. It also failed at 6.65x, 6.68x and 7.44x the
 same day on pushes that never touched the sampler. Both arms now run at GOMAXPROCS 1 (forEachChunk runs
@@ -18825,9 +18825,13 @@ interleaved rounds:
                           262k: base 3.10 ms, top_p 5.46 ms -> 1.75-1.76x; full sort 81 ms -> 25.9-26.3x
   parallel (GOMAXPROCS 16) 262k: base 0.49-0.50 ms, top_p 8.5-10.6 ms -> 17.3-21.6x; full sort -> 162-165x
 
-Serial readings move in the second decimal; the parallel ratio moved 25% in one sitting and has no fixed
-meaning across machines. 3.5x is twice the highest healthy serial reading (room for arm64, which has run
-~20% hotter on this ratio, and for noise) and seven times under the full sort. The full-vocab sort
+The healthy serial ratios move in the second decimal (the full sort's in the first); the parallel ratio
+moved 25% in one sitting and has no fixed meaning across machines. 3.5x is twice the highest healthy serial
+reading and seven times under the full sort. The serial ratio is unmeasured on arm64: the ~20% it ran
+hotter was the old parallel ratio's, so the margin there is an allowance, not a reading. The gate also no
+longer sees the parallel path: a filtered arm that lost its parallelism, or gained dispatch overhead, can
+pass it. The parallel row above already shows one such cost: at 16 procs, top_p took 8.5-10.6 ms against
+5.46 ms serial at 262k. The full-vocab sort
 (refTopFilter, the regression the gate exists for) is now a third arm checked on every run: if it ever
 reads at or under the bar, the gate fails, so the bar cannot drift to where it no longer sees the
 regression. The parallel arms' ratios above are why no bar on them can be both quiet and meaningful.
@@ -18837,7 +18841,7 @@ regression. The parallel arms' ratios above are why no bar on them can be both q
 
 Moved from `decoder/sampler_selection_test.go` (the comment above the function) on 2026-10-09.
 
-Since 2026-12-01 (#43) benchSample and benchLegacyTempOnly are gone: serialGateArms times the gate's arms
+Since 2026-12-01 benchSample and benchLegacyTempOnly are gone: serialGateArms times the gate's arms
 interleaved and keeps each arm's best round, for the reason below.
 
 ```text

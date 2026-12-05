@@ -11,11 +11,11 @@
   "programs": [
     "testdata/smollm3-tiny"
   ],
-  "deps_hash": "sha256:a9a03a42a38c59f233ab77d4f76bca74fbe88f4a1dd6c5882ca4d0527c0c8ce1",
+  "deps_hash": "sha256:e88c4626eb664c9cbf694c9e8b786ff5d9d10621d6fddd62bb3f95e2f36d46dd",
   "status": "validated",
-  "validated_at": "7b50947a",
-  "date": "2026-10-06",
-  "reference": "HF f32 (SmolLM3-3B, SmolLM3ForCausalLM)",
+  "validated_at": "47e6915f0",
+  "date": "2026-12-04",
+  "reference": "refforward float64 (SmolLM3-3B, SmolLM3ForCausalLM)",
   "machine": "linux-amd64",
   "method": "full-forward-oracle",
   "metrics": {
