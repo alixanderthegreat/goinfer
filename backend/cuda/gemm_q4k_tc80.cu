@@ -498,3 +498,181 @@ extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32) gemm_iq3s_tc80_bm64(
     int N, int nSB, int M, float* __restrict__ dst, int accum) {
     gemm_iq3s_tc80_impl<64>(W, A, aS, bias, N, nSB, M, dst, accum);
 }
+
+// gemm_q4k_tc80v2: gemm_q4k_tc80 with its staging overlapped (#82 follow-on, prefill). gemm_q4k_tc80 ran at a flat ~39 TOPS
+// at every pass width: each 256-k pass loaded and unpacked its tiles behind a __syncthreads, then ran the MMAs, so the loads'
+// latency and the tensor cores took turns. Here a pass is half a Q4_K block (128 k, four groups), staged with cp.async into one
+// of two buffers while the other is computed; the weight nibbles stay packed in shared memory (64 bytes a row a stage) and are
+// split into the low and high groups' int8 after ldmatrix, in registers (each packed byte is k i of a pair's low group and k i
+// of its high group, so one ldmatrix of the packed bytes is both groups' A fragments after a mask and a shift).
+//
+// NUMERICS. The fold is gemm_q4k_tc80's: the same formula, per group, in group order, so each output equals gemm_q4k_tc80's to
+// the bit (and so sits within the same rounding of the rows GEMV).
+#define TQ2_WS 80   // a weight row's stage stride: 64 packed bytes + 16, so 8 ldmatrix rows land in 8 distinct 16-byte slots
+#define TQ2_AS 144  // a token row's stage stride: 128 int8 + 16
+
+__device__ __forceinline__ void q4tc_cp16(unsigned dst, const void* src, bool ok) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(ok ? 16 : 0));
+}
+__device__ __forceinline__ void q4tc_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N_>
+__device__ __forceinline__ void q4tc_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N_)); }
+
+template <int BM>
+__device__ __forceinline__ void gemm_q4k_tc80v2_impl(const unsigned int* __restrict__ W, const int* __restrict__ A,
+                                                     const float* __restrict__ aS, const float* __restrict__ bias, int N, int nSB,
+                                                     int M, float* __restrict__ dst, int accum) {
+    static_assert(BM % 16 == 0, "token tiles go in ldmatrix.x4 pairs of 8");
+    constexpr int NT = BM / 8;
+    constexpr int T = TQ_WARPS * 32;
+    __shared__ __align__(16) unsigned char Ws[2][TQ_BN * TQ2_WS];
+    __shared__ __align__(16) unsigned char As[2][BM * TQ2_AS];
+    __shared__ __align__(16) uint4 Hs[2][TQ_BN];          // block headers, by block parity
+    __shared__ __align__(16) float Sa[2][BM][4], Ua[2][BM][4];  // a stage's four group scales and scaled sums a token
+    __shared__ float Sw[TQ_BN][TQ_G + 1], Mw[TQ_BN][TQ_G + 1];
+
+    const int n0 = blockIdx.x * TQ_BN;
+    const int m0 = blockIdx.y * BM;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int lr = lane >> 2, tig = lane & 3;
+    const int nG = nSB * 8;
+    const int aWords = nSB * 64;
+    const int S = nSB * 2;  // stages: half blocks
+
+    auto issue = [&](int s) {
+        const int buf = s & 1, b = s >> 1, half = s & 1;
+        // weights: 4 chunks of 16 packed bytes a row
+        for (int c = threadIdx.x; c < TQ_BN * 4; c += T) {
+            const int r = c >> 2, q = c & 3;
+            const bool ok = n0 + r < N;
+            const unsigned int* src = W + ((long)(ok ? n0 + r : 0) * nSB + b) * 36 + 4 + half * 16 + q * 4;
+            q4tc_cp16(q4tc_smem_u32(&Ws[buf][r * TQ2_WS + q * 16]), src, ok);
+        }
+        if (half == 0) {
+            for (int r = threadIdx.x; r < TQ_BN; r += T) {
+                const bool ok = n0 + r < N;
+                q4tc_cp16(q4tc_smem_u32(&Hs[b & 1][r]), W + ((long)(ok ? n0 + r : 0) * nSB + b) * 36, ok);
+            }
+        }
+        // activations: 8 chunks of 16 bytes a token row
+        for (int c = threadIdx.x; c < BM * 8; c += T) {
+            const int r = c >> 3, q = c & 7;
+            const bool ok = m0 + r < M;
+            const int* src = A + (long)(ok ? m0 + r : 0) * aWords + b * 64 + half * 32 + q * 4;
+            q4tc_cp16(q4tc_smem_u32(&As[buf][r * TQ2_AS + q * 16]), src, ok);
+        }
+        // a token's four group scales, then its four scaled sums
+        for (int c = threadIdx.x; c < BM * 2; c += T) {
+            const int r = c >> 1, u = c & 1;
+            const bool ok = m0 + r < M;
+            const float* src = aS + (long)(ok ? m0 + r : 0) * 2 * nG + u * nG + b * 8 + half * 4;
+            q4tc_cp16(q4tc_smem_u32(u ? &Ua[buf][r][0] : &Sa[buf][r][0]), src, ok);
+        }
+        q4tc_commit();
+    };
+
+    float acc[NT][4];
+#pragma unroll
+    for (int j = 0; j < NT; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+
+    issue(0);
+    for (int s = 0; s < S; s++) {
+        const int buf = s & 1, b = s >> 1, half = s & 1;
+        if (s + 1 < S) {
+            issue(s + 1);
+            q4tc_wait<1>();
+        } else {
+            q4tc_wait<0>();
+        }
+        __syncthreads();
+        if (half == 0) {
+            // the block's eight group scales and minimums a weight row, four (row, group) pairs a thread
+            for (int c = threadIdx.x; c < TQ_BN * TQ_G; c += T) {
+                const int r = c >> 3, g = c & 7;
+                const uint4 hdr = Hs[b & 1][r];
+                const float d = __half2float(__ushort_as_half((unsigned short)(hdr.x & 0xffffu)));
+                const float dmin = __half2float(__ushort_as_half((unsigned short)(hdr.x >> 16)));
+                int sc, m;
+                q4tc_scale_min(g, hdr.y, hdr.z, hdr.w, &sc, &m);
+                Sw[r][g] = __fmul_rn(d, (float)sc);
+                Mw[r][g] = __fmul_rn(dmin, (float)m);
+            }
+            __syncthreads();
+        }
+        const unsigned wsBase = q4tc_smem_u32(&Ws[buf][0]), asBase = q4tc_smem_u32(&As[buf][0]);
+#pragma unroll
+        for (int jp = 0; jp < 2; jp++) {
+            unsigned p0, p1, p2, p3;
+            {
+                const int row = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int kb = jp * 32 + (lane >> 4) * 16;
+                q4tc_ldsm_x4(p0, p1, p2, p3, wsBase + row * TQ2_WS + kb);
+            }
+#pragma unroll
+            for (int hl = 0; hl < 2; hl++) {
+                const int gg = jp * 2 + hl;     // group within the stage
+                const int g = half * 4 + gg;    // group within the block
+                const unsigned a0 = hl ? (p0 >> 4) & 0x0F0F0F0Fu : p0 & 0x0F0F0F0Fu;
+                const unsigned a1 = hl ? (p1 >> 4) & 0x0F0F0F0Fu : p1 & 0x0F0F0F0Fu;
+                const unsigned a2 = hl ? (p2 >> 4) & 0x0F0F0F0Fu : p2 & 0x0F0F0F0Fu;
+                const unsigned a3 = hl ? (p3 >> 4) & 0x0F0F0F0Fu : p3 & 0x0F0F0F0Fu;
+                const int w0 = warp * 16 + lr, w1 = w0 + 8;
+                const float s0 = Sw[w0][g], s1 = Sw[w1][g], mn0 = Mw[w0][g], mn1 = Mw[w1][g];
+#pragma unroll
+                for (int j = 0; j < NT; j += 2) {
+                    unsigned b0, b1, b2, b3;
+                    {
+                        const int row = (j + (lane >> 4)) * 8 + (lane & 7);
+                        const int kb = gg * 32 + ((lane >> 3) & 1) * 16;
+                        q4tc_ldsm_x4(b0, b1, b2, b3, asBase + row * TQ2_AS + kb);
+                    }
+                    int c0[4], c1[4];
+                    q4tc_mma(c0, a0, a1, a2, a3, b0, b1);
+                    q4tc_mma(c1, a0, a1, a2, a3, b2, b3);
+#pragma unroll
+                    for (int h = 0; h < 2; h++) {
+                        const int jj = j + h;
+                        const int* c = h ? c1 : c0;
+                        const int t0 = jj * 8 + tig * 2, t1 = t0 + 1;
+                        const float sa0 = Sa[buf][t0][gg], sa1 = Sa[buf][t1][gg], ua0 = Ua[buf][t0][gg], ua1 = Ua[buf][t1][gg];
+                        acc[jj][0] = __fmaf_rn(-mn0, ua0, __fmaf_rn(q4tc_i2f(c[0]), __fmul_rn(s0, sa0), acc[jj][0]));
+                        acc[jj][1] = __fmaf_rn(-mn0, ua1, __fmaf_rn(q4tc_i2f(c[1]), __fmul_rn(s0, sa1), acc[jj][1]));
+                        acc[jj][2] = __fmaf_rn(-mn1, ua0, __fmaf_rn(q4tc_i2f(c[2]), __fmul_rn(s1, sa0), acc[jj][2]));
+                        acc[jj][3] = __fmaf_rn(-mn1, ua1, __fmaf_rn(q4tc_i2f(c[3]), __fmul_rn(s1, sa1), acc[jj][3]));
+                    }
+                }
+            }
+        }
+        __syncthreads();  // the buffer this stage read is the next issue's
+    }
+
+#pragma unroll
+    for (int j = 0; j < NT; j++) {
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int n = n0 + warp * 16 + lr + (e >> 1) * 8;
+            const int m = m0 + j * 8 + tig * 2 + (e & 1);
+            if (n >= N || m >= M) continue;
+            const float val = acc[j][e] + (bias ? bias[n] : 0.f);
+            dst[(long)m * N + n] = accum ? dst[(long)m * N + n] + val : val;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32) gemm_q4k_tc80v2_bm16(
+    const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS, const float* __restrict__ bias, int N,
+    int nSB, int M, float* __restrict__ dst, int accum) {
+    gemm_q4k_tc80v2_impl<16>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
+
+extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32) gemm_q4k_tc80v2_bm32(
+    const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS, const float* __restrict__ bias, int N,
+    int nSB, int M, float* __restrict__ dst, int accum) {
+    gemm_q4k_tc80v2_impl<32>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
+
+extern "C" __global__ void __launch_bounds__(TQ_WARPS * 32) gemm_q4k_tc80v2_bm64(
+    const unsigned int* __restrict__ W, const int* __restrict__ A, const float* __restrict__ aS, const float* __restrict__ bias, int N,
+    int nSB, int M, float* __restrict__ dst, int accum) {
+    gemm_q4k_tc80v2_impl<64>(W, A, aS, bias, N, nSB, M, dst, accum);
+}
