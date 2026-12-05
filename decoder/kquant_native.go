@@ -98,7 +98,7 @@ func (k *KQuantReader) RowSource(wm *linalg.WeightMat) (func(r int) []byte, erro
 	if !ok {
 		return nil, fmt.Errorf("decoder: KQuantReader: weight has no native source")
 	}
-	dims, raw, ok, err := k.files.Raw(src, k.g.Q5KRaw, k.g.Q6KRaw)
+	dims, raw, ok, err := k.files.Raw(src, k.g.Q4KRaw, k.g.Q5KRaw, k.g.Q6KRaw)
 	if err != nil {
 		return nil, err
 	}

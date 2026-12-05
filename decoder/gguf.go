@@ -45,7 +45,7 @@ func ggufConfig(g *embed.GGUFFile) (*Config, error) {
 
 // loadGGUFWeights parses a .gguf file and builds the weight bundle, mapping
 // llama.cpp tensor names to the descriptor and un-permuting q/k.
-func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, skipRow4 bool, abort <-chan struct{}, seams *loadSeams, loadMTP bool) (*darch.Weights, error) {
+func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, skipRow4 bool, abort <-chan struct{}, seams *loadSeams, loadMTP, q4kOut bool) (*darch.Weights, error) {
 	// mmap, not heap-read: the raw quantized bytes stay in reclaimable page
 	// cache while we dequantize tensor-by-tensor. The weights end up as fresh
 	// (f32 or int8) copies, so the mapping is unneeded once the build returns.
@@ -69,7 +69,7 @@ func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, ski
 	// `build` is the CPU-bound phase: dequantize every tensor and re-quantize/repack it into the
 	// resident precision. On a large model this dominates, which is the fact the banner surfaces.
 	if err := prof.Timed("build", func() (e error) {
-		w, e = buildGGUFWeights(g, quant, embedInt4, needCanonical, skipRow4, abort, seams, loadMTP)
+		w, e = buildGGUFWeights(g, quant, embedInt4, needCanonical, skipRow4, abort, seams, loadMTP, q4kOut)
 		return e
 	}); err != nil {
 		return nil, err
@@ -86,7 +86,7 @@ func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, ski
 // memory-mapped (loadGGUFWeights) or backed by an in-memory slice
 // (LoadGGUFBytes). It resolves the config + architecture from the GGUF's own
 // metadata, so both entry points produce an identical model.
-func buildGGUFWeights(g *embed.GGUFFile, quant quantMode, embedInt4, needCanonical, skipRow4 bool, abort <-chan struct{}, seams *loadSeams, loadMTP bool) (*darch.Weights, error) {
+func buildGGUFWeights(g *embed.GGUFFile, quant quantMode, embedInt4, needCanonical, skipRow4 bool, abort <-chan struct{}, seams *loadSeams, loadMTP, q4kOut bool) (*darch.Weights, error) {
 	cfg, err := ggufConfig(g)
 	if err != nil {
 		return nil, err
@@ -98,7 +98,7 @@ func buildGGUFWeights(g *embed.GGUFFile, quant quantMode, embedInt4, needCanonic
 	if err != nil {
 		return nil, err
 	}
-	return wbuild.BuildWeightsFromGGUF(cfg, arch, g, quant, embedInt4, needCanonical, skipRow4, nil, "", abort, wbuildHooks(seams).WithMTP(loadMTP))
+	return wbuild.BuildWeightsFromGGUF(cfg, arch, g, quant, embedInt4, needCanonical, skipRow4, nil, "", abort, wbuildHooks(seams).WithMTP(loadMTP).WithQ4KTiledOut(q4kOut))
 }
 
 // StreamTranscodeGGUF transcodes the GGUF at path into a .giw weights body written to out (the GINFW serialization plus
@@ -210,7 +210,7 @@ func LoadGGUFBytes(raw []byte, opts Options) (*Model, error) {
 		closeBackend(be)
 		return nil, err
 	}
-	w, err := buildGGUFWeights(g, quant, opts.EmbedInt4, wantsCanonicalInt4(opts.Backend, be), !wbuild.WantsRow4Fallback(opts.layoutBackend()), opts.LoadAbort, opts.seams, loadKnob(opts, knobMTP) != "")
+	w, err := buildGGUFWeights(g, quant, opts.EmbedInt4, wantsCanonicalInt4(opts.Backend, be), !wbuild.WantsRow4Fallback(opts.layoutBackend()), opts.LoadAbort, opts.seams, loadKnob(opts, knobMTP) != "", loadKnob(opts, knobQ4KNativeSSMOut) == "1")
 	g.Close()
 	if err != nil {
 		closeBackend(be)

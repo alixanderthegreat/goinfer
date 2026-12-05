@@ -327,6 +327,16 @@
         },
         {
           "vars": [
+            "GOINFER_CUDA_Q4K_NATIVE_SSM_OUT"
+          ],
+          "cells": [
+            "off",
+            "`=1`",
+            "On a CUDA q4k load of a Qwen3.5-family GGUF whose DeltaNet out_proj (ssm_out) is Q4_K, uploads the file's Q4_K blocks for it instead of the int8 copy the loader makes when it un-tiles the converter's V-head column order, and writes the gated norm's output in that tiled order (delta_gnorm_t). The weight is read at about 0.56 instead of 1 byte a weight; decode and the speculative verify run the same q4k GEMVs, so a verify still equals decode to the bit. Outputs differ slightly from the knob-off load (the out_proj multiplies the file's weights, not an int8 approximation of them). The CPU keeps its int8 copy."
+          ]
+        },
+        {
+          "vars": [
             "GOINFER_CUDA_G32_FAST_ATTN"
           ],
           "cells": [

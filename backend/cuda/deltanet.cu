@@ -648,3 +648,49 @@ extern "C" __global__ void delta_rule_smem(const float* __restrict__ qn, const f
     __syncthreads();
     for (int i = tid; i < RB * hk; i += RB) slab[i] = Ss[(i / hk) * stride + (i % hk)];
 }
+
+// delta_gnorm_t / delta_gnorm_rows_t: delta_gnorm / delta_gnorm_rows writing value head h to the file's V-head-tiled position,
+// (h % rep)·nk + h / rep, instead of h: the out_proj input order a native Q4_K ssm_out reads (its columns are the file's, which
+// the converter tiled; the int8 copy un-tiles them instead). The arithmetic per element is delta_gnorm's.
+extern "C" __global__ void delta_gnorm_t(const float* __restrict__ core, const float* __restrict__ z, const float* __restrict__ normW,
+                                         float* __restrict__ out, int nv, int hv, float eps, int nk, int rep) {
+    extern __shared__ float red[];
+    int h = blockIdx.x;
+    if (h >= nv) return;
+    int t = threadIdx.x, nt = blockDim.x, base = h * hv, obase = ((h % rep) * nk + h / rep) * hv;
+    float ss = 0.f;
+    for (int i = t; i < hv; i += nt) { float c = core[base + i]; ss = __fmaf_rn(c, c, ss); }
+    red[t] = ss;
+    __syncthreads();
+    for (int o = nt >> 1; o > 0; o >>= 1) { if (t < o) red[t] += red[t + o]; __syncthreads(); }
+    float inv = rsqrtf(red[0] / hv + eps);
+    __syncthreads();
+    for (int i = t; i < hv; i += nt) {
+        float g = __fmul_rn(__fmul_rn(core[base + i], inv), normW[i]);
+        out[obase + i] = __fmul_rn(g, dn_silu(z[base + i]));
+    }
+}
+
+extern "C" __global__ void delta_gnorm_rows_t(const float* __restrict__ coreAll, const float* __restrict__ zAll,
+                                              const float* __restrict__ normW, float* __restrict__ outAll, int nv, int hv, float eps,
+                                              int nk, int rep) {
+    extern __shared__ float red[];
+    int h = blockIdx.x;
+    if (h >= nv) return;
+    size_t row = (size_t)blockIdx.y * nv * hv;
+    const float* core = coreAll + row;
+    const float* z = zAll + row;
+    float* out = outAll + row;
+    int t = threadIdx.x, nt = blockDim.x, base = h * hv, obase = ((h % rep) * nk + h / rep) * hv;
+    float ss = 0.f;
+    for (int i = t; i < hv; i += nt) { float c = core[base + i]; ss = __fmaf_rn(c, c, ss); }
+    red[t] = ss;
+    __syncthreads();
+    for (int o = nt >> 1; o > 0; o >>= 1) { if (t < o) red[t] += red[t + o]; __syncthreads(); }
+    float inv = rsqrtf(red[0] / hv + eps);
+    __syncthreads();
+    for (int i = t; i < hv; i += nt) {
+        float g = __fmul_rn(__fmul_rn(core[base + i], inv), normW[i]);
+        out[obase + i] = __fmul_rn(g, dn_silu(z[base + i]));
+    }
+}

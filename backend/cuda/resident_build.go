@@ -111,6 +111,8 @@ func (s *buildState) planProj(src *linalg.WeightMat) (hostW, error) {
 		return hostW{}, e
 	}
 	h, e := planKQuant(src, kind, row)
+	// CUDA's lane admits a Q4_K source only as a V-head-tiled DeltaNet out_proj (memprice.laneTakes): its input goes tiled.
+	h.tiledCols = kind == "q4k"
 	if e == nil && kquantKeepInt8ForTest {
 		alt, e2 := planWeight(src)
 		if e2 != nil {
@@ -657,6 +659,8 @@ func (s *buildState) bindFamilyState(r *cudaResident) error {
 		// Optional: without it (a zero pipeline) decode keeps delta_rule, the same bits slower.
 		r.dnRuleSmem, _ = r.dev.NewComputePipeline(dmod, "delta_rule_smem")
 		loadD(&r.dnGNorm, "delta_gnorm")
+		loadD(&r.dnGNormT, "delta_gnorm_t")
+		loadD(&r.dnGNormRowsT, "delta_gnorm_rows_t")
 		// Row-batched twins for prompt prefill.
 		loadD(&r.dnConvRows, "delta_conv_rows")
 		loadD(&r.dnGatesRows, "delta_gates_rows")
@@ -783,6 +787,9 @@ func (s *buildState) uploadLayer(r *cudaResident, l int) error {
 		// build and re-zeroed per generation: the recurrence compounds, so unlike a KV cache the next sequence cannot overwrite
 		// it.
 		L.dnQKV, L.dnZ, L.dnOut = r.upW(h.dnQKV), r.upW(h.dnZ), r.upW(h.dnOut)
+		if L.dnOut.tiledCols && r.dnet == nil {
+			return fmt.Errorf("cuda: layer %d: a V-head-tiled out_proj outside a DeltaNet model", l)
+		}
 		L.dnB, L.dnA = r.upW(h.dnB), r.upW(h.dnA)
 		L.dnConvW, L.dnDtBias = r.up32(h.dnConvW), r.up32(h.dnDtBias)
 		L.dnNegExpA, L.dnNormW = r.up32(h.dnNegExpA), r.up32(h.dnNormW)

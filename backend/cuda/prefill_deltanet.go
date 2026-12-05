@@ -78,11 +78,17 @@ func (r *cudaResident) prefillDeltaNetRows(Ly *cudaLayer, xB, aqB, aScB Buffer, 
 	if e := r.launchRuleRows(r.dnSpecOn, b.qn, b.kn, b.conv, b.headP, Ly.dnState, b.core, M, pend, pM); e != nil {
 		return e
 	}
-	if e := r.launch(r.dnGNormRows, LaunchConfig{GridX: uint32(dp.nv), GridY: uint32(M), GridZ: 1,
-		BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 128 * 4},
-		Arg(b.core), Arg(b.z), Arg(Ly.dnNormW), Arg(b.g),
-		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(int32(dp.hv)), gpu.ArgValue(Ly.dnGNormEps)); e != nil {
-		return e
+	gnCfg := LaunchConfig{GridX: uint32(dp.nv), GridY: uint32(M), GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 128 * 4}
+	gnArgs := []KernelArg{Arg(b.core), Arg(b.z), Arg(Ly.dnNormW), Arg(b.g),
+		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(int32(dp.hv)), gpu.ArgValue(Ly.dnGNormEps)}
+	var gnErr error
+	if Ly.dnOut.tiledCols {
+		gnErr = r.launch(r.dnGNormRowsT, gnCfg, append(gnArgs, gpu.ArgValue(int32(dp.nk)), gpu.ArgValue(int32(dp.rep)))...)
+	} else {
+		gnErr = r.launch(r.dnGNormRows, gnCfg, gnArgs...)
+	}
+	if gnErr != nil {
+		return gnErr
 	}
 	r.profToc(recCat, t)
 	t = r.profTic()

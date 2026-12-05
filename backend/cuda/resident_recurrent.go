@@ -117,11 +117,18 @@ func (r *cudaResident) deltaNetMixer(Ly *cudaLayer, l int) error {
 	if ruleErr != nil {
 		return ruleErr
 	}
-	if e := r.launch(r.dnGNorm, LaunchConfig{GridX: uint32(dp.nv), GridY: 1, GridZ: 1,
-		BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 128 * 4},
-		Arg(r.dnCore), Arg(r.dnZOut), Arg(Ly.dnNormW), Arg(r.dnGated),
-		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(int32(dp.hv)), gpu.ArgValue(Ly.dnGNormEps)); e != nil {
-		return e
+	gnCfg := LaunchConfig{GridX: uint32(dp.nv), GridY: 1, GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 128 * 4}
+	gnArgs := []KernelArg{Arg(r.dnCore), Arg(r.dnZOut), Arg(Ly.dnNormW), Arg(r.dnGated),
+		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(int32(dp.hv)), gpu.ArgValue(Ly.dnGNormEps)}
+	var gnErr error
+	if Ly.dnOut.tiledCols {
+		// The native Q4_K out_proj reads the file's column order: write the gated heads tiled.
+		gnErr = r.launch(r.dnGNormT, gnCfg, append(gnArgs, gpu.ArgValue(int32(dp.nk)), gpu.ArgValue(int32(dp.rep)))...)
+	} else {
+		gnErr = r.launch(r.dnGNorm, gnCfg, gnArgs...)
+	}
+	if gnErr != nil {
+		return gnErr
 	}
 	// Quantize the gated output, then out_proj straight into the residual (accum=1), exactly as
 	// the attention path's o-proj does.
@@ -244,6 +251,9 @@ type dnetState struct {
 	// Gated-DeltaNet mixer (deltanet.ptx, its own module). Loaded only for that family; every other model leaves
 	// these zero and never dispatches them.
 	dnConv, dnGates, dnNorm, dnRule, dnGNorm Pipeline
+	// dnGNormT / dnGNormRowsT are delta_gnorm / delta_gnorm_rows writing the file's V-head-tiled order, for a layer whose out_proj
+	// is a native Q4_K with tiled columns (cudaWQ.colTile).
+	dnGNormT, dnGNormRowsT Pipeline
 	// dnRuleSmem is delta_rule with its state rows staged through shared memory: bit-identical to dnRule and ~2.8x faster at a
 	// 27B's 48x128x128 state (65.5 -> 23.5 µs a layer); decode takes it when dnRuleSmemRows divides hv (dnRuleSmemOK).
 	dnRuleSmem Pipeline
