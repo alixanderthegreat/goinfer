@@ -304,7 +304,7 @@ func (s *server) decisionsField(name string) map[string]any {
 	if tmpl == "" {
 		tmpl = decide.TemplateChat
 	}
-	return map[string]any{"endpoint": "/v1/systemone", "route": decide.RouteLabel, "kinds": []string{decide.KindNoul, decide.KindChoice, decide.KindScore},
+	return map[string]any{"endpoint": "/v1/systemone", "route": decide.RouteLabel, "kinds": []string{decide.KindNoul, decide.KindChoice, decide.KindScore, decide.KindRerank},
 		"template": tmpl, "calibrated": s.cfg.decisionsCal != ""}
 }
 

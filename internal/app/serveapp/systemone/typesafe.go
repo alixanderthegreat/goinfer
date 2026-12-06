@@ -84,6 +84,16 @@ func ParseQuestion(name, state string, raw json.RawMessage) (Item, error) {
 		for i, v := range vals {
 			it.Req.Descriptions[i] = JSONText(v)
 		}
+	case decide.KindRerank:
+		// The state is the query and instructions the passage; criteria, when given, is the task as one string.
+		it.Req.Options = decide.RerankOptions
+		if len(q.Criteria) > 0 && string(q.Criteria) != "null" {
+			var instruct string
+			if err := json.Unmarshal(q.Criteria, &instruct); err != nil {
+				return it, errors.New("a rerank question's criteria is an optional string: the task to judge the passage for")
+			}
+			it.Req.Instruct = instruct
+		}
 	case decide.KindScore:
 		var levels []json.RawMessage
 		if err := json.Unmarshal(q.Criteria, &levels); err != nil {
@@ -98,7 +108,7 @@ func ParseQuestion(name, state string, raw json.RawMessage) (Item, error) {
 			it.Req.Descriptions[i] = JSONText(l)
 		}
 	default:
-		return it, fmt.Errorf("unknown type %q (want noul, choice or score)", q.Type)
+		return it, fmt.Errorf("unknown type %q (want noul, choice, score or rerank)", q.Type)
 	}
 	return it, decide.Validate(it.Req)
 }
@@ -145,6 +155,8 @@ func Answer(it Item, res decide.Result) any {
 	switch it.Req.Kind {
 	case decide.KindNoul:
 		return map[string]any{"type": "noul", "noul": res.Distribution[1]}
+	case decide.KindRerank:
+		return map[string]any{"type": "rerank", "relevance": res.Distribution[1]}
 	case decide.KindChoice:
 		probs := OrderedJSON{}
 		for i, name := range it.Names {

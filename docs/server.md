@@ -823,6 +823,13 @@ names that are served.
     from the `criteria` keys, in the order sent, and each description is shown beside its option.
   - `score` takes 2–10 levels, one per `criteria` entry. It returns the expected level, a `legend` and the
     probabilities by level.
+  - `rerank` (goinfer's own, not TypeSafe's) scores one passage against the `state` as the query, for a
+    Qwen3-Reranker-style model: `instructions` is the passage, and the optional `criteria` is the task as one string
+    (default "Given a web search query, retrieve relevant passages that answer the query"). It renders the reranker's
+    own prompt, its system message then `<Instruct>`, `<Query>` and `<Document>`, in the model's chat template with
+    thinking off, whatever `-decisions-template` is, and returns `relevance`, P(yes) over yes and no. Score a search's
+    candidates as one request, one question each: they share the query. A model whose tokenizer lacks single-token
+    `yes`/`no` refuses `rerank` and still answers the other kinds.
 - **`confidence`** (choice and score) is the top probability's margin over uniform, `(n·p − 1)/(n − 1)`: 0 when the
   model cannot tell the options apart, 1 when it is certain. TypeSafe does not publish its formula; this is the
   form its docs' demo uses for three options. jevx compares it against its `min_confidence` (0.6).
