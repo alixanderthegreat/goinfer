@@ -2223,7 +2223,8 @@
       "chat"
     ],
     "internal/app/serveapp/systemone": [
-      "internal/clef"
+      "internal/clef",
+      "internal/decide"
     ],
     "internal/app/serveapp/towerfit": [
       "multimodal"
