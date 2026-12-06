@@ -52,7 +52,7 @@ func TestModelFlag_parse(t *testing.T) {
 		}
 	})
 	t.Run("errors", func(t *testing.T) {
-		for _, v := range []string{"", "p,bogus=1", "p,weight-cache=abc", "p,stream=maybe"} {
+		for _, v := range []string{"", "p,bogus=1", "p,weight-cache=abc", "p,stream=maybe", "p,fast-prefill-floor=-1", "p,fast-prefill-floor=x", "p,fast-prefill-floor"} {
 			var m modelFlag
 			if err := m.Set(v); err == nil {
 				t.Errorf("Set(%q): expected error", v)
@@ -93,6 +93,35 @@ func TestModelSpec_options(t *testing.T) {
 	}
 	if o.KVQuant != "f32" {
 		t.Errorf("kvQuant should inherit default f32, got %q", o.KVQuant)
+	}
+}
+
+// TestModelSpec_fastPrefillFloor: fast-prefill-floor= reaches that model's knobs for both backends' floors, keeps the knobs
+// the global flags set, and leaves a model without it on the defaults.
+func TestModelSpec_fastPrefillFloor(t *testing.T) {
+	var m modelFlag
+	if err := m.Set("reranker=r.gguf,fast-prefill-floor=0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Set("embedder=e.gguf"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config{load: loadflags.Flags{Backend: "cpu", Quant: "int4"}}
+	o := m[0].options(&cfg)
+	if o.Knobs == nil {
+		t.Fatal("no knobs")
+	}
+	k := *o.Knobs
+	if k["GOINFER_CUDA_FAST_PREFILL_FLOOR"] != "0" || k["GOINFER_METAL_FAST_PREFILL_FLOOR"] != "0" {
+		t.Errorf("floors: %v", k)
+	}
+	if k["GOINFER_CPU_FAST_ATTENTION"] == "" {
+		t.Errorf("the global flags' knob was dropped: %v", k)
+	}
+	if other := m[1].options(&cfg); other.Knobs != nil {
+		if _, ok := (*other.Knobs)["GOINFER_CUDA_FAST_PREFILL_FLOOR"]; ok {
+			t.Errorf("a model without the override took a floor: %v", *other.Knobs)
+		}
 	}
 }
 

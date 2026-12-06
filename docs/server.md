@@ -830,6 +830,11 @@ names that are served.
     thinking off, whatever `-decisions-template` is, and returns `relevance`, P(yes) over yes and no. Score a search's
     candidates as one request, one question each: they share the query. A model whose tokenizer lacks single-token
     `yes`/`no` refuses `rerank` and still answers the other kinds.
+    A reranker's prompts are short (a query and a passage, a few hundred tokens), under CUDA's 512-token fast-prefill
+    floor, so each one runs on the exact kernels. `--model reranker=FILE,fast-prefill-floor=0` takes the fast ones for
+    that model alone. On an RTX 3050, Qwen3-Reranker-0.6B at int4 scoring 20 passages of 400 characters took about
+    375 ms against 900, and its relevance moved no further from an f32 run than the exact kernels' did (mean |ΔP|
+    0.040 against 0.039 over 100 passages): at int4 the weights, not the kernels, are what separate it from f32.
 - **`confidence`** (choice and score) is the top probability's margin over uniform, `(n·p − 1)/(n − 1)`: 0 when the
   model cannot tell the options apart, 1 when it is certain. TypeSafe does not publish its formula; this is the
   form its docs' demo uses for three options. jevx compares it against its `min_confidence` (0.6).

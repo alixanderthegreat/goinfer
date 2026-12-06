@@ -139,7 +139,10 @@ type Overrides struct {
 	Stream, EmbedInt4        *bool
 	WeightCacheGB            *float64
 	Ctx                      *int
-	Serve                    *ServeLoad
+	// FastPrefillFloor is fast-prefill-floor=: this model's GOINFER_CUDA_FAST_PREFILL_FLOOR and GOINFER_METAL_FAST_PREFILL_FLOOR
+	// (prompt tokens; 0 = no floor).
+	FastPrefillFloor *int
+	Serve            *ServeLoad
 }
 
 // ServeLoad is serve's load settings, the same for every model it serves.
@@ -219,6 +222,10 @@ func Resolve(f Flags, m Machine, ov Overrides) decoder.Options {
 		if sv.MTP {
 			(*o.Knobs)["GOINFER_MTP"] = "1" // Knobs is this call's own map (Flags.Knobs), so nothing shared is written
 		}
+	}
+	if ov.FastPrefillFloor != nil {
+		floor := strconv.Itoa(*ov.FastPrefillFloor)
+		(*o.Knobs)["GOINFER_CUDA_FAST_PREFILL_FLOOR"], (*o.Knobs)["GOINFER_METAL_FAST_PREFILL_FLOOR"] = floor, floor
 	}
 	return o
 }
