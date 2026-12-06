@@ -147,7 +147,7 @@ func (s *modelSpec) explicitQuant(cfg *config) string {
 // shares) into a decoder.Options. Backend is process-wide (GPU device init), never per-model.
 func (s *modelSpec) options(cfg *config) decoder.Options {
 	ov := loadflags.Overrides{Quant: s.quant, LoRA: s.lora, KV: s.kvPrec, KVQuant: s.kvQuant, Stream: s.stream,
-		WeightCacheGB: s.weightCache, EmbedInt4: s.embedInt4, Ctx: s.ctxSize, Serve: &loadflags.ServeLoad{
+		WeightCacheGB: s.weightCache, EmbedInt4: s.embedInt4, Ctx: s.ctxSize, FastPrefillFloor: s.prefillFloor, Serve: &loadflags.ServeLoad{
 			KVQuant: cfg.kvQuant, KVSessions: cfg.kvSessions, KVSessionsSet: cfg.kvSessionsSet, PrefillChunk: cfg.prefillChunk,
 			KVShareOff: cfg.kvShareOff, KVHostBytes: cfg.kvHostBytes, KVDemote: cfg.kvDemote, CPUBatch: cfg.cpuBatch,
 			MTP: cfg.mtpDepth > 0}}
@@ -155,19 +155,7 @@ func (s *modelSpec) options(cfg *config) decoder.Options {
 		q := decide.HeadQuant(s.explicitQuant(cfg), s.quant != nil || cfg.load.QuantSet)
 		ov.Quant = &q
 	}
-	o := cfg.load.OptionsWith(ov)
-	if s.prefillFloor != nil {
-		k := decoder.Knobs{} // a copy: this model alone takes the floor
-		if o.Knobs != nil {
-			for name, v := range *o.Knobs {
-				k[name] = v
-			}
-		}
-		floor := strconv.Itoa(*s.prefillFloor)
-		k["GOINFER_CUDA_FAST_PREFILL_FLOOR"], k["GOINFER_METAL_FAST_PREFILL_FLOOR"] = floor, floor
-		o.Knobs = &k
-	}
-	return o
+	return cfg.load.OptionsWith(ov)
 }
 
 // specHead loads a --model entry's head= (a trained decision head) and, for a head whose adapter is unmerged, makes
