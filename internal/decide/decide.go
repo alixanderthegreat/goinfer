@@ -32,7 +32,27 @@ const (
 	KindNoul   = "noul"   // yes/no; options must be ["false", "true"]
 	KindScore  = "score"  // a 0..5 level; options must be ["0", "1", "2", "3", "4", "5"]
 	KindChoice = "choice" // 2..16 free-text options, labelled A..P
+	// KindRerank scores one passage against a query, as a Qwen3-Reranker-style model was trained to: its own prompt
+	// (RerankSystem, RenderRerank) in the model's chat template with thinking off, and the answer "no" or "yes". The
+	// state is the query and the question the passage, so a search's passages share the query's prefix. Options must
+	// be ["no", "yes"]; Distribution[1] is the passage's relevance.
+	KindRerank = "rerank"
 )
+
+// RerankSystem is the reranker's system message, as Qwen3-Reranker was trained with it.
+const RerankSystem = "Judge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\"."
+
+// DefaultRerankInstruct is the reranker's task when a request names none: Qwen3-Reranker's own default.
+const DefaultRerankInstruct = "Given a web search query, retrieve relevant passages that answer the query"
+
+// RenderRerank returns a rerank request's user message: the instruction, the query and the passage, labelled as the
+// model was trained to read them.
+func RenderRerank(instruct, query, passage string) string {
+	if strings.TrimSpace(instruct) == "" {
+		instruct = DefaultRerankInstruct
+	}
+	return "<Instruct>: " + instruct + "\n<Query>: " + query + "\n<Document>: " + passage
+}
 
 // The templates. A calibration or a reference made under one is not interchangeable with the other.
 const (
@@ -48,10 +68,12 @@ const MaxChoiceOptions = 16
 const MaxScoreLevels = 10
 
 var (
-	noulOptions  = []string{"false", "true"}
-	scoreOptions = []string{"0", "1", "2", "3", "4", "5"} // JEV's six levels
-	letters      = "ABCDEFGHIJKLMNOP"
-	digits       = "0123456789"
+	noulOptions = []string{"false", "true"}
+	// RerankOptions are a rerank request's options, in this order.
+	RerankOptions = []string{"no", "yes"}
+	scoreOptions  = []string{"0", "1", "2", "3", "4", "5"} // JEV's six levels
+	letters       = "ABCDEFGHIJKLMNOP"
+	digits        = "0123456789"
 )
 
 // ScoreOptions returns the options of an n-level score: "0" .. "n-1".
@@ -77,6 +99,8 @@ type Request struct {
 	// Permute == len(Options) every option sits at every letter once. It costs one prefill per order and exists
 	// because label-order bias under shuffled options is a known failure of label scoring.
 	Permute int
+	// Instruct is a rerank request's task ("" is DefaultRerankInstruct); other kinds ignore it.
+	Instruct string
 }
 
 // Result is a decision's answer. Distribution is aligned with Request.Options.
@@ -113,6 +137,13 @@ func Validate(r Request) error {
 		if n := len(r.Options); n < 2 || n > MaxScoreLevels || !equal(r.Options, ScoreOptions(n)) {
 			return fmt.Errorf("decide: score options must be \"0\"..\"n-1\" for 2..%d levels, got %q", MaxScoreLevels, r.Options)
 		}
+	case KindRerank:
+		if !equal(r.Options, RerankOptions) {
+			return fmt.Errorf("decide: rerank options must be %q, got %q", RerankOptions, r.Options)
+		}
+		if strings.TrimSpace(r.Question) == "" {
+			return errors.New("decide: a rerank request needs a passage (its question)")
+		}
 	case KindChoice:
 		if n := len(r.Options); n < 2 || n > MaxChoiceOptions {
 			return fmt.Errorf("decide: choice takes 2..%d options, got %d", MaxChoiceOptions, n)
@@ -128,7 +159,7 @@ func Validate(r Request) error {
 			seen[o] = true
 		}
 	default:
-		return fmt.Errorf("decide: unknown kind %q (want noul, choice or score)", r.Kind)
+		return fmt.Errorf("decide: unknown kind %q (want noul, choice, score or rerank)", r.Kind)
 	}
 	if r.Permute > 1 && r.Kind != KindChoice {
 		return fmt.Errorf("decide: permute applies to choice only (%s options are fixed)", r.Kind)
@@ -180,6 +211,8 @@ func verbalizers(kind string, n int) []string {
 		return noulOptions
 	case KindScore:
 		return ScoreOptions(n)
+	case KindRerank:
+		return RerankOptions
 	}
 	out := make([]string, n)
 	for i := range out {
@@ -195,6 +228,12 @@ func verbalizers(kind string, n int) []string {
 type Tokenizer interface {
 	EncodePlain(text string) ([]int, error)
 	EncodeChat(user string) ([]int, error)
+}
+
+// SystemChatTokenizer is a Tokenizer that can also render a system message: what a rerank prompt needs, since the
+// reranker was trained with one. PlainTokenizer is one.
+type SystemChatTokenizer interface {
+	EncodeChatSystem(system, user string) ([]int, error)
 }
 
 // Prefill runs one prompt and returns the model's logits at its last position.
@@ -282,6 +321,13 @@ func New(tok Tokenizer, prefill Prefill, opts Options) (*Decider, error) {
 	if len(bad) > 0 {
 		return nil, fmt.Errorf("decide: these labels are not single tokens in this tokenizer, so it cannot score decisions: %s", strings.Join(bad, ", "))
 	}
+	// The rerank labels are resolved when they can be: a tokenizer without single-token "no"/"yes" refuses only rerank
+	// requests (validate), not every kind.
+	for _, v := range RerankOptions {
+		if ids, err := tok.EncodePlain(v); err == nil && len(ids) == 1 {
+			d.label[v] = ids[0]
+		}
+	}
 	return d, nil
 }
 
@@ -305,6 +351,20 @@ func (d *Decider) Validate(r Request) error { return d.validate(r) }
 func (d *Decider) validate(r Request) error {
 	if err := Validate(r); err != nil {
 		return err
+	}
+	if r.Kind == KindRerank {
+		if d.head != nil {
+			return errors.New("decide: a decision head (Route B) cannot rerank; load the model for label scoring")
+		}
+		for _, v := range RerankOptions {
+			if _, ok := d.label[v]; !ok {
+				return fmt.Errorf("decide: %q is not a single token in this tokenizer, so this model cannot rerank", v)
+			}
+		}
+		if _, ok := d.tok.(SystemChatTokenizer); !ok {
+			return errors.New("decide: this tokenizer cannot render a system message, which a rerank prompt needs")
+		}
+		return nil
 	}
 	if d.head != nil {
 		return d.head.check(r)
@@ -363,7 +423,7 @@ func (d *Decider) decideWith(ctx context.Context, r Request, pre *preScored) (Re
 		if pre != nil && orders == 1 {
 			logp, promptTokens, err = d.scoreIDs(ctx, pre.ids, r.Kind, shown, temp, pre.out)
 		} else {
-			logp, promptTokens, err = d.score(ctx, r.Kind, r.State, r.Question, shown, descs, temp)
+			logp, promptTokens, err = d.score(ctx, r.Kind, r.State, r.Question, r.Instruct, shown, descs, temp)
 		}
 		if err != nil {
 			return Result{}, err
@@ -429,7 +489,7 @@ func (d *Decider) DecideMany(ctx context.Context, reqs []Request) ([]Result, err
 		if r.Descriptions != nil {
 			descs = r.Descriptions
 		}
-		ids, err := d.promptIDs(r.Kind, r.State, r.Question, r.Options, descs)
+		ids, err := d.promptIDs(r.Kind, r.State, r.Question, r.Instruct, r.Options, descs)
 		if err != nil {
 			return nil, err
 		}
@@ -474,20 +534,40 @@ func (d *Decider) Scores(ctx context.Context, r Request) ([]float64, error) {
 	if err := d.validate(r); err != nil {
 		return nil, err
 	}
-	lp, _, err := d.score(ctx, r.Kind, r.State, r.Question, r.Options, r.Descriptions, 1)
+	lp, _, err := d.score(ctx, r.Kind, r.State, r.Question, r.Instruct, r.Options, r.Descriptions, 1)
 	return lp, err
 }
 
-func (d *Decider) score(ctx context.Context, kind, state, question string, shown, descs []string, temp float64) ([]float64, int, error) {
-	ids, err := d.promptIDs(kind, state, question, shown, descs)
+func (d *Decider) score(ctx context.Context, kind, state, question, instruct string, shown, descs []string, temp float64) ([]float64, int, error) {
+	ids, err := d.promptIDs(kind, state, question, instruct, shown, descs)
 	if err != nil {
 		return nil, 0, err
 	}
 	return d.scoreIDs(ctx, ids, kind, shown, temp, nil)
 }
 
+// rerankIDs renders and tokenizes a rerank request's prompt: the reranker's own system message and user message in the
+// model's chat template, with thinking off.
+func (d *Decider) rerankIDs(instruct, query, passage string) ([]int, error) {
+	sc, ok := d.tok.(SystemChatTokenizer)
+	if !ok {
+		return nil, errors.New("decide: this tokenizer cannot render a system message, which a rerank prompt needs")
+	}
+	ids, err := sc.EncodeChatSystem(RerankSystem, RenderRerank(instruct, query, passage))
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, errors.New("decide: empty prompt")
+	}
+	return ids, nil
+}
+
 // promptIDs renders and tokenizes one question's prompt.
-func (d *Decider) promptIDs(kind, state, question string, shown, descs []string) ([]int, error) {
+func (d *Decider) promptIDs(kind, state, question, instruct string, shown, descs []string) ([]int, error) {
+	if kind == KindRerank { // the reranker's own prompt, whatever the decider's template
+		return d.rerankIDs(instruct, state, question)
+	}
 	var ids []int
 	var err error
 	if d.head != nil { // the head was trained on jev_core's prompts: a long state is cut, and no option is described
