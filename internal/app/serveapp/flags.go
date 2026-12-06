@@ -36,6 +36,10 @@ type modelSpec struct {
 	embedInt4   *bool    // embed-int4 (bare) or embed-int4=true|false
 	ctxSize     *int     // ctx= (resident KV positions)
 	head        *string  // head= (a trained decision head dir: POST /v1/systemone answers by Route B)
+	// fast-prefill-floor= (prompt tokens): the batched prefill's fast-kernel floor for this model alone, on CUDA and Metal; 0 is
+	// no floor. A label-scoring model reads one distribution, not a decode to match token for token, so it can trade the floor's
+	// bit-identity for the fast kernels where the embedder beside it keeps the default.
+	prefillFloor *int
 }
 
 // modelFlag collects repeated --model flags. Each value is
@@ -107,6 +111,12 @@ func (s *modelSpec) setOverride(key, val string, hasVal bool) error {
 			return fmt.Errorf("ctx=%d: must be >= 0 (0 = backend default)", n)
 		}
 		s.ctxSize = &n
+	case "fast-prefill-floor":
+		n, perr := strconv.Atoi(val)
+		if perr != nil || n < 0 {
+			return fmt.Errorf("fast-prefill-floor=%q: want a token count >= 0 (0 = no floor)", val)
+		}
+		s.prefillFloor = &n
 	case "weight-cache":
 		gb, perr := strconv.ParseFloat(val, 64)
 		if perr != nil {
@@ -145,7 +155,19 @@ func (s *modelSpec) options(cfg *config) decoder.Options {
 		q := decide.HeadQuant(s.explicitQuant(cfg), s.quant != nil || cfg.load.QuantSet)
 		ov.Quant = &q
 	}
-	return cfg.load.OptionsWith(ov)
+	o := cfg.load.OptionsWith(ov)
+	if s.prefillFloor != nil {
+		k := decoder.Knobs{} // a copy: this model alone takes the floor
+		if o.Knobs != nil {
+			for name, v := range *o.Knobs {
+				k[name] = v
+			}
+		}
+		floor := strconv.Itoa(*s.prefillFloor)
+		k["GOINFER_CUDA_FAST_PREFILL_FLOOR"], k["GOINFER_METAL_FAST_PREFILL_FLOOR"] = floor, floor
+		o.Knobs = &k
+	}
+	return o
 }
 
 // specHead loads a --model entry's head= (a trained decision head) and, for a head whose adapter is unmerged, makes
@@ -347,7 +369,9 @@ func registerFlags(fs *flag.FlagSet) *serveFlags {
 		"as `name=path` to serve a model zoo from one process; requests route on the\n"+
 		"OpenAI `model` field. Append comma-separated per-model overrides of the global\n"+
 		"defaults below: `--model big=moe.giw,stream,weight-cache=16 --model fast=small.giw`\n"+
-		"streams only the big MoE. Keys: quant,lora,kv,kv-quant,ctx,stream,weight-cache,embed-int4,head.\n"+
+		"streams only the big MoE. Keys: quant,lora,kv,kv-quant,ctx,stream,weight-cache,embed-int4,head,fast-prefill-floor.\n"+
+		"fast-prefill-floor=N moves that model's fast-prefill floor (CUDA 512, Metal 16 prompt tokens; 0 = none): its\n"+
+		"short prompts then take the fast, not bit-identical, kernels. For a model read for one distribution (a reranker).\n"+
 		"head=DIR attaches a trained decision head (autotrust's JEV layout): POST /v1/systemone on that model\n"+
 		"answers with it (Route B), and an unmerged head's adapter is merged into the model at load. The model loads\n"+
 		"at "+decoder.DecisionHeadQuant+" unless quant= or -quant chooses otherwise (the default for decision models).\n"+
