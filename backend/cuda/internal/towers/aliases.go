@@ -30,6 +30,7 @@ var (
 // TestPTX_matchesSourcesAndBindings checks every .cu/.ptx pair in one place.
 type PTX struct {
 	TowerBase      []byte
+	TowerAttnSeg   []byte
 	AttnFusedVit   []byte
 	AttnImgPrefill []byte
 	AudioEncoder   []byte

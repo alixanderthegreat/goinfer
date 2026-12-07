@@ -80,9 +80,13 @@ func newTowerOps(maxN int, ptx PTX) (t *towerOps, err error) {
 			}
 			t.ownAttn[hd] = p
 		}
+		segLib, e := t.dev.CompileLibrary(ptx.TowerAttnSeg)
+		if e != nil {
+			return fmt.Errorf("cuda tower: compile tower_attn_seg: %w", e)
+		}
 		t.segAttn = map[int]segAttn{}
 		for _, k := range []struct{ hd, bq int }{{256, 64}, {512, 32}} {
-			p, e := t.dev.NewComputePipeline(lib, fmt.Sprintf("tower_attn_seg_hd%d", k.hd))
+			p, e := t.dev.NewComputePipeline(segLib, fmt.Sprintf("tower_attn_seg_hd%d", k.hd))
 			if e != nil {
 				return fmt.Errorf("cuda tower: pipeline tower_attn_seg_hd%d: %w", k.hd, e)
 			}
@@ -318,7 +322,7 @@ func (t *towerOps) hasSegAttn(hd int) bool {
 // attentionSegments is bidirectional attention at the given scale within each of nSeg segments packed in one buffer, in one
 // launch: segs is a device int32 buffer of nSeg+1 row offsets, maxT the longest segment. q and out are [rows, nH*hd], k and v
 // [rows, nKV*hd] with nKV dividing nH (query head h reads kv head h/(nH/nKV)); no query sees another segment's keys. Only
-// the head dims hasSegAttn reports have a kernel (tower_base.cu's tower_attn_seg_hd*). The caller counts the profile's
+// the head dims hasSegAttn reports have a kernel (tower_attn_seg.cu). The caller counts the profile's
 // FLOPs (profAttn per segment).
 func (t *towerOps) attentionSegments(q, k, v, out, segs Buffer, nSeg, maxT, nH, nKV, hd int, scale float32) error {
 	sa, ok := t.segAttn[hd]

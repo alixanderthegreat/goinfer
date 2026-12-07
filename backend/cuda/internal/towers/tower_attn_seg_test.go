@@ -13,7 +13,7 @@ import (
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 )
 
-// The segmented attention kernel's gate (tower_base.cu's tower_attn_seg_hd*): on random inputs at EmbeddingGemma 2's
+// The segmented attention kernel's gate (tower_attn_seg.cu): on random inputs at EmbeddingGemma 2's
 // head dims, 256 over 2 kv heads and 512 over 1 (and over as many kv heads as query heads), at scale 1 as its tower
 // runs it, one launch over packed segments against the kernel it replaces (aikit's, per segment, on k and v widened to
 // the query heads) and against a float64 reference, then each planted kernel defect required red. The tower runs no

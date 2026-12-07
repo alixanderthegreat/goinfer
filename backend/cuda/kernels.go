@@ -260,6 +260,12 @@ var attnFusedVitPTX []byte
 //go:embed testdata/tower_base.ptx
 var towerBasePTX []byte
 
+// towerAttnSegPTX: tower_attn_seg_hd256 / tower_attn_seg_hd512, the CUDA towers' segmented attention at EmbeddingGemma 2's
+// head dims (cuda/tower_attn_seg.cu). Built at NVRTC 12.9.86.
+//
+//go:embed testdata/tower_attn_seg.ptx
+var towerAttnSegPTX []byte
+
 // gemmMMAPTX: gemm_w4a8_mma, the L3 tensor-core int4xint8 GEMM with group scales.
 //
 //go:embed testdata/gemm_w4a8_mma.ptx
