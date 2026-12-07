@@ -361,6 +361,9 @@ type Config struct {
 	// Inkling2 carries the Inkling 2 geometry (model_type inkling2 / inkling2_loop) that has no flat config.json field here;
 	// the GGUF reader fills it. Serialized under its own key so a .giw keeps it.
 	Inkling2 *Inkling2Config `json:"goinfer_inkling2,omitempty"`
+
+	// Qwen4Fields is qwen4_moe's hyper-connection, n-gram, indexer and MTP fields, flat in config.json like the rest.
+	Qwen4Fields
 }
 
 // IsGlobalLayer reports whether layer i is a global (full) attention layer

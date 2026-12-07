@@ -1,0 +1,21 @@
+{
+  "uses": [
+    "core",
+    "loaders"
+  ],
+  "own": [
+    "internal/runtime/families/arch_qwen4_moe.go",
+    "internal/runtime/families/qwen4_schema.go",
+    "internal/runtime/archparts/qwen4.go",
+    "decoder/qwen4_test.go",
+    "scripts/qwen4/pin_micro.py"
+  ],
+  "deps_hash": "",
+  "status": "pending",
+  "validated_at": null,
+  "date": null,
+  "reference": null,
+  "machine": null,
+  "method": null,
+  "metrics": null
+}

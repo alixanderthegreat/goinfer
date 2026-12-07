@@ -24,6 +24,11 @@ func (a *Architecture) RunnerShapeDeclineSSM(ssmResident bool) string {
 		// TestGemma4DenseScaled_residentParity. Dense and MoE both fall through to the common checks below; softcap and the
 		// E-model's PLE (FeatGemma4EModel) are per-backend feature gates. The parallel dense‖MoE FFN runs on cuda's own path,
 		// routed around the generic MoE checks via HasGemma4MoE.
+	case a.Qwen4 != nil:
+		// qwen4_moe carries Qwen35 params for its DeltaNet layers, so it is caught before that case: Qwen Sparse Attention, the
+		// multi-stream hyper-connection residual and the n-gram embedding are in no runner, and a table-driven backend would
+		// otherwise admit it from its DeltaNet, attention and MoE operations alone.
+		return archparts.RunnerShapeOwnForward
 	case a.Qwen35 != nil:
 		// Gated-DeltaNet hybrids (qwen3_5, qwen3_5_moe, qwen3_next) fall through, same discipline as gemma4/gpt-oss: the
 		// recurrence and the fused output gate are a BACKEND capability (FeatDeltaNet), so a backend without them declines at

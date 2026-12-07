@@ -312,6 +312,21 @@ func representativeConfig(modelType string) *Config {
 			NumExperts: 4, NumExpertsPerTok: 2, MoeIntermediateSize: 32, SharedExpertIntermediateSize: 32,
 			RopeParameters: json.RawMessage(`{"rope_type":"default","rope_theta":1000000.0,"partial_rotary_factor":0.25}`),
 		}
+	case "qwen4_moe", "qwen4_moe_text":
+		// qwen3_5_moe's representative with QSA on the last layer, the 4-stream residual and the n-gram block on layer 2.
+		return &Config{
+			ModelType: modelType, VocabSize: 256, HiddenDim: 64, NumLayers: 4, NumHeads: 4,
+			NumKVHeads: 2, HeadDim: 16, HiddenAct: "silu", RMSNormEps: 1e-6, EOSTokenID: json.RawMessage(`255`),
+			LayerTypes:          []string{"linear_attention", "linear_attention", "linear_attention", "indexed_attention"},
+			LinearConvKernelDim: 4, LinearKeyHeadDim: 16, LinearValueHeadDim: 16,
+			LinearNumKeyHeads: 2, LinearNumValueHeads: 4,
+			NumExperts: 4, NumExpertsPerTok: 2, MoeIntermediateSize: 32, SharedExpertIntermediateSize: 32,
+			RopeParameters: json.RawMessage(`{"rope_type":"default","rope_theta":1000000.0,"partial_rotary_factor":0.25}`),
+			Qwen4Fields: dconfig.Qwen4Fields{
+				HCLowrank: 8, IndexerHeadDim: 16, IndexerBudget: 8, PLELayerIDs: []int{2}, HeadsPerNgram: 2,
+				NgramVocabSizeBase: 300, MakeNgramVocabSizeDivisibleBy: 64, SplitNgramParts: 2, OutputGateType: "sigmoid",
+			},
+		}
 	case "qwen3_5", "qwen3_5_text":
 		// Qwen3.8 dense: the qwen3_5_moe geometry with the router replaced by a plain
 		// SwiGLU. head_dim is deliberately NOT hidden/num_heads (the released 27B is
@@ -598,6 +613,8 @@ var familyDocs = map[string]familyDoc{
 	"qwen3_5_moe_text": {"Qwen3.5-MoE", "Qwen3.5/3.6 hybrid: Gated DeltaNet + softmax + MoE", "safetensors, GGUF", "text"},
 	"qwen3_5":          {"Qwen3.8", "Qwen3.8 dense: the same Gated DeltaNet + softmax 3:1 hybrid as Qwen3.5-MoE, with a plain SwiGLU in place of the router", "safetensors, GGUF", "text (+ vision tower)"},
 	"qwen3_5_text":     {"Qwen3.8", "Qwen3.8 dense: the same Gated DeltaNet + softmax 3:1 hybrid as Qwen3.5-MoE, with a plain SwiGLU in place of the router", "safetensors, GGUF", "text"},
+	"qwen4_moe":        {"Qwen4-MoE", "Qwen4 35B-A3B: Qwen3.5's DeltaNet + MoE hybrid with Qwen Sparse Attention, a 4-stream hyper-connection residual and a hashed n-gram embedding (config and tensors check out; the load declines, no forward yet)", "safetensors", "text"},
+	"qwen4_moe_text":   {"Qwen4-MoE", "Qwen4 35B-A3B: Qwen3.5's DeltaNet + MoE hybrid with Qwen Sparse Attention, a 4-stream hyper-connection residual and a hashed n-gram embedding (config and tensors check out; the load declines, no forward yet)", "safetensors", "text"},
 	"qwen3_next":       {"Qwen3-Next", "Qwen3-Next 80B-A3B: same DeltaNet/softmax/MoE hybrid shape as Qwen3.5, computed (not stated) layer pattern", "safetensors", "text"},
 	"glm4_moe":         {"GLM-4.5/4.6", "Zhipu GLM-4.5/4.6 DeepSeek-style MoE (sigmoid routing + dense prefix)", "safetensors, GGUF", "text"},
 	"laguna":           {"Laguna", "poolside Laguna XS-2.1 / XS.2 / M.1: sigmoid-routed MoE + softplus attention output gating + per-layer query heads", "safetensors, GGUF", "text"},
@@ -637,6 +654,7 @@ var siteDocs = map[string]siteDoc{
 	"olmo_hybrid":      {"Ai2's 7B hybrid: mostly linear-attention layers, a few full-attention ones, no position encoding at all.", []string{"chat"}},
 	"qwen3_next":       {"Qwen's 80B mixture-of-experts with about 3B active per token, on hybrid attention.", []string{"chat"}},
 	"qwen3_5_moe":      {"Qwen3.5 and 3.6 mixture-of-experts on hybrid attention.", []string{"chat"}},
+	"qwen4_moe":        {"Qwen4 35B-A3B. Recognized, not runnable yet: the load checks the checkpoint and declines.", []string{"chat"}},
 	"qwen3_5":          {"Qwen3.8 dense: the same hybrid attention, without the experts. Reads images (verified on Qwen3.5-0.8B).", []string{"chat", "vision"}},
 	"deepseek_v2":      {"DeepSeek-V2 and V2-Lite: a compressed attention cache plus experts.", []string{"chat"}},
 	"deepseek_v3":      {"DeepSeek-V3: the same design at frontier scale. Far larger than any machine on this site.", []string{"chat"}},

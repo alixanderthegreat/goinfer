@@ -143,7 +143,11 @@ var archFeatureProfile = map[string][]darch.ResidentFeature{
 	"lfm2": {darch.FeatQKNorm, darch.FeatShortConv},
 	// inkling2_loop: attention-residual blocks, relative-bias attention with short convolutions, SITU MoE, a final softcap and
 	// sliding layers. FeatInkling2 keeps non-table backends from reading it as plain attention+MoE; table backends admit via OpInkling2.
-	"inkling2_loop":    {darch.FeatFinalLogitSoftcap, darch.FeatInkling2, darch.FeatMoE, darch.FeatSlidingWindow},
+	"inkling2_loop": {darch.FeatFinalLogitSoftcap, darch.FeatInkling2, darch.FeatMoE, darch.FeatSlidingWindow},
+	// qwen4_moe: qwen3_5_moe's profile plus FeatQwen4 (Qwen Sparse Attention, the hyper-connection residual, the n-gram
+	// embedding), which no backend declares, so no resident backend reads it as Qwen3.5.
+	"qwen4_moe":        {darch.FeatMoE, darch.FeatMoEGatedShared, darch.FeatPartialRotary, darch.FeatQKNorm, darch.FeatRMSAddOne, darch.FeatDeltaNet, darch.FeatQwen4},
+	"qwen4_moe_text":   {darch.FeatMoE, darch.FeatMoEGatedShared, darch.FeatPartialRotary, darch.FeatQKNorm, darch.FeatRMSAddOne, darch.FeatDeltaNet, darch.FeatQwen4},
 	"lfm2_vl":          {darch.FeatQKNorm, darch.FeatShortConv}, // S10: LFM2-VL's text_config is lfm2
 	"qwen3_5_moe_text": {darch.FeatMoE, darch.FeatMoEGatedShared, darch.FeatPartialRotary, darch.FeatQKNorm, darch.FeatRMSAddOne, darch.FeatDeltaNet},
 	// Gemma, VERIFIED against the real checkpoints via RequiredResidentFeatures. gemma4 needs the FINAL-logit softcap (one
@@ -228,10 +232,12 @@ var admissionGolden = map[string][]string{
 	"spark2_5": {},
 	// lfm2: no resident backend implements the gated short conv (FeatShortConv) or its
 	// rolling window, so every one declines. CPU-only until a bridge lands.
-	"lfm2":          {},
-	"inkling2_loop": {"cuda", "metal"}, // CUDA and Metal implement OpInkling2; WebGPU declines it
-	"lfm2_vl":       {},                // the same lfm2 decoder
-	"gpt2":          {"metal"},
+	"lfm2":           {},
+	"inkling2_loop":  {"cuda", "metal"}, // CUDA and Metal implement OpInkling2; WebGPU declines it
+	"qwen4_moe":      {},                // no forward yet: FeatQwen4 is declared nowhere
+	"qwen4_moe_text": {},
+	"lfm2_vl":        {}, // the same lfm2 decoder
+	"gpt2":           {"metal"},
 	// gpt_oss reaches ALL THREE backends, each on end-to-end evidence: metal on the tiny fixture (TestGptOssResidentParity);
 	// cuda on the real 20B, resident on an 8 GB card through --moe-cache-experts (TestGptOssResidentParityCUDA), the stronger
 	// evidence of the two; webgpu with the sink threaded through every attention kernel plus gpu/moe.go's MoE kernels
@@ -473,7 +479,7 @@ func TestResidentBackendFeatures_noOverclaim(t *testing.T) {
 		darch.FeatGatedGELUErf: true, darch.FeatNonGatedGELUErf: true, // FeatGatedActUnknown is left out on purpose: it names no kernel
 		darch.FeatNonGatedGELUTanh: true, darch.FeatNonGatedSiLU: true, darch.FeatNonGatedReLU2: true, // FeatNonGatedActUnknown likewise
 		darch.FeatAttnOutputGateSoftplus: true, darch.FeatAttnOutputGateSigmoid: true, darch.FeatPerLayerQueryHeads: true,
-		darch.FeatInkling2: true,
+		darch.FeatInkling2: true, darch.FeatQwen4: true,
 	}
 	for be, set := range residentBackendFeatures {
 		for f := range set {
@@ -530,6 +536,7 @@ func TestResidentFeatures_derivation(t *testing.T) {
 		{"gemma4-e-model-sharedkv", func(a *darch.Architecture) { a.Gemma4 = &archparts.Gemma4Params{SharedKVLayers: 2} }, darch.FeatGemma4EModel},
 		{"gemma4-e-model-ffnperlayer", func(a *darch.Architecture) { a.Gemma4 = &archparts.Gemma4Params{FFNPerLayer: []int{1, 2}} }, darch.FeatGemma4EModel},
 		{"inkling2", func(a *darch.Architecture) { a.Inkling2 = &archparts.Inkling2Params{}; a.Act = darch.ActSitu }, darch.FeatInkling2},
+		{"qwen4", func(a *darch.Architecture) { a.Qwen4 = &archparts.Qwen4Params{} }, darch.FeatQwen4},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

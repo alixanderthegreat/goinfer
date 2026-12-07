@@ -95,6 +95,11 @@ demo/chat/dist/
 # subtest of the prompt-hidden gates (D2, D11) skipped, or failed in D11's case, on a fresh checkout.
 !decoder/testdata/qwen3_5_moe-tiny/
 !decoder/testdata/qwen3_5_moe-tiny/model.safetensors
+# EXCEPTION: decoder/testdata/qwen4_moe-tiny (950 KB, bf16) is the qwen4_moe reference checkpoint scripts/qwen4/pin_micro.py
+# writes, with its golden beside it; committed so the family's schema and decline tests, and the CPU port's parity gate, run on a
+# fresh checkout instead of skipping.
+!decoder/testdata/qwen4_moe-tiny/
+!decoder/testdata/qwen4_moe-tiny/model.safetensors
 # EXCEPTION: llama-tiny is a 710 KB deterministic random-weight PLAIN llama checkpoint
 # (the llama_tiny pin script (refforward's docs/anchors.md)). Committed for the same reason as the four above, plus one of
 # its own: `llama` is a REQUIRED parity gate and the most common architecture in the

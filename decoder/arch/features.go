@@ -105,6 +105,10 @@ const (
 	// FeatInkling2 covers an Inkling 2 decoder visit (opInkling2): attention-residual depth mixes, cross-pass message
 	// controllers on a looped core, relative-bias attention with per-token sinks, causal short convolutions, and SITU MoE.
 	FeatInkling2 ResidentFeature = "inkling2"
+	// FeatQwen4 covers what qwen4_moe adds to the Qwen3.5 hybrid: Qwen Sparse Attention (an indexer choosing key blocks per
+	// query), the multi-stream hyper-connection residual in place of the pre-norms, and the hashed n-gram embedding. No
+	// backend implements it, so every resident path declines a qwen4_moe descriptor rather than run it as Qwen3.5.
+	FeatQwen4 ResidentFeature = "qwen4"
 )
 
 // ResidentFeatures derives the features this architecture actually needs from its own flags.
@@ -192,6 +196,7 @@ func (a *Architecture) ResidentFeatures() []ResidentFeature {
 	add(a.Qwen35 != nil, FeatDeltaNet)
 	add(a.KDA != nil, FeatKDA)
 	add(a.Inkling2 != nil, FeatInkling2)
+	add(a.Qwen4 != nil, FeatQwen4)
 	// Pairwise rotation (Cohere/Cohere2/Aya/GLM-OCR) and, on top of it, pairwise m-RoPE sections
 	// (GLM-OCR). pairwiseRoPE is the one predicate the resident accessor reads too, so the feature
 	// and the kernel selection cannot drift.

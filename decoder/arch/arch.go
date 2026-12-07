@@ -187,6 +187,11 @@ type Architecture struct {
 	Inkling2 *archparts.Inkling2Params
 	// Inkling2Head is the model-level tensors the forward reads besides the embedding, the final norm and the head.
 	Inkling2Head *archparts.Inkling2HeadWeights
+
+	// Qwen4, when non-nil, marks a qwen4_moe decoder: the Qwen3.5 MoE hybrid (Qwen35 carries its DeltaNet geometry) with
+	// Qwen Sparse Attention in place of full attention, a multi-stream hyper-connection residual and a hashed n-gram
+	// embedding. No forward implements it yet: its load stops after the config and tensor checks (FeatQwen4).
+	Qwen4 *archparts.Qwen4Params
 }
 
 // AttnChunkStart returns the first key position a query at pos may attend on this layer, or 0
