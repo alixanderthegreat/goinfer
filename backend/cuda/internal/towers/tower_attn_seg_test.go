@@ -11,6 +11,7 @@ import (
 	"time"
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
+	"github.com/townsendmerino/goinfer/internal/testgate"
 )
 
 // The segmented attention kernel's gate (tower_attn_seg.cu): on random inputs at EmbeddingGemma 2's
@@ -165,7 +166,6 @@ func TestTowerAttnSeg_matchesCurrent(t *testing.T) {
 // tiles, the key-mask defect a flat softmax over a short segment whose length is not a multiple of the 32-key tile.
 func TestTowerAttnSeg_plantedDefects(t *testing.T) {
 	ops := newTestTower(t, 64)
-	defer func() { towerAttnDefect = 0 }()
 	for _, d := range []struct {
 		d    int
 		name string
@@ -179,9 +179,11 @@ func TestTowerAttnSeg_plantedDefects(t *testing.T) {
 		for _, g := range []struct{ hd, nKV int }{{256, 2}, {512, 1}} {
 			c := newSegCase(d.name, d.lens, 4, g.nKV, g.hd, d.amp)
 			clean := c.refErr(runSegAttn(t, ops, c.q, c.k, c.v, c.lens, c.nH, c.nKV, c.hd, 1))
-			towerAttnDefect = d.d
-			e := c.refErr(runSegAttn(t, ops, c.q, c.k, c.v, c.lens, c.nH, c.nKV, c.hd, 1))
-			towerAttnDefect = 0
+			var e float64
+			t.Run(fmt.Sprintf("defect %d hd %d", d.d, g.hd), func(t *testing.T) {
+				testgate.SetForTest(t, &towerAttnDefect, d.d)
+				e = c.refErr(runSegAttn(t, ops, c.q, c.k, c.v, c.lens, c.nH, c.nKV, c.hd, 1))
+			})
 			fmt.Fprintf(os.Stderr, "[eg2 attn] planted (%d) %s, hd %d: max |err| %.3e (unplanted %.1e)\n", d.d, d.name, g.hd, e, clean)
 			if clean > 5e-5 {
 				t.Errorf("(%d) hd %d: the unplanted kernel already misses the bar on this shape (%.3e)", d.d, g.hd, clean)
@@ -196,9 +198,7 @@ func TestTowerAttnSeg_plantedDefects(t *testing.T) {
 // TestTowerAttnSeg_speed is the kernel's exploratory rate against the current path on a packed batch of 32 inputs of 513
 // rows at each head dim (one layer's attention; the current path is the per-input aikit kernel on widened k and v).
 func TestTowerAttnSeg_speed(t *testing.T) {
-	if os.Getenv("GOINFER_HEAVY_TESTS") != "1" {
-		t.Skip("heavy: set GOINFER_HEAVY_TESTS=1")
-	}
+	testgate.RequireMeasure(t)
 	ops := newTestTower(t, 64)
 	lens := make([]int, 32)
 	for i := range lens {
