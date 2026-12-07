@@ -23,7 +23,11 @@ func (r *cudaResident) segA(Ly *cudaLayer, l int) error {
 	if Ly.hasBias {
 		qb, kb, vb = Arg(Ly.qb), Arg(Ly.kb), Arg(Ly.vb)
 	}
-	if r.floatAct {
+	if r.w16 {
+		if e := r.w16QKV(Ly, qb, kb, vb); e != nil {
+			return e
+		}
+	} else if r.floatAct {
 		if e := r.floatActQKV(Ly, qb, kb, vb); e != nil {
 			return e
 		}
@@ -283,13 +287,13 @@ func (r *cudaResident) segB(Ly *cudaLayer, l int, x Buffer) error {
 			return err
 		}
 	}
-	if r.floatAct {
+	if r.floatAct || r.w16 {
 		// the attention output is already f32: no quantize, the o-projection reads it as is
 	} else if err := r.launch(r.fQ, r.actCfg(256, 256*4, Ly.qDim), Arg(r.cctx), gpu.ArgValue(int32(Ly.qDim)), Arg(r.cq), Arg(r.cSc)); err != nil {
 		return err
 	}
 	if Ly.attnOutUnfused() {
-		if r.floatAct {
+		if r.floatAct || r.w16 {
 			if err := r.gemvF(Ly.o, r.cctx, r.oBiasArg(Ly), r.oO, 0); err != nil {
 				return err
 			}
@@ -314,7 +318,7 @@ func (r *cudaResident) segB(Ly *cudaLayer, l int, x Buffer) error {
 			return err
 		}
 	} else {
-		if r.floatAct {
+		if r.floatAct || r.w16 {
 			if err := r.gemvF(Ly.o, r.cctx, r.oBiasArg(Ly), r.x, 1); err != nil {
 				return err
 			}
@@ -352,6 +356,9 @@ func (r *cudaResident) segBFFN(Ly *cudaLayer, l int, x Buffer) error {
 	ffnI := Ly.ffnI
 	if ffnI == 0 {
 		ffnI = r.inter
+	}
+	if r.w16 {
+		return r.w16FFN(Ly, x, ffnI) // w16Decline admits no family with a PLE branch or a layer scalar
 	}
 	// Dense MLP (whole): no readback gap, so segC is nil for this layer.
 	if r.fuseQKV {

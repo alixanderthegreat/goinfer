@@ -81,13 +81,19 @@ A load-time policy, not a resident precision: attention (plus embed/head/router)
 a calibration spike found the int4 loss concentrated, and the FFN bulk goes int4. GGUF load path
 only. Near-int8 quality at below-int8 RAM.
 
-### `bf16` and `f16`: the exact mode, at half f32's memory (CPU, safetensors only)
+### `bf16` and `f16`: the exact mode, at half f32's memory (CPU; bf16 also from a GGUF, and on CUDA for Qwen3.5)
 
 `--quant bf16` (`f16` for an IEEE-half checkpoint) holds each matmul weight as 16-bit bit patterns and widens 32 rows at a time into
 the f32 kernel. Over a bf16 checkpoint the forward is the f32 forward bit for bit (`decoder/half16_test.go`), so it is the choice when
 a lossy quant would change the answer and f32 would not fit: `qwen2.5-0.5b-instruct` serves from 1.6 GB resident against f32's 4.3 GB,
-with a byte-equal greedy reply. On an M1 Pro it decodes 2.82 times faster than f32 (36.4 against 12.9 tok/s, by day, exploratory: [bf16-neon-widen-2026-10-11.md](measurements/bf16-neon-widen-2026-10-11.md)); its speed against int4 is not measured. A GPU backend, a `.gguf` and a `.giw`
-refuse it by name, and it builds no sidecar. A source that is not already 16-bit is rounded to it, and then it is not f32's answer.
+with a byte-equal greedy reply. On an M1 Pro it decodes 2.82 times faster than f32 (36.4 against 12.9 tok/s, by day, exploratory: [bf16-neon-widen-2026-10-11.md](measurements/bf16-neon-widen-2026-10-11.md)); its speed against int4 is not measured. `bf16` also loads a
+BF16 GGUF (the converter's BF16 tensors widen exactly, so the CPU forward is again the f32 load's bit for bit:
+`decoder/qwen35_bf16_gguf_test.go`). On CUDA, `bf16` keeps the matrices bf16 on the device and runs every decode projection on f32
+activations (W16A32, `backend/cuda/w16.go`), so the served model is the checkpoint's own weights with nothing rounded to int8; it
+covers the dense Qwen3.5 family (Gated DeltaNet and gated full attention) and declines every other family to the CPU by name. Its
+prompt runs one forward per token (no batched bf16 GEMM yet), and the MTP head, LoRA and the block drafter decline on it. Metal,
+WebGPU and a `.giw` refuse `bf16`, `f16` loads a safetensors checkpoint on the CPU only, and neither builds a sidecar. A source that is
+not already 16-bit is rounded to it, and then it is not f32's answer.
 
 ## What we refuse, and why — each one measured, not assumed
 

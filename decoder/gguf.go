@@ -201,9 +201,9 @@ func LoadGGUFBytes(raw []byte, opts Options) (*Model, error) {
 		closeBackend(be)
 		return nil, err
 	}
-	if quant.Half16() {
+	if err := checkHalf16Load(quant, ".gguf", opts.Backend); err != nil {
 		closeBackend(be)
-		return nil, fmt.Errorf("decoder: quant bf16/f16 applies to safetensors checkpoints, not a GGUF")
+		return nil, err
 	}
 	g, err := embed.OpenGGUFBytes(raw)
 	if err != nil {

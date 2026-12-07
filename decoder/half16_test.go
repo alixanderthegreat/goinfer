@@ -126,11 +126,26 @@ func TestHalf16Weights_bitIdenticalToF32(t *testing.T) {
 
 func TestHalf16Weights_refusedWhereItCannotRun(t *testing.T) {
 	dir := filepath.Join("..", "testdata", "llama-tiny")
-	if _, err := Load(dir, Options{Backend: "cuda", Quant: "bf16"}); err == nil {
-		t.Fatal("bf16 with a non-cpu backend must be refused")
+	if _, err := Load(dir, Options{Backend: "webgpu", Quant: "bf16"}); err == nil {
+		t.Fatal("bf16 on webgpu must be refused")
 	}
-	if err := checkHalf16Load(quantBF16, "x.gguf", "cpu"); err == nil {
-		t.Fatal("bf16 over a .gguf must be refused")
+	for _, be := range []string{"webgpu", "metal"} {
+		if err := checkHalf16Load(quantBF16, dir, be); err == nil {
+			t.Fatalf("bf16 on %s must be refused", be)
+		}
+	}
+	if err := checkHalf16Load(quantF16, dir, "cuda"); err == nil {
+		t.Fatal("f16 on cuda must be refused: CUDA holds bf16 only")
+	}
+	if err := checkHalf16Load(quantF16, "x.gguf", "cpu"); err == nil {
+		t.Fatal("f16 over a .gguf must be refused")
+	}
+	for _, be := range []string{"", "cpu", "cuda"} {
+		for _, src := range []string{dir, "x.gguf"} {
+			if err := checkHalf16Load(quantBF16, src, be); err != nil {
+				t.Fatalf("bf16 from %s on %q must load: %v", src, be, err)
+			}
+		}
 	}
 	if err := checkHalf16Load(quantInt8, "x.gguf", "cuda"); err != nil {
 		t.Fatalf("other quants are not this check's business: %v", err)

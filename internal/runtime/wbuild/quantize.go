@@ -35,8 +35,8 @@ const (
 	QuantQ4K
 	// QuantBF16 and QuantF16 keep a matmul tensor as 16-bit bit patterns (linalg.WeightMat kinds "bf16" and "f16"), half of f32. The
 	// matmul widens a tile of rows and runs the f32 kernel, so over a bf16 (or f16) checkpoint the result is bit-identical to f32 and
-	// the resident weights are half the size. CPU path only: no backend uploads this kind, and a bundle cannot hold it. A source
-	// that is not already that precision is rounded to it.
+	// the resident weights are half the size. The CPU runs both; CUDA uploads QuantBF16 as is (its W16A32 decode); a bundle holds
+	// neither. A source that is not already that precision is rounded to it.
 	QuantBF16
 	QuantF16
 )
@@ -326,6 +326,31 @@ func (h *Hooks) StreamQuantizedEmbed(rows, cols int, mode QuantMode, needCanonic
 		}
 		wm4, _ := linalg.WrapInt4(q4, q4s, rows, cols, group, linalg.LayoutCanonical)
 		return h.repackedOnlyOrCanonical(wm4, needCanonical, skipRow4), nil
+	case QuantBF16, QuantF16: // the table at the load's 16-bit precision, as QuantizeEmbedWM keeps a safetensors one
+		u := make([]uint16, rows*cols)
+		err := ForRowRanges(rows, cols, align, workers, newReader, func(lo, hi int, read RowReader) error {
+			scratch := make([]float32, cols)
+			for r := lo; r < hi; r++ {
+				if err := read(r, scratch); err != nil {
+					return err
+				}
+				if mode == QuantBF16 {
+					for k, f := range scratch {
+						u[r*cols+k] = linalg.F32ToBF16(f)
+					}
+				} else {
+					linalg.F32ToF16Slice(u[r*cols:(r+1)*cols], scratch)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return linalg.WeightMat{}, err
+		}
+		if mode == QuantBF16 {
+			return linalg.WrapBF16(u, rows, cols), nil
+		}
+		return linalg.WrapF16(u, rows, cols), nil
 	default: // QuantNone: keep the full f32
 		f32 := make([]float32, rows*cols)
 		err := ForRowRanges(rows, cols, align, workers, newReader, func(lo, hi int, read RowReader) error {

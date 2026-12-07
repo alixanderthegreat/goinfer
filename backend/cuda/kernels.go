@@ -308,6 +308,12 @@ var w4permPTX []byte
 //go:embed testdata/gemv_w4f32.ptx
 var gemvW4F32PTX []byte
 
+// gemvBF16PTX: bf16- and f32-weight GEMVs over f32 activations (gemv_bf16f32, gemv_f32f32), the decode of a bf16 load (W16A32).
+// See cuda/gemv_bf16.cu.
+//
+//go:embed testdata/gemv_bf16.ptx
+var gemvBF16PTX []byte
+
 // fusedQKVPTX: the fused QKV super-kernel: rmsnorm+quant folded into the Q/K/V GEMV by redundant per-block recompute, removing
 // a GridX:1 glue kernel and 3 launches.
 //

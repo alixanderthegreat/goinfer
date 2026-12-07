@@ -127,6 +127,9 @@ func (r *cudaResident) SetAdapter(layers []adapter.ResidentAdapterLayer) error {
 	if r.actG32 && layers != nil {
 		return fmt.Errorf("cuda: compute-time LoRA reads per-vector activation scales; not implemented for a per-32 activation model")
 	}
+	if r.w16 && layers != nil {
+		return fmt.Errorf("cuda: compute-time LoRA reads the int8-quantized activation, and this resident decodes bf16 weights on f32 activations (W16A32)")
+	}
 	if r.floatAct && layers != nil {
 		return fmt.Errorf("cuda: compute-time LoRA reads the int8-quantized activation, and this resident decodes on f32 activations (floatAct)")
 	}

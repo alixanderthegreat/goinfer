@@ -71,19 +71,7 @@ func (dp *dnetParams) winFloats() int { return (dp.convK - 1) * dp.convDim }
 func (r *cudaResident) deltaNetMixer(Ly *cudaLayer, l int) error {
 	dp := r.dnet
 	nullBias := ArgNull()
-	if e := r.rms(r.x, Ly.preNorm, r.aq, r.aSc); e != nil {
-		return e
-	}
-	if e := r.doG(Ly.dnQKV, r.aq, r.aSc, nullBias, r.dnMixed, 0); e != nil {
-		return e
-	}
-	if e := r.doG(Ly.dnB, r.aq, r.aSc, nullBias, r.dnBt, 0); e != nil {
-		return e
-	}
-	if e := r.doG(Ly.dnA, r.aq, r.aSc, nullBias, r.dnAt, 0); e != nil {
-		return e
-	}
-	if e := r.doG(Ly.dnZ, r.aq, r.aSc, nullBias, r.dnZOut, 0); e != nil {
+	if e := r.deltaNetIn(Ly); e != nil {
 		return e
 	}
 	if e := r.launch(r.dnConv, g1cfg(dp.convDim, 256),
@@ -130,6 +118,9 @@ func (r *cudaResident) deltaNetMixer(Ly *cudaLayer, l int) error {
 	if gnErr != nil {
 		return gnErr
 	}
+	if r.w16 { // the gated output is f32 already: out_proj reads it as is
+		return r.gemvF(Ly.dnOut, r.dnGated, nullBias, r.x, 1)
+	}
 	// Quantize the gated output, then out_proj straight into the residual (accum=1), exactly as
 	// the attention path's o-proj does.
 	if e := r.launch(r.fQ, r.actCfg(256, 256*4, dp.valueDim),
@@ -137,6 +128,28 @@ func (r *cudaResident) deltaNetMixer(Ly *cudaLayer, l int) error {
 		return e
 	}
 	return r.doG(Ly.dnOut, r.dnGq, r.dnGSc, nullBias, r.x, 1)
+}
+
+// deltaNetIn is deltaNetMixer's input projections: the pre-norm, then qkv, the two gate projections and z, on the int8
+// activation, or on f32 under W16A32 (w16DeltaIn).
+func (r *cudaResident) deltaNetIn(Ly *cudaLayer) error {
+	if r.w16 {
+		return r.w16DeltaIn(Ly)
+	}
+	nullBias := ArgNull()
+	if e := r.rms(r.x, Ly.preNorm, r.aq, r.aSc); e != nil {
+		return e
+	}
+	if e := r.doG(Ly.dnQKV, r.aq, r.aSc, nullBias, r.dnMixed, 0); e != nil {
+		return e
+	}
+	if e := r.doG(Ly.dnB, r.aq, r.aSc, nullBias, r.dnBt, 0); e != nil {
+		return e
+	}
+	if e := r.doG(Ly.dnA, r.aq, r.aSc, nullBias, r.dnAt, 0); e != nil {
+		return e
+	}
+	return r.doG(Ly.dnZ, r.aq, r.aSc, nullBias, r.dnZOut, 0)
 }
 
 // layerTail is everything launchToken does AFTER the FFN pre-half: the g4moe accumulator clear,

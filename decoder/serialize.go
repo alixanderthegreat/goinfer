@@ -99,7 +99,7 @@ func (m *Model) Quant() string {
 	// fingerprint (so int4 / int4mix / int8 don't collide on the same file). A
 	// prequant .giw leaves it empty and derives from the resident weight kinds.
 	switch m.quant {
-	case "int8", "int8int8", "int4", "int4mix", "q4k":
+	case "int8", "int8int8", "int4", "int4mix", "q4k", "bf16", "f16":
 		return m.quant
 	}
 	// A v5 .giw records the resolved label at bake time — prefer it over re-inferring. Empty for

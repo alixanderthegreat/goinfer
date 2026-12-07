@@ -204,6 +204,9 @@ func (r *cudaResident) PrefillPath() (bool, string) {
 	}
 	if len(r.layers) > 0 {
 		if k := nonBatchableKind(&r.layers[0], r.actG32); k != "" {
+			if r.w16 {
+				return false, "sequential — bf16 weights (W16A32) have no batched prefill GEMM yet, so a prompt runs one forward per token (slower TTFT)"
+			}
 			if r.actG32 {
 				return false, fmt.Sprintf("sequential — batched prefill under per-32 activations needs Q4_K, Q5_K, Q6_K or int8 projections (%s weights) (slower TTFT: one forward per prompt token)", k)
 			}

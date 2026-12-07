@@ -46,6 +46,9 @@ func recurrentSpecFloats(dp *dnetParams) int { return 2*dp.convDim + 2*dp.keyDim
 // wider than the scan twins hold, or whose card has no room for it. An arena already holding rows rows is kept; a narrower one is
 // released and replaced. Called on the caller's goroutine.
 func (r *cudaResident) PrepareRecurrentSpec(rows int) error {
+	if r.w16 {
+		return fmt.Errorf("cuda: speculative decoding (an MTP head or a block drafter) does not run on a bf16 resident (W16A32) yet: its verify pass is batched; serve the model with MTP depth 0")
+	}
 	if a := r.dnSpec; a != nil {
 		if a.rows >= rows {
 			return nil

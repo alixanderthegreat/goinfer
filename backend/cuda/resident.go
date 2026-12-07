@@ -1153,7 +1153,11 @@ func (r *cudaResident) normF32(x, w Buffer) error {
 // no round-trip through a temp buffer). Only lane 0 of the row's warp touches dst[n], and the
 // GEMV's input activation is never x, so accumulating straight into the residual stream is
 // race-free.
+// A bf16 or f32 weight (W16A32) is refused rather than read as int8 words.
 func (r *cudaResident) doG(wt cudaWQ, a Buffer, as Buffer, bias KernelArg, dst Buffer, accum int32) error {
+	if wt.kind == "bf16" || wt.kind == "f32" {
+		return fmt.Errorf("cuda: a %s weight reads f32 activations (gemvF), not an int8 one", wt.kind)
+	}
 	cfg := LaunchConfig{GridX: uint32((wt.N + 7) / 8), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
 	if wt.kind == "q4k" {
 		// BuildResident admits q4k only with actG32 (the per-group sums in as[K/32:] come from quantG32).
@@ -1229,7 +1233,6 @@ func (r *cudaResident) launchToken(emb []float32, pos, ropePos int, head bool) e
 // for a token, or a projection on the device (the MTP head's eh_proj).
 func (r *cudaResident) launchRow(put func() error, pos, ropePos int, head bool) error {
 	r.launchErr = nil // reset the sticky launch-error accumulator for this token
-	nullBias := ArgNull()
 	// qTempScale (Ministral 3, FeatAttnTemp): computed ONCE per token (the same
 	// value at every layer, unlike mscale, which is per-layer); mirrors decoder.Model.AttnTempScale. attnTempBeta==0
 	// (every family without the feature) skips the division: attnTempOrigMaxPos is 0 for those, and pos/0 would poison
@@ -1270,10 +1273,7 @@ func (r *cudaResident) launchRow(put func() error, pos, ropePos int, head bool) 
 		if e := r.inkling2Final(); e != nil {
 			return e
 		}
-		if e := r.norm(r.x, r.finalNorm, r.aq, r.aSc); e != nil {
-			return e
-		}
-		if e := r.doG(r.lmW, r.aq, r.aSc, nullBias, r.logits, 0); e != nil {
+		if e := r.headLogits(); e != nil {
 			return e
 		}
 		r.profMark(&r.profHead)
