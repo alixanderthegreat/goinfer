@@ -406,7 +406,7 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 		attnTempBeta: attnTempBeta, attnTempOrigMaxPos: attnTempOrigMaxPos,
 		qkNorm: shape.QKNorm, qkNormWhole: qkNormWhole, rmsAddOne: bv.RMSAddOne(),
 		act: int32(bv.GatedAct()), sandwich: sandwich, postOnly: postOnly,
-		layerNorm: layerNorm, parallelBlock: parallelBlock, logitScale: logitScale, actG32: actG32,
+		layerNorm: layerNorm, parallelBlock: parallelBlock, logitScale: logitScale, actG32: actG32, floatActState: floatActState{w16: s.w16},
 		moe: isMoE, nE: nE, topK: topK, moeInter: moeInter,
 		moeScale: float32(moeScale), nGroup: nGroup, topkGroup: topkGroup, sharedInter: sharedInter,
 		gemma4Moe: isG4MoE, gemma4Dense: isGemma4, g4cap: os.Getenv("GOINFER_G4_CAPTURE") != "",
@@ -431,7 +431,6 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 		modelCtx:   m.Config().MaxPositions,
 		kvSlotsReq: kvSlotsReq,
 	}
-	r.w16 = s.w16
 	if moeSig {
 		r.moeSigmoid = 1
 	}

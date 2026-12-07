@@ -180,10 +180,16 @@ func (r *cudaResident) w16DeltaIn(Ly *cudaLayer) error {
 	return nil
 }
 
-// w16Head is the final norm and LM head under W16A32: logits = lmW · norm(x), on f32 activations.
-func (r *cudaResident) w16Head() error {
-	if e := r.normInto(r.x, r.finalNorm); e != nil {
+// headLogits is the final norm and the LM head into r.logits: on the int8 activation, or on f32 under W16A32.
+func (r *cudaResident) headLogits() error {
+	if r.w16 {
+		if e := r.normInto(r.x, r.finalNorm); e != nil {
+			return e
+		}
+		return r.gemvF(r.lmW, r.xF, ArgNull(), r.logits, 0)
+	}
+	if e := r.norm(r.x, r.finalNorm, r.aq, r.aSc); e != nil {
 		return e
 	}
-	return r.gemvF(r.lmW, r.xF, ArgNull(), r.logits, 0)
+	return r.doG(r.lmW, r.aq, r.aSc, ArgNull(), r.logits, 0)
 }
