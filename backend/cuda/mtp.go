@@ -168,7 +168,7 @@ func (h *cudaMTP) run(emb, hid []float32, pos int, head bool, next []float32) (i
 func (h *cudaMTP) extendRows(embs, hids [][]float32, pos int) error {
 	r := h.r
 	n, m := r.hidden, len(embs)
-	if r.actG32 && (!r.prefillG32Ready || !batchableKind(h.proj.kind, true)) {
+	if r.actG32 && (!r.prefillG32Ready || !batchableKind(h.proj.kind, true, r.w16)) {
 		return errMTPRowsUnbatched
 	}
 	in := make([]float32, m*2*n)

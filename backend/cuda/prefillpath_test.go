@@ -139,6 +139,22 @@ func TestPrefillPath_matchesPrefillCore(t *testing.T) {
 	}
 }
 
+// TestPrefillPath_w16BatchesOnlyOnAW16Load: bf16 and f32 projections batch through bGemmF, whose weights only a W16A32
+// load keeps resident. On any other load the same kinds are native and have no batched kernel, so they decline.
+func TestPrefillPath_w16BatchesOnlyOnAW16Load(t *testing.T) {
+	for _, kind := range []string{"bf16", "f32"} {
+		r := declineFixture(4, kind)
+		r.w16 = true
+		if batched, why := r.PrefillPath(); !batched {
+			t.Errorf("%s projections on a W16A32 load did not batch: %q", kind, why)
+		}
+		r.w16 = false
+		if batched, why := r.PrefillPath(); batched {
+			t.Errorf("%s projections off a W16A32 load reported batched: %q", kind, why)
+		}
+	}
+}
+
 // TestPrefillPath_mixedInt4Int8Batches: an int4mix-style bundle (int4 in most projections, int8 in one) gets batched
 // prefill: dispatch is per projection, so a mix of the two batchable kinds falls out for free (§C6). A genuinely
 // non-batchable kind (native/f32) at a specific layer still declines with the layer located.
