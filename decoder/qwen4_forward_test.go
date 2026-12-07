@@ -280,3 +280,40 @@ func TestQwen4Micro_prefillDecodeReset(t *testing.T) {
 		t.Errorf("greedy generation began %v, want transformers' argmax %d", got, want)
 	}
 }
+
+// TestQwen4Micro_quantizedLoads runs the micro prompt on each quantized load, whose projections (the attention, DeltaNet,
+// MoE, indexer and n-gram ones) are quantized while the hyper-connection mixers and the norms stay f32, and holds its
+// logits near transformers' f32 forward: a quantized load must run the same forward, not a broken one. The bars are
+// loose on purpose. Each weight's own quantization error here is what qwen3_5_moe's tiny shows (mean relative error about
+// 0.05 at int4), but this random micro amplifies it: every sublayer is injected into four streams at up to twice its size,
+// and the indexer's top-k flips under the noise (a few positions at int8, most at int4), so int8 lands near 0.97 and
+// int4 near 0.67. A forward that dropped or misread a weight lands near 0.
+func TestQwen4Micro_quantizedLoads(t *testing.T) {
+	g := readQwen4MicroGolden(t)
+	for _, c := range []struct {
+		quant  string
+		cosMin float64
+	}{{"int8", 0.95}, {"int8int8", 0.95}, {"int4", 0.5}} {
+		m, err := Load(qwen4MicroDir, Options{Quant: c.quant})
+		if err != nil {
+			t.Fatalf("%s: Load: %v", c.quant, err)
+		}
+		cache := m.NewCache(len(g.InputIDs))
+		worst, hits := 1.0, 0
+		for p, id := range g.InputIDs {
+			lg, err := m.forward(id, cache)
+			if err != nil {
+				t.Fatalf("%s position %d: %v", c.quant, p, err)
+			}
+			worst = min(worst, cosine32(lg, g.Logits[p]))
+			if argmax32(lg) == argmax32(g.Logits[p]) {
+				hits++
+			}
+		}
+		m.Close()
+		t.Logf("%s: logits cosine min %.5f, argmax %d/%d", c.quant, worst, hits, len(g.InputIDs))
+		if !(worst >= c.cosMin) {
+			t.Errorf("%s: logits cosine min %.5f against transformers' f32 forward, want at least %.2f", c.quant, worst, c.cosMin)
+		}
+	}
+}
