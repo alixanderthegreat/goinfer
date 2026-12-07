@@ -1153,7 +1153,12 @@ func (r *cudaResident) normF32(x, w Buffer) error {
 // no round-trip through a temp buffer). Only lane 0 of the row's warp touches dst[n], and the
 // GEMV's input activation is never x, so accumulating straight into the residual stream is
 // race-free.
+//
+// A bf16 or f32 weight (W16A32) has no int8-activation GEMV: it is refused here rather than read as int8 words.
 func (r *cudaResident) doG(wt cudaWQ, a Buffer, as Buffer, bias KernelArg, dst Buffer, accum int32) error {
+	if wt.kind == "bf16" || wt.kind == "f32" {
+		return fmt.Errorf("cuda: a %s weight reads f32 activations (gemvF), not an int8 one", wt.kind)
+	}
 	cfg := LaunchConfig{GridX: uint32((wt.N + 7) / 8), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
 	if wt.kind == "q4k" {
 		// BuildResident admits q4k only with actG32 (the per-group sums in as[K/32:] come from quantG32).
@@ -1270,11 +1275,17 @@ func (r *cudaResident) launchRow(put func() error, pos, ropePos int, head bool) 
 		if e := r.inkling2Final(); e != nil {
 			return e
 		}
-		if e := r.norm(r.x, r.finalNorm, r.aq, r.aSc); e != nil {
-			return e
-		}
-		if e := r.doG(r.lmW, r.aq, r.aSc, nullBias, r.logits, 0); e != nil {
-			return e
+		if r.w16 {
+			if e := r.w16Head(); e != nil {
+				return e
+			}
+		} else {
+			if e := r.norm(r.x, r.finalNorm, r.aq, r.aSc); e != nil {
+				return e
+			}
+			if e := r.doG(r.lmW, r.aq, r.aSc, nullBias, r.logits, 0); e != nil {
+				return e
+			}
 		}
 		r.profMark(&r.profHead)
 	}

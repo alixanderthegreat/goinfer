@@ -3,6 +3,7 @@
 package cuda
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -63,6 +64,7 @@ type buildState struct {
 	sandwich, postOnly, qkNormWhole, layerNorm, parallelBlock bool
 	logitScale                                                float32
 	actG32                                                    bool
+	w16                                                       bool // a bf16 load: W16A32 (w16.go)
 
 	maxQDim, maxHd int // the widest attention width and head dim over the softmax layers, set by sizeAttnScratch
 
@@ -90,6 +92,9 @@ func (s *buildState) knobFor(m residentModel) func(string) (string, bool) {
 // A weight the load already holds as Q5_K or Q6_K (a cuda .giw carries them, decoder.giwCarriesKQuant56) is planned from its
 // own blocks: no int8 copy exists, and the fit pricing counts it at its native bytes.
 func (s *buildState) planProj(src *linalg.WeightMat) (hostW, error) {
+	if s.w16 {
+		return planW16(src)
+	}
 	m := s.m
 	if k := src.Kind(); k == "q5k" || k == "q6k" {
 		if !s.actG32 {
@@ -296,6 +301,11 @@ func (s *buildState) admit() error {
 	s.inkP = inkP
 	s.sandwich, s.postOnly, s.qkNormWhole, s.layerNorm, s.parallelBlock = sandwich, postOnly, qkNormWhole, layerNorm, parallelBlock
 	s.logitScale, s.actG32 = logitScale, actG32
+	if s.w16 = m.Quant() == "bf16"; s.w16 {
+		if why := s.w16Decline(); why != "" {
+			return decline(errors.New(why))
+		}
+	}
 	return nil
 }
 
@@ -421,6 +431,7 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 		modelCtx:   m.Config().MaxPositions,
 		kvSlotsReq: kvSlotsReq,
 	}
+	r.w16 = s.w16
 	if moeSig {
 		r.moeSigmoid = 1
 	}
@@ -1255,6 +1266,11 @@ func (s *buildState) allocDecodeScratch(r *cudaResident) error {
 		logs.Debugf("cuda: decode activations: f32 into every int4 projection (gemv_w4f32)")
 	} else if r.gemma4Moe {
 		logs.Debugf("cuda: decode activations: int8 (W4A8): %s", why)
+	}
+	if r.w16 {
+		if e := r.bindW16(maxI); e != nil {
+			return e
+		}
 	}
 	r.dO, r.logits = r.af(H), r.af(vocab)
 	r.argIdx, r.argVal = r.ai(1), r.af(1) // greedy fast-path readback (4 B vs 594 KB)

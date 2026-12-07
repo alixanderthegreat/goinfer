@@ -69,11 +69,19 @@ func (r *cudaResident) floatActDecline() string {
 	return ""
 }
 
-// gemvF is doG over an f32 activation: dst (+)= wt · a + bias, wt int4.
+// gemvF is doG over an f32 activation: dst (+)= wt · a + bias, wt int4 (gemv_w4f32), or bf16 or f32 (gemv_bf16.cu, W16A32).
 func (r *cudaResident) gemvF(wt cudaWQ, a Buffer, bias KernelArg, dst Buffer, accum int32) error {
-	return r.launch(r.fW4F32, LaunchConfig{GridX: uint32((wt.N + 7) / 8), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
-		Arg(wt.W), Arg(a), Arg(wt.ws16), bias, gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/8)), gpu.ArgValue(int32(wt.K/32)),
-		Arg(dst), gpu.ArgValue(accum))
+	cfg := LaunchConfig{GridX: uint32((wt.N + 7) / 8), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
+	switch wt.kind {
+	case "int4":
+		return r.launch(r.fW4F32, cfg, Arg(wt.W), Arg(a), Arg(wt.ws16), bias, gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/8)),
+			gpu.ArgValue(int32(wt.K/32)), Arg(dst), gpu.ArgValue(accum))
+	case "bf16":
+		return r.launch(r.fBF16F32, cfg, Arg(wt.W), Arg(a), bias, gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K)), Arg(dst), gpu.ArgValue(accum))
+	case "f32":
+		return r.launch(r.fF32F32, cfg, Arg(wt.W), Arg(a), bias, gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K)), Arg(dst), gpu.ArgValue(accum))
+	}
+	return fmt.Errorf("cuda: no f32-activation GEMV for a %q weight", wt.kind)
 }
 
 // normInto is rms's normalization without the int8 rounding: xF = norm(src) with weight w, as f32.
@@ -152,4 +160,8 @@ type floatActState struct {
 	floatAct                                  bool
 	fW4F32, fMoEGemvF32, fMoEWaccF32, fGluF32 Pipeline
 	xF, dF, moeGLUF                           Buffer
+	// w16: a bf16 load's decode (W16A32, w16.go): its bf16 and f32 projections read f32 activations through fBF16F32 and fF32F32,
+	// sharing xF, dF and fGluF32. Set at build from the load's quant; never with floatAct.
+	w16               bool
+	fBF16F32, fF32F32 Pipeline
 }

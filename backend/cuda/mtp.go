@@ -42,6 +42,9 @@ type cudaMTP struct {
 // newCUDAMTP builds w's MTP head beside target, the resident holding the target's LM head: the head's block as a one-layer resident
 // on target's device that shares target's LM head, and eh_proj beside it. The head must close before target.
 func newCUDAMTP(w *darch.Weights, target *cudaResident) (*cudaMTP, error) {
+	if target.w16 {
+		return nil, errors.New("cuda mtp: the MTP head does not run on a bf16 resident (W16A32) yet; serve the model with MTP depth 0")
+	}
 	dev := target.part.dev
 	one := w.MTPModel()
 	if one == nil {

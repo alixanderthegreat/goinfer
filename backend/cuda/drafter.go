@@ -98,6 +98,9 @@ func (r *cudaResident) AttachDrafter(w resident.BlockDrafterWeights) (*residentD
 	if r.actG32 {
 		return nil, fmt.Errorf("cuda drafter: the target uses per-32 activation quantization, which the drafter's batched kernels do not implement")
 	}
+	if r.w16 {
+		return nil, fmt.Errorf("cuda drafter: the target's weights are bf16 (W16A32), which the drafter's batched kernels and verify pass do not read")
+	}
 	geo := w.DrafterGeometry()
 	if geo.Hidden != r.hidden {
 		return nil, fmt.Errorf("cuda drafter: hidden %d != target hidden %d — wrong pairing", geo.Hidden, r.hidden)

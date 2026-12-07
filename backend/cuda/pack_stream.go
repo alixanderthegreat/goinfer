@@ -258,6 +258,9 @@ func (r *cudaResident) streamW(h hostW) cudaWQ {
 	if h.row != nil {
 		return r.streamKQuant(h)
 	}
+	if h.kind == "bf16" || h.kind == "f32" {
+		return r.streamW16(h)
+	}
 	w := cudaWQ{kind: h.kind, N: h.N, K: h.K, W: wbuf[uint32](r, h.nWpk)}
 	putWords := func(st *packStage, r0, wpr int) { r.recordUpload(gpu.Upload(w.W.At(r0*wpr*4), st.outW)) }
 	switch h.kind {
