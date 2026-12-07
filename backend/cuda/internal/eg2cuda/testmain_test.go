@@ -12,7 +12,7 @@ import (
 )
 
 // testPTX reads the tower modules from backend/cuda/testdata, as the towers package's tests do.
-func testPTX(t *testing.T) towers.PTX {
+func testPTX(t testing.TB) towers.PTX {
 	t.Helper()
 	must := func(name string) []byte {
 		b, err := os.ReadFile(filepath.Join("..", "..", "testdata", name))
@@ -21,14 +21,14 @@ func testPTX(t *testing.T) towers.PTX {
 		}
 		return b
 	}
-	return towers.PTX{TowerBase: must("tower_base.ptx"), AttnFusedVit: must("attn_fused_vit.ptx"),
+	return towers.PTX{TowerBase: must("tower_base.ptx"), TowerAttnSeg: must("tower_attn_seg.ptx"), AttnFusedVit: must("attn_fused_vit.ptx"),
 		AttnImgPrefill: must("attn_img_prefill.ptx"), AudioEncoder: must("audio_encoder.ptx"), GeluQuant: must("gelu_quant.ptx"),
 		GemvW8Batched: must("gemv_w8a8_batched.ptx"), LayernormQuant: must("layernorm_quant.ptx"),
 		PrefillBatched: must("prefill_batched.ptx")}
 }
 
 // register makes "cuda" an accelerator the encoder can take in this test binary, as backend/cuda does in production.
-func register(t *testing.T) {
+func register(t testing.TB) {
 	ptx := testPTX(t)
 	if !hasAccel("cuda") {
 		embeddinggemma2.RegisterAccelerator("cuda", func(m *embeddinggemma2.Model) (embeddinggemma2.Accelerator, error) {

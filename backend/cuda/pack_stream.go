@@ -124,8 +124,7 @@ func planKQuant(w *linalg.WeightMat, kind string, row func(r int) []byte) (hostW
 // q6kPlanes is the Q6_K layout the q4k lane's kernels read (rowQ6K): the 210-byte GGUF blocks (ql[128], qh[64], scales[16], d)
 // of a weight of T blocks split into four planes in one buffer, T·128 bytes of ql, then T·64 of qh, T·16 of scales and T·2 of d.
 // Block g of the weight (row n, super-block b: g = n·K/256 + b) sits at g·128, T·128 + g·64, T·192 + g·16 and T·208 + g·2, so
-// every plane is 16-byte aligned for any T. q6kPlaneOffsets gives the four planes' starts.
-func q6kPlaneOffsets(T int) [4]int { return [4]int{0, T * 128, T * 192, T * 208} }
+// every plane is 16-byte aligned for any T.
 
 // iq3sPlanes is the IQ3_S layout the q4k lane's kernels read (rowIQ3S): the 110-byte GGUF blocks (d, qs[64], qh[8], signs[32],
 // scales[4]) of a weight of T blocks split into five planes in one buffer, T·64 bytes of qs, then T·8 of qh, T·32 of signs, T·4

@@ -5,6 +5,7 @@ package towers
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
@@ -16,8 +17,11 @@ import (
 // embeddinggemma2; backend/cuda/internal/eg2cuda adapts a model to it and registers the "cuda" accelerator. The
 // embedding gather and the mean pool stay on the host, as on Metal.
 //
-// Two things the tower base has no kernel for are done with what it has:
-//   - Grouped-query attention. The attention kernel takes as many key/value heads as query heads, so k and v are widened
+// Attention at head dims 256 and 512 (the real model's) is one launch of the segmented kernel per layer
+// (towerOps.attentionSegments): every input of the pass is a segment, and the kernel reads the kv heads in place. At any
+// other head dim (the tiny fixture's) it is aikit's kernel per input, and two things it has no support for are done with
+// what the base has:
+//   - Grouped-query attention. aikit's kernel takes as many key/value heads as query heads, so k and v are widened
 //     to the query heads by a GEMM against a 0/1 selection matrix: each output is one input times 1 plus zeros, exact.
 //   - The sliding window. A symmetric window of radius W covers every key of an input of at most W+1 rows, so there the
 //     windowed attention is the full one, and the kernel is exact. A longer input on a model with sliding layers is not
@@ -162,23 +166,44 @@ func (a *EG2Tower) OnDevice(T int) bool { return !a.sliding || T <= a.cfg.Slidin
 // spliced in): the projected last hidden state [T, embedding_dim], and with keepLayers every layer's input and the last
 // layer's output, as embeddinggemma2's CPU forward returns them. An input that is not OnDevice is an error.
 func (a *EG2Tower) Forward(x0 []float32, T int, keepLayers bool) ([]float32, [][]float32, error) {
+	return a.forward(x0, []int{T}, keepLayers)
+}
+
+// ForwardBatch runs the encoder over several inputs in one pass: x0 holds their prepared input rows packed one after
+// another, lens[i] rows each, and the result is their projected last hidden states packed the same way. Every op but
+// attention works row by row over all the rows; attention and RoPE positions run within each input, so each input's
+// rows are what Forward returns for it alone. Every input must be OnDevice.
+func (a *EG2Tower) ForwardBatch(x0 []float32, lens []int) ([]float32, error) {
+	out, _, err := a.forward(x0, lens, false)
+	return out, err
+}
+
+func (a *EG2Tower) forward(x0 []float32, lens []int, keepLayers bool) ([]float32, [][]float32, error) {
 	c := a.cfg
 	H, I, P, L, E := c.Hidden, c.Intermediate, c.PLEDim, c.Layers, c.EmbeddingDim
+	T, maxT := 0, 0
+	for _, n := range lens {
+		if n <= 0 {
+			return nil, nil, fmt.Errorf("cuda: an input of %d rows", n)
+		}
+		if c.MaxPositions > 0 && n > c.MaxPositions {
+			return nil, nil, fmt.Errorf("cuda: %d positions, over max_position_embeddings %d", n, c.MaxPositions)
+		}
+		if !a.OnDevice(n) {
+			return nil, nil, fmt.Errorf("cuda: %d rows, past the sliding window (%d) this tower's attention covers", n, a.cfg.SlidingWindow)
+		}
+		T, maxT = T+n, max(maxT, n)
+	}
 	if T == 0 || len(x0) != T*H {
 		return nil, nil, fmt.Errorf("cuda: %d input values for %d rows of %d", len(x0), T, H)
-	}
-	if c.MaxPositions > 0 && T > c.MaxPositions {
-		return nil, nil, fmt.Errorf("cuda: %d positions, over max_position_embeddings %d", T, c.MaxPositions)
-	}
-	if !a.OnDevice(T) {
-		return nil, nil, fmt.Errorf("cuda: %d rows, past the sliding window (%d) this tower's attention covers", T, a.cfg.SlidingWindow)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
 		return nil, nil, fmt.Errorf("cuda: the EmbeddingGemma 2 accelerator is closed")
 	}
-	// The RoPE tables, [T, hd] with both halves, as tower_rope_half reads them, by (head dim, theta).
+	// The RoPE tables, [T, hd] with both halves, as tower_rope_half reads them, by (head dim, theta): each input's
+	// rows take positions 0..n-1 of its own.
 	type ropeKey struct {
 		hd    int
 		theta float64
@@ -187,8 +212,8 @@ func (a *EG2Tower) Forward(x0 []float32, T int, keepLayers bool) ([]float32, [][
 	for _, ly := range a.layers {
 		k := ropeKey{ly.w.HeadDim, ly.w.RopeTheta}
 		if _, ok := tables[k]; !ok {
-			cs, sn := a.rope(T, k.hd, k.theta)
-			tables[k] = [2][]float32{fullRope(cs, T, k.hd), fullRope(sn, T, k.hd)}
+			cs, sn := a.rope(maxT, k.hd, k.theta)
+			tables[k] = [2][]float32{packRope(fullRope(cs, maxT, k.hd), lens, k.hd), packRope(fullRope(sn, maxT, k.hd), lens, k.hd)}
 		}
 	}
 	var out []float32
@@ -202,10 +227,22 @@ func (a *EG2Tower) Forward(x0 []float32, T int, keepLayers bool) ([]float32, [][
 			maxQD = max(maxQD, c.Heads*ly.w.HeadDim)
 		}
 		x, xn := af(T*H), af(T*H)
-		q, k, v, kw, vw, ctx := af(T*maxQD), af(T*maxQD), af(T*maxQD), af(T*maxQD), af(T*maxQD), af(T*maxQD)
+		q, k, v, ctx := af(T*maxQD), af(T*maxQD), af(T*maxQD), af(T*maxQD)
+		var kw, vw Buffer // the widened k and v, for a head dim without the segmented kernel
+		if slices.ContainsFunc(a.layers, func(ly eg2Layer) bool { return !o.hasSegAttn(ly.w.HeadDim) && ly.w.KVHeads != c.Heads }) {
+			kw, vw = af(T*maxQD), af(T*maxQD)
+		}
 		ob, g, u, f := af(T*H), af(T*I), af(T*I), af(T*H)
 		gg, pr, res := af(T*P), af(T*H), af(T*E)
 		if e := gpu.Upload(x, x0); e != nil {
+			return e
+		}
+		segOff := make([]int32, len(lens)+1)
+		for i, n := range lens {
+			segOff[i+1] = segOff[i] + int32(n)
+		}
+		segs := o.ai(len(segOff))
+		if e := gpu.Upload(segs, segOff); e != nil {
 			return e
 		}
 		ropes := map[ropeKey][2]Buffer{}
@@ -261,14 +298,7 @@ func (a *EG2Tower) Forward(x0 []float32, T int, keepLayers bool) ([]float32, [][
 			r := ropes[ropeKey{hd, ly.w.RopeTheta}]
 			o.ropeHalfTo(q, r[0], r[1], T, c.Heads, hd)
 			o.ropeHalfTo(k, r[0], r[1], T, nKV, hd)
-			kq, vq := k, v
-			if nKV != c.Heads {
-				sel := a.widen[[2]int{nKV, hd}]
-				o.gemm(k, sel, kw, T, qd, kvd)
-				o.gemm(v, sel, vw, T, qd, kvd)
-				kq, vq = kw, vw
-			}
-			if e := o.attention(q, kq, vq, ctx, T, c.Heads, hd, 1.0); e != nil {
+			if e := a.attend(q, k, v, kw, vw, ctx, segs, lens, T, maxT, hd, nKV); e != nil {
 				return fmt.Errorf("layer %d: %w", li, e)
 			}
 			o.gemm(ctx, ly.o, ob, T, H, qd)
@@ -309,6 +339,35 @@ func (a *EG2Tower) Forward(x0 []float32, T int, keepLayers bool) ([]float32, [][
 	return out, layers, nil
 }
 
+// attend is one layer's attention at scale 1 over q [T, heads*hd] and k, v [T, nKV*hd] into ctx [T, heads*hd], within
+// each input (segs holds lens' row offsets on the device): the segmented kernel where the head dim has one, else k and v
+// widened into kw, vw and aikit's kernel per input.
+func (a *EG2Tower) attend(q, k, v, kw, vw, ctx, segs Buffer, lens []int, T, maxT, hd, nKV int) error {
+	o, nH := a.ops, a.cfg.Heads
+	if o.hasSegAttn(hd) {
+		for _, n := range lens {
+			o.profAttn(n, nH, hd)
+		}
+		return o.attentionSegments(q, k, v, ctx, segs, len(lens), maxT, nH, nKV, hd, 1.0)
+	}
+	qd := nH * hd
+	if nKV != nH {
+		sel := a.widen[[2]int{nKV, hd}]
+		o.gemm(k, sel, kw, T, qd, nKV*hd)
+		o.gemm(v, sel, vw, T, qd, nKV*hd)
+		k, v = kw, vw
+	}
+	off := 0
+	for _, n := range lens {
+		b := off * qd * 4
+		if e := o.attention(q.At(b), k.At(b), v.At(b), ctx.At(b), n, nH, hd, 1.0); e != nil {
+			return e
+		}
+		off += n
+	}
+	return nil
+}
+
 func (a *EG2Tower) eps() float32 { return float32(a.cfg.RMSNormEps) }
 
 // fullRope widens a [T, hd/2] table to [T, hd], each half the same, as tower_rope_half indexes it.
@@ -319,6 +378,19 @@ func fullRope(half []float32, T, hd int) []float32 {
 		row := half[t*h : (t+1)*h]
 		copy(out[t*hd:], row)
 		copy(out[t*hd+h:], row)
+	}
+	return out
+}
+
+// packRope lays a [maxT, hd] table out for inputs of lens rows packed one after another: each input's rows are the
+// table's first rows.
+func packRope(table []float32, lens []int, hd int) []float32 {
+	if len(lens) == 1 {
+		return table
+	}
+	var out []float32
+	for _, n := range lens {
+		out = append(out, table[:n*hd]...)
 	}
 	return out
 }

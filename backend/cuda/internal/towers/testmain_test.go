@@ -29,6 +29,7 @@ func testPTX() PTX {
 		}
 		cachedPTX = PTX{
 			TowerBase:      must("tower_base.ptx"),
+			TowerAttnSeg:   must("tower_attn_seg.ptx"),
 			AttnFusedVit:   must("attn_fused_vit.ptx"),
 			AttnImgPrefill: must("attn_img_prefill.ptx"),
 			AudioEncoder:   must("audio_encoder.ptx"),
