@@ -264,7 +264,7 @@ func (m *Model) forward(ids []int, keepLayers bool) ([]float32, [][]float32, err
 	if err != nil {
 		return nil, nil, err
 	}
-	return m.forwardEmbeds(x, len(ids), keepLayers)
+	return m.forwardEmbeds(x, []int{len(ids)}, keepLayers)
 }
 
 // EmbedTokens is the encoder's input rows for ids: each token's embedding times sqrt(hidden), [len(ids), hidden]. An
@@ -292,18 +292,27 @@ func (m *Model) EmbedTokens(ids []int) ([]float32, error) {
 // ForwardEmbedsCPU runs the encoder on T prepared input rows x [T, hidden] (EmbedTokens, with any image rows spliced
 // in), returning the projected last hidden state as forward does. x is not modified.
 func (m *Model) ForwardEmbedsCPU(x []float32, T int, keepLayers bool) ([]float32, [][]float32, error) {
-	return m.forwardEmbeds(slices.Clone(x), T, keepLayers)
+	return m.forwardEmbeds(slices.Clone(x), []int{T}, keepLayers)
 }
 
-// forwardEmbeds is the encoder from its input rows; it works in x in place.
-func (m *Model) forwardEmbeds(x []float32, T int, keepLayers bool) ([]float32, [][]float32, error) {
+// forwardEmbeds is the encoder from its input rows; it works in x in place. x holds len(lens) inputs packed one after
+// another, lens[i] rows each: every op but attention works row by row, and attention runs within each input, so each
+// input's rows come out as they would alone.
+func (m *Model) forwardEmbeds(x []float32, lens []int, keepLayers bool) ([]float32, [][]float32, error) {
 	c := m.cfg
 	H, P := c.Hidden, c.PLEDim
+	T := 0
+	for _, n := range lens {
+		if n <= 0 {
+			return nil, nil, fmt.Errorf("embeddinggemma2: an input of %d rows", n)
+		}
+		if c.MaxPositions > 0 && n > c.MaxPositions {
+			return nil, nil, fmt.Errorf("embeddinggemma2: %d positions, over max_position_embeddings %d", n, c.MaxPositions)
+		}
+		T += n
+	}
 	if T == 0 || len(x) != T*H {
 		return nil, nil, fmt.Errorf("embeddinggemma2: %d input values for %d rows of %d", len(x), T, H)
-	}
-	if c.MaxPositions > 0 && T > c.MaxPositions {
-		return nil, nil, fmt.Errorf("embeddinggemma2: %d positions, over max_position_embeddings %d", T, c.MaxPositions)
 	}
 	// Projection-only per-layer inputs: RMSNorm(reshape(W · emb · hidden^-0.5, [T, L, P])), from the scaled embeddings.
 	ple := make([]float32, T*c.Layers*P)
@@ -328,7 +337,7 @@ func (m *Model) forwardEmbeds(x []float32, T int, keepLayers bool) ([]float32, [
 		// attention block
 		copy(normed, x)
 		rmsRows(normed, ly.inNorm, T, H, c.RMSNormEps)
-		a := m.attention(ly, normed, T)
+		a := m.attention(ly, normed, lens)
 		rmsRows(a, ly.postAttnNorm, T, H, c.RMSNormEps)
 		for i := range x {
 			x[i] += a[i]
@@ -366,24 +375,41 @@ func (m *Model) forwardEmbeds(x []float32, T int, keepLayers bool) ([]float32, [
 	return out, hidden, nil
 }
 
-// attention is one bidirectional self-attention block on the normed rows xn [T, H]: q/k/v projections, per-head
-// RMSNorm (q and k scaled, v unscaled), rotate-half RoPE at positions 0..T-1, scores scaled by 1.0 (the q/k norms
-// take the place of 1/sqrt(d)), a symmetric window on sliding layers, softmax in float32, and o_proj.
-//
-// The scores and the weighted values are matmuls (linalg.MatmulBT, SIMD and parallel), over blocks of attnBlock query
-// rows against only the keys a block can reach (the window plus the block on a sliding layer), so the score matrix is
-// never T x T and a long input does not allocate T^2. Keys outside a row's own window get no weight.
-func (m *Model) attention(ly *layer, xn []float32, T int) []float32 {
+// attention is one bidirectional self-attention block on the normed rows xn, inputs of lens rows packed one after
+// another: q/k/v projections, per-head RMSNorm (q and k scaled, v unscaled), rotate-half RoPE at positions 0..n-1 of
+// each input, scores scaled by 1.0 (the q/k norms take the place of 1/sqrt(d)) over that input's keys only, a
+// symmetric window on sliding layers, softmax in float32, and o_proj.
+func (m *Model) attention(ly *layer, xn []float32, lens []int) []float32 {
 	c := m.cfg
 	H, nH, hd, nKV := c.Hidden, c.Heads, ly.headDim, ly.kvH
 	qd, kvd := nH*hd, nKV*hd
+	T := len(xn) / H
 	q := make([]float32, T*qd)
 	k := make([]float32, T*kvd)
 	v := make([]float32, T*kvd)
 	linalg.MatmulBT(xn, ly.q, q, T, H, qd)
 	linalg.MatmulBT(xn, ly.k, k, T, H, kvd)
 	linalg.MatmulBT(xn, ly.v, v, T, H, kvd)
-	cos, sin := ropeTables(T, hd, ly.theta)
+	cos, sin := ropeTables(slices.Max(lens), hd, ly.theta) // row t is position t's, whatever the table's length
+	ctx := make([]float32, T*qd)
+	off := 0
+	for _, n := range lens {
+		m.attendInput(ly, q[off*qd:(off+n)*qd], k[off*kvd:(off+n)*kvd], v[off*kvd:(off+n)*kvd], ctx[off*qd:(off+n)*qd], cos, sin, n)
+		off += n
+	}
+	o := make([]float32, T*H)
+	linalg.MatmulBT(ctx, ly.o, o, T, qd, H)
+	return o
+}
+
+// attendInput is attention's core for one input of T rows: from its projected q, k and v to its context rows ctx.
+//
+// The scores and the weighted values are matmuls (linalg.MatmulBT, SIMD and parallel), over blocks of attnBlock query
+// rows against only the keys a block can reach (the window plus the block on a sliding layer), so the score matrix is
+// never T x T and a long input does not allocate T^2. Keys outside a row's own window get no weight.
+func (m *Model) attendInput(ly *layer, q, k, v, ctx, cos, sin []float32, T int) {
+	c := m.cfg
+	nH, hd, nKV := c.Heads, ly.headDim, ly.kvH
 	// Normalise and rotate, and lay each head out contiguously: qh [nH][T][hd], kh and vh [nKV][T][hd].
 	qh := make([]float32, nH*T*hd)
 	kh := make([]float32, nKV*T*hd)
@@ -408,7 +434,6 @@ func (m *Model) attention(ly *layer, xn []float32, T int) []float32 {
 			}
 		}
 	})
-	ctx := make([]float32, T*qd)
 	B := min(attnBlock, T)
 	scores := make([]float32, B*T)
 	vt := make([]float32, hd*T)
@@ -452,9 +477,6 @@ func (m *Model) attention(ly *layer, xn []float32, T int) []float32 {
 			}
 		}
 	}
-	o := make([]float32, T*H)
-	linalg.MatmulBT(ctx, ly.o, o, T, qd, H)
-	return o
 }
 
 // attnBlock is how many query rows one attention matmul takes. A var only so a test can make blocks smaller than the

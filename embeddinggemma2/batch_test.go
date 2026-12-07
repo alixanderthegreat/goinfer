@@ -1,9 +1,6 @@
-//go:build pending
-
 package embeddinggemma2
 
-// The spec for #96: the encoder hands a whole batch to an accelerator that can run one, instead of one forward per
-// input. These tests stay behind the pending tag until the encoder passes them; then the tag comes off.
+// The encoder hands a whole batch to an accelerator that can run one, instead of one forward per input.
 //
 // What they ask for:
 //   - BatchAccelerator: an Accelerator that also runs ForwardBatch, one call for many inputs.

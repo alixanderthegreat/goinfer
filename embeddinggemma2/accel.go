@@ -20,6 +20,15 @@ type Accelerator interface {
 	Close() error
 }
 
+// BatchAccelerator is an Accelerator that runs many inputs in one forward. ForwardBatch returns, in order, each
+// input's projected last hidden state, [len(ids[i]), Dim()], as Forward returns it for that input alone: no input
+// sees another. The encoder hands it each batch (EncodeBatchCounted, EncodeTasks) in calls of at most
+// SetMaxBatchTokens ids; an accelerator without it runs Forward once per input.
+type BatchAccelerator interface {
+	Accelerator
+	ForwardBatch(ids [][]int) ([][]float32, error)
+}
+
 var (
 	accelMu sync.Mutex
 	accels  = map[string]func(*Model) (Accelerator, error){}
@@ -133,4 +142,81 @@ func (e *Encoder) embedIDs(ids []int) ([]float32, error) {
 		return nil, err
 	}
 	return poolNormalize(h, len(ids), e.m.cfg.EmbeddingDim), nil
+}
+
+// embedBatch is the sentence embedding of each input in batch, in order. Inputs go to the device in calls of at most
+// BatchTokenLimit ids (an input longer than that goes alone), so a call's scratch memory stays bounded however many
+// inputs a request carries.
+func (e *Encoder) embedBatch(batch [][]int) ([][]float32, error) {
+	limit := e.BatchTokenLimit()
+	out := make([][]float32, 0, len(batch))
+	for lo := 0; lo < len(batch); {
+		hi, rows := lo, 0
+		for hi < len(batch) && (hi == lo || rows+len(batch[hi]) <= limit) {
+			rows += len(batch[hi])
+			hi++
+		}
+		vs, err := e.embedChunk(batch[lo:hi], rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, vs...)
+		lo = hi
+	}
+	return out, nil
+}
+
+// embedChunk embeds inputs of rows ids in all in one forward: the accelerator's ForwardBatch, or the CPU's packed
+// forward. An accelerator without ForwardBatch takes embedIDs per input.
+func (e *Encoder) embedChunk(batch [][]int, rows int) ([][]float32, error) {
+	D := e.m.cfg.EmbeddingDim
+	hidden := make([][]float32, len(batch))
+	switch ba, ok := e.accel.(BatchAccelerator); {
+	case ok:
+		h, err := ba.ForwardBatch(batch)
+		if err != nil {
+			return nil, fmt.Errorf("embeddinggemma2: a batch of %d inputs: %w", len(batch), err)
+		}
+		if len(h) != len(batch) {
+			return nil, fmt.Errorf("embeddinggemma2: the %s accelerator returned %d outputs for %d inputs", ba.Name(), len(h), len(batch))
+		}
+		hidden = h
+	case e.accel != nil:
+		out := make([][]float32, len(batch))
+		for i, ids := range batch {
+			v, err := e.embedIDs(ids)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = v
+		}
+		return out, nil
+	default:
+		x := make([]float32, 0, rows*e.m.cfg.Hidden)
+		lens := make([]int, len(batch))
+		for i, ids := range batch {
+			xi, err := e.m.EmbedTokens(ids)
+			if err != nil {
+				return nil, err
+			}
+			x, lens[i] = append(x, xi...), len(ids)
+		}
+		h, _, err := e.m.forwardEmbeds(x, lens, false)
+		if err != nil {
+			return nil, err
+		}
+		off := 0
+		for i, n := range lens {
+			hidden[i] = h[off*D : (off+n)*D]
+			off += n
+		}
+	}
+	out := make([][]float32, len(batch))
+	for i, ids := range batch {
+		if len(hidden[i]) != len(ids)*D {
+			return nil, fmt.Errorf("embeddinggemma2: input %d of a batch: %d output values for %d rows of %d", i, len(hidden[i]), len(ids), D)
+		}
+		out[i] = poolNormalize(hidden[i], len(ids), D)
+	}
+	return out, nil
 }

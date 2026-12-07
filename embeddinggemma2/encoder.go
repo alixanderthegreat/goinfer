@@ -29,19 +29,23 @@ var MatryoshkaWidths = []int{768, 512}
 // HiddenDim), where isQuery selects the checkpoint's own "query" prompt and false its "document" prompt, and offers
 // EncodeTasks for a caller that names the prompt, or none. It is safe for concurrent use.
 type Encoder struct {
-	m       *Model
-	tok     *tokenizer.Tokenizer
-	prompts map[string]string
-	bos     int
-	eos     int
-	accel   Accelerator                                    // nil: the CPU forward (UseAccelerator)
-	limit   int                                            // the most tokens a text input may have; 0 = MaxTokens (SetMaxTokens)
-	dir     string                                         // the checkpoint directory (EnableVision reads the tower from it)
-	vis     *visionTower                                   // nil until EnableVision
-	aud     *audioTower                                    // nil until EnableAudio
-	resize  ImageResize                                    // "" = the default (ImageResizeMode)
-	onTower func(tower, device string, took time.Duration) // OnTowerLoad
+	m        *Model
+	tok      *tokenizer.Tokenizer
+	prompts  map[string]string
+	bos      int
+	eos      int
+	accel    Accelerator                                    // nil: the CPU forward (UseAccelerator)
+	limit    int                                            // the most tokens a text input may have; 0 = MaxTokens (SetMaxTokens)
+	dir      string                                         // the checkpoint directory (EnableVision reads the tower from it)
+	vis      *visionTower                                   // nil until EnableVision
+	aud      *audioTower                                    // nil until EnableAudio
+	resize   ImageResize                                    // "" = the default (ImageResizeMode)
+	onTower  func(tower, device string, took time.Duration) // OnTowerLoad
+	maxBatch int                                            // the most ids one batched forward takes; 0 = DefaultBatchTokens (SetMaxBatchTokens)
 }
+
+// DefaultBatchTokens is the most ids one batched forward takes unless SetMaxBatchTokens says otherwise.
+const DefaultBatchTokens = 4096
 
 // LoadEncoder loads the model, tokenizer.json and the prompt table from an HF checkpoint directory.
 func LoadEncoder(dir string) (*Encoder, error) {
@@ -103,6 +107,25 @@ func (e *Encoder) SetMaxTokens(n int) error {
 	}
 	e.limit = n
 	return nil
+}
+
+// SetMaxBatchTokens sets the most ids, summed over its inputs, one batched forward takes (DefaultBatchTokens until
+// set); a larger batch is cut into consecutive calls, and an input longer than n runs alone. A forward's scratch memory
+// grows with its ids, so this bounds it. Call it before the encoder is shared.
+func (e *Encoder) SetMaxBatchTokens(n int) error {
+	if n < 1 {
+		return fmt.Errorf("a batch's token limit must be positive, not %d", n)
+	}
+	e.maxBatch = n
+	return nil
+}
+
+// BatchTokenLimit is the most ids one batched forward takes.
+func (e *Encoder) BatchTokenLimit() int {
+	if e.maxBatch == 0 {
+		return DefaultBatchTokens
+	}
+	return e.maxBatch
 }
 
 // TokenLimit is the most tokens a text input may have, <bos> and <eos> included.
@@ -206,14 +229,23 @@ func (e *Encoder) EncodeTasksTruncated(texts []string, prompt string) ([][]float
 }
 
 func (e *Encoder) encodeTasks(texts []string, prompt string, truncate bool) ([][]float32, []int, error) {
-	vecs := make([][]float32, len(texts))
-	counts := make([]int, len(texts))
-	for i, t := range texts {
-		v, n, err := e.embedText(t, prompt, truncate)
+	return e.encodeTokenized(len(texts), func(i int) ([]int, error) { return e.tokenize(texts[i], prompt, truncate) })
+}
+
+// encodeTokenized tokenizes n inputs with tok, then embeds them together (embedBatch); the counts are each input's ids.
+func (e *Encoder) encodeTokenized(n int, tok func(i int) ([]int, error)) ([][]float32, []int, error) {
+	batch := make([][]int, n)
+	counts := make([]int, n)
+	for i := range n {
+		ids, err := tok(i)
 		if err != nil {
 			return nil, nil, fmt.Errorf("input %d: %w", i, err)
 		}
-		vecs[i], counts[i] = v, n
+		batch[i], counts[i] = ids, len(ids)
+	}
+	vecs, err := e.embedBatch(batch)
+	if err != nil {
+		return nil, nil, err
 	}
 	return vecs, counts, nil
 }
@@ -232,7 +264,8 @@ func (e *Encoder) Encode(text string, isQuery bool) ([]float32, error) {
 	return v, err
 }
 
-// EncodeBatch implements aikit's encoder.Encoder. concurrency is ignored: the matmuls parallelise internally.
+// EncodeBatch implements aikit's encoder.Encoder. The inputs run together in batched forwards (embedBatch);
+// concurrency is ignored.
 func (e *Encoder) EncodeBatch(texts []string, isQueries []bool, concurrency int) ([][]float32, error) {
 	vecs, _, err := e.EncodeBatchCounted(texts, isQueries, concurrency)
 	return vecs, err
@@ -240,17 +273,9 @@ func (e *Encoder) EncodeBatch(texts []string, isQueries []bool, concurrency int)
 
 // EncodeBatchCounted is EncodeBatch with each input's token count.
 func (e *Encoder) EncodeBatchCounted(texts []string, isQueries []bool, _ int) ([][]float32, []int, error) {
-	vecs := make([][]float32, len(texts))
-	counts := make([]int, len(texts))
-	for i, t := range texts {
-		q := i < len(isQueries) && isQueries[i]
-		v, n, err := e.EmbedText(t, queryDoc(q))
-		if err != nil {
-			return nil, nil, fmt.Errorf("input %d: %w", i, err)
-		}
-		vecs[i], counts[i] = v, n
-	}
-	return vecs, counts, nil
+	return e.encodeTokenized(len(texts), func(i int) ([]int, error) {
+		return e.Tokenize(texts[i], queryDoc(i < len(isQueries) && isQueries[i]))
+	})
 }
 
 // CountTokens is the token count Encode would see.

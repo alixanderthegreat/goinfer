@@ -215,7 +215,7 @@ func (e *Encoder) embedSpliced(ids []int, pos int, feats []float32, n int) ([]fl
 	if e.accel != nil {
 		h, _, err = e.accel.ForwardEmbeds(x, len(ids), false)
 	} else {
-		h, _, err = e.m.forwardEmbeds(x, len(ids), false)
+		h, _, err = e.m.forwardEmbeds(x, []int{len(ids)}, false)
 	}
 	if err != nil {
 		return nil, 0, err
