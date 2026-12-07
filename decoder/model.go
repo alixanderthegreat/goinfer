@@ -629,19 +629,23 @@ func parseQuant(q string) (quantMode, error) {
 	}
 }
 
-// checkHalf16Load refuses a 16-bit weight mode where it cannot run: it is a safetensors, CPU-path mode (no backend uploads a 16-bit
-// matrix, and a GGUF load or a bundle has no form for one).
+// checkHalf16Load refuses a 16-bit weight mode where it cannot run. bf16 loads a safetensors checkpoint or a GGUF and runs on
+// the CPU, or on CUDA, whose resident keeps the matrices bf16 and its decode activations f32; f16 loads a safetensors checkpoint
+// and runs on the CPU only. A bundle has no form for either (StreamTranscodeGGUF).
 func checkHalf16Load(q quantMode, dir, backend string) error {
 	if !q.Half16() {
 		return nil
 	}
-	if strings.HasSuffix(dir, ".gguf") {
-		return fmt.Errorf("decoder: quant bf16/f16 applies to safetensors checkpoints, not %s", dir)
+	if q == quantF16 && strings.HasSuffix(dir, ".gguf") {
+		return fmt.Errorf("decoder: quant f16 applies to safetensors checkpoints, not a GGUF (quant bf16 loads one)")
 	}
-	if backend != "" && backend != "cpu" {
-		return fmt.Errorf("decoder: quant bf16/f16 runs on the CPU path only (backend %q); load with Backend \"cpu\"", backend)
+	if backend == "" || backend == "cpu" || (backend == "cuda" && q == quantBF16) {
+		return nil
 	}
-	return nil
+	if q == quantBF16 {
+		return fmt.Errorf("decoder: quant bf16 runs on the CPU and CUDA backends only (backend %q)", backend)
+	}
+	return fmt.Errorf("decoder: quant f16 runs on the CPU path only (backend %q); load with Backend \"cpu\"", backend)
 }
 
 // closeBackend closes a backend on a load-error path (nil-safe).
