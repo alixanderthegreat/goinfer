@@ -3,7 +3,6 @@ package decoder
 import (
 	"compress/gzip"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,27 +41,28 @@ type qwen4MicroGolden struct {
 	CachedMaxAbsDiff float64 `json:"cached_max_abs_diff"`
 }
 
-// TestQwen4Micro_loadDeclines loads the micro checkpoint: the config resolves and every tensor matches the schema, and the
-// load then refuses with ErrUnsupportedModel saying the forward is not implemented yet, rather than running it as Qwen3.5.
-func TestQwen4Micro_loadDeclines(t *testing.T) {
-	m, err := Load(qwen4MicroDir, Options{Quant: "f32"})
-	if err == nil {
-		m.Close()
-		t.Fatal("Load of qwen4_moe succeeded; no forward implements it, so it must decline")
+// readQwen4MicroGolden reads the micro checkpoint's golden.json.gz.
+func readQwen4MicroGolden(t *testing.T) *qwen4MicroGolden {
+	t.Helper()
+	f, err := os.Open(filepath.Join(qwen4MicroDir, "golden.json.gz"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !errors.Is(err, ErrUnsupportedModel) {
-		t.Errorf("Load error %v is not ErrUnsupportedModel", err)
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, want := range []string{"qwen4_moe", "tensors check out", "not implemented yet", "Qwen Sparse Attention"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("Load error %q does not say %q", err, want)
-		}
+	var g qwen4MicroGolden
+	if err := json.NewDecoder(gz).Decode(&g); err != nil {
+		t.Fatal(err)
 	}
+	return &g
 }
 
-// TestQwen4Micro_badCheckpointIsNotTheDecline holds that a checkpoint that does not match its config fails the schema
-// check with its own error, not the not-implemented decline: a bad download must not read as a good one this build lacks.
-func TestQwen4Micro_badCheckpointIsNotTheDecline(t *testing.T) {
+// TestQwen4Micro_badCheckpointFailsTheSchema holds that a checkpoint that does not match its config fails the schema check
+// with its own error before anything loads.
+func TestQwen4Micro_badCheckpointFailsTheSchema(t *testing.T) {
 	fsys := fstest.MapFS{}
 	for _, n := range []string{"config.json", "model.safetensors"} {
 		b, err := os.ReadFile(filepath.Join(qwen4MicroDir, n))
@@ -78,7 +78,7 @@ func TestQwen4Micro_badCheckpointIsNotTheDecline(t *testing.T) {
 	}
 	fsys["m/config.json"] = &fstest.MapFile{Data: []byte(bad)}
 	_, err := LoadWeightsFromFS(fsys, "m")
-	if err == nil || errors.Is(err, ErrUnsupportedModel) || !strings.Contains(err.Error(), "misshapen") {
+	if err == nil || !strings.Contains(err.Error(), "misshapen") {
 		t.Errorf("LoadWeightsFromFS with hc_lowrank 16 over rank-8 tensors = %v, want the schema's misshapen error", err)
 	}
 }
@@ -87,19 +87,7 @@ func TestQwen4Micro_badCheckpointIsNotTheDecline(t *testing.T) {
 // the generator wrote: one row of logits per prompt token, one entry per decoder layer, the indexer's selections for
 // exactly the QSA layers, and below the budget every complete block chosen (QSA equals dense causal attention there).
 func TestQwen4MicroGolden_layout(t *testing.T) {
-	f, err := os.Open(filepath.Join(qwen4MicroDir, "golden.json.gz"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var g qwen4MicroGolden
-	if err := json.NewDecoder(gz).Decode(&g); err != nil {
-		t.Fatal(err)
-	}
+	g := readQwen4MicroGolden(t)
 	cfg, err := loadConfig(os.DirFS(qwen4MicroDir), "config.json")
 	if err != nil {
 		t.Fatal(err)

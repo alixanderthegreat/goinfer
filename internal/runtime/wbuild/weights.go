@@ -11,7 +11,6 @@ import (
 	"github.com/townsendmerino/goinfer/decoder/config"
 	"github.com/townsendmerino/goinfer/decoder/quant"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
-	"github.com/townsendmerino/goinfer/internal/runtime/families"
 )
 
 // loadEmbedTable loads a [rows, cols] logit table (the token embedding or an untied head) at the embedding precision mode:
@@ -319,8 +318,10 @@ func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture,
 	if w.Embed, err = embedTable(mp(s.Embed), cfg.VocabSize); err != nil {
 		return nil, err
 	}
-	if w.FinalNorm, err = st.TensorF32(mp(s.FinalNorm), hd); err != nil {
-		return nil, err
+	if s.FinalNorm != "" { // qwen4_moe has none: its final hyper-connection mixer feeds the head
+		if w.FinalNorm, err = st.TensorF32(mp(s.FinalNorm), hd); err != nil {
+			return nil, err
+		}
 	}
 	// LM head: a separate tensor when the family or checkpoint is untied, else the tied embedding serves as the head.
 	// Determined by tensor presence, so a checkpoint that ties despite its family default still loads. The head sits under
@@ -378,35 +379,17 @@ func mergeLoRAMat(lora LoRAMerger, name string, data []float32, fresh bool, out,
 	return data, nil
 }
 
-// refuseBuild is why BuildWeightsFromSafetensorsTo builds nothing for arch, nil when it builds: a qwen4_moe checkpoint (see
-// declineQwen4), or a streamed build (sink set) of a family whose builder does not stream.
+// refuseBuild is why BuildWeightsFromSafetensorsTo builds nothing for arch, nil when it builds: a qwen4_moe checkpoint whose
+// tensors fail its schema (checkQwen4), or a streamed build (sink set) of a family whose builder does not stream. qwen4_moe's
+// own tensors have no .giw form, so a streamed build of it declines too.
 func refuseBuild(arch *darch.Architecture, st *embed.SafetensorsFile, sink *StreamWriter) error {
-	switch {
-	case arch.Qwen4 != nil:
-		return declineQwen4(arch, st)
-	case sink != nil && (arch.Name == "gpt2" || arch.Name == "internlm2" || arch.GPTOSS != nil):
+	if arch.Qwen4 != nil {
+		if err := checkQwen4(arch, st); err != nil {
+			return err
+		}
+	}
+	if sink != nil && (arch.Name == "gpt2" || arch.Name == "internlm2" || arch.GPTOSS != nil || arch.Qwen4 != nil) {
 		return ErrDirNoStream{Family: arch.Name}
 	}
 	return nil
-}
-
-// declineQwen4 is a qwen4_moe safetensors load: it holds the checkpoint's tensors to families.CheckQwen4Tensors, then
-// refuses with an error wrapping families.ErrNotImplemented, since no forward implements the family yet. A checkpoint that
-// fails the schema says so instead, so a bad download is told apart from a good one this build cannot run.
-func declineQwen4(arch *darch.Architecture, st *embed.SafetensorsFile) error {
-	index := make(map[string][]int)
-	for _, n := range st.Names() {
-		t, err := st.Tensor(n)
-		if err != nil {
-			return fmt.Errorf("decoder(qwen4_moe): %s: %w", n, err)
-		}
-		index[n] = t.Shape
-	}
-	n, err := families.CheckQwen4Tensors(arch, index)
-	if err != nil {
-		return err
-	}
-	return fmt.Errorf("decoder(qwen4_moe): the config and its %d tensors check out, but the forward pass is %w: Qwen Sparse "+
-		"Attention, the %d-stream hyper-connection residual and the n-gram embedding have no CPU or GPU path",
-		n, families.ErrNotImplemented, arch.Qwen4.HCCount)
 }

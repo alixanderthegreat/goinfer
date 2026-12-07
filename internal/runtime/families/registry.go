@@ -63,7 +63,7 @@ var Registry = map[string]Adapter{
 	"mellum":           mellumArchitecture,        // JetBrains Mellum2: MoE + sliding/full interleave + YaRN
 	"qwen3_5_moe":      qwen35Architecture,        // Qwen3.5/3.6-MoE: Gated DeltaNet (linear) + softmax hybrid + MoE
 	"qwen3_5_moe_text": qwen35Architecture,        // the text-only checkpoint's model_type
-	"qwen4_moe":        qwen4MoeArchitecture,      // Qwen4 MoE: the qwen3_5_moe hybrid with Qwen Sparse Attention, a multi-stream hyper-connection residual and a hashed n-gram embedding; config and tensors check, the load then declines (no forward yet)
+	"qwen4_moe":        qwen4MoeArchitecture,      // Qwen4 MoE: the qwen3_5_moe hybrid with Qwen Sparse Attention, a multi-stream hyper-connection residual and a hashed n-gram embedding; CPU forward only
 	"qwen4_moe_text":   qwen4MoeArchitecture,      // its text_config's model_type, for text-only checkpoints
 	"qwen3_5":          qwen35DenseArchitecture,   // Qwen3.8 dense (Gated DeltaNet + softmax hybrid, plain SwiGLU FFN)
 	"qwen3_5_text":     qwen35DenseArchitecture,   // the text_config's own model_type, for text-only checkpoints

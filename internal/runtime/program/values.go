@@ -26,6 +26,21 @@ const (
 	OpPLE                          // the residual in place: Gemma 4's per-layer-embedding branch
 	OpLayerScale                   // the residual in place: × the layer's learned output scalar, when it has one
 	OpInkling2                     // the residual in place: one Inkling 2 layer visit (inkling2Visit), on the token's attention-residual blocks and the visit's KV and conv state
+	OpHyper                        // qwen4_moe's hyper-connections over the token's HCCount residual streams: expand h into them, mix them into a sublayer's input (→ out), inject its output (in) back, or mix them into h for the head
+	OpQSA                          // in → out, Qwen Sparse Attention: qwen3.5's gated attention over the blocks its indexer chooses and the query's own unfinished block
+	OpNgram                        // the streams in place: qwen4_moe's hashed n-gram block (PLE), on the layer's token context and conv window
+)
+
+const (
+	HyperExpand HyperMode = iota + 1 // the embedding h repeated into every stream (the first layer's first operation)
+	HyperIn                          // the streams mixed into a sublayer's input (out); the slot's injection weights kept for HyperOut
+	HyperOut                         // the sublayer's output (in) injected into every stream by the slot's weights
+	HyperFinal                       // the streams mixed into h by the final mixer (the last layer's last operation); the head reads h unnormed
+)
+
+const (
+	HyperAttn HyperSlot = iota // the layer's attn_hyper_connection
+	HyperMLP                   // the layer's mlp_hyper_connection
 )
 
 const (

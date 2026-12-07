@@ -15,8 +15,8 @@ import (
 // Gated DeltaNet layers, routed + gated-shared MoE and partial interleaved m-RoPE, with three departures carried in
 // Architecture.Qwen4: Qwen Sparse Attention on the layers that were full attention, a multi-stream hyper-connection residual
 // around every sublayer (in place of the pre-norms, and of the final norm), and a hashed n-gram embedding before the
-// ple_layer_ids layers. No forward implements those yet, so the schema returned is empty: the safetensors load checks the
-// checkpoint against CheckQwen4Tensors and then declines (wbuild).
+// ple_layer_ids layers. The returned schema is Qwen3.5 MoE's without its norms; the loader reads the family's own tensors itself,
+// after holding the checkpoint to CheckQwen4Tensors (wbuild).
 func qwen4MoeArchitecture(cfg *Config) (*darch.Architecture, *archparts.TensorSchema, error) {
 	if err := cfg.ValidateQwen4Shared(); err != nil {
 		return nil, nil, err
@@ -81,8 +81,16 @@ func qwen4MoeArchitecture(cfg *Config) (*darch.Architecture, *archparts.TensorSc
 		Qwen4: p,
 	}
 	arch.MRopeSection, arch.MRopeInterleaved = rope.ParseMRoPEFlat(cfg.RopeParameters)
-	return arch, &archparts.TensorSchema{}, nil
+	return arch, &qwen4TensorSchema, nil
 }
+
+// qwen4TensorSchema is Qwen35TensorSchema without the pre-norms and the final norm, which qwen4_moe's hyper-connections
+// replace.
+var qwen4TensorSchema = func() archparts.TensorSchema {
+	s := Qwen35TensorSchema
+	s.PreAttnNorm, s.PreMLPNorm, s.FinalNorm = "", "", ""
+	return s
+}()
 
 // qwen4Params resolves cfg's qwen4_moe fields with the defaults transformers' Qwen4MoeTextConfig gives an absent field:
 // layer_types' "full_attention" and "indexed_attention" both mean Qwen Sparse Attention, and with no layer_types the

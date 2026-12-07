@@ -1,6 +1,9 @@
 package cpuengine
 
-import "github.com/townsendmerino/goinfer/internal/cost"
+import (
+	"github.com/townsendmerino/goinfer/internal/cost"
+	"github.com/townsendmerino/goinfer/internal/runtime/qwen4"
+)
 
 // CacheDiag holds per-sequence operation-cost telemetry, read-only hidden/sublayer capture seams
 // (for block drafters and resident parity localization), layer-input overrides, and speculative tree verification masks.
@@ -31,6 +34,10 @@ type CacheDiag struct {
 	SubMLPPre  [][]float32 // [layer][hidden] MLP down output BEFORE the post-MLP sandwich norm
 	SubCtx     [][]float32 // [layer][qDim] attention CONTEXT, pre-o-proj (AttendBatchedHeads out)
 	SubPLE     [][]float32 // [layer][hidden] Gemma 4's PLE-branch contribution (post-PLE norm); nil unless the layer capture asked for it
+
+	// Q4Cap, when non-nil, records a qwen4_moe position's QSA selections and final mixer output (qwen4.Capture). Same contract as
+	// CaptureLayers.
+	Q4Cap *qwen4.Capture
 
 	// TreeRowPos / TreeMask, when non-nil, switch the batched verify (forwardN) from a linear causal chain to tree attention: row i
 	// takes its RoPE position from TreeRowPos[i] (its depth) instead of startPos+i, and among the K new batch keys attends only to

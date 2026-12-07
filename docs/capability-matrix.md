@@ -22,7 +22,7 @@ with `go test ./decoder -run CapabilityMatrix -update`.
 
 > **Qwen3.8** — Qwen3.8 dense: the same Gated DeltaNet + softmax 3:1 hybrid as Qwen3.5-MoE, with a plain SwiGLU in place of the router
 
-> **Qwen4-MoE** — Qwen4 35B-A3B: Qwen3.5's DeltaNet + MoE hybrid with Qwen Sparse Attention, a 4-stream hyper-connection residual and a hashed n-gram embedding (config and tensors check out; the load declines, no forward yet)
+> **Qwen4-MoE** — Qwen4 35B-A3B: Qwen3.5's DeltaNet + MoE hybrid with Qwen Sparse Attention, a 4-stream hyper-connection residual and a hashed n-gram embedding; CPU only
 
 | Family | model_type(s) | MoE | Sliding window | QK-norm | RoPE | Norm | Activation | Tied head | Loaders | Modality | GPU-resident | Parity |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -30,7 +30,7 @@ with `go test ./decoder -run CapabilityMatrix -update`.
 | Qwen3-Next | `qwen3_next` | sparse +shared | none | yes | partial | RMSNorm, pre-norm | SwiGLU | no | safetensors | text | yes | real-oracle 100.0%/0.98931 |
 | Qwen3.5-MoE | `qwen3_5_moe`, `qwen3_5_moe_text` | sparse +shared | none | yes | partial | RMSNorm, pre-norm | SwiGLU | no | safetensors, GGUF | text | yes | full-oracle 77.5%/0.99069 |
 | Qwen3.8 | `qwen3_5`, `qwen3_5_text` | dense | none | yes | m-RoPE | RMSNorm, pre-norm | SwiGLU | no | safetensors, GGUF | text (+ vision tower) | yes | real-oracle 100.0%/0.99991 |
-| Qwen4-MoE | `qwen4_moe`, `qwen4_moe_text` | sparse +shared | none | yes | partial | RMSNorm, pre-norm | SwiGLU | no | safetensors | text | no | pending |
+| Qwen4-MoE | `qwen4_moe`, `qwen4_moe_text` | sparse +shared | none | yes | partial | RMSNorm, pre-norm | SwiGLU | no | safetensors | text | no | experimental: tiny-oracle 0.0%/0.00000 |
 
 ## latent-KV (MLA)
 

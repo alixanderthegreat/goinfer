@@ -55,6 +55,9 @@ func (a *Architecture) LayerOps(l int, hasExperts bool) []op {
 		return op{Kind: opFFN, In: regX, Out: out, FFN: f}
 	}
 
+	if a.Qwen4 != nil {
+		return a.qwen4LayerOps(l, hasExperts)
+	}
 	if a.Llama4 != nil {
 		return a.llama4LayerOps(l, input, ffn)
 	}

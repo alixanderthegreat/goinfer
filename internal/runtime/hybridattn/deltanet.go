@@ -29,6 +29,7 @@ type DeltaNetParams struct {
 	NumValueHeads int     // linear_num_value_heads (GVA: a multiple of NumKeyHeads)
 	NegEigval     bool    // Olmo Hybrid: widen sigmoid's [0,1) write-gate to [0,2)
 	ONormEps      float64 // Olmo Hybrid: override the output gated-RMSNorm epsilon when non-zero
+	GateSigmoid   bool    // qwen4_moe: the gated RMSNorm multiplies by sigmoid(z), not SiLU(z)
 }
 
 // DeltaNetWeights holds one Gated DeltaNet layer's parameters, row-major, as HF stores them.
@@ -357,7 +358,11 @@ func (ds *DeltaScratch) Core(
 		}
 	}
 
-	// 3. Gated RMSNorm (over head_v_dim, × SiLU(z)); out_proj is the caller's.
+	// 3. Gated RMSNorm (over head_v_dim, × SiLU(z), or × sigmoid(z) under GateSigmoid); out_proj is the caller's.
+	act := Silu
+	if p.GateSigmoid {
+		act = Sigmoidf
+	}
 	if timers != nil {
 		t0 = time.Now()
 	}
@@ -370,7 +375,7 @@ func (ds *DeltaScratch) Core(
 		}
 		inv := float32(1 / math.Sqrt(ss/float64(hv)+onEps))
 		for vd := range hv {
-			seg[vd] = seg[vd] * inv * normW[vd] * Silu(zt[vd])
+			seg[vd] = seg[vd] * inv * normW[vd] * act(zt[vd])
 		}
 	}
 	if timers != nil {

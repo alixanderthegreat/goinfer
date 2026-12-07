@@ -44,6 +44,9 @@ type Op struct {
 	G4     Gemma4AttnParams `fp:"g4"`
 	Norms  NormEpsParams    `fp:"norms"` // opGemma4MoE and opPLE
 	Ink    Inkling2Params   `fp:"ink,omitzero"`
+	HC     HyperParams      `fp:"hc,omitzero"`
+	QSA    QSAParams        `fp:"qsa,omitzero"`
+	Ngram  NgramParams      `fp:"ngram,omitzero"`
 }
 
 // NormSlot selects which of a layer's norm weights an opNorm applies.
@@ -144,11 +147,13 @@ type ResidualParams struct {
 	Scale float64
 }
 
-// DeltaNetOpParams are an opDeltaNet's: the norm epsilon, the output gated norm's own epsilon (0 = Eps), and whether the
-// write gate's range is widened to [0, 2). The head counts and widths, and the checkpoint's tensor layout, are shapes.
+// DeltaNetOpParams are an opDeltaNet's: the norm epsilon, the output gated norm's own epsilon (0 = Eps), whether the
+// write gate's range is widened to [0, 2), and whether the gated norm's activation is sigmoid rather than SiLU (qwen4_moe's
+// output_gate_type). The head counts and widths, and the checkpoint's tensor layout, are shapes.
 type DeltaNetOpParams struct {
 	Eps, ONormEps float64
 	NegEigval     bool
+	GateSigmoid   bool `fp:"gateSigmoid,omitzero"`
 }
 
 // GatedAttnParams are an opGatedAttn's: its QK-norm, rotation and attention, each as the generic operation's parameters.
@@ -186,6 +191,46 @@ type Inkling2Params struct {
 	ConvK            int
 	Window, Extent   int // the attention window (0 on a full layer) and the relative-bias extent
 	SituBeta, SituUp float64
+}
+
+// HyperMode is what an opHyper does to the token's streams.
+type HyperMode uint8
+
+// HyperSlot is which of a layer's two hyper-connections an opHyper's HyperIn or HyperOut uses.
+type HyperSlot uint8
+
+// HyperParams are an opHyper's: what it does, which hyper-connection it reads, and its grouped (1+w) norm's epsilon. The
+// stream count and the mixer's rank are shapes, read from the Architecture.
+type HyperParams struct {
+	Mode HyperMode
+	Slot HyperSlot
+	Eps  float64
+}
+
+// QSAParams are an opQSA's: its attention's QK-norm, rotation and score scale (as opGatedAttn's), the indexer's q and k norms,
+// and the indexer's budget in tokens and block length. The indexer rotates its first Rope dims with the attention's table.
+// The head counts and widths are shapes.
+type QSAParams struct {
+	QKNorm  QKNormParams
+	Rope    RopeParams
+	Attn    AttentionParams
+	IdxNorm QKNormParams
+	Budget  int
+	Block   int
+}
+
+// NgramParams are an opNgram's: its three grouped (1+w) norms' epsilon, the dilated conv's kernel and dilation, the token
+// that pads and restarts the n-gram context, the largest order, the hashed heads per order, and each order position's hash
+// multiplier, each head's table size (a prime) and row offset. The embedding and stream widths are shapes.
+type NgramParams struct {
+	Eps         float64
+	ConvK, Dil  int
+	EOS         int
+	Order       int
+	PerOrder    int
+	Multipliers []int64
+	Sizes       []int
+	Offsets     []int
 }
 
 // NormEpsParams are the norm epsilon and (1+w) of an operation with norms inside it (opGemma4MoE, opPLE).

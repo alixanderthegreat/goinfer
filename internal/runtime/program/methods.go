@@ -11,7 +11,7 @@ import (
 
 // Recurrent reports whether the operation mutates per-layer state in place, which no positional rewind restores.
 func (k OpKind) Recurrent() bool {
-	return k == OpKDA || k == OpShortConv || k == OpMamba2 || k == OpDeltaNet || k == OpInkling2
+	return k == OpKDA || k == OpShortConv || k == OpMamba2 || k == OpDeltaNet || k == OpInkling2 || k == OpNgram
 }
 
 // GenericKinds are the operations of the generic layer: the ones the batched and multi-sequence walkers implement, LoRA's
@@ -21,7 +21,7 @@ var GenericKinds = []OpKind{OpNorm, OpProjQKV, OpQKNorm, OpRope, OpAttnTemp, OpA
 func (k OpKind) String() string {
 	names := [...]string{OpNorm: "norm", OpProjQKV: "proj-qkv", OpQKNorm: "qk-norm", OpRope: "rope", OpAttnTemp: "attn-temp",
 		OpAttention: "attention", OpOutGate: "out-gate", OpProjO: "proj-o", OpFFN: "ffn", OpResidual: "residual", OpMLA: "mla", OpKDA: "kda", OpShortConv: "short-conv", OpMamba2: "mamba2", OpDeltaNet: "deltanet", OpGatedAttn: "gated-attn", OpGemma4Attn: "gemma4-attn", OpGemma4MoE: "gemma4-moe", OpPLE: "ple",
-		OpLayerScale: "layer-scale", OpInkling2: "inkling2"}
+		OpLayerScale: "layer-scale", OpInkling2: "inkling2", OpHyper: "hyper", OpQSA: "qsa", OpNgram: "ngram"}
 	if int(k) < len(names) && names[k] != "" {
 		return names[k]
 	}
@@ -29,13 +29,14 @@ func (k OpKind) String() string {
 }
 
 // SubCaptureUncovered reports whether a layer of p has an operation that changes the residual in place without a captured
-// contribution: Gemma 4's PLE branch (E-models) and its parallel dense ‖ MoE block (26B). Decoder's ForwardSubCapture refuses
+// contribution: Gemma 4's PLE branch (E-models) and its parallel dense ‖ MoE block (26B), and qwen4_moe's hyper-connections,
+// whose streams no sum of contributions rebuilds. Decoder's ForwardSubCapture refuses
 // such a model, since its contributions do not account for the layer ( the
 // seams PR).
 func (p *Program) SubCaptureUncovered() bool {
 	for _, ops := range p.Layers {
 		for i := range ops {
-			if ops[i].Kind == OpPLE || ops[i].Kind == OpGemma4MoE {
+			if ops[i].Kind == OpPLE || ops[i].Kind == OpGemma4MoE || ops[i].Kind == OpHyper {
 				return true
 			}
 		}

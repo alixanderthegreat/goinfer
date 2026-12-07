@@ -113,6 +113,9 @@ type LayerWeights struct {
 	// Inkling holds an Inkling 2 layer's tensors beyond the shared fields (its convolutions, clips, relative bias, sinks,
 	// attention-residual queries and loop controllers). nil for every other family.
 	Inkling *archparts.Inkling2LayerWeights
+
+	// Qwen4 holds a qwen4_moe layer's hyper-connections, its QSA indexer and its n-gram block. nil for every other family.
+	Qwen4 *archparts.Qwen4LayerWeights
 }
 
 // Weights is the immutable per-checkpoint bundle. Embeddings are TIED:
@@ -159,6 +162,10 @@ type Weights struct {
 	// MTP is the checkpoint's multi-token-prediction (NextN) draft head, loaded only when the load asks for it (GOINFER_MTP)
 	// and the checkpoint carries one; nil otherwise. The main forward never reads it.
 	MTP *MTPWeights
+
+	// Qwen4 is qwen4_moe's final hyper-connection mixer, which feeds the LM head in place of FinalNorm. nil for every other
+	// family.
+	Qwen4 *archparts.Qwen4Weights
 }
 
 // MTPWeights is a NextN/MTP draft head: one decoder block the target was trained with, predicting the token after next from the
@@ -234,9 +241,23 @@ func (w *Weights) MatmulWeights() []*linalg.WeightMat {
 		if l.PLEGate.Rows() > 0 { // Gemma 4 PLE branch
 			ms = append(ms, &l.PLEGate, &l.PLEProj)
 		}
+		if x := l.Qwen4; x != nil {
+			for _, hc := range []*archparts.Qwen4HC{&x.AttnHC, &x.MLPHC} {
+				ms = append(ms, &hc.Down, &hc.Up, &hc.Inject)
+			}
+			if x.IndexQK.Rows() > 0 {
+				ms = append(ms, &x.IndexQK)
+			}
+			if x.PLE != nil {
+				ms = append(ms, &x.PLE.KeyProj, &x.PLE.ValueProj)
+			}
+		}
 	}
 	if w.PerLayerTokenEmbed.Rows() > 0 { // Gemma 4 model-level PLE inputs
 		ms = append(ms, &w.PerLayerTokenEmbed, &w.PerLayerModelProj)
+	}
+	if w.Qwen4 != nil {
+		ms = append(ms, &w.Qwen4.Final.Down, &w.Qwen4.Final.Up)
 	}
 	return ms
 }

@@ -20,6 +20,9 @@ func buildProgram(a *darch.Architecture, experts func(l int) bool) *layerProgram
 			Tied: a.TiedLMHead, Softcap: a.FinalLogitSoftcap, LogitScale: a.LogitScale,
 		},
 	}
+	if a.Qwen4 != nil { // the last layer's final hyper-connection mixer stands in for the final norm
+		p.Head.Norm = normParams{Slot: slotFinal, Form: normCopy}
+	}
 	p.Layers = make([][]op, a.NumLayers)
 	for l := range a.NumLayers {
 		p.Layers[l] = a.LayerOps(l, experts != nil && experts(l))

@@ -24,6 +24,7 @@ func webgpuKVRateOracle(m *Model, f16, i8 bool) int64 {
 			continue
 		}
 		kvDim := arch.KVDimAt(l)
+		perPos += float64(qwen4IndexBlockBytes(m, l, 1))
 		if arch.MLA != nil {
 			perPos += 4 * float64(kvDim)
 			continue
@@ -37,8 +38,19 @@ func webgpuKVRateOracle(m *Model, f16, i8 bool) int64 {
 	return int64(perPos)
 }
 
+// qwen4IndexBlockBytes is what a qwen4_moe QSA layer's indexer keeps for ctx positions beside its K and V: one f32 compressed
+// key of the indexer's head dim per complete block, priced per position (0 on every other layer and family).
+func qwen4IndexBlockBytes(m *Model, l, ctx int) int64 {
+	q := m.w.Arch.Qwen4
+	if q == nil || !q.Indexed[l] {
+		return 0
+	}
+	blk := int64(max(q.IndexerCompressRatio, 1))
+	return 4 * ((int64(q.IndexerHeadDim) + blk - 1) / blk) * int64(ctx)
+}
+
 // webgpuKVBuffersOracle is layer i's cache buffers as webgpuLayerCaches listed them from the architecture alone: K and V (then, at
-// int8, their scale buffers) on an attention layer that owns its cache, the one f32 latent on an MLA layer, nothing else.
+// int8, their scale buffers, and between them a qwen4_moe indexer's block keys) on an attention layer that owns its cache, the one f32 latent on an MLA layer, nothing else.
 func webgpuKVBuffersOracle(m *Model, i, ctx int, kvF16, kvI8 bool) []int64 {
 	arch := m.w.Arch
 	mixer, _ := m.BackendView().Layer(i).Ops()
@@ -59,11 +71,15 @@ func webgpuKVBuffersOracle(m *Model, i, ctx int, kvF16, kvI8 bool) []int64 {
 			return nil
 		}
 		c := int64(float64(kvDim) * perElem * float64(ctx))
+		out := []int64{c, c}
+		if b := qwen4IndexBlockBytes(m, i, ctx); b > 0 {
+			out = append(out, b)
+		}
 		if kvI8 {
 			sc := 4 * int64(m.BackendView().Layer(i).KVHeads()) * int64(ctx)
-			return []int64{c, c, sc, sc}
+			out = append(out, sc, sc)
 		}
-		return []int64{c, c}
+		return out
 	case MixerMLA:
 		if ctx <= 0 {
 			return nil

@@ -118,6 +118,9 @@ type Qwen35Params struct {
 	// NegEigval (Olmo Hybrid): linear_allow_neg_eigval (default true on the release) widens the write-gate beta from sigmoid's
 	// [0,1) to [0,2) after the sigmoid. Same recurrence, wider gate range.
 	NegEigval bool
+	// GateSigmoid (qwen4_moe's output_gate_type "sigmoid"): the gated RMSNorm multiplies by sigmoid(z) rather than SiLU(z).
+	// The walker sets it from the operation (DeltaNetOpParams.GateSigmoid); the descriptor leaves it false.
+	GateSigmoid bool
 	// SeparateConv (Olmo Hybrid): the checkpoint stores the depthwise causal conv as three tensors, q_conv1d/k_conv1d/v_conv1d,
 	// split at the q/k/v channel boundaries (keyDim, keyDim, valueDim rows). loadQwen35Attn concatenates them in q,k,v order
 	// into the [convDim,1,K] layout gatedDeltaNetStep expects. The modeling code alone shows one combined conv1d; the split is

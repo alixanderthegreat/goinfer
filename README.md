@@ -9,7 +9,7 @@ cross-compile it like anything else. No Python, no llama.cpp, no C toolchain, no
 - **Output your types guarantee** — constrain generation to a Go struct or a JSON Schema; an
   invalid token is unreachable, not retried.
 - **One static binary** — and, if you want, the model baked into it.
-- **46 model families**, each behind a [logit-parity gate](docs/what-parity-gated-means.md) against a reference forward, but for Qwen4-MoE, which is recognized and checked at load and has no forward yet.
+- **46 model families**, each behind a [logit-parity gate](docs/what-parity-gated-means.md) against a reference forward.
 - **CPU, CUDA and Metal**, cgo-free; **WebGPU** as an opt-in cgo build.
 - **Runs offline** — no telemetry, no update check, no account. The one thing that reaches the network is fetching a
   model when you ask for one, from HuggingFace: `pull`, an `hf:` or `demo:` model reference, or the web UI's search and

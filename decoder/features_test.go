@@ -234,7 +234,7 @@ var admissionGolden = map[string][]string{
 	// rolling window, so every one declines. CPU-only until a bridge lands.
 	"lfm2":           {},
 	"inkling2_loop":  {"cuda", "metal"}, // CUDA and Metal implement OpInkling2; WebGPU declines it
-	"qwen4_moe":      {},                // no forward yet: FeatQwen4 is declared nowhere
+	"qwen4_moe":      {},                // CPU only: no resident backend implements OpHyper, OpQSA or OpNgram
 	"qwen4_moe_text": {},
 	"lfm2_vl":        {}, // the same lfm2 decoder
 	"gpt2":           {"metal"},

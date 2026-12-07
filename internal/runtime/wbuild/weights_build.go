@@ -48,6 +48,11 @@ func (b *stBuild) loadLayer(i int) error {
 	cfg, arch, s, st, quant, needCanonical, skipRow4, sink, hd, headDim, qDim, kvDim, w, have, tn, fusedExperts, switchMLPExperts, loadMatQ, loadProj, loadF32Merged, loadMatMerged, optNorm := b.cfg, b.arch, b.s, b.st, b.quant, b.needCanonical, b.skipRow4, b.sink, b.hd, b.headDim, b.qDim, b.kvDim, b.w, b.have, b.tn, b.fusedExperts, b.switchMLPExperts, b.loadMatQ, b.loadProj, b.loadF32Merged, b.loadMatMerged, b.optNorm
 	l := &w.Layers[i]
 	var err error
+	if arch.Qwen4 != nil {
+		if err = b.loadQwen4Layer(i, l); err != nil {
+			return err
+		}
+	}
 	// qwen3_5_moe: per-layer kind decides the attention tensor set (Gated
 	// DeltaNet vs gated softmax); both share the MoE FFN loaded below. Stored
 	// f32 (parity-first forward). Other families take the generic path.
@@ -420,6 +425,11 @@ func (b *stBuild) finish() (*darch.Weights, error) {
 		// fixture, report FeatGemma4EModel.
 		if varies {
 			arch.Gemma4.FFNPerLayer = ffnPerLayer
+		}
+	}
+	if arch.Qwen4 != nil {
+		if w.Qwen4, err = b.loadQwen4Final(); err != nil {
+			return nil, err
 		}
 	}
 	return finishLayers(w, arch, loadLayer, sink, id, b.abort)

@@ -1,21 +1,35 @@
 {
   "uses": [
     "core",
-    "loaders"
+    "loaders",
+    "moe",
+    "deltanet"
   ],
   "own": [
     "internal/runtime/families/arch_qwen4_moe.go",
     "internal/runtime/families/qwen4_schema.go",
     "internal/runtime/archparts/qwen4.go",
+    "internal/runtime/archparts/qwen4_weights.go",
+    "internal/runtime/wbuild/qwen4.go",
+    "internal/runtime/qwen4/hyper.go",
+    "internal/runtime/qwen4/ngram.go",
+    "internal/runtime/qwen4/indexer.go",
+    "internal/runtime/cpuengine/forward_qwen4.go",
+    "decoder/arch/program_qwen4.go",
     "decoder/qwen4_test.go",
+    "decoder/qwen4_forward_test.go",
     "scripts/qwen4/pin_micro.py"
   ],
   "deps_hash": "sha256:d8e7bb89528be974c4b757bdc6e7a63b480a79da58f795bcc257ebc95bffb64c",
-  "status": "pending",
+  "status": "experimental",
   "validated_at": null,
-  "date": null,
-  "reference": null,
-  "machine": null,
-  "method": null,
-  "metrics": null
+  "date": "2026-12-07",
+  "reference": "HF f32 (transformers 5.26.0 Qwen4MoeForCausalLM micro, bf16 weights; every layer's 4-stream state, mixer and MoE outputs, the n-gram block, the final mixer, the QSA indexer's scores and selections, and the logits of a 48-token prompt past the index budget); cosine_min is the one position whose indexer broke an exact score tie the other way, as torch.topk leaves ties unordered",
+  "machine": "linux-amd64",
+  "method": "tiny-golden",
+  "metrics": {
+    "argmax_pct": 100.0,
+    "cosine_min": 0.99902,
+    "cosine_mean": 0.99998
+  }
 }

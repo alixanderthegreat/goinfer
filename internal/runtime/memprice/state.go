@@ -33,6 +33,9 @@ func LayerShapeOf(a *darch.Architecture, l int, ops []program.Op) program.LayerS
 			s.PerLayerEmbed = a.Gemma4.HiddenSizePerLayerInput
 		case program.OpGemma4MoE:
 			s.Gemma4MoE.Experts, s.Gemma4MoE.TopK, s.Gemma4MoE.ExpertFFN = a.MoE.NumExperts, a.MoE.TopK, a.MoE.IntermediateDim
+		case program.OpHyper, program.OpQSA, program.OpNgram:
+			p, q := a.Qwen4, &s.Qwen4
+			q.Streams, q.Lowrank, q.IdxHeads, q.IdxHeadDim, q.NgramEmbed = p.HCCount, p.HCLowrank, p.IndexerHeads, p.IndexerHeadDim, p.PLEEmbedDim
 		case program.OpInkling2:
 			p, ik := a.Inkling2, &s.Inkling2
 			ik.DRel, ik.MaxStates = p.DRel, p.PhysLayers+1

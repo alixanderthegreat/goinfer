@@ -25,6 +25,7 @@ type Support struct {
 	ResidualScale  bool // a residual add with a Scale other than 0 or 1
 	DeltaNegEigval bool // DeltaNet's write gate widened to [0, 2)
 	DeltaONormEps  bool // DeltaNet's output norm at an epsilon of its own
+	DeltaGateSig   bool // DeltaNet's output norm gated by sigmoid(z), not SiLU(z)
 
 	// The placements and forms of the generic layer, and the embedding stage.
 	SandwichNorm  bool // a norm on a sublayer's output (the post-attention or post-MLP slot)
@@ -148,6 +149,7 @@ func (s *Support) gaps(o *Op) []string {
 	add(o.Kind == OpProjO && o.Proj.Bias && !s.OutBias, "does not implement an output projection bias")
 	add(o.Kind == OpResidual && o.Res.Scale != 0 && o.Res.Scale != 1 && !s.ResidualScale, "does not implement a residual scale (%.4g)", o.Res.Scale)
 	add(o.Kind == OpDeltaNet && o.Delta.NegEigval && !s.DeltaNegEigval, "does not implement DeltaNet's widened write gate (NegEigval)")
+	add(o.Kind == OpDeltaNet && o.Delta.GateSigmoid && !s.DeltaGateSig, "does not implement DeltaNet's sigmoid output gate")
 	add(o.Kind == OpDeltaNet && o.Delta.ONormEps != 0 && o.Delta.ONormEps != o.Delta.Eps && !s.DeltaONormEps,
 		"does not implement DeltaNet's own output-norm epsilon (%g, beside %g)", o.Delta.ONormEps, o.Delta.Eps)
 	return out

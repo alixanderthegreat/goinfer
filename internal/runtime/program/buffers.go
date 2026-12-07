@@ -49,6 +49,9 @@ type LayerShape struct {
 	Gemma4MoE          struct{ Experts, TopK, ExpertFFN int }   // Gemma 4's MoE block: its routed experts, top k, and an expert's FFN width
 	Inkling2           struct{ DRel, MaxStates, MaxBank int }   // Inkling 2's relative-bias width and depth-mix state capacities
 	PerLayerEmbed      int                                      // Gemma 4's per-layer-embedding width
+	// qwen4_moe: the residual streams, the hyper-connection mixer's rank, the QSA indexer's query heads and head width, and the
+	// n-gram embedding's width.
+	Qwen4 struct{ Streams, Lowrank, IdxHeads, IdxHeadDim, NgramEmbed int }
 }
 
 // HeadShape is the widths of what no layer owns: the residual stream, the vocabulary, and the embedding stage's per-layer inputs.
@@ -166,6 +169,29 @@ func Buffers(op Op, s LayerShape) []Buf {
 			"g4moe-dense-out", s.Hidden, "g4moe-moe-out", s.Hidden, "g4moe-router-in", s.Hidden)
 	case OpPLE:
 		return rows(nil, "ple-gate", s.PerLayerEmbed)
+	case OpHyper:
+		w := s.Qwen4.Streams * s.Hidden
+		switch op.HC.Mode {
+		case HyperExpand:
+			return rows(nil, "hc-streams", w)
+		case HyperIn:
+			return rows(nil, "hc-normed", w, "hc-low", s.Qwen4.Lowrank, "hc-mix", w, "hc-inject", s.Qwen4.Streams)
+		case HyperFinal:
+			return rows(nil, "hc-normed", w, "hc-low", s.Qwen4.Lowrank, "hc-mix", w)
+		}
+	case OpQSA:
+		// The indexer keeps each complete block's compressed key and the raw key rows of the block still filling.
+		d, blk := s.Qwen4.IdxHeadDim, max(op.QSA.Block, 1)
+		bufs := append(kv(0),
+			Buf{Name: "idx-blocks", Unit: PerPosition, Prec: PrecF32, Elems: (d + blk - 1) / blk},
+			state("idx-tail", blk*d, false))
+		return rows(bufs, "q-gate", 2*q, "q", q, "k", kvw, "v", kvw, "attn-gate", q, "ctx", q,
+			"idx-qk", (s.Qwen4.IdxHeads+1)*d)
+	case OpNgram:
+		w := s.Qwen4.Streams * s.Hidden
+		return rows([]Buf{state("window", (op.Ngram.ConvK-1)*op.Ngram.Dil*w, false), state("ngram-context", max(op.Ngram.Order-1, 0), false)},
+			"ngram-embed", s.Qwen4.NgramEmbed, "ngram-key", w, "ngram-value", s.Hidden, "ngram-query", w, "ngram-gated", w,
+			"ngram-normed", w, "ngram-out", w)
 	case OpKDA:
 		k := s.KDA
 		win := (k.ConvKernel - 1) * k.Heads * k.HeadDim

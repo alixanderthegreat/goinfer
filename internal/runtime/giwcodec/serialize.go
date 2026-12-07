@@ -116,14 +116,20 @@ type SerializeError struct{ Reason string }
 func (e *SerializeError) Error() string { return "decoder: serialized weights: " + e.Reason }
 
 // CanSerialize reports why a model's per-layer state cannot round-trip through the .giw format, or nil if it can. It
-// returns nil for every registered family today. Refusing a family up front beats emitting a CRC-valid bundle that
+// returns nil for every registered family but qwen4_moe. Refusing a family up front beats emitting a CRC-valid bundle that
 // nil-derefs at the first forward.
 func CanSerialize(a *darch.Architecture) *SerializeError {
-	// Empty on purpose: every registered family is representable. A hand-maintained blocklist drifted silently (a family could
+	// Every registered family but qwen4_moe is representable. A hand-maintained blocklist drifted silently (a family could
 	// ride it while the writer dropped state, so bundles loaded clean and generated wrong text); the guard against drift is
 	// TestSerializeCensus_noSilentFieldDrop, which asks the struct whether a round-trip lost anything. Keep the function: a
 	// future family may genuinely be unrepresentable (a new per-layer state with no field here), and refusing is the correct
 	// answer for it.
+	//
+	// qwen4_moe is one: the format has no field for its hyper-connection mixers, its QSA indexer or its n-gram table (tens of
+	// GB, read in place by row), so a bundle would load clean and run without them.
+	if a != nil && a.Qwen4 != nil {
+		return &SerializeError{"a .giw does not carry qwen4_moe's hyper-connections, QSA indexer or n-gram table: load the safetensors directory"}
+	}
 	return nil
 }
 

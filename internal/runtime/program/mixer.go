@@ -24,7 +24,7 @@ func MixerOf(ops []Op) (mixer Mixer, ffn bool) {
 	mixer = MixerNone
 	for i := range ops {
 		switch ops[i].Kind {
-		case OpAttention, OpGatedAttn, OpGemma4Attn:
+		case OpAttention, OpGatedAttn, OpGemma4Attn, OpQSA:
 			mixer = MixerAttention
 		case OpDeltaNet:
 			mixer = MixerDeltaNet

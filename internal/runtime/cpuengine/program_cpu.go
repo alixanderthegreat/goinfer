@@ -8,6 +8,7 @@ import (
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/inkling2"
 	"github.com/townsendmerino/goinfer/internal/runtime/normact"
+	"github.com/townsendmerino/goinfer/internal/runtime/program"
 	"github.com/townsendmerino/goinfer/internal/runtime/rope"
 )
 
@@ -168,7 +169,7 @@ func (m *Engine) WalkToken(prog *layerProgram, h []float32, pleID int, cache *Ca
 				lastFFN = false
 			case opDeltaNet:
 				dp := *arch.Qwen35
-				dp.ONormEps, dp.NegEigval = o.Delta.ONormEps, o.Delta.NegEigval
+				dp.ONormEps, dp.NegEigval, dp.GateSigmoid = o.Delta.ONormEps, o.Delta.NegEigval, o.Delta.GateSigmoid
 				copy(m.reg(o.Out, h, scr), GatedDeltaNetStep(m.Be, m.reg(o.In, h, scr), lw.Delta, dp, arch.HiddenDim, o.Delta.Eps, cache.Delta[l]))
 				lastFFN = false
 			case opGatedAttn:
@@ -189,6 +190,15 @@ func (m *Engine) WalkToken(prog *layerProgram, h []float32, pleID int, cache *Ca
 				kp.LowerBound = o.KDA.LowerBound
 				copy(m.reg(o.Out, h, scr), kdaMixerStep(m.Be, m.reg(o.In, h, scr), lw.KDA, kp, arch.HiddenDim, o.KDA.Eps, cache.KDA[l]))
 				lastFFN = false
+			case program.OpHyper:
+				m.qwen4Hyper(o, h, scr, cache, lw, l)
+			case program.OpNgram:
+				if err := m.qwen4Ngram(o, scr, cache, lw, l, pleID); err != nil {
+					return nil, err
+				}
+			case program.OpQSA:
+				copy(m.reg(o.Out, h, scr), m.qsaAttentionWith(o, m.reg(o.In, h, scr), lw, cache, l, pos))
+				lastFFN = false
 			case opInkling2:
 				if ink == nil {
 					return nil, fmt.Errorf("decoder: layer %d: an Inkling 2 visit on a model without Inkling 2 geometry", l)
@@ -205,7 +215,11 @@ func (m *Engine) WalkToken(prog *layerProgram, h []float32, pleID int, cache *Ca
 			activeHooks().G4TraceHidden(l, h)
 		}
 		if cache.Seams.SeamPlant != PlantCaptureEarly {
-			m.captureLayer(cache, l, h)
+			if arch.Qwen4 != nil { // the residual after a qwen4_moe layer is its streams
+				m.captureLayer(cache, l, scr.Q4.S)
+			} else {
+				m.captureLayer(cache, l, h)
+			}
 		}
 	}
 	inkling2.Final(arch, ink, h)

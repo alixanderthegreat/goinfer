@@ -1,7 +1,6 @@
 package families
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -9,10 +8,6 @@ import (
 
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 )
-
-// ErrNotImplemented marks a registered family whose checkpoint loads as far as its config and tensor checks but whose
-// forward pass does not exist yet. decoder reports it as ErrUnsupportedModel, keeping this error's text.
-var ErrNotImplemented = errors.New("not implemented yet")
 
 // CheckQwen4Tensors holds a qwen4_moe checkpoint's tensor index (name → shape; a nil shape is unknown, as in a
 // model.safetensors.index.json, which names tensors only) to the family's schema, built from a: every text-decoder

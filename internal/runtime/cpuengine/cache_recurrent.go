@@ -1,6 +1,9 @@
 package cpuengine
 
-import "github.com/townsendmerino/goinfer/internal/runtime/inkling2"
+import (
+	"github.com/townsendmerino/goinfer/internal/runtime/inkling2"
+	"github.com/townsendmerino/goinfer/internal/runtime/qwen4"
+)
 
 // CacheRecurrent holds the in-place rolling mixer states (Gated DeltaNet, LFM2 short-conv, Mamba-2, KDA, Inkling 2)
 // and DeepSeek MLA's compressed-KV latent arrays for one sequence.
@@ -36,6 +39,10 @@ type CacheRecurrent struct {
 
 	// Ink is each Inkling 2 visit's four short-convolution windows; nil for other families.
 	Ink []*inkling2.ConvState
+
+	// Q4 is a qwen4_moe QSA layer's indexer state and a PLE layer's n-gram context and window (nil entry on other layers, nil
+	// slice on every other family).
+	Q4 []*qwen4.LayerState
 }
 
 // AppendLatent stores one position's MLA latent (the compressed KV || rope-key vector)
@@ -58,7 +65,7 @@ func (r *CacheRecurrent) Latent(layer int) []float32 { return r.MLALatent[layer]
 // conversation's window into the next (TruncateTo(0) leaving it intact) and reports a partial rewind exact, so a rewound prefix
 // is warm-reused over stale windows. recurrent_census_test.go asks the struct, so a new kind cannot be missed.
 func (r *CacheRecurrent) HasRecurrentState() bool {
-	return r.Mamba != nil || r.Delta != nil || r.Conv != nil || r.KDA != nil || r.Ink != nil
+	return r.Mamba != nil || r.Delta != nil || r.Conv != nil || r.KDA != nil || r.Ink != nil || r.Q4 != nil
 }
 
 // ResetRecurrent re-zeroes the rolling state of every recurrent kind (Mamba-2, Gated DeltaNet, LFM2 conv, KDA: conv windows and
@@ -96,6 +103,11 @@ func (r *CacheRecurrent) ResetRecurrent() {
 		}
 	}
 	for _, st := range r.Ink {
+		if st != nil {
+			st.Reset()
+		}
+	}
+	for _, st := range r.Q4 {
 		if st != nil {
 			st.Reset()
 		}

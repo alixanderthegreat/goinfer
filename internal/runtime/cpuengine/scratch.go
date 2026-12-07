@@ -6,6 +6,7 @@ import (
 
 	"github.com/townsendmerino/aikit/linalg"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
+	"github.com/townsendmerino/goinfer/internal/runtime/qwen4"
 )
 
 // DecodeScratch holds the per-stream float buffers the single-token forward reuses across decode steps, so steady-state decode
@@ -66,8 +67,9 @@ type DecodeScratch struct {
 
 	ffnMid []float32 // nonGatedMLPWith's [inter] activation, grown on first use
 
-	mla mlaScratch  // MLA absorb attention's working set; empty until an MLA layer runs
-	G4  gemma4Token // Gemma 4's per-position state, reset by newGemma4Token each token; empty for every other family
+	mla mlaScratch    // MLA absorb attention's working set; empty until an MLA layer runs
+	G4  gemma4Token   // Gemma 4's per-position state, reset by newGemma4Token each token; empty for every other family
+	Q4  qwen4.Streams // qwen4_moe's per-position hyper-connection streams, reset by each token's first layer; empty for every other family
 }
 
 // mlaScratch is mlaAttentionAbsorb's per-stream working set: the roped query, the absorbed query, the per-key scores and

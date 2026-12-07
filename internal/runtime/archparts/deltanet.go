@@ -33,5 +33,6 @@ func (p Qwen35Params) DeltaNetParams() hybridattn.DeltaNetParams {
 		NumValueHeads: p.NumValueHeads,
 		NegEigval:     p.NegEigval,
 		ONormEps:      p.ONormEps,
+		GateSigmoid:   p.GateSigmoid,
 	}
 }

@@ -27,6 +27,10 @@ func kvBytesForCtxOracle(a *darch.Architecture, ctx int, f16, i8 bool) int64 {
 			continue
 		}
 		width := int64(a.KVDimAt(l))
+		if q := a.Qwen4; q != nil && q.Indexed[l] { // a QSA layer's indexer also keeps one f32 compressed key per complete block
+			blk := int64(max(q.IndexerCompressRatio, 1))
+			total += 4 * ((int64(q.IndexerHeadDim) + blk - 1) / blk) * int64(ctx)
+		}
 		if a.MLA != nil {
 			total += 4 * width * int64(ctx)
 			continue

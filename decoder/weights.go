@@ -14,7 +14,6 @@ import (
 	"github.com/townsendmerino/aikit/embed"
 	"github.com/townsendmerino/aikit/linalg"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
-	"github.com/townsendmerino/goinfer/internal/runtime/families"
 	"github.com/townsendmerino/goinfer/internal/runtime/wbuild"
 )
 
@@ -232,11 +231,7 @@ func buildWeightsFromSafetensors(cfg *Config, arch *darch.Architecture, s *archp
 	if o.lora != nil {
 		lm = o.lora
 	}
-	w, err := wbuild.BuildWeightsFromSafetensorsTo(cfg, arch, s, st, o.quant, o.embedInt4, o.needCanonical, o.skipRow4, lm, nil, "", o.abort, wbuildHooks(o.seams))
-	if errors.Is(err, families.ErrNotImplemented) {
-		return nil, errorOfKind(ErrUnsupportedModel, "%s", err) // a registered family with no forward yet (qwen4_moe)
-	}
-	return w, err
+	return wbuild.BuildWeightsFromSafetensorsTo(cfg, arch, s, st, o.quant, o.embedInt4, o.needCanonical, o.skipRow4, lm, nil, "", o.abort, wbuildHooks(o.seams))
 }
 
 // weightLoadOpts is how loadWeights and buildWeightsFromSafetensors build a checkpoint's weights: the quantization,

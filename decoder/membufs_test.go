@@ -112,10 +112,10 @@ func stateSpecsByFamily(a *darch.Architecture, l int) []StateSpec {
 		return []StateSpec{{Name: "window", Floats: (p.DConv - 1) * p.Mixer().ConvDim()}, {Name: "state", Floats: p.NHeads * p.HeadDim * p.DState}}
 	}
 	switch {
+	case a.Qwen4 != nil:
+		return append(qwen4StateSpecs(a, l), qwen35StateSpecs(a, l)...)
 	case a.Qwen35 != nil && a.IsLinearLayer(l):
-		p := a.Qwen35
-		keyDim, valueDim := p.NumKeyHeads*p.KeyHeadDim, p.NumValueHeads*p.ValueHeadDim
-		return []StateSpec{{Name: "window", Floats: (p.ConvKernel - 1) * (2*keyDim + valueDim)}, {Name: "state", Floats: p.NumValueHeads * p.KeyHeadDim * p.ValueHeadDim}}
+		return qwen35StateSpecs(a, l)
 	case a.LFM2 != nil && a.IsConvLayer(l):
 		return []StateSpec{{Name: "window", Floats: (a.LFM2.ConvLCache - 1) * a.LFM2.ConvDim}}
 	case a.KDA != nil && a.IsLinearLayer(l):
@@ -135,15 +135,45 @@ func stateSpecsByFamily(a *darch.Architecture, l int) []StateSpec {
 	return nil
 }
 
+// qwen35StateSpecs is a Gated DeltaNet layer's conv window and matrix state; nil on any other layer.
+func qwen35StateSpecs(a *darch.Architecture, l int) []StateSpec {
+	p := a.Qwen35
+	if p == nil || !a.IsLinearLayer(l) {
+		return nil
+	}
+	keyDim, valueDim := p.NumKeyHeads*p.KeyHeadDim, p.NumValueHeads*p.ValueHeadDim
+	return []StateSpec{{Name: "window", Floats: (p.ConvKernel - 1) * (2*keyDim + valueDim)}, {Name: "state", Floats: p.NumValueHeads * p.KeyHeadDim * p.ValueHeadDim}}
+}
+
+// qwen4StateSpecs is what a qwen4_moe layer keeps beyond the DeltaNet's: an n-gram layer's dilated conv window over the
+// streams and its last order-1 token ids, and a QSA layer's indexer key rows of the block still filling. None is
+// checkpointed.
+func qwen4StateSpecs(a *darch.Architecture, l int) []StateSpec {
+	q := a.Qwen4
+	var out []StateSpec
+	if q.PLEIndex(l) >= 0 {
+		out = append(out, StateSpec{Name: "window", Floats: (q.PLEConvKernel - 1) * q.NgramSize * q.HCCount * a.HiddenDim},
+			StateSpec{Name: "ngram-context", Floats: q.NgramSize - 1})
+	}
+	if q.Indexed[l] {
+		out = append(out, StateSpec{Name: "idx-tail", Floats: q.IndexerCompressRatio * q.IndexerHeadDim})
+	}
+	return out
+}
+
 // checkpointByFamily is the family-keyed checkpoint list: every state buffer, except on a KDA, short-conv or Inkling 2 model, which
-// keeps none.
+// keeps none, and on qwen4_moe, which keeps only its DeltaNet's.
 func checkpointByFamily(a *darch.Architecture) []int64 {
 	if a.KDA != nil || a.LFM2 != nil || a.Inkling2 != nil {
 		return nil
 	}
 	var out []int64
 	for l := range a.NumLayers {
-		for _, s := range stateSpecsByFamily(a, l) {
+		specs := stateSpecsByFamily(a, l)
+		if a.Qwen4 != nil { // qwen4_moe's own state is not checkpointed: only its DeltaNet's is
+			specs = qwen35StateSpecs(a, l)
+		}
+		for _, s := range specs {
 			if s.Floats > 0 {
 				out = append(out, int64(s.Floats)*4)
 			}
@@ -155,7 +185,7 @@ func checkpointByFamily(a *darch.Architecture) []int64 {
 // TestStateSpecs_fromTheOperations is MM5's state half: every family's state,
 // derived from its layers' operations (layerBuffers, program.Buffers), is the list the family switch gave, layer by layer, and so is the
 // checkpoint, on every registered model type's representative config (each must resolve) and on every fixture under testdata whose config
-// resolves (the others are named). Each of the five families with state is compared, by name.
+// resolves (the others are named). Each of the six families with state is compared, by name.
 func TestStateSpecs_fromTheOperations(t *testing.T) {
 	families := map[string]bool{}
 	check := func(name string, a *darch.Architecture) {
@@ -177,7 +207,7 @@ func TestStateSpecs_fromTheOperations(t *testing.T) {
 			return
 		}
 		for fam, on := range map[string]bool{"DeltaNet": a.Qwen35 != nil, "short conv": a.LFM2 != nil, "KDA": a.KDA != nil, "Granite Mamba-2": a.Granite != nil,
-			"Nemotron-H Mamba-2": a.Nemotron != nil, "Inkling 2": a.Inkling2 != nil} {
+			"Nemotron-H Mamba-2": a.Nemotron != nil, "Inkling 2": a.Inkling2 != nil, "qwen4_moe": a.Qwen4 != nil} {
 			if on {
 				families[fam] = true
 			}
@@ -227,7 +257,7 @@ func TestStateSpecs_fromTheOperations(t *testing.T) {
 		"qwen3vl-vision-tiny", "siglip-tiny", "whisper-tiny-rand", "whisper-tiny-ts"}; !reflect.DeepEqual(unresolved, want) {
 		t.Errorf("the testdata configs that do not resolve are %v, want exactly %v", unresolved, want)
 	}
-	for _, fam := range []string{"DeltaNet", "short conv", "KDA", "Granite Mamba-2", "Nemotron-H Mamba-2"} {
+	for _, fam := range []string{"DeltaNet", "short conv", "KDA", "Granite Mamba-2", "Nemotron-H Mamba-2", "qwen4_moe"} {
 		if !families[fam] {
 			t.Errorf("no config with %s state was compared", fam)
 		}

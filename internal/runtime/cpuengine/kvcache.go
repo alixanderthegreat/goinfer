@@ -12,6 +12,7 @@ import (
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 	"github.com/townsendmerino/goinfer/internal/runtime/inkling2"
 	"github.com/townsendmerino/goinfer/internal/runtime/kvmgr"
+	"github.com/townsendmerino/goinfer/internal/runtime/qwen4"
 )
 
 // KVQuant selects the CPU KV-cache storage precision. kvF32 (default) is
@@ -1078,6 +1079,9 @@ func NewCacheForArch(a *darch.Architecture, capHint int, kvI8, kvH bool, knobs K
 	if a.Qwen35 != nil {
 		c.ManualPos = true
 		c.Delta = layerStates(a.NumLayers, a.IsLinearLayer, func() *DeltaState { return NewDeltaState(*a.Qwen35) })
+	}
+	if p := a.Qwen4; p != nil {
+		c.Q4 = layerStates(a.NumLayers, func(l int) bool { return p.Indexed[l] || p.PLEIndex(l) >= 0 }, func() *qwen4.LayerState { return new(qwen4.LayerState) })
 	}
 	if a.LFM2 != nil {
 		c.ManualPos = true
