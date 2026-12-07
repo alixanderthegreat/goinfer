@@ -75,7 +75,7 @@ func (r *cudaResident) prefillFlagsDecline() error {
 		if Ly.vNorm && r.vNormUnit == (Buffer{}) {
 			return fmt.Errorf("cuda prefill: v_norm layer at %d but no v_norm unit weight: %w", l, errPrefillDeclined)
 		}
-		if k := nonBatchableKind(Ly, r.actG32); k != "" {
+		if k := nonBatchableKind(Ly, r.actG32, r.w16); k != "" {
 			return fmt.Errorf("cuda prefill: %s weight at layer %d needs the sequential path: %w", k, l, errPrefillDeclined)
 		}
 	}
@@ -131,7 +131,7 @@ func (r *cudaResident) checkPrefillShmem(startPos, M int, fused func(hd int) boo
 // nonBatchableKind returns the weight kind of the layer's first projection the batched GEMVs cannot handle, or "" when
 // every projection is int4 or int8 (bGemvB: int4 uses gemv_w4a8_batched/_rn, int8 gemv_w8a8_batched; a uniform or mixed
 // int4/int8 bundle all batch). Naming the kind makes the startup message actionable.
-func nonBatchableKind(Ly *cudaLayer, actG32 bool) string {
+func nonBatchableKind(Ly *cudaLayer, actG32, w16 bool) string {
 	// A Mamba-2 mixer and a feed-forward-only block have no batched kernels: their prompts take the sequential path, named here
 	// and not left to the absent q/k/v weights reading as "absent/unquantized".
 	switch Ly.mixer {
@@ -168,7 +168,7 @@ func nonBatchableKind(Ly *cudaLayer, actG32 bool) string {
 		if w.kind == "" {
 			return "absent/unquantized"
 		}
-		if !batchableKind(w.kind, actG32) {
+		if !batchableKind(w.kind, actG32, w16) {
 			return w.kind
 		}
 	}
@@ -177,12 +177,16 @@ func nonBatchableKind(Ly *cudaLayer, actG32 bool) string {
 
 // batchableKind reports whether a pass has a batched projection for a weight of this kind: bGemvRows' int4 and int8 under
 // per-vector activations, the q4k lane's Q4_K, Q5_K, Q6_K, IQ3_S and int8 under per-32 (prefill_g32.cu has no int4 twin), and a
-// W16A32 load's bf16 and f32 (bGemmF).
-func batchableKind(kind string, actG32 bool) bool {
+// W16A32 load's bf16 and f32 (bGemmF). Only a W16A32 load has bGemmF's weights resident: anywhere else a bf16 or f32
+// projection is native and has no batched kernel, so it declines (TestPrefillPath_nativeDeclinesNamed).
+func batchableKind(kind string, actG32, w16 bool) bool {
 	if actG32 {
 		return kind == "q4k" || kind == "q5k" || kind == "q6k" || kind == "iq3s" || kind == "int8"
 	}
-	return kind == "int4" || kind == "int8" || kind == "bf16" || kind == "f32"
+	if w16 && (kind == "bf16" || kind == "f32") {
+		return true
+	}
+	return kind == "int4" || kind == "int8"
 }
 
 // PrefillPath (decoder.PrefillPathReporter) answers at load, before a request is served, whether this model gets the
@@ -204,7 +208,7 @@ func (r *cudaResident) PrefillPath() (bool, string) {
 		}
 	}
 	if len(r.layers) > 0 {
-		if k := nonBatchableKind(&r.layers[0], r.actG32); k != "" {
+		if k := nonBatchableKind(&r.layers[0], r.actG32, r.w16); k != "" {
 			if r.actG32 {
 				return false, fmt.Sprintf("sequential — batched prefill under per-32 activations needs Q4_K, Q5_K, Q6_K or int8 projections (%s weights) (slower TTFT: one forward per prompt token)", k)
 			}
