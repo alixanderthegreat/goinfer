@@ -343,7 +343,7 @@ func (s *buildState) planLayers() error {
 		lmSrc = &w.Embed // tied embeddings
 	}
 	var hlm hostW
-	if s.headOf == nil {
+	if s.headOf == nil && s.part.holdsHead(bv.Dims().Layers) {
 		var e error
 		if hlm, e = planProj(lmSrc); e != nil {
 			return decline(e)
@@ -778,9 +778,10 @@ func (s *buildState) uploadLayers(r *cudaResident) error {
 			return e
 		}
 	}
-	if s.headOf != nil {
+	switch {
+	case s.headOf != nil:
 		r.lmW = s.headOf.lmW
-	} else {
+	case hlm.N > 0:
 		r.lmW = r.upW(hlm)
 	}
 	r.closeWeightArena() // the final norm is not in the walk that sized it

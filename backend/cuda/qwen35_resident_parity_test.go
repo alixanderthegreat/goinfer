@@ -688,3 +688,32 @@ func TestQwen35BF16Prefill_matchesPerToken(t *testing.T) {
 	}
 }
 
+// TestLayerSplit_headOnLastRangeOnly: a layer split plans the LM head on its last range only (layerPart.holdsHead), which runs it;
+// an earlier range plans none, so its device holds no copy, and the split's fit check (walkWeightBuffers over the plan) prices
+// none. A whole-model build plans it. Planning only: no device is opened.
+func TestLayerSplit_headOnLastRangeOnly(t *testing.T) {
+	m, err := decoder.Load(qwen35BF16Fixture(t), decoder.Options{Backend: "cpu", Quant: "bf16"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	_, _, _, _, _, _, vocab := m.Dims()
+	for _, c := range []struct {
+		part layerPart
+		head bool
+	}{{layerPart{}, true}, {layerPart{lo: 0, hi: 2, dev: 0}, false}, {layerPart{lo: 2, hi: 4, dev: 1}, true}} {
+		s := &buildState{m: m, part: c.part, plans: true}
+		if e := s.admit(); e != nil {
+			t.Fatalf("range %+v: admit: %v", c.part, e)
+		}
+		if e := s.planLayers(); e != nil {
+			t.Fatalf("range %+v: plan: %v", c.part, e)
+		}
+		var headBytes int64
+		walkWeightBuffers(s.hlm, func(n int64, _ bool) { headBytes += n })
+		t.Logf("range %+v: head planned %v, %d bytes", c.part, s.hlm.N > 0, headBytes)
+		if got := s.hlm.N > 0; got != c.head || (c.head && (s.hlm.N != vocab || headBytes == 0)) || (!c.head && headBytes != 0) {
+			t.Errorf("range %+v: head planned %v (%d rows, %d bytes), want %v", c.part, got, s.hlm.N, headBytes, c.head)
+		}
+	}
+}

@@ -353,6 +353,9 @@ func (r *cudaResident) w16DeltaIn(Ly *cudaLayer) error {
 
 // headLogits is the final norm and the LM head into r.logits: on the int8 activation, or on f32 under W16A32.
 func (r *cudaResident) headLogits() error {
+	if r.lmW.N == 0 {
+		return fmt.Errorf("cuda: layer split range %d-%d holds no LM head; the last range runs it", r.part.lo, r.part.hi-1)
+	}
 	if r.w16 {
 		if e := r.normInto(r.x, r.finalNorm); e != nil {
 			return e
