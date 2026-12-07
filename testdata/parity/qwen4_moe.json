@@ -10,7 +10,7 @@
     "decoder/qwen4_test.go",
     "scripts/qwen4/pin_micro.py"
   ],
-  "deps_hash": "",
+  "deps_hash": "sha256:2d9fa3bf90a6a38c64dd97a508109ef870a111c29666067fc85cb06f294cdcda",
   "status": "pending",
   "validated_at": null,
   "date": null,

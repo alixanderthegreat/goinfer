@@ -112,6 +112,31 @@
     }
   },
   {
+    "name": "qwen4_moe",
+    "model_types": [
+      "qwen4_moe",
+      "qwen4_moe_text"
+    ],
+    "display_name": "Qwen4-MoE",
+    "description": "Qwen4 35B-A3B: Qwen3.5's DeltaNet + MoE hybrid with Qwen Sparse Attention, a 4-stream hyper-connection residual and a hashed n-gram embedding (config and tensors check out; the load declines, no forward yet)",
+    "summary": "Qwen4 35B-A3B. Recognized, not runnable yet: the load checks the checkpoint and declines.",
+    "tasks": [
+      "chat"
+    ],
+    "coverage_axis": "gated-linear hybrid (Gated DeltaNet)",
+    "moe": "sparse +shared",
+    "sliding_window": "none",
+    "qk_norm": true,
+    "rope_style": "partial",
+    "norm": "RMSNorm, pre-norm",
+    "activation": "SwiGLU",
+    "tied_lm_head": false,
+    "loaders": "safetensors",
+    "modality": "text",
+    "gpu_residency_eligible": false,
+    "parity": "pending"
+  },
+  {
     "name": "deepseek_v2",
     "model_types": [
       "deepseek_v2"
