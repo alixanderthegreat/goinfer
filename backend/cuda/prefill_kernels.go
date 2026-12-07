@@ -262,7 +262,7 @@ func (r *cudaResident) FastPrefillFloor() int {
 		return 0
 	}
 	attn := r.fastAttn && (r.bAttnFused64 != (Pipeline{}) || r.bAttnFused128 != (Pipeline{}) || r.bAttnFused256 != (Pipeline{}))
-	gemm := r.fastGemm && (r.bGemmMMA != (Pipeline{}) || r.bGemmTC64 != (Pipeline{}))
+	gemm := r.fastGemm && (r.bGemmMMA != (Pipeline{}) || r.bGemmTC64 != (Pipeline{}) || r.fBF16TC != (Pipeline{}))
 	if !attn && !gemm {
 		return 0
 	}

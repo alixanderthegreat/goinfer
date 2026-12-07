@@ -17,6 +17,7 @@ type dnPrefillBufs struct {
 	g              Buffer // the gated recurrence output, [M × valueDim]
 	gq, gsc        Buffer // g quantized for out_proj (int8 rows + actScaleLen(valueDim) scales per row)
 	qg, gate       Buffer // softmax layers with attn_output_gate: the double-width q projection and its gate half
+	xF             Buffer // W16A32: the normed f32 input rows, the pass's xFB
 }
 
 // prefillDeltaNetRows is deltaNetMixer over the M rows of a batched prefill, folding each row's mixer output into
@@ -29,16 +30,8 @@ func (r *cudaResident) prefillDeltaNetRows(Ly *cudaLayer, xB, aqB, aScB Buffer, 
 	dp := r.dnet
 	nullBias := ArgNull()
 	t := r.profTic()
-	if e := r.bRmsB(xB, Ly.preNorm, r.hidden, aqB, aScB, M); e != nil { // decode: r.rms
+	if e := r.deltaNetInRows(Ly, xB, aqB, aScB, M, b); e != nil {
 		return e
-	}
-	for _, p := range []struct {
-		w   cudaWQ
-		dst Buffer
-	}{{Ly.dnQKV, b.mix}, {Ly.dnB, b.bt}, {Ly.dnA, b.at}, {Ly.dnZ, b.z}} {
-		if e := r.bGemvB(p.w, aqB, aScB, nullBias, p.dst, M, 0); e != nil {
-			return e
-		}
 	}
 	r.profToc(gemvCat, t)
 	t = r.profTic()
@@ -92,6 +85,11 @@ func (r *cudaResident) prefillDeltaNetRows(Ly *cudaLayer, xB, aqB, aScB Buffer, 
 	}
 	r.profToc(recCat, t)
 	t = r.profTic()
+	if r.w16 { // the gated rows are f32 already: out_proj reads them as they are
+		err := r.bGemmF(Ly.dnOut, b.g, nullBias, xB, M, 1)
+		r.profToc(gemvCat, t)
+		return err
+	}
 	// Quantize the M gated rows (decode: fQ per row), then out_proj accumulating into the residual.
 	if e := r.launch(r.bQuant, LaunchConfig{GridX: uint32(M), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 4},
 		Arg(b.g), gpu.ArgValue(int32(dp.valueDim)), Arg(b.gq), Arg(b.gsc), gpu.ArgValue(int32(M))); e != nil {
@@ -100,4 +98,34 @@ func (r *cudaResident) prefillDeltaNetRows(Ly *cudaLayer, xB, aqB, aScB Buffer, 
 	err := r.bGemvB(Ly.dnOut, b.gq, b.gsc, nullBias, xB, M, 1)
 	r.profToc(gemvCat, t)
 	return err
+}
+
+// deltaNetInRows is prefillDeltaNetRows' input projections over the M rows: the pre-norm, then qkv, the two gate projections and
+// z, on int8 activations, or on f32 ones under W16A32 (b.xF).
+func (r *cudaResident) deltaNetInRows(Ly *cudaLayer, xB, aqB, aScB Buffer, M int, b dnPrefillBufs) error {
+	if r.w16 {
+		if e := r.copyF32(xB, b.xF, M*r.hidden); e != nil {
+			return e
+		}
+		if e := r.bNormF32B(b.xF, Ly.preNorm, r.hidden, M); e != nil {
+			return e
+		}
+	} else if e := r.bRmsB(xB, Ly.preNorm, r.hidden, aqB, aScB, M); e != nil { // decode: r.rms
+		return e
+	}
+	for _, p := range []struct {
+		w   cudaWQ
+		dst Buffer
+	}{{Ly.dnQKV, b.mix}, {Ly.dnB, b.bt}, {Ly.dnA, b.at}, {Ly.dnZ, b.z}} {
+		var e error
+		if r.w16 {
+			e = r.bGemmF(p.w, b.xF, ArgNull(), p.dst, M, 0)
+		} else {
+			e = r.bGemvB(p.w, aqB, aScB, ArgNull(), p.dst, M, 0)
+		}
+		if e != nil {
+			return e
+		}
+	}
+	return nil
 }

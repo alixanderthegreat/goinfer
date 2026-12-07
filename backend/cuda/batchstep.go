@@ -38,8 +38,9 @@ func (r *cudaResident) BatchStepRange() (lo, hi int) {
 	if !r.prefillReady || r.cacheExperts || r.KVSlots() < 2 || program.CUDAStep.Check(r.prog) != nil {
 		return 0, 0
 	}
-	if r.actG32 {
-		// The per-32 lane's batched pass serves a prompt; a step's ragged rows have no per-32 test of their own yet.
+	if r.actG32 || r.w16 {
+		// The per-32 lane's and W16A32's batched passes serve a prompt; a step's ragged rows and batched head have no test of their own
+		// on either yet.
 		return 0, 0
 	}
 	if !batchStepStaticDeclineOffForTest && r.prefillStaticDecline() != nil {

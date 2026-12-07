@@ -164,4 +164,7 @@ type floatActState struct {
 	// sharing xF, dF and fGluF32. Set at build from the load's quant; never with floatAct.
 	w16               bool
 	fBF16F32, fF32F32 Pipeline
+	// The batched prefill's W16A32 projections (bGemmF): the exact rows kernels, and the tensor-core GEMM where the device runs
+	// compute_80 and the fast GEMM lever is on (zero otherwise).
+	fBF16Rows, fF32Rows, fBF16TC Pipeline
 }
