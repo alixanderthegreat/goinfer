@@ -5,4 +5,4 @@ internal/runtime/wbuild/gguf.go:BuildWeightsFromGGUF 282 -- raised by 1 for the 
 decoder/model.go:Model.generateInto 245 -- over the ceiling before the ratchet; split it when next changed
 internal/runtime/cpuengine/program_cpu_n.go:Engine.WalkBatch 273 -- over the ceiling before the ratchet; split it when next changed
 internal/runtime/wbuild/weights_build.go:stBuild.loadLayer 307 -- over the ceiling before the ratchet; split it when next changed
-internal/runtime/wbuild/weights.go:BuildWeightsFromSafetensorsTo 251 -- over the ceiling before the ratchet; split it when next changed
+internal/runtime/wbuild/weights.go:BuildWeightsFromSafetensorsTo 248 -- over the ceiling before the ratchet; refuseBuild took its up-front refusals, split the family dispatch next

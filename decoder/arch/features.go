@@ -251,13 +251,14 @@ func (a *Architecture) ropeUniform() bool {
 }
 
 // FeaturesOutsideProgram is the features a needs that its program does not express, so a table cannot admit them: the
-// per-layer query-head count, a shape, and the gated activation of Gemma 4's MoE block, whose operation carries none. No table
-// backend implements them. FeatGatedGELU, the tanh form every Gemma 4 checkpoint uses, is implemented by the block.
+// per-layer query-head count, a shape; the gated activation of Gemma 4's MoE block, whose operation carries none; and qwen4_moe's
+// sparse attention, hyper-connection residual and n-gram embedding (FeatQwen4), which its program, built as Qwen3.5's, leaves out.
+// No table backend implements them. FeatGatedGELU, the tanh form every Gemma 4 checkpoint uses, is implemented by the block.
 func (a *Architecture) FeaturesOutsideProgram() []ResidentFeature {
 	var out []ResidentFeature
 	for _, f := range a.ResidentFeatures() {
 		switch {
-		case f == FeatPerLayerQueryHeads:
+		case f == FeatPerLayerQueryHeads, f == FeatQwen4:
 		case (f == FeatGatedGELUErf || f == FeatGatedActUnknown) && a.Gemma4 != nil && a.MoE != nil:
 		default:
 			continue

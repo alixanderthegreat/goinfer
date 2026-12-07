@@ -99,16 +99,10 @@ func finishLayers(w *darch.Weights, arch *darch.Architecture, loadLayer func(i i
 // about the globals plus one layer rather than the whole model. The dedicated builders stream their layers the same way
 // (their embedding still loads whole); a family whose builder does not stream returns errDirNoStream.
 func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture, s *archparts.TensorSchema, st *embed.SafetensorsFile, quant QuantMode, embedInt4, needCanonical, skipRow4 bool, lora LoRAMerger, sink *StreamWriter, id string, abort <-chan struct{}, h Hooks) (*darch.Weights, error) {
-	if arch.Qwen4 != nil {
-		return nil, declineQwen4(arch, st)
+	if err := refuseBuild(arch, st, sink); err != nil {
+		return nil, err
 	}
 	skipRow4 = skipRow4 || !RepackForDecode(sink) // every builder below takes it from here
-	if sink != nil {
-		switch {
-		case arch.Name == "gpt2", arch.Name == "internlm2", arch.GPTOSS != nil:
-			return nil, ErrDirNoStream{Family: arch.Name}
-		}
-	}
 	if arch.Name == "gpt2" {
 		if lora != nil {
 			return nil, fmt.Errorf("decoder: LoRA merge unsupported for the gpt2 (Conv1D/fused-QKV) layout")
@@ -382,6 +376,18 @@ func mergeLoRAMat(lora LoRAMerger, name string, data []float32, fresh bool, out,
 		return nil, err
 	}
 	return data, nil
+}
+
+// refuseBuild is why BuildWeightsFromSafetensorsTo builds nothing for arch, nil when it builds: a qwen4_moe checkpoint (see
+// declineQwen4), or a streamed build (sink set) of a family whose builder does not stream.
+func refuseBuild(arch *darch.Architecture, st *embed.SafetensorsFile, sink *StreamWriter) error {
+	switch {
+	case arch.Qwen4 != nil:
+		return declineQwen4(arch, st)
+	case sink != nil && (arch.Name == "gpt2" || arch.Name == "internlm2" || arch.GPTOSS != nil):
+		return ErrDirNoStream{Family: arch.Name}
+	}
+	return nil
 }
 
 // declineQwen4 is a qwen4_moe safetensors load: it holds the checkpoint's tensors to families.CheckQwen4Tensors, then
