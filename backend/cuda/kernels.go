@@ -512,6 +512,16 @@ var inkling2PTX []byte
 //go:embed testdata/inkling2_kv16.ptx
 var inkling2KV16PTX []byte
 
+// qsaPTX and qsaKV16PTX: Qwen Sparse Attention (qwen4_moe): the lightning indexer (query and compressed-key norms and rotation,
+// block scores, the exact top-k as a bitmap, the per-tile union) and the block-sparse attention over the selected blocks of the
+// paged cache (qsa.cu). It reads the KV cache, so it has an f16 twin; it has no int8 twin.
+//
+//go:embed testdata/qsa.ptx
+var qsaPTX []byte
+
+//go:embed testdata/qsa_kv16.ptx
+var qsaKV16PTX []byte
+
 // kvPTX is the module a KV-touching pipeline loads: the f16 twin when the resident's cache is f16, else the f32 module. A module with no
 // int8 twin is nil on an int8 cache, so it fails to load rather than reading int8 bytes as floats: an optional module (the tensor-core
 // prefill tiles) is then not bound and its fallback runs, a required one fails the build.

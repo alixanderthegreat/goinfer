@@ -153,6 +153,23 @@ func launchGeomHashes() map[string]string {
 			}
 		}
 	})
+	sum("qsa", func(w func(string, ...any)) {
+		w("threads=%d qvecs=%d maxhd=%d chunk=%d scrows=%d scblks=%d maxidx=%d minsplit=%d maxsplits=%d;", launchgeom.QSAThreads,
+			launchgeom.QSAQueryVecs, launchgeom.QSAMaxHeadDim, launchgeom.QSAChunk, launchgeom.QSAScoreRows, launchgeom.QSAScoreBlocks,
+			launchgeom.QSAMaxIndexThreads, launchgeom.QSAMinSplitKeys, launchgeom.QSAMaxSplits)
+		for _, g := range []int{1, 2, 4, 8, 16, 32, 64} {
+			w("rows%d=%d;", g, launchgeom.QSATileRows(g))
+		}
+		for _, n := range []int{0, 1, 3, 31, 32, 511, 512, 2500, 10000} {
+			w("words%d=%d;cap%d=%d,%d;", n, launchgeom.QSASelWords(n), n, launchgeom.QSAEntCap(1, 512, n), launchgeom.QSAEntCap(4, 512, n))
+		}
+		for _, tk := range [][3]int{{1, 2, 2052}, {1, 2, 300}, {4, 2, 2052}, {128, 2, 2052}, {1, 1, 40}} {
+			w("splits%v=%d;", tk, launchgeom.QSASplits(tk[0], tk[1], tk[2], 36))
+		}
+		for _, hd := range []int{32, 128, 256} {
+			w("shmem%d=%d;", hd, launchgeom.QSAAttnShmem(hd))
+		}
+	})
 	// f32ToF16RNE on every float32 bit pattern, in chunks.
 	d := sha256.New()
 	buf := make([]byte, 2<<20)

@@ -1952,6 +1952,8 @@
       "internal/runtime/inkling2",
       "internal/runtime/mamba2",
       "internal/runtime/mem",
+      "internal/runtime/normact",
+      "internal/runtime/rope",
       "internal/runtime/sampling",
       "internal/testgate"
     ],
