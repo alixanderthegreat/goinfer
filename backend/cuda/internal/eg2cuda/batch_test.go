@@ -19,6 +19,7 @@ func TestTiny_batchMatchesSingle(t *testing.T) {
 	if err != nil {
 		t.Skipf("no tiny fixture: %v", err)
 	}
+	requireDevice(t)
 	acc, err := New(m, testPTX(t))
 	if err != nil {
 		t.Fatalf("the cuda accelerator: %v", err)

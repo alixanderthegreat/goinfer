@@ -25,6 +25,33 @@ const (
 	AttnFusedMinRows = 16
 )
 
+// AttnFusedHD256BN is the key tile of attn_fused_hd256 (BNT in attn_fused.cu) and of attn_fused_sk_hd256 (BN in attn_fused_sk.cu).
+const AttnFusedHD256BN = 32
+
+// The split-key hd256 attention (attn_fused_sk.cu): a pass of at most AttnSKMaxRows rows splits each tile's keys up to
+// AttnSKMaxSplits ways, at least AttnSKMinKeys keys a split, its partials held in a scratch of AttnSKRowSplits rows x splits.
+const (
+	AttnSKMaxRows   = 512
+	AttnSKMaxSplits = 8
+	AttnSKMinKeys   = 512
+	AttnSKRowSplits = 2048
+)
+
+// AttnSKSplits is the splits a pass of M rows whose last row attends keys keys takes, with room rows x splits of scratch: at
+// most AttnSKMaxSplits, at least AttnSKMinKeys keys each, and 1 (normalised in place) when the scratch has no room for two.
+func AttnSKSplits(M, keys, room int) int {
+	if M <= 0 || room < 2*M {
+		return 1
+	}
+	return max(1, min(AttnSKMaxSplits, room/M, keys/AttnSKMinKeys))
+}
+
+// AttnSKKeysPerSplit is attn_fused_sk_hd256's keysPerSplit for n splits over keys keys: an even share, rounded up to whole
+// AttnFusedHD256BN key tiles.
+func AttnSKKeysPerSplit(keys, n int) int {
+	return ((keys+n-1)/n + AttnFusedHD256BN - 1) / AttnFusedHD256BN * AttnFusedHD256BN
+}
+
 // FaRowsPerCTA mirrors FaRows<HD, G>::R in decode_fa.cu: rows handled per CTA, chosen so the R*G*(hd/32) accumulators
 // stay near 64 registers. The kernel and this function must agree (the grid's z extent is derived from it);
 // TestFlashDecodeRowsBitIdentical fails if they do not, because rows would be skipped.

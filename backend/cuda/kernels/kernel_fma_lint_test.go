@@ -28,6 +28,7 @@ var lintedKernels = []string{
 	"layernorm_quant.cu", "gelu_quant.cu", "mla.cu", "topk.cu", "gumbel.cu", "decode_fa.cu", "fused_qkv_rows.cu", "fused_gu_rows.cu",
 	"actgroup.cu", "tower_base.cu", "tower_attn_seg.cu", "moe_fold.cu", "moe_rows.cu", "audio_encoder.cu", "mamba.cu", "nongated_act.cu", "prefill_splitkv.cu", "kv8_store.cu",
 	"prefill_g32.cu", "gemm_q4k_tc80.cu", "inkling2.cu", "w4perm.cu", "gemv_bf16.cu", "gemv_bf16_rows.cu", "gemm_bf16_tc80.cu",
+	"attn_fused_sk.cu",
 }
 
 // fmaLintExempt lists embedded PTX deliberately outside the lint, with the reason. Anything else
@@ -63,6 +64,9 @@ func TestKernelFMALint(t *testing.T) {
 	kvIndex := regexp.MustCompile(`\bKV_LD\w*\([^()]*\)`) // KV_LD / KV_LD4V / KV_LD2V (kvtype.cuh): the arguments are a pointer and an int index, like an array subscript
 	// KV_ST(p, v) (kvtype.cuh): its pointer argument is pointer-plus-int-index arithmetic; the value argument is kept and linted.
 	kvStore := regexp.MustCompile(`\bKV_ST\((?:[^,()]|\([^()]*\))*,`)
+	// TQ_RS, TQ2_WS, TQ2_AS, TQ5_WS and TQ5_AS (gemm_q4k_tc80.cu) are integer byte strides of the shared-memory tiles: a row
+	// times one, plus an identifier or an identifier times an integer literal, is a shared-memory byte offset, not a MAC.
+	smemStride := regexp.MustCompile(`\b\w+ \* (?:TQ_RS|TQ2_WS|TQ2_AS|TQ5_WS|TQ5_AS)\b(?: \+ \w+(?: \* \d+)?\b)?`)
 	// Lines that TEXTUALLY match a MAC but are integer / pointer / index arithmetic, not a float MAC:
 	// a type/pointer declaration, a loop header, or any (long)/(int)/(unsigned) cast (int arithmetic —
 	// float MACs cast with (float) or not at all, which the compliant check already covers).
@@ -98,6 +102,7 @@ func TestKernelFMALint(t *testing.T) {
 			code = arrayIndex.ReplaceAllString(code, "[]") // remove int index arithmetic before MAC match
 			code = kvIndex.ReplaceAllString(code, "KV_LD()")
 			code = kvStore.ReplaceAllString(code, "KV_ST(p,")
+			code = smemStride.ReplaceAllString(code, "off")
 			if !macAccum.MatchString(code) && !macExpr.MatchString(code) && !macExprRev.MatchString(code) {
 				continue
 			}

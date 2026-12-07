@@ -31,6 +31,8 @@ var (
 	attnFusedBMPTX           = readPTX("attn_fused_bm")
 	attnFusedKV16PTX         = readPTX("attn_fused_kv16")
 	attnFusedPTX             = readPTX("attn_fused")
+	attnFusedSKPTX           = readPTX("attn_fused_sk")
+	attnFusedSKKV16PTX       = readPTX("attn_fused_sk_kv16")
 	attnFusedVitPTX          = readPTX("attn_fused_vit")
 	attnImgPrefillPTX        = readPTX("attn_img_prefill")
 	decodeFAKV16PTX          = readPTX("decode_fa_kv16")
