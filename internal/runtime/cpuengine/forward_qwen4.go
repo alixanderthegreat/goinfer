@@ -16,6 +16,22 @@ func (m *Engine) qwen4MatVec(scr *DecodeScratch) qwen4.MatVec {
 	return func(w *linalg.WeightMat, x, dst []float32) { MatmulInto(scr.WS, m.Be, w, x, dst, 1) }
 }
 
+// walkOther runs an operation the per-token walker's switch leaves to it: qwen4_moe's hyper-connection, n-gram and QSA
+// steps; any other kind is not implemented on the CPU.
+func (m *Engine) walkOther(o *op, h []float32, scr *DecodeScratch, cache *Cache, lw *darch.LayerWeights, l, pos, pleID int) error {
+	switch o.Kind {
+	case program.OpHyper:
+		m.qwen4Hyper(o, h, scr, cache, lw, l)
+	case program.OpNgram:
+		return m.qwen4Ngram(o, scr, cache, lw, l, pleID)
+	case program.OpQSA:
+		copy(m.reg(o.Out, h, scr), m.qsaAttentionWith(o, m.reg(o.In, h, scr), lw, cache, l, pos))
+	default:
+		return fmt.Errorf("decoder: layer %d: operation %v is not implemented on the CPU's per-token walker", l, o.Kind)
+	}
+	return nil
+}
+
 // qwen4Hyper runs an opHyper on one position over the scratch's streams (scr.Q4): the first layer expands h into them, a
 // sublayer's input is their mix (with its injection weights kept), its output is injected back, and the last layer mixes them
 // into h for the head. The sublayer capture records each injected output as that sublayer's contribution.

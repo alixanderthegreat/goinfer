@@ -27,6 +27,14 @@ func checkQwen4(arch *darch.Architecture, st *embed.SafetensorsFile) error {
 	return err
 }
 
+// loadQwen4LayerThen loads layer i's qwen4_moe tensors (loadQwen4Layer), then the rest of the layer as the Qwen3.5 hybrid's.
+func (b *stBuild) loadQwen4LayerThen(i int) error {
+	if err := b.loadQwen4Layer(i, &b.w.Layers[i]); err != nil {
+		return err
+	}
+	return b.loadLayer(i)
+}
+
 // loadQwen4Layer loads layer i's qwen4_moe tensors beyond the Qwen3.5 hybrid's into lw.Qwen4: both hyper-connections, the QSA
 // indexer on an indexed layer, and the n-gram block on a PLE layer. The hyper-connections and the indexer norms stay f32; the
 // indexer and n-gram projections take the load's quantization.
@@ -133,8 +141,7 @@ func qwen4NgramTable(st *embed.SafetensorsFile, prefix string, rows, dim int) (*
 			names = append(names, fmt.Sprintf("%sshard_%d.weight", prefix, k))
 		}
 	}
-	counts := make([]int, len(names))
-	reads := make([]func(int, []float32) error, len(names))
+	shards := make([]archparts.NgramShard, len(names))
 	for i, n := range names {
 		t, err := st.Tensor(n)
 		if err != nil {
@@ -143,14 +150,11 @@ func qwen4NgramTable(st *embed.SafetensorsFile, prefix string, rows, dim int) (*
 		if len(t.Shape) != 2 || t.Shape[1] != dim {
 			return nil, fmt.Errorf("decoder(qwen4_moe): n-gram table %s is %v, want [rows %d]", n, t.Shape, dim)
 		}
-		counts[i] = t.Shape[0]
-		reads[i] = func(r int, dst []float32) error {
-			row, err := t.SubF32(r*dim, dim)
-			copy(dst, row)
-			return err
+		if shards[i], err = qwen4NgramShard(t); err != nil {
+			return nil, err
 		}
 	}
-	tbl, err := archparts.NewNgramTable(dim, counts, reads)
+	tbl, err := archparts.NewNgramTable(dim, shards)
 	if err != nil {
 		return nil, fmt.Errorf("decoder(qwen4_moe): %s: %w", prefix, err)
 	}
@@ -158,4 +162,20 @@ func qwen4NgramTable(st *embed.SafetensorsFile, prefix string, rows, dim int) (*
 		return nil, fmt.Errorf("decoder(qwen4_moe): the n-gram table %s holds %d rows, want %d", prefix, tbl.Rows(), rows)
 	}
 	return tbl, nil
+}
+
+// qwen4NgramShard views t's rows in place: f32 as floats, bf16 as its bit patterns. Any other dtype, or bf16 the file
+// leaves unaligned, is widened to f32 once.
+func qwen4NgramShard(t embed.Tensor) (archparts.NgramShard, error) {
+	switch t.DType {
+	case "F32":
+		v, err := t.Float32s()
+		return archparts.NgramShard{F32: v}, err
+	case "BF16":
+		if v, err := t.Uint16s(); err == nil {
+			return archparts.NgramShard{BF16: v}, nil
+		}
+	}
+	v, err := t.SubF32(0, t.Elements())
+	return archparts.NgramShard{F32: v}, err
 }

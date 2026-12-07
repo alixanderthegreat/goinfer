@@ -28,6 +28,15 @@ func (a *Architecture) NormForm() normForm {
 	return normRMS
 }
 
+// HeadNormForm is the final norm's form: NormForm's, except a copy on qwen4_moe, whose last layer's final hyper-connection
+// mixer stands in for the final norm.
+func (a *Architecture) HeadNormForm() normForm {
+	if a.Qwen4 != nil {
+		return program.NormCopy
+	}
+	return a.NormForm()
+}
+
 // LayerOps is one generic layer: the placement decides the order of norms, sublayers and residual adds.
 func (a *Architecture) LayerOps(l int, hasExperts bool) []op {
 	placement := a.normPlacementAt(l)

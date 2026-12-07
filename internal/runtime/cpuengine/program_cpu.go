@@ -8,7 +8,6 @@ import (
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/inkling2"
 	"github.com/townsendmerino/goinfer/internal/runtime/normact"
-	"github.com/townsendmerino/goinfer/internal/runtime/program"
 	"github.com/townsendmerino/goinfer/internal/runtime/rope"
 )
 
@@ -190,22 +189,15 @@ func (m *Engine) WalkToken(prog *layerProgram, h []float32, pleID int, cache *Ca
 				kp.LowerBound = o.KDA.LowerBound
 				copy(m.reg(o.Out, h, scr), kdaMixerStep(m.Be, m.reg(o.In, h, scr), lw.KDA, kp, arch.HiddenDim, o.KDA.Eps, cache.KDA[l]))
 				lastFFN = false
-			case program.OpHyper:
-				m.qwen4Hyper(o, h, scr, cache, lw, l)
-			case program.OpNgram:
-				if err := m.qwen4Ngram(o, scr, cache, lw, l, pleID); err != nil {
-					return nil, err
-				}
-			case program.OpQSA:
-				copy(m.reg(o.Out, h, scr), m.qsaAttentionWith(o, m.reg(o.In, h, scr), lw, cache, l, pos))
-				lastFFN = false
 			case opInkling2:
 				if ink == nil {
 					return nil, fmt.Errorf("decoder: layer %d: an Inkling 2 visit on a model without Inkling 2 geometry", l)
 				}
 				inkling2.Visit(inkling2Host{m.Be, cache, m.Pager}, arch, lw, o, cache.Ink[l], ink, l, pos, h)
 			default:
-				return nil, fmt.Errorf("decoder: layer %d: operation %v is not implemented on the CPU's per-token walker", l, o.Kind)
+				if err := m.walkOther(o, h, scr, cache, lw, l, pos, pleID); err != nil {
+					return nil, err
+				}
 			}
 			if cache.Cost != nil {
 				m.CountOp(cache, o, lw, l, t0)
@@ -215,11 +207,7 @@ func (m *Engine) WalkToken(prog *layerProgram, h []float32, pleID int, cache *Ca
 			activeHooks().G4TraceHidden(l, h)
 		}
 		if cache.Seams.SeamPlant != PlantCaptureEarly {
-			if arch.Qwen4 != nil { // the residual after a qwen4_moe layer is its streams
-				m.captureLayer(cache, l, scr.Q4.S)
-			} else {
-				m.captureLayer(cache, l, h)
-			}
+			m.captureLayer(cache, l, h)
 		}
 	}
 	inkling2.Final(arch, ink, h)
@@ -229,10 +217,13 @@ func (m *Engine) WalkToken(prog *layerProgram, h []float32, pleID int, cache *Ca
 	return h, nil
 }
 
-// captureLayer is the hidden-state seam the block drafters read: the residual AFTER layer l is complete (HF's
+// captureLayer is the hidden-state seam the block drafters read: the residual AFTER layer l is complete (qwen4_moe's streams) (HF's
 // output_hidden_states shifted by one: its index 0 is the embedding, ours is layer 0's output), copied, since later layers
 // mutate h.
 func (m *Engine) captureLayer(cache *Cache, l int, h []float32) {
+	if m.W.Arch.Qwen4 != nil { // the residual after a qwen4_moe layer is its streams
+		h = cache.Scr.Q4.S
+	}
 	for i, cl := range cache.CaptureLayers {
 		if cl == l {
 			cache.Captured[i] = append(cache.Captured[i][:0], h...)

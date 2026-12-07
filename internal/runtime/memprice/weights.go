@@ -256,6 +256,19 @@ func WeightBytesSplit(w *darch.Weights, in func([]byte) bool) (dense, mmapDense 
 			mmapExpertBytes = append(mmapExpertBytes, mmapFusedBytes)
 			expertCounts = append(expertCounts, len(mo.ExpertsGateUp))
 		}
+		if q := l.Qwen4; q != nil {
+			dense += qwen4HCBytes(&q.AttnHC, count) + qwen4HCBytes(&q.MLPHC, count) + F32SliceBytes(q.IndexQNorm, q.IndexKNorm)
+			count(&q.IndexQK)
+			// The n-gram table is not counted: the forward reads its few rows a token from the mapped file, never holding it.
+			if p := q.PLE; p != nil {
+				count(&p.KeyProj)
+				count(&p.ValueProj)
+				dense += F32SliceBytes(p.NormKey, p.NormQuery, p.NormConv, p.Conv)
+			}
+		}
+	}
+	if q := w.Qwen4; q != nil {
+		dense += qwen4HCBytes(&q.Final, count)
 	}
 	capAt := func(full []int64) func(slots int) int64 {
 		return func(slots int) int64 {
@@ -272,6 +285,14 @@ func WeightBytesSplit(w *darch.Weights, in func([]byte) bool) (dense, mmapDense 
 		}
 	}
 	return dense, mmapDense, capAt(fullExpertBytes), capAt(mmapExpertBytes)
+}
+
+// qwen4HCBytes counts a qwen4_moe hyper-connection's matrices with count and returns its norm's bytes.
+func qwen4HCBytes(hc *archparts.Qwen4HC, count func(*linalg.WeightMat)) int64 {
+	count(&hc.Down)
+	count(&hc.Up)
+	count(&hc.Inject)
+	return F32SliceBytes(hc.Norm)
 }
 
 // WeightBytesPaged returns w's total resident weight footprint with routed experts capped at slots per layer (0 = unpaged).

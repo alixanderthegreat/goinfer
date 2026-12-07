@@ -40,9 +40,6 @@ var loaderSkip = map[string]bool{
 
 var weightMatType = reflect.TypeFor[linalg.WeightMat]()
 
-// ngramTableType is qwen4_moe's n-gram table, which holds row readers, not rows: the walk hashes the rows it reads.
-var ngramTableType = reflect.TypeFor[archparts.NgramTable]()
-
 // identWalker accumulates the identities of one walk. kquant is the walked Weights' k-quant source table, keyed by the
 // int8 copy's data pointer; matched counts the entries a WeightMat claimed.
 type identWalker struct {
@@ -81,9 +78,6 @@ func checkIdentType(path string, t reflect.Type, seen map[reflect.Type]bool) {
 		return
 	}
 	seen[t] = true
-	if t == ngramTableType {
-		return
-	}
 	switch t.Kind() {
 	case reflect.Pointer:
 		if t.Elem().Kind() != reflect.Struct {
@@ -113,10 +107,6 @@ func loaderIdentityDigest(ids []tensorIdentity) string {
 }
 
 func (iw *identWalker) walk(path string, v reflect.Value) {
-	if v.Type() == ngramTableType {
-		iw.ngramTable(path, (*archparts.NgramTable)(unsafe.Pointer(v.UnsafeAddr())))
-		return
-	}
 	if v.Type() == weightMatType {
 		if v.IsZero() {
 			return
@@ -166,24 +156,6 @@ func (iw *identWalker) walk(path string, v reflect.Value) {
 		identBytes(h, v)
 		iw.add(path, "scalar", v.Kind().String(), h)
 	}
-}
-
-// ngramTable adds the table's identity: every row, read through the table as the forward reads it, in row order. The
-// shard boundaries are the loader's, so they are not in it.
-func (iw *identWalker) ngramTable(path string, t *archparts.NgramTable) {
-	if t.Rows() == 0 {
-		return
-	}
-	h := sha256.New()
-	row := make([]float32, t.Dim())
-	for r := range t.Rows() {
-		if err := t.Row(r, row); err != nil {
-			h.Write([]byte("err=" + err.Error()))
-			continue
-		}
-		identBytes(h, reflect.ValueOf(row))
-	}
-	iw.add(path, "ngram-table", fmt.Sprintf("%dx%d", t.Rows(), t.Dim()), h)
 }
 
 func (iw *identWalker) add(path, layout, shape string, h hash.Hash) {

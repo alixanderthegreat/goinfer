@@ -274,6 +274,9 @@ func TestProgram_P_plants(t *testing.T) {
 	}{
 		{"drop layer 0's second residual", func(_ *darch.Architecture, ops []op) ([]op, bool) {
 			idx := indexesOf(ops, opResidual)
+			if len(idx) == 0 { // qwen4_moe's hyper-connections inject in place of residual adds
+				return ops, false
+			}
 			i := idx[len(idx)-1] // the parallel block has one
 			if len(idx) > 1 {
 				i = idx[1]

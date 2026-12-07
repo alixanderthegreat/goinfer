@@ -86,7 +86,7 @@ func CPUStructBytes(w *darch.Weights) (dense, experts int64) {
 			continue // a later visit of an Inkling 2 loop layer shares the first visit's structs
 		}
 		l := &w.Layers[i]
-		dense += ptrSize(l.Delta) + ptrSize(l.QAttn) + ptrSize(l.ShortConv) + ptrSize(l.Mamba) + ptrSize(l.MLA) + ptrSize(l.KDA) + ptrSize(l.Gemma4MoE) + ptrSize(l.Inkling)
+		dense += ptrSize(l.Delta) + ptrSize(l.QAttn) + ptrSize(l.ShortConv) + ptrSize(l.Mamba) + ptrSize(l.MLA) + ptrSize(l.KDA) + ptrSize(l.Gemma4MoE) + ptrSize(l.Inkling) + ptrSize(l.Qwen4)
 		experts += int64(cap(l.Experts)) * int64(unsafe.Sizeof(archparts.ExpertWeights{}))
 		if mo := l.Gemma4MoE; mo != nil {
 			experts += int64(cap(mo.ExpertsGateUp)+cap(mo.ExpertsDown)) * int64(unsafe.Sizeof(linalg.WeightMat{}))

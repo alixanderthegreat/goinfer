@@ -2,6 +2,7 @@ package archparts
 
 import (
 	"fmt"
+	"math"
 	"sort"
 
 	"github.com/townsendmerino/aikit/linalg"
@@ -44,27 +45,35 @@ type Qwen4Weights struct {
 	Final Qwen4HC
 }
 
-// NgramTable reads rows of a hashed n-gram embedding table that is stored as row shards. Each shard's rows are read on demand
-// through its reader, so a table far larger than memory (a checkpoint's mapped shards) is never held as one slice. Row is
-// safe for concurrent use when every reader is.
+// NgramTable is a hashed n-gram embedding table stored as row shards, each a view of its checkpoint tensor's bytes (a mapped
+// file's, in place) as f32 or as bf16 bit patterns. Row widens one row on demand, so a table far larger than memory is never
+// held, or widened, as a whole. Row is safe for concurrent use.
 type NgramTable struct {
 	dim    int
-	starts []int // starts[i] is shard i's first row; starts[len(reads)] is the row count
-	reads  []func(row int, dst []float32) error
+	starts []int // starts[i] is shard i's first row; starts[len(shards)] is the row count
+	shards []NgramShard
 }
 
-// NewNgramTable is a table of dim-wide rows over shards holding rows[i] rows each, in order; reads[i] fills dst with row r of
-// shard i (0 ≤ r < rows[i]).
-func NewNgramTable(dim int, rows []int, reads []func(row int, dst []float32) error) (*NgramTable, error) {
-	if dim <= 0 || len(rows) == 0 || len(rows) != len(reads) {
-		return nil, fmt.Errorf("n-gram table: %d shards with %d readers at width %d", len(rows), len(reads), dim)
+// NgramShard is one shard's rows, row-major: F32 when the tensor is f32, else BF16's raw bit patterns.
+type NgramShard struct {
+	F32  []float32
+	BF16 []uint16
+}
+
+func (s *NgramShard) elems() int { return len(s.F32) + len(s.BF16) }
+
+// NewNgramTable is a table of dim-wide rows over shards, in order.
+func NewNgramTable(dim int, shards []NgramShard) (*NgramTable, error) {
+	if dim <= 0 || len(shards) == 0 {
+		return nil, fmt.Errorf("n-gram table: %d shards at width %d", len(shards), dim)
 	}
-	t := &NgramTable{dim: dim, starts: make([]int, len(rows)+1), reads: reads}
-	for i, n := range rows {
-		if n <= 0 {
-			return nil, fmt.Errorf("n-gram table: shard %d has %d rows", i, n)
+	t := &NgramTable{dim: dim, starts: make([]int, len(shards)+1), shards: shards}
+	for i := range shards {
+		n := shards[i].elems()
+		if n == 0 || n%dim != 0 || len(shards[i].F32) > 0 && len(shards[i].BF16) > 0 {
+			return nil, fmt.Errorf("n-gram table: shard %d holds %d values, not whole rows of %d in one type", i, n, dim)
 		}
-		t.starts[i+1] = t.starts[i] + n
+		t.starts[i+1] = t.starts[i] + n/dim
 	}
 	return t, nil
 }
@@ -86,5 +95,13 @@ func (t *NgramTable) Row(r int, dst []float32) error {
 		return fmt.Errorf("n-gram table: row %d of %d into %d floats (width %d)", r, t.Rows(), len(dst), t.dim)
 	}
 	i := sort.SearchInts(t.starts, r+1) - 1
-	return t.reads[i](r-t.starts[i], dst)
+	off := (r - t.starts[i]) * t.dim
+	if sh := &t.shards[i]; sh.F32 != nil {
+		copy(dst, sh.F32[off:off+t.dim])
+	} else {
+		for j, b := range sh.BF16[off : off+t.dim] {
+			dst[j] = math.Float32frombits(uint32(b) << 16)
+		}
+	}
+	return nil
 }

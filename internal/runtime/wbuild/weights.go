@@ -318,10 +318,8 @@ func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture,
 	if w.Embed, err = embedTable(mp(s.Embed), cfg.VocabSize); err != nil {
 		return nil, err
 	}
-	if s.FinalNorm != "" { // qwen4_moe has none: its final hyper-connection mixer feeds the head
-		if w.FinalNorm, err = st.TensorF32(mp(s.FinalNorm), hd); err != nil {
-			return nil, err
-		}
+	if w.FinalNorm, err = finalNormF32(st, s.FinalNorm, mp, hd); err != nil {
+		return nil, err
 	}
 	// LM head: a separate tensor when the family or checkpoint is untied, else the tied embedding serves as the head.
 	// Determined by tensor presence, so a checkpoint that ties despite its family default still loads. The head sits under
@@ -377,6 +375,15 @@ func mergeLoRAMat(lora LoRAMerger, name string, data []float32, fresh bool, out,
 		return nil, err
 	}
 	return data, nil
+}
+
+// finalNormF32 loads the final norm's [hd] weights from the tensor the schema names, under the prefix mp adds; nil when the
+// schema names none (qwen4_moe, whose final hyper-connection mixer feeds the head).
+func finalNormF32(st *embed.SafetensorsFile, name string, mp func(string) string, hd int) ([]float32, error) {
+	if name == "" {
+		return nil, nil
+	}
+	return st.TensorF32(mp(name), hd)
 }
 
 // refuseBuild is why BuildWeightsFromSafetensorsTo builds nothing for arch, nil when it builds: a qwen4_moe checkpoint whose

@@ -16,12 +16,9 @@ func buildProgram(a *darch.Architecture, experts func(l int) bool) *layerProgram
 	p := &layerProgram{
 		Embed: embedParams{Scale: a.EffectiveEmbedScale(), LearnedPos: a.LearnedPosEmbed, PLE: a.Gemma4 != nil && a.Gemma4.HiddenSizePerLayerInput > 0},
 		Head: headParams{
-			Norm: normParams{Slot: slotFinal, Form: a.NormForm(), Eps: a.NormEps, AddOne: a.RMSAddOne, Bias: true},
+			Norm: normParams{Slot: slotFinal, Form: a.HeadNormForm(), Eps: a.NormEps, AddOne: a.RMSAddOne, Bias: true},
 			Tied: a.TiedLMHead, Softcap: a.FinalLogitSoftcap, LogitScale: a.LogitScale,
 		},
-	}
-	if a.Qwen4 != nil { // the last layer's final hyper-connection mixer stands in for the final norm
-		p.Head.Norm = normParams{Slot: slotFinal, Form: normCopy}
 	}
 	p.Layers = make([][]op, a.NumLayers)
 	for l := range a.NumLayers {
