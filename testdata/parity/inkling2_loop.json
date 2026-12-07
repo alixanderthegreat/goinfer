@@ -17,7 +17,7 @@
     "scripts/inkling2/pin_tiny.py",
     "scripts/inkling2/convert_tiny.py"
   ],
-  "deps_hash": "sha256:31c4a294ca00873f51264d2b7212cc8fae9c1703ea820d2c48365c6104146959",
+  "deps_hash": "sha256:0fbf008b3b292a52d1283f0182f983e3a5961fff1d8df9fa6bfe02f33c06cb99",
   "status": "experimental",
   "validated_at": "3d272d8c",
   "date": "2026-11-26",
