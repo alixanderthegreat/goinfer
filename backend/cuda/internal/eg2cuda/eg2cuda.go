@@ -6,6 +6,8 @@
 package eg2cuda
 
 import (
+	"fmt"
+
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/towers"
 	"github.com/townsendmerino/goinfer/embeddinggemma2"
 )
@@ -72,4 +74,43 @@ func (a *Accel) ForwardEmbeds(x []float32, T int, keepLayers bool) ([]float32, [
 	return a.t.Forward(x, T, keepLayers)
 }
 
-var _ embeddinggemma2.Accelerator = (*Accel)(nil)
+// ForwardBatch runs many inputs in one pass (embeddinggemma2.BatchAccelerator): those the device's attention covers
+// packed into one tower forward, any other on the model's CPU forward alone. Each output is the input's projected last
+// hidden state, [len(ids[i]), embedding_dim], as Forward returns it.
+func (a *Accel) ForwardBatch(ids [][]int) ([][]float32, error) {
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("cuda: a batch of no inputs")
+	}
+	E := a.m.Config().EmbeddingDim
+	out := make([][]float32, len(ids))
+	var x []float32
+	var lens, on []int // the device's inputs: their lengths and their places in ids
+	for i, in := range ids {
+		xi, err := a.m.EmbedTokens(in)
+		if err != nil {
+			return nil, fmt.Errorf("input %d: %w", i, err)
+		}
+		if !a.t.OnDevice(len(in)) {
+			if out[i], _, err = a.m.ForwardEmbedsCPU(xi, len(in), false); err != nil {
+				return nil, fmt.Errorf("input %d: %w", i, err)
+			}
+			continue
+		}
+		x, lens, on = append(x, xi...), append(lens, len(in)), append(on, i)
+	}
+	if len(lens) == 0 {
+		return out, nil
+	}
+	h, err := a.t.ForwardBatch(x, lens)
+	if err != nil {
+		return nil, err
+	}
+	off := 0
+	for k, n := range lens {
+		out[on[k]] = h[off*E : (off+n)*E : (off+n)*E]
+		off += n
+	}
+	return out, nil
+}
+
+var _ embeddinggemma2.BatchAccelerator = (*Accel)(nil)

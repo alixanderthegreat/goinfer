@@ -67,6 +67,14 @@ func TestTiny_matchesCPU(t *testing.T) {
 	}
 }
 
+func eg2MaxDiff(a, b []float32) float64 {
+	d := 0.0
+	for i := range a {
+		d = math.Max(d, math.Abs(float64(a[i])-float64(b[i])))
+	}
+	return d
+}
+
 func eg2Cos(a, b []float32) float64 {
 	var dot, na, nb float64
 	for i := range a {

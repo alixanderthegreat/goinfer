@@ -162,23 +162,44 @@ func (a *EG2Tower) OnDevice(T int) bool { return !a.sliding || T <= a.cfg.Slidin
 // spliced in): the projected last hidden state [T, embedding_dim], and with keepLayers every layer's input and the last
 // layer's output, as embeddinggemma2's CPU forward returns them. An input that is not OnDevice is an error.
 func (a *EG2Tower) Forward(x0 []float32, T int, keepLayers bool) ([]float32, [][]float32, error) {
+	return a.forward(x0, []int{T}, keepLayers)
+}
+
+// ForwardBatch runs the encoder over several inputs in one pass: x0 holds their prepared input rows packed one after
+// another, lens[i] rows each, and the result is their projected last hidden states packed the same way. Every op but
+// attention works row by row over all the rows; attention and RoPE positions run within each input, so each input's
+// rows are what Forward returns for it alone. Every input must be OnDevice.
+func (a *EG2Tower) ForwardBatch(x0 []float32, lens []int) ([]float32, error) {
+	out, _, err := a.forward(x0, lens, false)
+	return out, err
+}
+
+func (a *EG2Tower) forward(x0 []float32, lens []int, keepLayers bool) ([]float32, [][]float32, error) {
 	c := a.cfg
 	H, I, P, L, E := c.Hidden, c.Intermediate, c.PLEDim, c.Layers, c.EmbeddingDim
+	T, maxT := 0, 0
+	for _, n := range lens {
+		if n <= 0 {
+			return nil, nil, fmt.Errorf("cuda: an input of %d rows", n)
+		}
+		if c.MaxPositions > 0 && n > c.MaxPositions {
+			return nil, nil, fmt.Errorf("cuda: %d positions, over max_position_embeddings %d", n, c.MaxPositions)
+		}
+		if !a.OnDevice(n) {
+			return nil, nil, fmt.Errorf("cuda: %d rows, past the sliding window (%d) this tower's attention covers", n, a.cfg.SlidingWindow)
+		}
+		T, maxT = T+n, max(maxT, n)
+	}
 	if T == 0 || len(x0) != T*H {
 		return nil, nil, fmt.Errorf("cuda: %d input values for %d rows of %d", len(x0), T, H)
-	}
-	if c.MaxPositions > 0 && T > c.MaxPositions {
-		return nil, nil, fmt.Errorf("cuda: %d positions, over max_position_embeddings %d", T, c.MaxPositions)
-	}
-	if !a.OnDevice(T) {
-		return nil, nil, fmt.Errorf("cuda: %d rows, past the sliding window (%d) this tower's attention covers", T, a.cfg.SlidingWindow)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
 		return nil, nil, fmt.Errorf("cuda: the EmbeddingGemma 2 accelerator is closed")
 	}
-	// The RoPE tables, [T, hd] with both halves, as tower_rope_half reads them, by (head dim, theta).
+	// The RoPE tables, [T, hd] with both halves, as tower_rope_half reads them, by (head dim, theta): each input's
+	// rows take positions 0..n-1 of its own.
 	type ropeKey struct {
 		hd    int
 		theta float64
@@ -187,8 +208,8 @@ func (a *EG2Tower) Forward(x0 []float32, T int, keepLayers bool) ([]float32, [][
 	for _, ly := range a.layers {
 		k := ropeKey{ly.w.HeadDim, ly.w.RopeTheta}
 		if _, ok := tables[k]; !ok {
-			cs, sn := a.rope(T, k.hd, k.theta)
-			tables[k] = [2][]float32{fullRope(cs, T, k.hd), fullRope(sn, T, k.hd)}
+			cs, sn := a.rope(maxT, k.hd, k.theta)
+			tables[k] = [2][]float32{packRope(fullRope(cs, maxT, k.hd), lens, k.hd), packRope(fullRope(sn, maxT, k.hd), lens, k.hd)}
 		}
 	}
 	var out []float32
@@ -268,8 +289,13 @@ func (a *EG2Tower) Forward(x0 []float32, T int, keepLayers bool) ([]float32, [][
 				o.gemm(v, sel, vw, T, qd, kvd)
 				kq, vq = kw, vw
 			}
-			if e := o.attention(q, kq, vq, ctx, T, c.Heads, hd, 1.0); e != nil {
-				return fmt.Errorf("layer %d: %w", li, e)
+			off := 0
+			for _, n := range lens {
+				b := off * qd * 4
+				if e := o.attention(q.At(b), kq.At(b), vq.At(b), ctx.At(b), n, c.Heads, hd, 1.0); e != nil {
+					return fmt.Errorf("layer %d: %w", li, e)
+				}
+				off += n
 			}
 			o.gemm(ctx, ly.o, ob, T, H, qd)
 			o.rms(ob, ly.postAttnNorm, ob, T, H, eps)
@@ -319,6 +345,19 @@ func fullRope(half []float32, T, hd int) []float32 {
 		row := half[t*h : (t+1)*h]
 		copy(out[t*hd:], row)
 		copy(out[t*hd+h:], row)
+	}
+	return out
+}
+
+// packRope lays a [maxT, hd] table out for inputs of lens rows packed one after another: each input's rows are the
+// table's first rows.
+func packRope(table []float32, lens []int, hd int) []float32 {
+	if len(lens) == 1 {
+		return table
+	}
+	var out []float32
+	for _, n := range lens {
+		out = append(out, table[:n*hd]...)
 	}
 	return out
 }
