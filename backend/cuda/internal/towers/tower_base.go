@@ -34,6 +34,7 @@ type towerOps struct {
 	err     error            // the first launch error of the current call
 	prof    *towerProf       // the per-class profile; nil in production (tower_prof.go)
 	ownAttn map[int]Pipeline // the tower's own fused attention by head dim (64, 72, 80); a head dim not in it takes aikit's kernel
+	segAttn map[int]segAttn  // the fused segmented, grouped-query attention by head dim (256, 512): attentionSegments
 
 	reqCh chan func() error
 	ackCh chan error
@@ -78,6 +79,14 @@ func newTowerOps(maxN int, ptx PTX) (t *towerOps, err error) {
 				return fmt.Errorf("cuda tower: pipeline tower_attn_hd%d: %w", hd, e)
 			}
 			t.ownAttn[hd] = p
+		}
+		t.segAttn = map[int]segAttn{}
+		for _, k := range []struct{ hd, bq int }{{256, 64}, {512, 32}} {
+			p, e := t.dev.NewComputePipeline(lib, fmt.Sprintf("tower_attn_seg_hd%d", k.hd))
+			if e != nil {
+				return fmt.Errorf("cuda tower: pipeline tower_attn_seg_hd%d: %w", k.hd, e)
+			}
+			t.segAttn[k.hd] = segAttn{p: p, bq: k.bq}
 		}
 		t.zeroBias = gpu.NewBufferOfOn(t.dev, mem.LineCompanion, make([]float32, max(maxN, 1)))
 		return nil
@@ -291,6 +300,38 @@ func (t *towerOps) attention(q, k, v, out Buffer, np, nH, hd int, scale float32)
 		return fmt.Errorf("cuda tower: %d patches exceed the attention kernel's shared-memory row (12288) and the head dim %d has no tiled kernel", np, hd)
 	}
 	t.launch(p, cfg, Arg(q), Arg(k), Arg(v), Arg(out), i32(int32(np)), i32(int32(nH)), i32(int32(hd)), f32v(scale))
+	return nil
+}
+
+// segAttn is one head dim's tower_attn_seg kernel and the query rows each of its blocks takes.
+type segAttn struct {
+	p  Pipeline
+	bq int
+}
+
+// hasSegAttn reports whether attentionSegments has a kernel at head dim hd.
+func (t *towerOps) hasSegAttn(hd int) bool {
+	_, ok := t.segAttn[hd]
+	return ok && !towerAttnAikit
+}
+
+// attentionSegments is bidirectional attention at the given scale within each of nSeg segments packed in one buffer, in one
+// launch: segs is a device int32 buffer of nSeg+1 row offsets, maxT the longest segment. q and out are [rows, nH*hd], k and v
+// [rows, nKV*hd] with nKV dividing nH (query head h reads kv head h/(nH/nKV)); no query sees another segment's keys. Only
+// the head dims hasSegAttn reports have a kernel (tower_base.cu's tower_attn_seg_hd*). The caller counts the profile's
+// FLOPs (profAttn per segment).
+func (t *towerOps) attentionSegments(q, k, v, out, segs Buffer, nSeg, maxT, nH, nKV, hd int, scale float32) error {
+	sa, ok := t.segAttn[hd]
+	if !ok {
+		return fmt.Errorf("cuda tower: no segmented attention kernel at head dim %d", hd)
+	}
+	if nSeg <= 0 || maxT <= 0 || nKV <= 0 || nH%nKV != 0 {
+		return fmt.Errorf("cuda tower: segmented attention over %d segments of up to %d rows, %d heads over %d kv heads", nSeg, maxT, nH, nKV)
+	}
+	t.cls(clsAttn)
+	cfg := LaunchConfig{GridX: uint32((maxT + sa.bq - 1) / sa.bq), GridY: uint32(nH), GridZ: uint32(nSeg), BlockX: 256, BlockY: 1, BlockZ: 1}
+	t.launch(sa.p, cfg, Arg(q), Arg(k), Arg(v), Arg(out), Arg(segs), i32(int32(nH)), i32(int32(nKV)), f32v(scale*1.4426950408889634),
+		i32(int32(towerAttnDefect)))
 	return nil
 }
 
