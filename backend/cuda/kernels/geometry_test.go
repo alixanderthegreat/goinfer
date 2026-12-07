@@ -10,10 +10,12 @@ import (
 // The names package cuda gives the launch geometry and the KV f16 converters, so the tests moved from there read as
 // they did.
 const (
-	faWarps       = launchgeom.FaWarps
-	faMaxRows     = launchgeom.FaMaxRows
-	attnFusedBM   = launchgeom.AttnFusedBM
-	attnFusedKPAD = launchgeom.AttnFusedKPAD
+	faWarps          = launchgeom.FaWarps
+	faMaxRows        = launchgeom.FaMaxRows
+	attnFusedBM      = launchgeom.AttnFusedBM
+	attnFusedKPAD    = launchgeom.AttnFusedKPAD
+	attnFusedThreads = launchgeom.AttnFusedThreads
+	attnFusedHD256BN = launchgeom.AttnFusedHD256BN
 )
 
 type faRun = launchgeom.FaRun

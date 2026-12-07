@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	gc "github.com/eitamring/gocudrv/cuda"
+
+	"github.com/townsendmerino/goinfer/backend/cuda/internal/launchgeom"
 )
 
 // The drivers of G1-K (see attn_digest_rig_test.go). Each case is one kernel at one shape, on fixed inputs, with the launch geometry the
@@ -25,6 +27,7 @@ var (
 	adFA       = [2]adMod{{"decode_fa", decodeFAPTX}, {"decode_fa_kv16", decodeFAKV16PTX}}
 	adFused    = [2]adMod{{"attn_fused", attnFusedPTX}, {"attn_fused_kv16", attnFusedKV16PTX}}
 	adFusedBM  = [2]adMod{{"attn_fused_bm", attnFusedBMPTX}, {"attn_fused_bm_kv16", attnFusedBMKV16PTX}}
+	adFusedSK  = [2]adMod{{"attn_fused_sk", attnFusedSKPTX}, {"attn_fused_sk_kv16", attnFusedSKKV16PTX}}
 	adBlock    = adMod{"attn_block", attnBlockPTX}
 	adImg      = adMod{"attn_img_prefill", attnImgPrefillPTX}
 	adMLA      = adMod{"mla", mlaPTX}
@@ -573,7 +576,8 @@ func adCasesFlash() []adCase {
 	return cs
 }
 
-// attn_fused_hd{64,128} and the six attn_fused_bm* tile variants: the tensor-core prefill kernels, head dimensions 64 and 128 only.
+// attn_fused_hd{64,128,256} and the six attn_fused_bm* tile variants: the tensor-core prefill kernels. The bm variants serve head
+// dimensions 64 and 128 only; hd 256 runs 64-row query tiles over attnFusedHD256BN-key tiles.
 func adCasesFused() []adCase {
 	type k struct {
 		name   string
@@ -588,6 +592,7 @@ func adCasesFused() []adCase {
 			k{fmt.Sprintf("attn_fused_bm32n32_hd%d", hd), adFusedBM, hd, 32, 32},
 			k{fmt.Sprintf("attn_fused_bm128_hd%d", hd), adFusedBM, hd, 128, 64})
 	}
+	ks = append(ks, k{"attn_fused_hd256", adFused, 256, attnFusedBM, attnFusedHD256BN})
 	var cs []adCase
 	for _, kk := range ks {
 		for kvi, m := range kk.mods {
@@ -596,8 +601,11 @@ func adCasesFused() []adCase {
 					for _, sink := range []bool{false, true} {
 						f16, startPos, M, hd := kvi == 1, sm[0], sm[1], kk.hd
 						nH, nKV := 4, 2
-						if hd == 128 {
+						switch hd {
+						case 128:
 							nH = 8
+						case 256:
+							nH, nKV = 8, 4
 						}
 						name, bm, bn := kk.name, kk.bm, kk.bn
 						cs = append(cs, adCase{name, fmt.Sprintf("%s/%s/s%d_m%d/%s/%s", name, adKVNames[kvi], startPos, M, adWindowText(window), adSinkText(sink)),
@@ -612,6 +620,60 @@ func adCasesFused() []adCase {
 								return [][]float32{r.read(ctx, M*nH*hd)}
 							}})
 					}
+				}
+			}
+		}
+	}
+	return cs
+}
+
+// adSKRows are the (startPos, M) rows attn_fused_sk_hd256 is driven at beyond adRows, whose few keys run one split: passes whose keys
+// split two, four, eight and six ways (the last over a partial query tile and an uneven last split).
+var adSKRows = [][2]int{{1000, 24}, {2000, 48}, {4000, 96}, {4500, 300}}
+
+// attn_fused_sk_hd256 and attn_sk_combine (attn_fused_sk.cu): the split-key hd256 prefill attention, with the splits, keys per split
+// and scratch the resident gives a pass (launchgeom.AttnSKSplits). One split normalises into ctx in place; more write partials that
+// attn_sk_combine folds into ctx, driven inside the case.
+func adCasesFusedSK() []adCase {
+	type row struct {
+		startPos, M int
+		windows     []int
+	}
+	var rows []row
+	for _, sm := range adRows {
+		rows = append(rows, row{sm[0], sm[1], []int{0, 100}})
+	}
+	for _, sm := range adSKRows {
+		rows = append(rows, row{sm[0], sm[1], []int{0, 100, 700}})
+	}
+	const hd, nH, nKV = 256, 8, 4
+	var cs []adCase
+	for kvi, m := range adFusedSK {
+		for _, rw := range rows {
+			for _, window := range rw.windows {
+				for _, sink := range []bool{false, true} {
+					f16, startPos, M := kvi == 1, rw.startPos, rw.M
+					keys := startPos + M
+					n := launchgeom.AttnSKSplits(M, keys, min(M*launchgeom.AttnSKMaxSplits, launchgeom.AttnSKRowSplits))
+					per := launchgeom.AttnSKKeysPerSplit(keys, n)
+					cs = append(cs, adCase{"attn_fused_sk_hd256", fmt.Sprintf("attn_fused_sk_hd256/%s/s%d_m%d/%s/%s", adKVNames[kvi], startPos, M, adWindowText(window), adSinkText(sink)),
+						func(r *adRig) [][]float32 {
+							kvDim, qDim := nKV*hd, nH*hd
+							q := r.f32(adRand(M*qDim, 101, 1))
+							kc, vc := r.kv(adRand(keys*kvDim, 102, 1), f16), r.kv(adRand(keys*kvDim, 103, 1), f16)
+							ctx := r.zeros(M * qDim)
+							shared := 2 * (attnFusedHD256BN*(hd+attnFusedKPAD) + hd*(attnFusedHD256BN+attnFusedKPAD))
+							cfg := adCfg(nH, (M+attnFusedBM-1)/attnFusedBM, n, attnFusedThreads, shared)
+							args := []gc.KernelArg{gc.Arg(q), kc, vc, r.kvt(keys), adI(nH), adI(nKV), adI(hd), adI(startPos), gc.ArgValue(adScale(hd)), adI(window), adI(M)}
+							if n == 1 {
+								r.launch(m, "attn_fused_sk_hd256", cfg, append(args, gc.Arg(ctx), gc.ArgDevicePtr(0), gc.ArgDevicePtr(0), adI(per), adSink(r, nH, sink))...)
+								return [][]float32{r.read(ctx, M*qDim)}
+							}
+							partO, partML := r.zeros(n*M*qDim), r.zeros(n*M*nH*2)
+							r.launch(m, "attn_fused_sk_hd256", cfg, append(args, gc.ArgDevicePtr(0), gc.Arg(partO), gc.Arg(partML), adI(per), adSink(r, nH, sink))...)
+							r.launch(m, "attn_sk_combine", adCfg(nH, M, 1, hd, 0), gc.Arg(partO), gc.Arg(partML), adI(n), adI(M), adI(nH), adI(hd), gc.Arg(ctx))
+							return [][]float32{r.read(ctx, M*qDim)}
+						}})
 				}
 			}
 		}
@@ -650,20 +712,21 @@ func adCasesMLA() []adCase {
 // adAllCases is every driven kernel at every shape, in a fixed order.
 func adAllCases() []adCase {
 	var cs []adCase
-	for _, f := range []func() []adCase{adCasesAttention, adCasesBatched, adCasesRagged, adCasesFlashRagged, adCasesSplitRagged, adCasesSplitKV, adCasesSplitKVRows, adCasesBlockAndImage, adCasesFlash, adCasesFused, adCasesMLA} {
+	for _, f := range []func() []adCase{adCasesAttention, adCasesBatched, adCasesRagged, adCasesFlashRagged, adCasesSplitRagged, adCasesSplitKV, adCasesSplitKVRows, adCasesBlockAndImage, adCasesFlash, adCasesFused, adCasesFusedSK, adCasesMLA} {
 		cs = append(cs, f()...)
 	}
 	return cs
 }
 
 // adDrivenKernels is the set of entry names the cases drive. The split-KV chain's other entries and the flash-decode combines are driven
-// inside their cases (the case key is the kernel that forms the score).
+// inside their cases (the case key is the kernel that forms the score), and so is attn_sk_combine, after attn_fused_sk_hd256.
 func adDrivenKernels(cs []adCase) map[string]bool {
 	out := map[string]bool{
 		// driven inside a chain case, after the score kernel that names it
 		"splitkv_softmax": true, "splitkv_vsum": true, "splitkv_vsum_partial": true, "splitkv_vsum_combine": true,
 		"splitkv_softmax_rows": true, "splitkv_vsum_rows": true, "splitkv_softmax_ragged": true, "splitkv_vsum_ragged": true,
 		"fa_combine": true, "fa_combine_rows": true, "fa_combine_ragged": true,
+		"attn_sk_combine": true,
 	}
 	for _, c := range cs {
 		out[c.kernel] = true

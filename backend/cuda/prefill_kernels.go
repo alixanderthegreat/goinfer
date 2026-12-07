@@ -283,17 +283,17 @@ func attnFusedShmem(hd int) uint32 {
 }
 
 // attnFusedHD256BN is attn_fused_hd256's key tile (its BNT).
-const attnFusedHD256BN = 32
+const attnFusedHD256BN = launchgeom.AttnFusedHD256BN
 
 // The split-key hd256 attention (attn_fused_sk.cu): a pass of at most attnSKMaxRows rows splits each tile's keys up to attnSKMaxSplits
 // ways, at least attnSKMinKeys keys a split, its partials held in a scratch of attnSKRowSplits rows x splits; a wider pass already fills
 // the device with (head, tile) blocks and runs one split, normalised in place. Measured on a 16 GB sm_120 card at 24 heads x hd 256 over
 // an int8 cache (TestAttnFusedSK_matchesFusedAndIsFaster): 8 splits are the fastest of 2, 4 and 8 at 48 and 256 rows from 2k to 45k keys.
 const (
-	attnSKMaxRows   = 512
-	attnSKMaxSplits = 8
-	attnSKMinKeys   = 512
-	attnSKRowSplits = 2048
+	attnSKMaxRows   = launchgeom.AttnSKMaxRows
+	attnSKMaxSplits = launchgeom.AttnSKMaxSplits
+	attnSKMinKeys   = launchgeom.AttnSKMinKeys
+	attnSKRowSplits = launchgeom.AttnSKRowSplits
 )
 
 // attnSKLoaded reports whether the split-key hd256 attention serves this model: its kernels loaded (while planning, as a build whose
@@ -316,15 +316,6 @@ func (r *cudaResident) attnSKScratchRows(M int) int {
 		return 0
 	}
 	return min(M*attnSKMaxSplits, attnSKRowSplits)
-}
-
-// attnSKSplits is the splits a pass of M rows whose last row attends keys keys takes, with room rows x splits of scratch: at most
-// attnSKMaxSplits, at least attnSKMinKeys keys each, and 1 (normalised in place) when the scratch has no room for two.
-func attnSKSplits(M, keys, room int) int {
-	if M <= 0 || room < 2*M {
-		return 1
-	}
-	return max(1, min(attnSKMaxSplits, room/M, keys/attnSKMinKeys))
 }
 
 // attnFusedFor returns the fused pipeline serving this head dim, or the zero Pipeline. hd 64, 128 and 256 are the three
@@ -632,8 +623,8 @@ func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst
 // argument list (ctx at 11, the sink at 12). One split writes ctx in place; more write partials that attn_sk_combine folds into ctx.
 func (p *prefillPass) attnSK256(l int, fcfg LaunchConfig, args []gpu.KernelArg, M, keys int) error {
 	r := p.r
-	n := attnSKSplits(M, keys, p.skRows)
-	per := ((keys+n-1)/n + attnFusedHD256BN - 1) / attnFusedHD256BN * attnFusedHD256BN
+	n := launchgeom.AttnSKSplits(M, keys, p.skRows)
+	per := launchgeom.AttnSKKeysPerSplit(keys, n)
 	ctx, sink := args[11], args[12]
 	a := slices.Clone(args[:11])
 	cfg := fcfg
