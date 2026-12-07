@@ -813,7 +813,7 @@ func TestCUDAStepRagged_scratchIsPriced(t *testing.T) {
 // non-final prefill chunk's heads nothing, so it returns M nil rows without allocating the logits block or launching anything.
 func TestBatchedHeadFull_noRowsTouchesNothing(t *testing.T) {
 	r := &cudaResident{}
-	outs, ids, err := r.batchedHeadFull(Buffer{}, Buffer{}, Buffer{}, 4, make([]stepRow, 4), 4)
+	outs, ids, err := r.batchedHeadFull(Buffer{}, Buffer{}, Buffer{}, Buffer{}, 4, make([]stepRow, 4), 4)
 	if err != nil || ids != nil || len(outs) != 4 || r.logitsBCap != 0 || r.headRows != 0 {
 		t.Fatalf("outs %d, ids %v, err %v, logits block %d rows, headed %d: want 4 nil rows and nothing allocated or launched", len(outs), ids, err, r.logitsBCap, r.headRows)
 	}

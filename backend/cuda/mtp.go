@@ -20,7 +20,8 @@ import (
 // cudaMTP is a checkpoint's NextN/MTP draft head (darch.MTPWeights) on a CUDA device. Its block runs as a one-layer resident built
 // from darch.Weights.MTPModel, on the device that holds the target's LM head, with its own K/V; eh_proj, the projection into the
 // block, runs there too and writes the block's input row straight into that resident's residual stream. The work of hidden width
-// (the three RMS norms of a step) stays on the host, where it costs microseconds: only the matrices run on the device.
+// (the three RMS norms of a step) stays on the host, where it costs microseconds: only the matrices run on the device. Beside a
+// W16A32 target the block runs W16A32 as well (buildState.admit), and eh_proj stays bf16 and reads the step's f32 row.
 //
 // A step pairs the hidden state at position p with the embedding of the token at p+1 and drafts the token at p+2 (darch.MTPWeights);
 // it runs at the head's position p+1, so the head's K/V lines up with the target's.
@@ -31,7 +32,7 @@ type cudaMTP struct {
 	eps float64
 
 	proj      cudaWQ // eh_proj: [hidden, 2*hidden]
-	in, q, sc Buffer // the step's normed concat, quantized for the projection
+	in, q, sc Buffer // the step's normed concat, and its int8 rows for the projection (q and sc unused under W16A32)
 	x         []float32
 
 	// extendRows' scratch for its batched projection, grown to the most rows seen.
@@ -42,9 +43,6 @@ type cudaMTP struct {
 // newCUDAMTP builds w's MTP head beside target, the resident holding the target's LM head: the head's block as a one-layer resident
 // on target's device that shares target's LM head, and eh_proj beside it. The head must close before target.
 func newCUDAMTP(w *darch.Weights, target *cudaResident) (*cudaMTP, error) {
-	if target.w16 {
-		return nil, errors.New("cuda mtp: the MTP head does not run on a bf16 resident (W16A32) yet; serve the model with MTP depth 0")
-	}
 	dev := target.part.dev
 	one := w.MTPModel()
 	if one == nil {
@@ -72,7 +70,11 @@ func newCUDAMTP(w *darch.Weights, target *cudaResident) (*cudaMTP, error) {
 
 	setupBefore := r.setupErr // r.upW records into r.setupErr rather than returning (AttachDrafter)
 	err = r.doOn(mem.LineCompanion, func() error {
-		pw, e := planWeight(&w.MTP.EHProj)
+		plan := planWeight
+		if r.w16 {
+			plan = planW16
+		}
+		pw, e := plan(&w.MTP.EHProj)
 		if e != nil {
 			return fmt.Errorf("cuda mtp: eh_proj: %w", e)
 		}
@@ -81,7 +83,10 @@ func newCUDAMTP(w *darch.Weights, target *cudaResident) (*cudaMTP, error) {
 		}
 		h.proj = r.upW(pw)
 		k := 2 * r.hidden
-		h.in, h.q, h.sc = r.af(k), r.ai(k/4), r.af(r.actScaleLen(k))
+		h.in = r.af(k)
+		if !r.w16 {
+			h.q, h.sc = r.ai(k/4), r.af(r.actScaleLen(k))
+		}
 		r.pk = nil
 		return r.stream.Sync()
 	})
@@ -132,6 +137,9 @@ func (h *cudaMTP) run(emb, hid []float32, pos int, head bool, next []float32) (i
 			if e := gpu.UploadPageableAsync(r.stream, h.in, in); e != nil {
 				return e
 			}
+			if r.w16 {
+				return r.gemvF(h.proj, h.in, ArgNull(), r.x, 0)
+			}
 			if e := r.launch(r.fQ, r.actCfg(256, 256*4, 2*n), Arg(h.in), gpu.ArgValue(int32(2*n)), Arg(h.q), Arg(h.sc)); e != nil {
 				return e
 			}
@@ -164,11 +172,12 @@ func (h *cudaMTP) run(emb, hid []float32, pos int, head bool, next []float32) (i
 // pairs embs[i] with hids[i], the hidden state at pos+i-1. The projection runs once over every row, and the block takes the rows as
 // a prefill (ResidualAll), so a prompt costs a few passes rather than a step per token. Under per-32 activations the batched
 // quantizer and the rows GEMV are prefill_g32.cu's, each bit-identical to the step's per row; a build without them, or a
-// projection kind they do not take, declines (errMTPRowsUnbatched) and the caller steps instead.
+// projection kind they do not take, declines (errMTPRowsUnbatched) and the caller steps instead. Under W16A32 the projection is
+// bGemmF's exact rows kernel over the f32 rows, each row the step's gemvF.
 func (h *cudaMTP) extendRows(embs, hids [][]float32, pos int) error {
 	r := h.r
 	n, m := r.hidden, len(embs)
-	if r.actG32 && (!r.prefillG32Ready || !batchableKind(h.proj.kind, true, r.w16)) {
+	if r.actG32 && (!r.prefillG32Ready || !batchableKind(h.proj.kind, true, false)) || r.w16 && !batchableKind(h.proj.kind, false, true) {
 		return errMTPRowsUnbatched
 	}
 	in := make([]float32, m*2*n)
@@ -182,20 +191,21 @@ func (h *cudaMTP) extendRows(embs, hids [][]float32, pos int) error {
 		if m > h.bCap {
 			if h.bCap > 0 { // release before growing, as the block drafter's FuseContext does
 				for _, b := range []Buffer{h.bIn, h.bQ, h.bSc, h.bOut} {
-					r.dev.ReleaseBuf(b)
+					if b != (Buffer{}) {
+						r.dev.ReleaseBuf(b)
+					}
 				}
 			}
-			h.bIn, h.bQ, h.bSc, h.bOut = r.af(m*2*n), r.ai(m*(2*n/4)), r.af(m*r.actScaleLen(2*n)), r.af(m*n)
+			h.bIn, h.bOut = r.af(m*2*n), r.af(m*n)
+			if !r.w16 {
+				h.bQ, h.bSc = r.ai(m*(2*n/4)), r.af(m*r.actScaleLen(2*n))
+			}
 			h.bCap = m
 		}
 		if e := gpu.Upload(h.bIn, in); e != nil {
 			return e
 		}
-		if e := r.launch(r.bQuant, LaunchConfig{GridX: uint32(m), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 4},
-			Arg(h.bIn), gpu.ArgValue(int32(2*n)), Arg(h.bQ), Arg(h.bSc), gpu.ArgValue(int32(m))); e != nil {
-			return e
-		}
-		if e := r.bGemvB(h.proj, h.bQ, h.bSc, ArgNull(), h.bOut, m, 0); e != nil {
+		if e := h.projectRows(m); e != nil {
 			return e
 		}
 		if e := r.stream.Sync(); e != nil {
@@ -225,11 +235,28 @@ func (h *cudaMTP) extendRows(embs, hids [][]float32, pos int) error {
 	return err
 }
 
+// projectRows is extendRows' eh_proj over the m rows in bIn, into bOut: bGemmF's exact rows kernel under W16A32 (outside a pass,
+// so the tensor-core GEMM's class is never taken), else the batched quantizer and bGemvB.
+func (h *cudaMTP) projectRows(m int) error {
+	r, k := h.r, 2*h.r.hidden
+	if r.w16 {
+		exact := r.forceExactKernels
+		r.forceExactKernels = true
+		defer func() { r.forceExactKernels = exact }()
+		return r.bGemmF(h.proj, h.bIn, ArgNull(), h.bOut, m, 0)
+	}
+	if e := r.launch(r.bQuant, LaunchConfig{GridX: uint32(m), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 4},
+		Arg(h.bIn), gpu.ArgValue(int32(k)), Arg(h.bQ), Arg(h.bSc), gpu.ArgValue(int32(m))); e != nil {
+		return e
+	}
+	return r.bGemvB(h.proj, h.bQ, h.bSc, ArgNull(), h.bOut, m, 0)
+}
+
 // mtpFastFillRows is the fewest rows a head fill takes the ordinary prompt class at: a prompt's, never a round's verified few.
 const mtpFastFillRows = 64
 
 // errMTPRowsUnbatched is extendRows declining a build its batched kernels do not serve.
-var errMTPRowsUnbatched = errors.New("cuda mtp: the per-32 batched kernels do not serve this head: the rows step one at a time")
+var errMTPRowsUnbatched = errors.New("cuda mtp: the batched kernels do not serve this head's projection: the rows step one at a time")
 
 // =============================================================================
 // The MTP head as the block-drafting loop's drafter (decoder/mtp.Drafter).

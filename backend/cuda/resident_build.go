@@ -301,7 +301,8 @@ func (s *buildState) admit() error {
 	s.inkP = inkP
 	s.sandwich, s.postOnly, s.qkNormWhole, s.layerNorm, s.parallelBlock = sandwich, postOnly, qkNormWhole, layerNorm, parallelBlock
 	s.logitScale, s.actG32 = logitScale, actG32
-	if s.w16 = m.Quant() == "bf16"; s.w16 {
+	// An MTP head's block beside a W16A32 target runs W16A32 too: it shares that target's bf16 LM head (newCUDAMTP).
+	if s.w16 = m.Quant() == "bf16" || s.headOf != nil && s.headOf.w16; s.w16 {
 		if why := s.w16Decline(); why != "" {
 			return decline(errors.New(why))
 		}
