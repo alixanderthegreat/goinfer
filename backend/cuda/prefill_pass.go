@@ -43,6 +43,7 @@ type prefillPass struct {
 	scratch []Buffer
 
 	xB, aqB, aScB       Buffer
+	xFB                 Buffer // W16A32: the normed f32 input rows [M, hidden] (w16NormRows)
 	qBb, kBb, vBb       Buffer
 	cctxB               Buffer
 	rag                 *raggedRows // a step's decode and verify rows for the ragged launches
@@ -162,6 +163,10 @@ func (p *prefillPass) allocScratch() error {
 	// [M, hidden] buffer, reused for both (the two uses are sequential).
 	if r.sandwich || r.postOnly || r.parallelBlock {
 		p.sbB = p.af(M * hidden)
+	}
+	if r.w16 {
+		p.xFB = p.af(M * hidden)
+		p.dnB.xF = p.xFB
 	}
 	p.residMN = uint32((M*hidden + 255) / 256)
 	return nil
@@ -329,47 +334,19 @@ func (p *prefillPass) stepDeltaNet(l int, Ly *cudaLayer) error {
 // stepAttn is the attention half: segA (input norm and quant, the Q/K/V GEMVs, the per-head norms), the rope, KV store and
 // attention (ordAttn, or a step's rows through decode's gap), then segB (ctx quant and the o-projection into the residual).
 func (p *prefillPass) stepAttn(l int, Ly *cudaLayer, g *prefillLayerGeom) error {
-	r, M, startPos, tail, rows, hidden, xB, aqB, aScB, qBb, kBb, vBb, cctxB, rag, cqB, cScB, dnB, sbB, residMN := p.r, p.M, p.startPos, p.tail, p.rows, p.hidden, p.xB, p.aqB, p.aScB, p.qBb, p.kBb, p.vBb, p.cctxB, p.rag, p.cqB, p.cScB, p.dnB, p.sbB, p.residMN
-	hd, nKV, qDim, qb, kb, vb := g.hd, g.nKV, g.qDim, g.qb, g.kb, g.vb
+	r, M, startPos, tail, rows, hidden, xB, qBb, kBb, vBb, cctxB, rag, cqB, cScB, dnB, sbB, residMN := p.r, p.M, p.startPos, p.tail, p.rows, p.hidden, p.xB, p.qBb, p.kBb, p.vBb, p.cctxB, p.rag, p.cqB, p.cScB, p.dnB, p.sbB, p.residMN
+	hd, nKV, qDim := g.hd, g.nKV, g.qDim
 	var t time.Time // the category timer (profTic): each step sets it before it reads it
 	// segA: input norm+quant (glue), then Q/K/V GEMVs. Category timers (r.prof) sync r.stream at
 	// each group boundary; nil in production, so the launch sequence is otherwise unchanged.
 	aw := &Ly.walk.Attn
-	t = r.profTic()
-	if e := r.emitInputNormB(aw.InputForm, xB, Ly.preNorm, hidden, aqB, aScB, M); e != nil {
-		return e
-	}
-	r.profToc(glueCat, t)
-	t = r.profTic()
-	if aw.Gated {
-		// attn_output_gate (qwen3_5 softmax layers): q_proj emits [query ‖ gate] per head at double
-		// width. Decode's split, one launch over all M rows: M rows are M·nH contiguous heads.
-		if e := r.bGemvB(Ly.q, aqB, aScB, qb, dnB.qg, M, 0); e != nil {
+	if r.w16 {
+		if e := p.w16AttnIn(Ly, g); e != nil {
 			return e
 		}
-		if e := r.launch(r.dnQSplit, g1cfg(M*qDim, 256),
-			Arg(dnB.qg), Arg(qBb), Arg(dnB.gate),
-			gpu.ArgValue(int32(M*qDim)), gpu.ArgValue(int32(hd))); e != nil {
-			return e
-		}
-	} else if e := r.bGemvB(Ly.q, aqB, aScB, qb, qBb, M, 0); e != nil {
+	} else if e := p.attnIn(Ly, g, aw); e != nil {
 		return e
 	}
-	if Ly.kvShared {
-		// No k_proj and no v_proj: K/V are the source layer's, already in the aliased cache.
-	} else if e := r.bGemvB(Ly.k, aqB, aScB, kb, kBb, M, 0); e != nil {
-		return e
-	} else if Ly.kEqV {
-		// K=V (Gemma 4 global layers): no v_proj. V is v_norm(the RAW pre-RoPE k_proj output), so copy the k projection into the
-		// V buffer and normalize it below, before rope_kv_batched rotates k, as segA's decode path does. kBb and vBb are [M,
-		// kvDim] row-major, so one contiguous copy of M*kvDim floats moves every row.
-		if e := r.copyF32(kBb, vBb, M*Ly.kvDim); e != nil {
-			return e
-		}
-	} else if e := r.bGemvB(Ly.v, aqB, aScB, vb, vBb, M, 0); e != nil {
-		return e
-	}
-	r.profToc(gemvCat, t)
 	// per-head Q/K RMSNorm BEFORE rope (Qwen3): in place on qBb/kBb, one block per (head,token).
 	// Bit-identical to the decode qk_norm applied per token (same f64 reduction, same addOne).
 	if aw.QKNorm {
@@ -438,6 +415,9 @@ func (p *prefillPass) stepAttn(l int, Ly *cudaLayer, g *prefillLayerGeom) error 
 			return e
 		}
 	}
+	if r.w16 {
+		return p.w16AttnOut(Ly)
+	}
 	if e := r.launch(r.bQuant, LaunchConfig{GridX: uint32(M), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 4},
 		Arg(cctxB), gpu.ArgValue(int32(qDim)), Arg(cqB), Arg(cScB), gpu.ArgValue(int32(M))); e != nil {
 		return e
@@ -459,6 +439,48 @@ func (p *prefillPass) stepAttn(l int, Ly *cudaLayer, g *prefillLayerGeom) error 
 			return e
 		}
 	} else if e := r.bGemvB(Ly.o, cqB, cScB, r.oBiasArg(Ly), xB, M, 1); e != nil {
+		return e
+	}
+	r.profToc(gemvCat, t)
+	return nil
+}
+
+// attnIn is stepAttn's input half on int8 activations: the input norm and quant, then the Q/K/V GEMVs.
+func (p *prefillPass) attnIn(Ly *cudaLayer, g *prefillLayerGeom, aw *program.AttentionWalk) error {
+	r, M, aqB, aScB := p.r, p.M, p.aqB, p.aScB
+	hd, qDim, qb, kb, vb := g.hd, g.qDim, g.qb, g.kb, g.vb
+	t := r.profTic()
+	if e := r.emitInputNormB(aw.InputForm, p.xB, Ly.preNorm, p.hidden, aqB, aScB, M); e != nil {
+		return e
+	}
+	r.profToc(glueCat, t)
+	t = r.profTic()
+	if aw.Gated {
+		// attn_output_gate (qwen3_5 softmax layers): q_proj emits [query ‖ gate] per head at double
+		// width. Decode's split, one launch over all M rows: M rows are M·nH contiguous heads.
+		if e := r.bGemvB(Ly.q, aqB, aScB, qb, p.dnB.qg, M, 0); e != nil {
+			return e
+		}
+		if e := r.launch(r.dnQSplit, g1cfg(M*qDim, 256),
+			Arg(p.dnB.qg), Arg(p.qBb), Arg(p.dnB.gate),
+			gpu.ArgValue(int32(M*qDim)), gpu.ArgValue(int32(hd))); e != nil {
+			return e
+		}
+	} else if e := r.bGemvB(Ly.q, aqB, aScB, qb, p.qBb, M, 0); e != nil {
+		return e
+	}
+	if Ly.kvShared {
+		// No k_proj and no v_proj: K/V are the source layer's, already in the aliased cache.
+	} else if e := r.bGemvB(Ly.k, aqB, aScB, kb, p.kBb, M, 0); e != nil {
+		return e
+	} else if Ly.kEqV {
+		// K=V (Gemma 4 global layers): no v_proj. V is v_norm(the RAW pre-RoPE k_proj output), so copy the k projection into the
+		// V buffer and normalize it below, before rope_kv_batched rotates k, as segA's decode path does. kBb and vBb are [M,
+		// kvDim] row-major, so one contiguous copy of M*kvDim floats moves every row.
+		if e := r.copyF32(p.kBb, p.vBb, M*Ly.kvDim); e != nil {
+			return e
+		}
+	} else if e := r.bGemvB(Ly.v, aqB, aScB, vb, p.vBb, M, 0); e != nil {
 		return e
 	}
 	r.profToc(gemvCat, t)
@@ -678,6 +700,9 @@ func (p *prefillPass) stepMoE(l int, Ly *cudaLayer) error {
 func (p *prefillPass) stepDenseFFN(l int, Ly *cudaLayer, g *prefillLayerGeom) error {
 	r, M, hidden, xB, aqB, aScB, mqB, mScB, gOb, uOb, dqB, dScB, sbB, residMN, pleB, pleGB := p.r, p.M, p.hidden, p.xB, p.aqB, p.aScB, p.mqB, p.mScB, p.gOb, p.uOb, p.dqB, p.dScB, p.sbB, p.residMN, p.pleB, p.pleGB
 	ffn := g.ffn
+	if r.w16 {
+		return p.w16FFN(Ly, ffn) // w16Decline admits no family with a PLE branch or a layer scalar
+	}
 	var t time.Time // the category timer (profTic): each step sets it before it reads it
 	fw := &Ly.walk.FFN
 	t = r.profTic()
@@ -858,10 +883,19 @@ func (p *prefillPass) tailLastRow() error {
 		if e := r.copyF32(xB.At(m*hidden*4), r.x, hidden); e != nil {
 			return e
 		}
-		if e := r.norm(r.x, r.finalNorm, r.aq, r.aSc); e != nil {
+		if r.w16 {
+			row, e := r.w16TailRow(tail == tailHiddenLast)
+			if e != nil {
+				return e
+			}
+			if row != nil {
+				p.outs[m] = row
+				continue
+			}
+		} else if e := r.norm(r.x, r.finalNorm, r.aq, r.aSc); e != nil {
 			return e
 		}
-		if tail == tailHiddenLast {
+		if !r.w16 && tail == tailHiddenLast {
 			// No head dispatch: r.aq/r.aSc (just written by the norm above) already hold what the head would read, the quantized
 			// post-final-norm hidden state. Download and dequantize it instead.
 			if e := r.stream.Sync(); e != nil {
@@ -887,7 +921,9 @@ func (p *prefillPass) tailLastRow() error {
 			p.outs[m] = row
 			continue
 		}
-		if e := r.doG(r.lmW, r.aq, r.aSc, ArgNull(), r.logits, 0); e != nil {
+		if r.w16 {
+			// w16TailRow left the logits in r.logits
+		} else if e := r.doG(r.lmW, r.aq, r.aSc, ArgNull(), r.logits, 0); e != nil {
 			return e
 		}
 		if rows != nil && rows[m].draw != nil {

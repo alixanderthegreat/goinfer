@@ -476,8 +476,8 @@ func TestQwen35BF16Resident_matchesCPU(t *testing.T) {
 	if slackMax := int64(weightAlign) * 32 * int64(len(r.layers)+1); s.size < plan || s.size-plan > slackMax {
 		t.Errorf("arena %d bytes against the plan's %d: more than the alignment of every buffer (%d) apart", s.size, plan, slackMax)
 	}
-	if batched, why := r.PrefillPath(); batched || !strings.Contains(why, "bf16") {
-		t.Errorf("PrefillPath = %v %q, want the sequential path naming bf16", batched, why)
+	if batched, why := r.PrefillPath(); !batched || !strings.Contains(why, "bf16") {
+		t.Errorf("PrefillPath = %v %q, want the batched path naming its bf16 weight term", batched, why)
 	}
 
 	mCPU, err := decoder.Load(path, decoder.Options{Backend: "cpu", Quant: "bf16"})
@@ -566,5 +566,154 @@ func TestQwen35BF16Resident_declinesElsewhere(t *testing.T) {
 	}
 	if _, err := newCUDAMTP(mq.Weights(), r); err == nil || !strings.Contains(err.Error(), "bf16") {
 		t.Errorf("the MTP head on a bf16 resident: err %v, want a decline naming bf16", err)
+	}
+}
+
+// W16A32's batched prefill against the per-token path on the same resident (the synthetic Qwen3.5 BF16 GGUF): the logits after a
+// 200-token prompt and the next 32 greedy tokens with their logits. The exact class (the fast levers off) runs the rows kernels,
+// each row bit-identical to decode, and must reproduce the per-token path bit for bit. The fast class (the floor lowered to 0 so
+// the tiny prompt takes it) runs gemm_bf16f32_tc80, which rounds the activations to bf16: the bars are worst cosine >=
+// qwen35BF16TCMinCos, worst max|diff|/max|logit| <= qwen35BF16TCMaxRel, every greedy token equal, and it must differ from the
+// per-token bits somewhere, or the arm did not run the tensor cores.
+
+const (
+	qwen35BF16TCMinCos = 0.9999
+	qwen35BF16TCMaxRel = 1e-2
+)
+
+func TestQwen35BF16Prefill_matchesPerToken(t *testing.T) {
+	requireCUDADevice(t)
+	path := qwen35BF16Fixture(t)
+	const promptLen, decode = 200, 32
+	for _, arm := range []struct {
+		name  string
+		knobs decoder.Knobs
+		exact bool
+	}{
+		{"exact", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"}, true},
+		{"tc80", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL_FLOOR": "0"}, false},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			m, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: "bf16", Knobs: &arm.knobs})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			r, ok := m.ResidentForwardForTest().(*cudaResident)
+			if !ok {
+				t.Fatalf("not resident: %s", m.ResidentDecline())
+			}
+			if batched, why := r.PrefillPath(); !batched || !strings.Contains(why, "bf16") {
+				t.Fatalf("PrefillPath = %v %q, want the batched path naming its bf16 weight term", batched, why)
+			}
+			if !arm.exact && r.fBF16TC == (Pipeline{}) {
+				t.Skip("gemm_bf16f32_tc80 did not load here (a device below sm_80)")
+			}
+			_, _, _, _, _, _, vocab := m.Dims()
+			embs := make([][]float32, promptLen)
+			for i := range embs {
+				embs[i] = m.EmbedResidentForTest((i*131 + 7) % vocab)
+			}
+			// run is one prompt and greedy continuation: the prompt by prefill (batched) or by Forward per token.
+			run := func(batched bool) (last []float32, ids []int, logits [][]float32) {
+				r.Reset()
+				if batched {
+					l, err := r.PrefillLast(context.Background(), embs, 0)
+					if err != nil {
+						t.Fatalf("prefill: %v", err)
+					}
+					last = slices.Clone(l)
+				} else {
+					for i, e := range embs {
+						l, err := r.Forward(e, i)
+						if err != nil {
+							t.Fatalf("forward[%d]: %v", i, err)
+						}
+						last = slices.Clone(l)
+					}
+				}
+				cur := last
+				for j := range decode {
+					id := argmaxF32(cur)
+					ids = append(ids, id)
+					l, err := r.Forward(m.EmbedResidentForTest(id), promptLen+j)
+					if err != nil {
+						t.Fatalf("decode[%d]: %v", j, err)
+					}
+					cur = slices.Clone(l)
+					logits = append(logits, cur)
+				}
+				return last, ids, logits
+			}
+			refLast, refIDs, refLogits := run(false)
+			gotLast, gotIDs, gotLogits := run(true)
+			worstCos, worstRel, bitDiff := 1.0, 0.0, 0
+			for i, pair := range append([][2][]float32{{refLast, gotLast}}, func() (ps [][2][]float32) {
+				for j := range refLogits {
+					ps = append(ps, [2][]float32{refLogits[j], gotLogits[j]})
+				}
+				return ps
+			}()...) {
+				cos, maxAbs := cosF32(pair[0], pair[1])
+				var maxRef float64
+				for k, v := range pair[0] {
+					maxRef = max(maxRef, math.Abs(float64(v)))
+					if math.Float32bits(v) != math.Float32bits(pair[1][k]) {
+						bitDiff++
+					}
+				}
+				worstCos, worstRel = min(worstCos, cos), max(worstRel, maxAbs/maxRef)
+				if i == 0 {
+					t.Logf("%s: logits after the %d-token prompt, batched vs per-token: cosine %.9f, max|diff|/max|logit| %.3g", arm.name, promptLen, cos, maxAbs/maxRef)
+				}
+			}
+			t.Logf("%s: over the prompt's last logits and %d greedy steps: worst cosine %.9f, worst relative %.3g, %d logits not bit-equal; greedy tokens equal %v",
+				arm.name, decode, worstCos, worstRel, bitDiff, slices.Equal(refIDs, gotIDs))
+			if !slices.Equal(refIDs, gotIDs) {
+				t.Errorf("%s: greedy tokens after the batched prefill differ from the per-token path:\n batched   %v\n per-token %v", arm.name, gotIDs, refIDs)
+			}
+			if arm.exact {
+				if bitDiff != 0 {
+					t.Errorf("exact: %d logits differ from the per-token path's bits; the exact class must reproduce it", bitDiff)
+				}
+				return
+			}
+			if worstCos < qwen35BF16TCMinCos || worstRel > qwen35BF16TCMaxRel {
+				t.Errorf("tc80: worst cosine %.9f (bar %g), worst relative %.3g (bar %g)", worstCos, qwen35BF16TCMinCos, worstRel, qwen35BF16TCMaxRel)
+			}
+			if bitDiff == 0 {
+				t.Error("tc80: every logit equals the per-token path's bits, so the pass did not run the tensor-core GEMM")
+			}
+		})
+	}
+}
+
+// TestLayerSplit_headOnLastRangeOnly: a layer split plans the LM head on its last range only (layerPart.holdsHead), which runs it;
+// an earlier range plans none, so its device holds no copy, and the split's fit check (walkWeightBuffers over the plan) prices
+// none. A whole-model build plans it. Planning only: no device is opened.
+func TestLayerSplit_headOnLastRangeOnly(t *testing.T) {
+	m, err := decoder.Load(qwen35BF16Fixture(t), decoder.Options{Backend: "cpu", Quant: "bf16"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	_, _, _, _, _, _, vocab := m.Dims()
+	for _, c := range []struct {
+		part layerPart
+		head bool
+	}{{layerPart{}, true}, {layerPart{lo: 0, hi: 2, dev: 0}, false}, {layerPart{lo: 2, hi: 4, dev: 1}, true}} {
+		s := &buildState{m: m, part: c.part, plans: true}
+		if e := s.admit(); e != nil {
+			t.Fatalf("range %+v: admit: %v", c.part, e)
+		}
+		if e := s.planLayers(); e != nil {
+			t.Fatalf("range %+v: plan: %v", c.part, e)
+		}
+		var headBytes int64
+		walkWeightBuffers(s.hlm, func(n int64, _ bool) { headBytes += n })
+		t.Logf("range %+v: head planned %v, %d bytes", c.part, s.hlm.N > 0, headBytes)
+		if got := s.hlm.N > 0; got != c.head || (c.head && (s.hlm.N != vocab || headBytes == 0)) || (!c.head && headBytes != 0) {
+			t.Errorf("range %+v: head planned %v (%d rows, %d bytes), want %v", c.part, got, s.hlm.N, headBytes, c.head)
+		}
 	}
 }

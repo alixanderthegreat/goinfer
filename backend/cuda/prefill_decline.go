@@ -175,13 +175,14 @@ func nonBatchableKind(Ly *cudaLayer, actG32 bool) string {
 	return ""
 }
 
-// batchableKind reports whether bGemvRows has a batched GEMV for a weight of this kind: int4 and int8 under per-vector
-// activations, the q4k lane's Q4_K, Q5_K, Q6_K, IQ3_S and int8 under per-32 (prefill_g32.cu has no int4 twin).
+// batchableKind reports whether a pass has a batched projection for a weight of this kind: bGemvRows' int4 and int8 under
+// per-vector activations, the q4k lane's Q4_K, Q5_K, Q6_K, IQ3_S and int8 under per-32 (prefill_g32.cu has no int4 twin), and a
+// W16A32 load's bf16 and f32 (bGemmF).
 func batchableKind(kind string, actG32 bool) bool {
 	if actG32 {
 		return kind == "q4k" || kind == "q5k" || kind == "q6k" || kind == "iq3s" || kind == "int8"
 	}
-	return kind == "int4" || kind == "int8"
+	return kind == "int4" || kind == "int8" || kind == "bf16" || kind == "f32"
 }
 
 // PrefillPath (decoder.PrefillPathReporter) answers at load, before a request is served, whether this model gets the
@@ -191,8 +192,8 @@ func (r *cudaResident) PrefillPath() (bool, string) {
 	if err == nil {
 		// Say rows per pass, not "one pass": the report is read as a promise about how a long prompt is ingested, and a prompt
 		// past the chunk width is several weight-stationary passes (TestPrefillChunked_bitIdentical).
-		return true, fmt.Sprintf("batched (weight-stationary CUDA passes of up to %d rows)%s",
-			r.prefillPassRows(), r.fusedAttnNote())
+		return true, fmt.Sprintf("batched (weight-stationary CUDA passes of up to %d rows)%s%s",
+			r.prefillPassRows(), r.fusedAttnNote(), r.w16GemmNote())
 	}
 	// Detail without the wrapped sentinel, which says nothing a user can act on.
 	detail := strings.TrimPrefix(strings.TrimSuffix(err.Error(), ": "+errPrefillDeclined.Error()), "cuda prefill: ")
@@ -204,9 +205,6 @@ func (r *cudaResident) PrefillPath() (bool, string) {
 	}
 	if len(r.layers) > 0 {
 		if k := nonBatchableKind(&r.layers[0], r.actG32); k != "" {
-			if r.w16 {
-				return false, "sequential — bf16 weights (W16A32) have no batched prefill GEMM yet, so a prompt runs one forward per token (slower TTFT)"
-			}
 			if r.actG32 {
 				return false, fmt.Sprintf("sequential — batched prefill under per-32 activations needs Q4_K, Q5_K, Q6_K or int8 projections (%s weights) (slower TTFT: one forward per prompt token)", k)
 			}

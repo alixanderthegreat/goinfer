@@ -314,6 +314,18 @@ var gemvW4F32PTX []byte
 //go:embed testdata/gemv_bf16.ptx
 var gemvBF16PTX []byte
 
+// gemvBF16RowsPTX: gemv_bf16f32_rows and gemv_f32f32_rows, the batched prefill's exact W16A32 projections, each row bit-identical
+// to gemv_bf16.cu's kernel. See cuda/gemv_bf16_rows.cu.
+//
+//go:embed testdata/gemv_bf16_rows.ptx
+var gemvBF16RowsPTX []byte
+
+// gemmBF16TC80PTX: gemm_bf16f32_tc80, the batched prefill's fast W16A32 projection on the tensor cores (activations rounded to
+// bf16, f32 accumulation). compute_80 PTX: an older device fails to load it and keeps the rows kernel. See cuda/gemm_bf16_tc80.cu.
+//
+//go:embed testdata/gemm_bf16_tc80.ptx
+var gemmBF16TC80PTX []byte
+
 // fusedQKVPTX: the fused QKV super-kernel: rmsnorm+quant folded into the Q/K/V GEMV by redundant per-block recompute, removing
 // a GridX:1 glue kernel and 3 launches.
 //

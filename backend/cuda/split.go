@@ -34,6 +34,10 @@ type layerPart struct {
 
 func (p layerPart) split() bool { return p.hi > 0 }
 
+// holdsHead reports whether this build uploads the LM head: the whole model, or a split's last range (the one the head runs on:
+// splitResident.last). An earlier range only hands its residual rows on.
+func (p layerPart) holdsHead(nLayers int) bool { return !p.split() || p.hi == nLayers }
+
 // admit checks that the model can be split at this range: the range lies inside the model, and no feature reaches across a range
 // boundary. Gemma 4's per-layer embeddings feed every layer from the embedding row, and its KV-shared layers read another layer's
 // cache; both would need state carried between devices, so both decline.
