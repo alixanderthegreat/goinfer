@@ -447,10 +447,10 @@ func (p *prefillPass) stepAttn(l int, Ly *cudaLayer, g *prefillLayerGeom) error 
 
 // attnIn is stepAttn's input half on int8 activations: the input norm and quant, then the Q/K/V GEMVs.
 func (p *prefillPass) attnIn(Ly *cudaLayer, g *prefillLayerGeom, aw *program.AttentionWalk) error {
-	r, M, hidden, xB, aqB, aScB, qBb, kBb, vBb, dnB := p.r, p.M, p.hidden, p.xB, p.aqB, p.aScB, p.qBb, p.kBb, p.vBb, p.dnB
+	r, M, aqB, aScB := p.r, p.M, p.aqB, p.aScB
 	hd, qDim, qb, kb, vb := g.hd, g.qDim, g.qb, g.kb, g.vb
 	t := r.profTic()
-	if e := r.emitInputNormB(aw.InputForm, xB, Ly.preNorm, hidden, aqB, aScB, M); e != nil {
+	if e := r.emitInputNormB(aw.InputForm, p.xB, Ly.preNorm, p.hidden, aqB, aScB, M); e != nil {
 		return e
 	}
 	r.profToc(glueCat, t)
@@ -458,29 +458,29 @@ func (p *prefillPass) attnIn(Ly *cudaLayer, g *prefillLayerGeom, aw *program.Att
 	if aw.Gated {
 		// attn_output_gate (qwen3_5 softmax layers): q_proj emits [query ‖ gate] per head at double
 		// width. Decode's split, one launch over all M rows: M rows are M·nH contiguous heads.
-		if e := r.bGemvB(Ly.q, aqB, aScB, qb, dnB.qg, M, 0); e != nil {
+		if e := r.bGemvB(Ly.q, aqB, aScB, qb, p.dnB.qg, M, 0); e != nil {
 			return e
 		}
 		if e := r.launch(r.dnQSplit, g1cfg(M*qDim, 256),
-			Arg(dnB.qg), Arg(qBb), Arg(dnB.gate),
+			Arg(p.dnB.qg), Arg(p.qBb), Arg(p.dnB.gate),
 			gpu.ArgValue(int32(M*qDim)), gpu.ArgValue(int32(hd))); e != nil {
 			return e
 		}
-	} else if e := r.bGemvB(Ly.q, aqB, aScB, qb, qBb, M, 0); e != nil {
+	} else if e := r.bGemvB(Ly.q, aqB, aScB, qb, p.qBb, M, 0); e != nil {
 		return e
 	}
 	if Ly.kvShared {
 		// No k_proj and no v_proj: K/V are the source layer's, already in the aliased cache.
-	} else if e := r.bGemvB(Ly.k, aqB, aScB, kb, kBb, M, 0); e != nil {
+	} else if e := r.bGemvB(Ly.k, aqB, aScB, kb, p.kBb, M, 0); e != nil {
 		return e
 	} else if Ly.kEqV {
 		// K=V (Gemma 4 global layers): no v_proj. V is v_norm(the RAW pre-RoPE k_proj output), so copy the k projection into the
 		// V buffer and normalize it below, before rope_kv_batched rotates k, as segA's decode path does. kBb and vBb are [M,
 		// kvDim] row-major, so one contiguous copy of M*kvDim floats moves every row.
-		if e := r.copyF32(kBb, vBb, M*Ly.kvDim); e != nil {
+		if e := r.copyF32(p.kBb, p.vBb, M*Ly.kvDim); e != nil {
 			return e
 		}
-	} else if e := r.bGemvB(Ly.v, aqB, aScB, vb, vBb, M, 0); e != nil {
+	} else if e := r.bGemvB(Ly.v, aqB, aScB, vb, p.vBb, M, 0); e != nil {
 		return e
 	}
 	r.profToc(gemvCat, t)
