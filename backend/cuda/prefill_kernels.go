@@ -49,7 +49,7 @@ func fastPrefillEnabled(v string) (attn, gemm bool) {
 //
 // Buffers are allocated lazily here because af/ai need r.dev's context current, which holds on the executor thread this
 // runs on. They are sized to M and reused; a wider block releases the old ones and reallocates.
-func (r *cudaResident) batchedHeadArgmax(xB, aqB, aScB Buffer, M int, out *[]int) error {
+func (r *cudaResident) batchedHeadArgmax(xB, aqB, aScB, xFB Buffer, M int, out *[]int) error {
 	defer r.onLine(mem.LineScratch)()
 	if M > r.logitsBCap {
 		// Release before growing: abandoning the old buffer to the device ledger would strand each shorter prompt's M x vocab
@@ -62,12 +62,8 @@ func (r *cudaResident) batchedHeadArgmax(xB, aqB, aScB Buffer, M int, out *[]int
 		r.logitsBIdx = r.ai(M)
 		r.logitsBCap = M
 	}
-	// Batched final norm + quant over all M rows, exactly as the layer loop norms its input.
-	if e := r.bNormB(xB, r.finalNorm, r.hidden, aqB, aScB, M); e != nil {
-		return e
-	}
 	// ONE head GEMV for all M rows: the weights are read once instead of M times.
-	if e := r.bGemvB(r.lmW, aqB, aScB, ArgNull(), r.logitsB, M, 0); e != nil {
+	if e := r.headGemv(xB, aqB, aScB, xFB, M); e != nil {
 		return e
 	}
 	// The argmax is taken on the device (argmax_rows) and M ints come back, not M x vocab logits to the host
@@ -90,7 +86,7 @@ func (r *cudaResident) batchedHeadArgmax(xB, aqB, aScB Buffer, M int, out *[]int
 // other row is downloaded to the pinned host buffer (r.logitsPinned/r.logitsHost) one at a time. The rows it returns are
 // raw head output: prefillCore applies the softcap and logit scale to every logits row after the job. Rows before from (a
 // ragged step's prefill chunk, raggedChunk.headFrom) are not headed and come back nil.
-func (r *cudaResident) batchedHeadFull(xB, aqB, aScB Buffer, M int, rows []stepRow, from int) (outs [][]float32, ids []int, err error) {
+func (r *cudaResident) batchedHeadFull(xB, aqB, aScB, xFB Buffer, M int, rows []stepRow, from int) (outs [][]float32, ids []int, err error) {
 	n := M - from
 	if n <= 0 {
 		return make([][]float32, M), nil, nil // a step of a non-final chunk alone: no row is read
@@ -105,10 +101,7 @@ func (r *cudaResident) batchedHeadFull(xB, aqB, aScB Buffer, M int, rows []stepR
 		r.logitsBIdx = r.ai(n)
 		r.logitsBCap = n
 	}
-	if e := r.bNormB(xB.At(from*r.hidden*4), r.finalNorm, r.hidden, aqB, aScB, n); e != nil {
-		return nil, nil, e
-	}
-	if e := r.bGemvB(r.lmW, aqB, aScB, ArgNull(), r.logitsB, n, 0); e != nil {
+	if e := r.headGemv(xB.At(from*r.hidden*4), aqB, aScB, xFB, n); e != nil {
 		return nil, nil, e
 	}
 	r.headRows += n
@@ -140,6 +133,25 @@ func (r *cudaResident) batchedHeadFull(xB, aqB, aScB Buffer, M int, rows []stepR
 		outs[m] = slices.Clone(r.logitsHost)
 	}
 	return outs, ids, r.launchErr
+}
+
+// headGemv is the batched heads' final norm and LM head over n rows of xB into logitsB: the norm and int8 quantization over all
+// rows, exactly as the layer loop norms its input, then bGemvB; under W16A32 the rows copied into xFB and normed there in f32, then
+// bGemmF, each row headLogits' normInto and gemvF.
+func (r *cudaResident) headGemv(xB, aqB, aScB, xFB Buffer, n int) error {
+	if r.w16 {
+		if e := r.copyF32(xB, xFB, n*r.hidden); e != nil {
+			return e
+		}
+		if e := r.bNormF32B(xFB, r.finalNorm, r.hidden, n); e != nil {
+			return e
+		}
+		return r.bGemmF(r.lmW, xFB, ArgNull(), r.logitsB, n, 0)
+	}
+	if e := r.bNormB(xB, r.finalNorm, r.hidden, aqB, aScB, n); e != nil {
+		return e
+	}
+	return r.bGemvB(r.lmW, aqB, aScB, ArgNull(), r.logitsB, n, 0)
 }
 
 // attnTempRows returns rope_kv_batched's per-row query-scale table for rows at positions [startPos, startPos+M): each

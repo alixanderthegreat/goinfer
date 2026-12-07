@@ -855,7 +855,7 @@ func (p *prefillPass) tailResidualAll() error {
 
 // tailAllArgmax ends a tailAllArgmax pass: the batched head's argmax of every row (batchedHeadArgmax).
 func (p *prefillPass) tailAllArgmax() error {
-	return p.r.batchedHeadArgmax(p.xB, p.aqB, p.aScB, p.M, &p.ids)
+	return p.r.batchedHeadArgmax(p.xB, p.aqB, p.aScB, p.xFB, p.M, &p.ids)
 }
 
 // tailAllLogits ends a tailAllLogits pass: the logits of every row whose logits are read.
@@ -865,7 +865,7 @@ func (p *prefillPass) tailAllLogits() error {
 	// prefill chunk but its final pass's last row, raggedChunk.headFrom): batch it, ONE norm+quant+GEMV over those rows,
 	// bit-identical to the per-row GEMV by construction (bGemvB). batchedHeadFull says what stays per row.
 	var e error
-	if p.outs, p.ids, e = r.batchedHeadFull(xB, aqB, aScB, M, rows, r.stepChunk.headFrom()); e != nil {
+	if p.outs, p.ids, e = r.batchedHeadFull(xB, aqB, aScB, p.xFB, M, rows, r.stepChunk.headFrom()); e != nil {
 		return e
 	}
 	return r.launchErr

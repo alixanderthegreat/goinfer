@@ -2,6 +2,6 @@
 # A change that lowers a count lowers its line. One that has to raise a count raises it and says why in the reason.
 # lines: non-test file lines in decoder/; model_methods: methods with a body on Model; model_knot_lines: the declaration
 # lines of the Model knot, methods folded into their types; censusOf states the terms.
-lines 19771 -- the upstream sync: upstream's 19533 (MOD3/MOD8 lowered it) plus this fork's MTP draft head and image-turn drafting, and its GOINFER_CUDA_Q4K_NATIVE_SSM_OUT knob threaded into the GGUF load; then raised by 164 for a bf16 load from a GGUF and on CUDA, most of it the synthetic Qwen3.5 BF16 GGUF writer the CUDA gate loads (WriteQwen35BF16TinyGGUFForTest)
+lines 19769 -- the upstream sync: upstream's 19533 (MOD3/MOD8 lowered it) plus this fork's MTP draft head and image-turn drafting, and its GOINFER_CUDA_Q4K_NATIVE_SSM_OUT knob threaded into the GGUF load; then raised by 164 for a bf16 load from a GGUF and on CUDA, most of it the synthetic Qwen3.5 BF16 GGUF writer the CUDA gate loads (WriteQwen35BF16TinyGGUFForTest), then lowered by 2 when that writer took an MTP block in fewer lines
 model_methods 338 -- raised by one: Model.MoECacheExpertsDefault, which the Metal build reads to page a MoE that does not fit resident
 model_knot_lines 7769 -- raised by the upstream sync: upstream's 7721 plus this fork's MTP image-turn drafting (BlockSpec.GenerateQwenVLDeepstackSpans, vlSpecOf, vlSpecDecode)

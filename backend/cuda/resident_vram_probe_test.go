@@ -707,7 +707,8 @@ func TestMTPSpec_matchesGreedy(t *testing.T) {
 		rounds, accepted, float64(specN)/float64(max(rounds, 1)))
 }
 
-// TestMTPProjection_matchesCPU holds the device's eh_proj (cudaMTP's projection into the block) to the CPU's on the same rows.
+// TestMTPProjection_matchesCPU holds the device's eh_proj (cudaMTP's projection into the block, on int8 rows or under W16A32 on f32
+// ones) to the CPU's on the same rows.
 func TestMTPProjection_matchesCPU(t *testing.T) {
 	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
 	if path == "" {
@@ -749,10 +750,13 @@ func TestMTPProjection_matchesCPU(t *testing.T) {
 			if e := gpu.UploadPageableAsync(r.stream, h.in, in); e != nil {
 				return e
 			}
-			if e := r.launch(r.fQ, r.actCfg(256, 256*4, 2*n), Arg(h.in), gpu.ArgValue(int32(2*n)), Arg(h.q), Arg(h.sc)); e != nil {
+			if r.w16 {
+				if e := r.gemvF(h.proj, h.in, ArgNull(), r.x, 0); e != nil {
+					return e
+				}
+			} else if e := r.launch(r.fQ, r.actCfg(256, 256*4, 2*n), Arg(h.in), gpu.ArgValue(int32(2*n)), Arg(h.q), Arg(h.sc)); e != nil {
 				return e
-			}
-			if e := r.doG(h.proj, h.q, h.sc, ArgNull(), r.x, 0); e != nil {
+			} else if e := r.doG(h.proj, h.q, h.sc, ArgNull(), r.x, 0); e != nil {
 				return e
 			}
 			if e := r.stream.Sync(); e != nil {

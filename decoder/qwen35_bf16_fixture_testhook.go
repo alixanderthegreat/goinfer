@@ -18,8 +18,10 @@ import (
 // bf16 load outside the decoder package: three Gated-DeltaNet layers and one gated full-attention layer (the 3:1 interleave
 // full_attention_interval 4 computes), hidden 128, a SwiGLU of 256 and a 256-token list. Every matrix is stored BF16 (ggml type
 // 30) and every norm, gate table and conv kernel f32, as a converter writes a bf16 checkpoint. The values are random, fixed by a
-// seed, scaled so activations stay near one. It is written, not committed: random weights are no family's fixture.
-func WriteQwen35BF16TinyGGUFForTest(path string) error {
+// seed, scaled so activations stay near one. It is written, not committed: random weights are no family's fixture. nextn 1 appends
+// a NextN/MTP block as a converter writes one (blk.4: a gated softmax block, eh_proj and its three norms); the other tensors keep
+// their values.
+func WriteQwen35BF16TinyGGUFForTest(path string, nextn int) error {
 	const (
 		arch                                 = "qwen35"
 		hidden, heads, kvHeads, hd, inter    = 128, 4, 2, 32, 256
@@ -50,11 +52,11 @@ func WriteQwen35BF16TinyGGUFForTest(path string) error {
 	}
 	kvs := []kv{
 		{"general.architecture", func(b *bytes.Buffer) { u32(b, tStr); str(b, arch) }},
-		kvU32("context_length", 512), kvU32("embedding_length", hidden), kvU32("block_count", layers),
+		kvU32("context_length", 512), kvU32("embedding_length", hidden), kvU32("block_count", uint32(layers+nextn)),
 		kvU32("attention.head_count", heads), kvU32("attention.head_count_kv", kvHeads), kvU32("attention.key_length", hd),
 		kvU32("feed_forward_length", inter), kvU32("full_attention_interval", interval), kvU32("rope.dimension_count", ropeDims),
 		kvU32("ssm.conv_kernel", convK), kvU32("ssm.state_size", keyHD), kvU32("ssm.group_count", numK),
-		kvU32("ssm.time_step_rank", numV), kvU32("ssm.inner_size", valueDim),
+		kvU32("ssm.time_step_rank", numV), kvU32("ssm.inner_size", valueDim), kvU32("nextn_predict_layers", uint32(nextn)),
 		kvF32("attention.layer_norm_rms_epsilon", 1e-6), kvF32("rope.freq_base", 1e7),
 		{"tokenizer.ggml.model", func(b *bytes.Buffer) { u32(b, tStr); str(b, "gpt2") }},
 		{"tokenizer.ggml.tokens", func(b *bytes.Buffer) {
@@ -101,10 +103,10 @@ func WriteQwen35BF16TinyGGUFForTest(path string) error {
 		norm("output_norm.weight", hidden),
 		bf16("output.weight", vocab, hidden, 4),
 	}
-	for l := range layers {
+	for l := range layers + nextn {
 		p := fmt.Sprintf("blk.%d.", l)
 		ts = append(ts, norm(p+"attn_norm.weight", hidden), norm(p+"post_attention_norm.weight", hidden))
-		if (l+1)%interval != 0 { // a Gated-DeltaNet layer
+		if (l+1)%interval != 0 && l < layers { // a Gated-DeltaNet layer
 			ts = append(ts,
 				bf16(p+"attn_qkv.weight", convDim, hidden, 1.5),
 				bf16(p+"attn_gate.weight", valueDim, hidden, 1.5),
@@ -117,20 +119,16 @@ func WriteQwen35BF16TinyGGUFForTest(path string) error {
 				bf16(p+"ssm_out.weight", hidden, valueDim, 1.5),
 			)
 		} else { // the gated softmax layer: q_proj is [query ‖ gate] per head
-			ts = append(ts,
-				bf16(p+"attn_q.weight", 2*qDim, hidden, 1.5),
-				bf16(p+"attn_k.weight", kvD, hidden, 1.5),
-				bf16(p+"attn_v.weight", kvD, hidden, 1.5),
-				bf16(p+"attn_output.weight", hidden, qDim, 1.5),
-				norm(p+"attn_q_norm.weight", hd),
-				norm(p+"attn_k_norm.weight", hd),
-			)
+			ts = append(ts, bf16(p+"attn_q.weight", 2*qDim, hidden, 1.5), bf16(p+"attn_k.weight", kvD, hidden, 1.5),
+				bf16(p+"attn_v.weight", kvD, hidden, 1.5), bf16(p+"attn_output.weight", hidden, qDim, 1.5),
+				norm(p+"attn_q_norm.weight", hd), norm(p+"attn_k_norm.weight", hd))
 		}
-		ts = append(ts,
-			bf16(p+"ffn_gate.weight", inter, hidden, 1.5),
-			bf16(p+"ffn_up.weight", inter, hidden, 1.5),
-			bf16(p+"ffn_down.weight", hidden, inter, 1.5),
-		)
+		ts = append(ts, bf16(p+"ffn_gate.weight", inter, hidden, 1.5), bf16(p+"ffn_up.weight", inter, hidden, 1.5),
+			bf16(p+"ffn_down.weight", hidden, inter, 1.5))
+		if l == layers { // the NextN/MTP block
+			ts = append(ts, bf16(p+"nextn.eh_proj.weight", hidden, 2*hidden, 1.5), norm(p+"nextn.enorm.weight", hidden),
+				norm(p+"nextn.hnorm.weight", hidden), norm(p+"nextn.shared_head_norm.weight", hidden))
+		}
 	}
 	u32(&hdr, 0x46554747) // "GGUF"
 	u32(&hdr, 3)

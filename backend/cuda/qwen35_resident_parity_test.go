@@ -13,7 +13,10 @@ import (
 	"testing"
 
 	gc "github.com/eitamring/gocudrv/cuda"
+	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/decoder/mtp"
+	"github.com/townsendmerino/goinfer/internal/runtime/cpuengine"
 )
 
 // Whole-model parity for the Gated-DeltaNet hybrid ON CUDA: the resident runner vs the
@@ -374,13 +377,14 @@ const (
 	qwen35BF16MaxRel = 1e-4
 )
 
-func qwen35BF16Fixture(t *testing.T) string {
+// qwen35BF16Fixture writes the synthetic bf16 GGUF with nextn NextN/MTP blocks (0 or 1).
+func qwen35BF16Fixture(t *testing.T, nextn int) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "testdata/qwen35-bf16-tiny.gguf") // a written fixture, the heavy tier's small group
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := decoder.WriteQwen35BF16TinyGGUFForTest(p); err != nil {
+	if err := decoder.WriteQwen35BF16TinyGGUFForTest(p, nextn); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -425,7 +429,7 @@ func compareResidentToCPU(t *testing.T, mRes, mCPU *decoder.Model, n, tok0 int) 
 
 func TestQwen35BF16Resident_matchesCPU(t *testing.T) {
 	requireCUDADevice(t)
-	path := qwen35BF16Fixture(t)
+	path := qwen35BF16Fixture(t, 0)
 	mRes, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: "bf16"})
 	if err != nil {
 		t.Fatalf("load cuda bf16: %v", err)
@@ -529,7 +533,7 @@ func TestQwen35BF16Resident_matchesCPU(t *testing.T) {
 }
 
 // TestQwen35BF16Resident_declinesElsewhere: a bf16 load of a family W16A32 does not cover declines its CUDA resident by name and
-// runs on the CPU, and the speculative arena and the MTP head decline on a bf16 resident.
+// runs on the CPU.
 func TestQwen35BF16Resident_declinesElsewhere(t *testing.T) {
 	requireCUDADevice(t)
 	m, err := decoder.Load(filepath.Join("../../testdata", "llama-tiny"), decoder.Options{Backend: "cuda", Quant: "bf16"})
@@ -551,22 +555,6 @@ func TestQwen35BF16Resident_declinesElsewhere(t *testing.T) {
 	if err := g.Err(); err != nil || n == 0 {
 		t.Errorf("the CPU fallback generated %d tokens, err %v", n, err)
 	}
-
-	mq, err := decoder.Load(qwen35BF16Fixture(t), decoder.Options{Backend: "cuda", Quant: "bf16"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mq.Close()
-	r, ok := mq.ResidentForwardForTest().(*cudaResident)
-	if !ok {
-		t.Fatalf("not resident: %s", mq.ResidentDecline())
-	}
-	if err := r.PrepareRecurrentSpec(4); err == nil || !strings.Contains(err.Error(), "bf16") || r.dnSpec != nil {
-		t.Errorf("the speculative arena on a bf16 resident: err %v (arena kept %v), want a decline naming bf16 and no arena", err, r.dnSpec != nil)
-	}
-	if _, err := newCUDAMTP(mq.Weights(), r); err == nil || !strings.Contains(err.Error(), "bf16") {
-		t.Errorf("the MTP head on a bf16 resident: err %v, want a decline naming bf16", err)
-	}
 }
 
 // W16A32's batched prefill against the per-token path on the same resident (the synthetic Qwen3.5 BF16 GGUF): the logits after a
@@ -583,7 +571,7 @@ const (
 
 func TestQwen35BF16Prefill_matchesPerToken(t *testing.T) {
 	requireCUDADevice(t)
-	path := qwen35BF16Fixture(t)
+	path := qwen35BF16Fixture(t, 0)
 	const promptLen, decode = 200, 32
 	for _, arm := range []struct {
 		name  string
@@ -692,7 +680,7 @@ func TestQwen35BF16Prefill_matchesPerToken(t *testing.T) {
 // an earlier range plans none, so its device holds no copy, and the split's fit check (walkWeightBuffers over the plan) prices
 // none. A whole-model build plans it. Planning only: no device is opened.
 func TestLayerSplit_headOnLastRangeOnly(t *testing.T) {
-	m, err := decoder.Load(qwen35BF16Fixture(t), decoder.Options{Backend: "cpu", Quant: "bf16"})
+	m, err := decoder.Load(qwen35BF16Fixture(t, 0), decoder.Options{Backend: "cpu", Quant: "bf16"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -715,5 +703,349 @@ func TestLayerSplit_headOnLastRangeOnly(t *testing.T) {
 		if got := s.hlm.N > 0; got != c.head || (c.head && (s.hlm.N != vocab || headBytes == 0)) || (!c.head && headBytes != 0) {
 			t.Errorf("range %+v: head planned %v (%d rows, %d bytes), want %v", c.part, got, s.hlm.N, headBytes, c.head)
 		}
+	}
+}
+
+// Speculative decoding on a W16A32 resident, on the synthetic Qwen3.5 BF16 GGUF: the batched verify (its head batched over f32
+// rows, headGemv) holds G1a and G1b as the int8 loads do, and the MTP head's block runs W16A32 beside the target, drafting what the
+// CPU's head drafts, and greedy output with the head drafting equals greedy output without it, token for token.
+
+// loadW16 loads path bf16 on CUDA, with its MTP head kept when mtpHead is set, and checks the resident is W16A32.
+func loadW16(t *testing.T, path string, mtpHead bool) (*decoder.Model, *cudaResident) {
+	t.Helper()
+	requireCUDADevice(t)
+	opts := decoder.Options{Backend: "cuda", RequireBackend: true, Quant: "bf16", ResidentContext: 512}
+	if mtpHead {
+		opts.DirectLoad, opts.Knobs = true, &decoder.Knobs{"GOINFER_MTP": "1"}
+	}
+	mc, err := decoder.Load(path, opts)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	t.Cleanup(func() { mc.Close() })
+	r := mustResident(t, mc)
+	if !r.w16 {
+		t.Fatal("the resident of a bf16 load is not W16A32")
+	}
+	return mc, r
+}
+
+// TestQwen35BF16Spec_verifyFoldAndLoop is G1a and G1b on a W16A32 resident: each verified row's argmax equals a prefill's, the
+// verify leaves the committed state and a fold leaves a prefill's, and the BlockSpec loop with a scripted drafter emits plain greedy
+// decoding's tokens (decode's own head) and ends on its state. P1 and P2 must fail both.
+func TestQwen35BF16Spec_verifyFoldAndLoop(t *testing.T) {
+	mc, r := loadW16(t, qwen35BF16Fixture(t, 0), false)
+	if err := r.PrepareRecurrentSpec(decoder.RecurrentSpecMaxRows); err != nil {
+		t.Fatalf("PrepareRecurrentSpec on a W16A32 resident: %v", err)
+	}
+	gates := []struct {
+		name string
+		run  func() []string
+	}{
+		{"G1a", func() []string { return verifyFoldFailures(t, mc, r) }},
+		{"G1b", func() []string { return scriptedLoopFailures(t, mc, r, 40) }},
+	}
+	for _, g := range gates {
+		if fails := g.run(); len(fails) > 0 {
+			t.Fatalf("%s: %d failures; first: %s", g.name, len(fails), fails[0])
+		}
+		for _, p := range []struct {
+			name  string
+			plant int
+		}{{"P1-fold-skips-conv", dnSpecPlantFoldSkipsConv}, {"P2-verify-writes-state", dnSpecPlantVerifyWritesState}} {
+			var fails []string
+			withSpecPlant(r, p.plant, func() { fails = g.run() })
+			if len(fails) == 0 {
+				t.Errorf("%s: plant %s passed: the gate cannot see it", g.name, p.name)
+			} else {
+				t.Logf("%s: plant %s caught [expected]: %d failures; first: %s", g.name, p.name, len(fails), fails[0])
+			}
+		}
+	}
+}
+
+// TestQwen35BF16MTP_matchesCPU holds the W16A32 head (cudaMTP beside a W16A32 target) to the CPU's (cpuengine.MTPHead). Both
+// multiply the file's bf16 weights by f32 activations. eh_proj must agree to qwen35BF16MinCos, and so must every step of a sequence
+// whose rows are all one row: its attention reads no score, so it covers the norms, the projection, the block, the head and the
+// chaining. Over the target's own greedy sequence the bar is the int8 head's (TestMTPResident_matchesCPU): there the two sides'
+// attention scores differ once two or more keys are attended, on every load. It also holds extendRows' batched fill to the steps it
+// stands for, bit for bit.
+func TestQwen35BF16MTP_matchesCPU(t *testing.T) {
+	tgt, r := loadW16(t, qwen35BF16Fixture(t, 1), true)
+	head, err := newCUDAMTP(tgt.Weights(), r)
+	if err != nil {
+		t.Fatalf("the MTP head beside a W16A32 target: %v", err)
+	}
+	defer head.Close()
+	if !head.r.w16 || head.proj.kind != "bf16" || head.r.lmW.kind != "bf16" {
+		t.Fatalf("the head's block w16 %v, eh_proj %q, LM head %q: want W16A32 with bf16 weights", head.r.w16, head.proj.kind, head.r.lmW.kind)
+	}
+	be, err := decoder.NewBackend("cpu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := cpuengine.Engine{W: tgt.Weights(), Be: be}
+	emb := func(id int) []float32 { return eng.EmbedN([]int{id}) }
+	_, _, _, _, _, _, vocab := tgt.Dims()
+
+	prompt := idsFor(24, 3, vocab)
+	var gen []int
+	ch, g := tgt.Generate(t.Context(), prompt, 40, decoder.SamplingParams{})
+	for id := range ch {
+		gen = append(gen, id)
+	}
+	if err := g.Err(); err != nil {
+		t.Fatal(err)
+	}
+	seq := slices.Concat(prompt, gen)
+	hs, err := tgt.PromptHiddenAll(t.Context(), seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := len(hs[0])
+
+	// eh_proj alone: the device's gemvF over the step's f32 row against the CPU's matvec.
+	ref, err := cpuengine.NewMTPHead(&eng, len(seq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int{seq[1], seq[7]} {
+		want := ref.Project(id, hs[0])
+		in := make([]float32, 2*n)
+		rmsScaledOff(in[:n], emb(id), head.mtp.ENorm, 0, head.eps)
+		rmsScaledOff(in[n:], hs[0], head.mtp.HNorm, 0, head.eps)
+		got := make([]float32, n)
+		hr := head.r
+		if err := hr.do(func() error {
+			if e := gpu.Upload(head.in, in); e != nil {
+				return e
+			}
+			if e := hr.gemvF(head.proj, head.in, ArgNull(), hr.x, 0); e != nil {
+				return e
+			}
+			if e := hr.stream.Sync(); e != nil {
+				return e
+			}
+			return gpu.Download(hr.x, got)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if c := cosine64(got, want); c < qwen35BF16MinCos {
+			t.Errorf("eh_proj of token %d: cosine %.9f to the CPU's (bar %g)", id, c, qwen35BF16MinCos)
+		}
+	}
+
+	// score runs len(seq)-2 steps on both sides from position 0, the device's K/V where the CPU's cache puts it; same steps every
+	// row from seq[1] and hs[0].
+	score := func(same bool) (agree, total int, minCos float64) {
+		ref, err := cpuengine.NewMTPHead(&eng, len(seq))
+		if err != nil {
+			t.Fatal(err)
+		}
+		next, minCos := make([]float32, n), 1.0
+		for p := 0; p+2 < len(seq); p++ {
+			tok, hid := seq[p+1], hs[p]
+			if same {
+				tok, hid = seq[1], hs[0]
+			}
+			cNext, cLogits, err := ref.Step(tok, hid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := head.step(emb(tok), hid, p, next)
+			if err != nil {
+				t.Fatalf("step at %d: %v", p, err)
+			}
+			total++
+			agree += boolInt(id == argmaxF32(cLogits))
+			minCos = min(minCos, cosine64(next, cNext))
+		}
+		return agree, total, minCos
+	}
+	agree, total, minCos := score(true)
+	t.Logf("one row at every position, %d steps: drafts agree on %d; worst cosine of the chained output %.9f", total, agree, minCos)
+	if agree < total || minCos < qwen35BF16MinCos {
+		t.Errorf("one row at every position: drafts agree %d/%d, worst cosine %.9f (bar %g)", agree, total, minCos, qwen35BF16MinCos)
+	}
+	agree, total, minCos = score(false)
+	t.Logf("the target's greedy sequence, %d steps: drafts agree on %d; worst cosine of the chained output %.6f", total, agree, minCos)
+	if float64(agree) < 0.9*float64(total) || minCos < 0.97 {
+		t.Errorf("the target's greedy sequence: drafts agree %d/%d, worst cosine %.6f", agree, total, minCos)
+	}
+
+	// extendRows over rows [1, m] against stepKV at each, then the same draft step after: equal bits. m sits between mtpBatchRows
+	// and mtpFastFillRows, the exact class a round's verified rows take.
+	const m = 20
+	embs, hids := make([][]float32, m), make([][]float32, m)
+	for i := range m {
+		embs[i], hids[i] = emb(seq[i+1]), hs[i]
+	}
+	draft := func(batched bool) (int, []float32) {
+		if batched {
+			if err := head.extendRows(embs, hids, 1); err != nil {
+				t.Fatalf("extendRows: %v", err)
+			}
+		} else {
+			for i := range m {
+				if err := head.stepKV(embs[i], hids[i], 1+i); err != nil {
+					t.Fatalf("stepKV at %d: %v", 1+i, err)
+				}
+			}
+		}
+		out := make([]float32, n)
+		id, err := head.step(emb(seq[m+1]), hs[m], m+1, out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id, out
+	}
+	sID, sOut := draft(false)
+	bID, bOut := draft(true)
+	diff := 0
+	for i := range sOut {
+		diff += boolInt(math.Float32bits(sOut[i]) != math.Float32bits(bOut[i]))
+	}
+	if sID != bID || diff != 0 {
+		t.Errorf("after a batched fill the draft is %d with %d output floats differing; after steps %d", bID, diff, sID)
+	}
+}
+
+// TestQwen35BF16MTP_matchesGreedy drafts with the MTP head through the block-drafting loop (decoder.BlockSpec over mtp.Drafter) on
+// a W16A32 resident and holds every turn to plain greedy decoding, token for token: short prompts (the head's fill steps), prompts
+// past mtpBatchRows (extendRows, the exact class) and one past mtpFastFillRows (the ordinary prompt class). The random head's drafts
+// rarely land, so its acceptance guard ends drafting within a turn; the rounds before it are the head's, counted by OnRound.
+func TestQwen35BF16MTP_matchesGreedy(t *testing.T) {
+	mc, r := loadW16(t, qwen35BF16Fixture(t, 1), true)
+	_, _, _, _, _, _, vocab := mc.Dims()
+	const depth = 3
+	d, err := mtp.NewDrafter(mc.Weights(), depth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs, err := mc.NewBlockSpec(d, d.Taps())
+	if err != nil {
+		t.Fatalf("attach the MTP head to a W16A32 resident: %v", err)
+	}
+	const maxNew = 48
+	var rounds, verified, committed int
+	onRound := func(width, n int) { rounds, verified, committed = rounds+1, verified+width, committed+n }
+	for i, plen := range []int{3, 7, 12, 33, 40, 100} {
+		prompt := idsFor(plen, 11+i, vocab)
+		want, _ := plainGreedy(t, mc, r, prompt, maxNew)
+		got, _, err := bs.Generate(prompt, decoder.BlockSpecOptions{VerifyWidth: depth + 1, MaxTokens: maxNew, OnRound: onRound})
+		if err != nil {
+			t.Fatalf("prompt %d: speculative: %v", i, err)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("prompt %d (%d tokens): MTP output differs from greedy at token %d\n  greedy %v\n  mtp    %v", i, plen, firstDiff(want, got), want, got)
+		}
+	}
+	t.Logf("%d speculative rounds verified %d rows and committed %d (%d drafts accepted)", rounds, verified, committed, committed-rounds)
+	if rounds < 6 {
+		t.Errorf("%d speculative rounds over 6 turns: the head did not draft", rounds)
+	}
+}
+
+// TestMTPSplit_verifyMatchesWhole holds a layer split's speculative verify (splitResident.VerifyLastNArgmax: each earlier range's
+// verifyResiduals, then the last range's verify and batched head) to the same rounds on the whole model: the prompt's and every
+// verified row's argmax equal, each round folding a different count, and after FlushFold the next decode's logits equal bit for bit.
+// Both ranges are built on one device, the whole model first and released, so it runs where a second card is not free. A synthetic
+// fixture has too few softmax layers for each range to hold one, so it reads GOINFER_MTP_TEST_MODEL (with GOINFER_MTP_TEST_QUANT, e.g.
+// bf16 for a W16A32 split).
+func TestMTPSplit_verifyMatchesWhole(t *testing.T) {
+	path := os.Getenv("GOINFER_MTP_TEST_MODEL")
+	if path == "" {
+		t.Skip("GOINFER_MTP_TEST_MODEL is not set")
+	}
+	requireCUDADevice(t)
+	quant := os.Getenv("GOINFER_MTP_TEST_QUANT")
+	host, err := decoder.Load(path, decoder.Options{Backend: "cpu", Quant: quant, DirectLoad: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	_, _, _, _, _, _, vocab := host.Dims()
+	nLayers := host.Config().NumLayers
+	const rows = decoder.RecurrentSpecMaxRows
+	widths := []int{4, 2, 8, 4, 16, 3}
+
+	type spec interface {
+		PrefillLastNArgmax([][]float32, int) ([]int, error)
+		VerifyLastNArgmax([][]float32, int) ([]int, error)
+		Forward([]float32, int) ([]float32, error)
+	}
+	type folds interface {
+		PrepareRecurrentSpec(int) error
+		FoldVerified(int) error
+		FlushFold() error
+	}
+	// run is the prompt, the rounds and the decode after, on r; it returns every argmax in order and the last logits.
+	run := func(r spec, f folds) ([]int, []float32) {
+		if err := f.PrepareRecurrentSpec(rows); err != nil {
+			t.Fatalf("PrepareRecurrentSpec: %v", err)
+		}
+		ids, err := r.PrefillLastNArgmax(embsOf(host, idsFor(30, 5, vocab)), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pos := 30
+		for k, w := range widths {
+			got, err := r.VerifyLastNArgmax(embsOf(host, idsFor(w, 40+k, vocab)), pos)
+			if err != nil {
+				t.Fatalf("round %d: verify: %v", k, err)
+			}
+			ids = append(ids, got...)
+			n := 1 + k%w
+			if err := f.FoldVerified(n); err != nil {
+				t.Fatal(err)
+			}
+			pos += n
+		}
+		if err := f.FlushFold(); err != nil {
+			t.Fatal(err)
+		}
+		l, err := r.Forward(host.EmbedResidentForTest(7), pos)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids, slices.Clone(l)
+	}
+
+	var wantIDs []int
+	var wantLogits []float32
+	func() {
+		mc, err := decoder.Load(path, decoder.Options{Backend: "cuda", RequireBackend: true, Quant: quant, DirectLoad: true, ResidentContext: 1024})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mc.Close()
+		whole := mustResident(t, mc)
+		wantIDs, wantLogits = run(whole, whole)
+	}()
+
+	sr := &splitResident{}
+	defer sr.Close()
+	half := nLayers / 2
+	for _, p := range []layerPart{{lo: 0, hi: half, dev: 0}, {lo: half, hi: nLayers, dev: 0, head: true}} {
+		s := &buildState{m: host, part: p}
+		r, err := s.build(false, nil)
+		_ = s.kq.Close()
+		if err != nil {
+			t.Fatalf("range %d-%d: %v", p.lo, p.hi-1, err)
+		}
+		sr.parts = append(sr.parts, r)
+	}
+	t.Logf("split: layers 0-%d and %d-%d on one device, W16A32 %v", half-1, half, nLayers-1, sr.last().w16)
+	gotIDs, gotLogits := run(sr, splitRuntimeSub{s: sr})
+	if i := firstDiff(wantIDs, gotIDs); i >= 0 {
+		t.Errorf("argmax %d of %d differs: split %v, whole %v", i, len(wantIDs), gotIDs, wantIDs)
+	}
+	diff := 0
+	for i := range wantLogits {
+		diff += boolInt(math.Float32bits(wantLogits[i]) != math.Float32bits(gotLogits[i]))
+	}
+	t.Logf("%d argmaxes compared; the decode after the folded rounds: %d of %d logits differ", len(wantIDs), diff, len(wantLogits))
+	if diff != 0 {
+		t.Errorf("the decode after the folded rounds: %d of %d logits differ between the split and the whole model", diff, len(wantLogits))
 	}
 }

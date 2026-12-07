@@ -15,9 +15,9 @@ import (
 // f32 activations (gemv_bf16.cu), so the served model is the checkpoint's own weights with no int8 rounding on either side of
 // the product. The family's f32 matrices (the DeltaNet gate projections) upload as f32. A prompt's batched pass keeps f32
 // activations too (bGemmF): the exact rows kernels, each row bit-identical to decode, or above the fast-prefill floor on sm_80+
-// the tensor-core GEMM, which rounds the activations to bf16. A step of several sequences, speculative decoding (its batched
-// verify), the MTP head, LoRA and the block drafter decline. The f32-activation scratch and the GLU kernel are floatAct's
-// (floatActState).
+// the tensor-core GEMM, which rounds the activations to bf16. A speculative verify is such a pass on the exact class, its head
+// batched over f32 rows too (headGemv), and the MTP head's block runs W16A32 beside the target. A step of several sequences,
+// LoRA and the block drafter decline. The f32-activation scratch and the GLU kernel are floatAct's (floatActState).
 
 // w16Decline is why a build of a bf16 load cannot run W16A32 on CUDA, or "" when it can: the decode sites carry an f32-activation
 // path for the dense Qwen3.5 family only (Gated-DeltaNet and gated full-attention layers over a SwiGLU).

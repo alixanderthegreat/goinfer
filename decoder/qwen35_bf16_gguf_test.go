@@ -13,7 +13,7 @@ import (
 // and since a bf16 widens to f32 exactly, the logits are the f32 load's bit for bit, from a file path and from bytes alike.
 func TestQwen35BF16GGUF_cpuIsTheF32Load(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "qwen35-bf16-tiny.gguf")
-	if err := WriteQwen35BF16TinyGGUFForTest(path); err != nil {
+	if err := WriteQwen35BF16TinyGGUFForTest(path, 0); err != nil {
 		t.Fatal(err)
 	}
 	mB, err := Load(path, Options{Backend: "cpu", Quant: "bf16"})
