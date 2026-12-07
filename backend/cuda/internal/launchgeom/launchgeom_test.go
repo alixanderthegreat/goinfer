@@ -148,3 +148,36 @@ func TestGemvTile_matchesCuDefines(t *testing.T) {
 		}
 	}
 }
+
+// TestQSA_matchesCuDefines holds the QSA constants to qsa.cu's defines.
+func TestQSA_matchesCuDefines(t *testing.T) {
+	b, err := os.ReadFile("../../qsa.cu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := func(name string) int {
+		m := regexp.MustCompile(`(?m)^#define ` + name + ` (\d+)\b`).FindSubmatch(b)
+		if m == nil {
+			t.Fatalf("qsa.cu has no #define %s", name)
+		}
+		v, _ := strconv.Atoi(string(m[1]))
+		return v
+	}
+	for _, c := range []struct {
+		what      string
+		cu, field int
+	}{
+		{"QSA_THREADS / QSAThreads", def("QSA_THREADS"), QSAThreads},
+		{"32*QSA_WARPS / QSAThreads", 32 * def("QSA_WARPS"), QSAThreads},
+		{"QSA_WARPS*QSA_QPW / QSAQueryVecs", def("QSA_WARPS") * def("QSA_QPW"), QSAQueryVecs},
+		{"32*QSA_DPL / QSAMaxHeadDim", 32 * def("QSA_DPL"), QSAMaxHeadDim},
+		{"QSA_CHUNK / QSAChunk", def("QSA_CHUNK"), QSAChunk},
+		{"QSA_SC_ROWS / QSAScoreRows", def("QSA_SC_ROWS"), QSAScoreRows},
+		{"QSA_SC_BLKS / QSAScoreBlocks", def("QSA_SC_BLKS"), QSAScoreBlocks},
+		{"QSA_MAX_IDX / QSAMaxIndexThreads", def("QSA_MAX_IDX"), QSAMaxIndexThreads},
+	} {
+		if c.cu != c.field {
+			t.Errorf("%s: qsa.cu %d, launchgeom %d", c.what, c.cu, c.field)
+		}
+	}
+}

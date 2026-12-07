@@ -223,6 +223,51 @@ const GumbelThreads = 256
 // for stage 2.
 func GumbelBlocks(v int) int { return (v + 4*GumbelThreads - 1) / (4 * GumbelThreads) }
 
+// The Qwen Sparse Attention kernels (qsa.cu): QSAThreads per CTA (QSA_THREADS); attn_qsa_rows serves QSAQueryVecs (row, query
+// head) pairs a CTA (QSA_WARPS*QSA_QPW), head dims up to QSAMaxHeadDim (32*QSA_DPL), staging QSAChunk keys a step (QSA_CHUNK);
+// qsa_idx_scores scores a QSAScoreRows x QSAScoreBlocks tile (QSA_SC_ROWS, QSA_SC_BLKS); qsa_idx_query takes heads*dim threads
+// and qsa_idx_compress dim, at most QSAMaxIndexThreads (QSA_MAX_IDX). TestQSA_matchesCuDefines holds them to the .cu.
+const (
+	QSAThreads         = 256
+	QSAQueryVecs       = 16
+	QSAMaxHeadDim      = 256
+	QSAChunk           = 16
+	QSAScoreRows       = 32
+	QSAScoreBlocks     = 64
+	QSAMaxIndexThreads = 1024
+)
+
+// QSAMinSplitKeys and QSAMaxSplits bound attn_qsa_rows' key splits: each split attends at least QSAMinSplitKeys keys.
+const (
+	QSAMinSplitKeys = 64
+	QSAMaxSplits    = 32
+)
+
+// QSATileRows is the query rows one attn_qsa_rows CTA serves when group query heads share a KV head.
+func QSATileRows(group int) int { return max(1, QSAQueryVecs/group) }
+
+// QSASelWords is the words of one row's selection bitmap when the call's last row has nBlocks complete blocks: those and its
+// unfinished block.
+func QSASelWords(nBlocks int) int { return (nBlocks + 1 + 31) / 32 }
+
+// QSAEntCap is the union entries one tile of rows may hold: each row takes at most budgetBlocks blocks and its own unfinished
+// one, and no tile more than the nBlocks+1 blocks there are.
+func QSAEntCap(rows, budgetBlocks, nBlocks int) int { return min(rows*(budgetBlocks+1), nBlocks+1) }
+
+// QSASplits is the key splits attn_qsa_rows takes for tiles x nKV CTAs over at most keys keys a tile on a device of sms
+// multiprocessors: enough CTAs for two a multiprocessor, at least QSAMinSplitKeys keys a split, at most QSAMaxSplits.
+func QSASplits(tiles, nKV, keys, sms int) int {
+	ctas := tiles * nKV
+	if ctas >= 2*sms {
+		return 1
+	}
+	return max(1, min((2*sms+ctas-1)/ctas, keys/QSAMinSplitKeys, QSAMaxSplits))
+}
+
+// QSAAttnShmem is attn_qsa_rows' dynamic shared memory in bytes at head dim hd: QSAChunk K and V rows, and a position and a
+// row mask a key.
+func QSAAttnShmem(hd int) uint32 { return uint32(2*QSAChunk*hd*4 + 2*QSAChunk*4) }
+
 // PTXSourceName is the .cu a shipped module is built from, and whether it is the attention-softcap twin, whose kernels take a
 // trailing float attnCap parameter: <k>.ptx, <k>_kv16.ptx (-DKV_F16), <k>_cap.ptx and <k>_kv16_cap.ptx (-DATTN_SOFTCAP) all
 // come from <k>.cu (build_ptx.sh).

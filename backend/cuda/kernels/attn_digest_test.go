@@ -712,21 +712,21 @@ func adCasesMLA() []adCase {
 // adAllCases is every driven kernel at every shape, in a fixed order.
 func adAllCases() []adCase {
 	var cs []adCase
-	for _, f := range []func() []adCase{adCasesAttention, adCasesBatched, adCasesRagged, adCasesFlashRagged, adCasesSplitRagged, adCasesSplitKV, adCasesSplitKVRows, adCasesBlockAndImage, adCasesFlash, adCasesFused, adCasesFusedSK, adCasesMLA} {
+	for _, f := range []func() []adCase{adCasesAttention, adCasesBatched, adCasesRagged, adCasesFlashRagged, adCasesSplitRagged, adCasesSplitKV, adCasesSplitKVRows, adCasesBlockAndImage, adCasesFlash, adCasesFused, adCasesFusedSK, adCasesMLA, adCasesQSA} {
 		cs = append(cs, f()...)
 	}
 	return cs
 }
 
 // adDrivenKernels is the set of entry names the cases drive. The split-KV chain's other entries and the flash-decode combines are driven
-// inside their cases (the case key is the kernel that forms the score), and so is attn_sk_combine, after attn_fused_sk_hd256.
+// inside their cases (the case key is the kernel that forms the score), and so are attn_sk_combine, after attn_fused_sk_hd256, and attn_qsa_combine, after attn_qsa_rows.
 func adDrivenKernels(cs []adCase) map[string]bool {
 	out := map[string]bool{
 		// driven inside a chain case, after the score kernel that names it
 		"splitkv_softmax": true, "splitkv_vsum": true, "splitkv_vsum_partial": true, "splitkv_vsum_combine": true,
 		"splitkv_softmax_rows": true, "splitkv_vsum_rows": true, "splitkv_softmax_ragged": true, "splitkv_vsum_ragged": true,
 		"fa_combine": true, "fa_combine_rows": true, "fa_combine_ragged": true,
-		"attn_sk_combine": true,
+		"attn_sk_combine": true, "attn_qsa_combine": true,
 	}
 	for _, c := range cs {
 		out[c.kernel] = true
