@@ -16,6 +16,7 @@ type gridTower = towers.GridTower
 func towerPTX() towers.PTX {
 	return towers.PTX{
 		TowerBase:      towerBasePTX,
+		TowerAttnSeg:   towerAttnSegPTX,
 		AttnFusedVit:   attnFusedVitPTX,
 		AttnImgPrefill: attnImgPrefillPTX,
 		AudioEncoder:   audioEncoderPTX,
