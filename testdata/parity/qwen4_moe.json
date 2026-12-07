@@ -20,7 +20,7 @@
     "decoder/qwen4_forward_test.go",
     "scripts/qwen4/pin_micro.py"
   ],
-  "deps_hash": "sha256:bb77757662f4813511f879c4b46adbb102854f90359d405d12fbe6c1c186d989",
+  "deps_hash": "sha256:1f715e9b28a59ea80b183402dc8fba5b3c74987d0403ef41b5dbcf8b76e04aa3",
   "status": "experimental",
   "validated_at": "fc54cac1",
   "date": "2026-12-07",
