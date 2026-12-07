@@ -11,6 +11,7 @@ import (
 	"github.com/townsendmerino/goinfer/decoder/config"
 	"github.com/townsendmerino/goinfer/decoder/quant"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
+	"github.com/townsendmerino/goinfer/internal/runtime/families"
 )
 
 // loadEmbedTable loads a [rows, cols] logit table (the token embedding or an untied head) at the embedding precision mode:
@@ -98,13 +99,10 @@ func finishLayers(w *darch.Weights, arch *darch.Architecture, loadLayer func(i i
 // about the globals plus one layer rather than the whole model. The dedicated builders stream their layers the same way
 // (their embedding still loads whole); a family whose builder does not stream returns errDirNoStream.
 func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture, s *archparts.TensorSchema, st *embed.SafetensorsFile, quant QuantMode, embedInt4, needCanonical, skipRow4 bool, lora LoRAMerger, sink *StreamWriter, id string, abort <-chan struct{}, h Hooks) (*darch.Weights, error) {
-	skipRow4 = skipRow4 || !RepackForDecode(sink) // every builder below takes it from here
-	if sink != nil {
-		switch {
-		case arch.Name == "gpt2", arch.Name == "internlm2", arch.GPTOSS != nil:
-			return nil, ErrDirNoStream{Family: arch.Name}
-		}
+	if err := refuseBuild(arch, st, sink); err != nil {
+		return nil, err
 	}
+	skipRow4 = skipRow4 || !RepackForDecode(sink) // every builder below takes it from here
 	if arch.Name == "gpt2" {
 		if lora != nil {
 			return nil, fmt.Errorf("decoder: LoRA merge unsupported for the gpt2 (Conv1D/fused-QKV) layout")
@@ -378,4 +376,37 @@ func mergeLoRAMat(lora LoRAMerger, name string, data []float32, fresh bool, out,
 		return nil, err
 	}
 	return data, nil
+}
+
+// refuseBuild is why BuildWeightsFromSafetensorsTo builds nothing for arch, nil when it builds: a qwen4_moe checkpoint (see
+// declineQwen4), or a streamed build (sink set) of a family whose builder does not stream.
+func refuseBuild(arch *darch.Architecture, st *embed.SafetensorsFile, sink *StreamWriter) error {
+	switch {
+	case arch.Qwen4 != nil:
+		return declineQwen4(arch, st)
+	case sink != nil && (arch.Name == "gpt2" || arch.Name == "internlm2" || arch.GPTOSS != nil):
+		return ErrDirNoStream{Family: arch.Name}
+	}
+	return nil
+}
+
+// declineQwen4 is a qwen4_moe safetensors load: it holds the checkpoint's tensors to families.CheckQwen4Tensors, then
+// refuses with an error wrapping families.ErrNotImplemented, since no forward implements the family yet. A checkpoint that
+// fails the schema says so instead, so a bad download is told apart from a good one this build cannot run.
+func declineQwen4(arch *darch.Architecture, st *embed.SafetensorsFile) error {
+	index := make(map[string][]int)
+	for _, n := range st.Names() {
+		t, err := st.Tensor(n)
+		if err != nil {
+			return fmt.Errorf("decoder(qwen4_moe): %s: %w", n, err)
+		}
+		index[n] = t.Shape
+	}
+	n, err := families.CheckQwen4Tensors(arch, index)
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("decoder(qwen4_moe): the config and its %d tensors check out, but the forward pass is %w: Qwen Sparse "+
+		"Attention, the %d-stream hyper-connection residual and the n-gram embedding have no CPU or GPU path",
+		n, families.ErrNotImplemented, arch.Qwen4.HCCount)
 }

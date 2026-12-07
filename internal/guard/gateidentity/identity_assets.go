@@ -103,6 +103,7 @@ var identityTiny = []identityAsset{
 // identityNoTiny: manifest families with no tiny fixture of their own, and why.
 var identityNoTiny = map[string]string{
 	"deepseek_v2": "no deepseek_v2 tiny fixture (deepseek-tiny is model_type deepseek_v3; v2's gate is the real V2-Lite)",
+	"qwen4_moe":   "its tiny checkpoint (decoder/testdata/qwen4_moe-tiny) loads to a decline: no forward implements the family yet, so there is no output to identify; its gates are decoder TestQwen4Micro_*",
 	"qwen3_asr":   "its tiny checkpoint (testdata/qwen3asr-tiny) keeps its golden as golden.zip, the text path AND the audio composition, not the JSON text golden this tool reads; its gates are decoder TestQwen3ASR_tiny*",
 	"voxtral":     "its tiny checkpoint (testdata/voxtral-tiny) keeps its golden as golden.zip, the text path AND the audio composition, not the JSON text golden this tool reads; its gates are decoder TestVoxtral_tiny*",
 }

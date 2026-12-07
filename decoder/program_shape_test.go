@@ -174,10 +174,12 @@ func shapeTestTooBig(dir string) bool {
 	return n > 1<<30
 }
 
-// shapeTestNotDecoders are the fixture directories B-1 expects Load to refuse: encoders and vision or audio towers.
+// shapeTestNotDecoders are the fixture directories B-1 expects Load to refuse: encoders and vision or audio towers, and a
+// decoder whose family has no forward yet.
 var shapeTestNotDecoders = map[string]bool{
 	"embeddinggemma2-tiny": true, "gemma4-audio-tiny": true, "gemma4-vision-tiny": true, "glm-ocr-vision-tiny": true,
 	"qwen3vl-vision-tiny": true, "siglip-tiny": true, "whisper-tiny-rand": true, "whisper-tiny-ts": true,
+	"qwen4_moe-tiny": true, // a decoder whose load declines: no forward implements qwen4_moe yet, so there is no program
 }
 
 // sublayersAccept reports whether program.SublayersOf and program.CheckSublayerClaims accept every layer of p, as Metal's walker
