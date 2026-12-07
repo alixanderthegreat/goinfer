@@ -111,6 +111,9 @@ func gateC(t *testing.T, m *Model, ids []int) error {
 				return err
 			}
 		}
+		if m.w.Arch.Qwen4 != nil { // qwen4_moe's residual is its streams; h is written by the last layer's final mixer alone
+			h = cache.c.Scr.Q4.S
+		}
 		if !sameBits(hidden[l], h) {
 			return fmt.Errorf("layer %d: the captured residual is not the forward cut after that layer", l)
 		}
@@ -258,7 +261,10 @@ func TestSeams_subCaptureRefusedWhereGateSCannotRun(t *testing.T) {
 	}
 	// The four the owner's condition names; three are gitignored, so a box without them (CI) reports them NOT RUN. gemma4-moe-kv-tiny32 is
 	// gemma4-moe-kv-tiny at CUDA's int4 widths (the windowed-KV expert-cache test's fixture): the same shape, refused for the same reason. gemma4-moe-tiny-k3 is the same MoE at top-3 routing.
-	want := []string{"gemma4-emodel-tiny", "gemma4-moe-kv-tiny", "gemma4-moe-kv-tiny32", "gemma4-moe-tiny", "gemma4-moe-tiny-k3", "gemma4-moe-unified-tiny"}
+	// qwen4_moe-tiny is refused too: its hyper-connections inject each contribution into four streams, which no residual
+	// operation the gate replays covers.
+	want := []string{"gemma4-emodel-tiny", "gemma4-moe-kv-tiny", "gemma4-moe-kv-tiny32", "gemma4-moe-tiny", "gemma4-moe-tiny-k3", "gemma4-moe-unified-tiny",
+		"qwen4_moe-tiny"}
 	wantPresent := 0
 	for _, w := range want {
 		switch {
