@@ -32,7 +32,7 @@ func TestQwen4MoeTiny_pagedTableNotInGIW(t *testing.T) {
 	}
 	defer m.Close()
 	w := m.Weights()
-	if ple := w.Arch.Qwen4Head.Layers[1].PLE; len(ple.DiskShards) != 4 || ple.NgramTable != nil || !pagesFromSource(w) || w.ST == nil {
+	if ple := w.Arch.Qwen4Head.Layers[1].PLE; len(ple.DiskShards) != 4 || ple.NgramTable != nil || !w.Arch.Qwen4Head.PagesFromSource() || w.ST == nil {
 		t.Fatalf("sharded load: %d paged blocks, %d values in memory, source mapped %v", len(ple.DiskShards), len(ple.NgramTable), w.ST != nil)
 	}
 	if _, err := giwcodec.SerializeWeights(w, "q4", false, false); err == nil || !strings.Contains(err.Error(), "pages from the source safetensors") {
@@ -63,8 +63,8 @@ func TestQwen4MoeTiny_pagedTableNotInGIW(t *testing.T) {
 	defer whole.Close()
 	ww := whole.Weights()
 	ple := ww.Arch.Qwen4Head.Layers[1].PLE
-	if pagesFromSource(ww) || len(ple.NgramTable) != qwen4TinyNgramRows*qwen4TinyNgramCols {
-		t.Fatalf("whole-table load: paged %v, %d values in memory", pagesFromSource(ww), len(ple.NgramTable))
+	if ww.Arch.Qwen4Head.PagesFromSource() || len(ple.NgramTable) != qwen4TinyNgramRows*qwen4TinyNgramCols {
+		t.Fatalf("whole-table load: paged %v, %d values in memory", ww.Arch.Qwen4Head.PagesFromSource(), len(ple.NgramTable))
 	}
 	blob, err := giwcodec.SerializeWeights(ww, "q4", false, false)
 	if err != nil {

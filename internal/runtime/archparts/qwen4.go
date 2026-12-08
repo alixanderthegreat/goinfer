@@ -96,3 +96,17 @@ type Qwen4HeadWeights struct {
 	FinalMixer Qwen4GatedResidualWeights
 	Layers     []*Qwen4LayerWeights
 }
+
+// PagesFromSource reports whether any layer's n-gram table is read from the source mapping after the load (DiskShards),
+// so the mapping must stay open. A nil head pages nothing.
+func (h *Qwen4HeadWeights) PagesFromSource() bool {
+	if h == nil {
+		return false
+	}
+	for _, ql := range h.Layers {
+		if ql != nil && ql.PLE != nil && len(ql.PLE.DiskShards) > 0 {
+			return true
+		}
+	}
+	return false
+}

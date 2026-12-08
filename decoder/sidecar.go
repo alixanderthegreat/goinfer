@@ -153,30 +153,15 @@ func sidecarRoute(src string, opts Options) (string, error) {
 }
 
 // DirSidecarApplies reports whether a safetensors directory source takes the sidecar default: not with a LoRA to merge
-// (the merge needs the safetensors base, and a plain sidecar would drop the adapter), not at q4k, bf16 or f16 (no .giw
-// form), not under StreamWeights, which streams only a .gguf's sidecar, and not for a family whose weights page from the
-// source (dirPagesFromSource).
+// (a plain sidecar would drop the adapter), not at q4k, bf16 or f16 (no .giw form), not under StreamWeights (it streams
+// only a .gguf's sidecar), and not for a family whose weights page from the source (sidecar.PagesFromSource).
 func DirSidecarApplies(src string, opts Options) bool {
-	if opts.LoRA != "" || opts.Quant == "q4k" || opts.Quant == "bf16" || opts.Quant == "f16" || opts.StreamWeights || !sidecar.IsDir(src) {
-		return false
-	}
-	if dirPagesFromSource(src) {
+	if opts.LoRA != "" || opts.Quant == "q4k" || opts.Quant == "bf16" || opts.Quant == "f16" || opts.StreamWeights || !sidecar.IsDir(src) ||
+		sidecar.PagesFromSource(PeekModelType(src)) {
 		return false
 	}
 	m, _ := filepath.Glob(filepath.Join(src, "*.safetensors"))
 	return len(m) > 0
-}
-
-// dirPagesFromSource reports whether a safetensors directory's family keeps weights paged from the checkpoint's own
-// files after the load, which a .giw cannot carry: a Qwen4-MoE n-gram table larger than the loader copies is read row by
-// row from the mapped shards (archparts.Qwen4PLEWeights.DiskShards). Such a directory loads directly, so the table's pages
-// stay reclaimable file cache; the codec refuses to write a paged table out (giwcodec.qwen4TableRefusal).
-func dirPagesFromSource(src string) bool {
-	switch PeekModelType(src) {
-	case "qwen4_moe", "qwen4_moe_text":
-		return true
-	}
-	return false
 }
 
 // selfCheck verifies a bundle loads through the real mmap path: the weights deserialize and their shapes validate
