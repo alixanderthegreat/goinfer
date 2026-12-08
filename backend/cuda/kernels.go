@@ -307,7 +307,7 @@ var routerF32PTX []byte
 //go:embed testdata/w4perm.ptx
 var w4permPTX []byte
 
-// gemvW4F32PTX: int4-weight GEMVs over f32 activations (gemv_w4f32, gemv_w4f32_moe, gemv_w4f32_moe_wacc) and glu_f32, for
+// gemvW4F32PTX: int4-weight GEMVs over f32 activations (gemv_w4f32, gemv_w4f32_moe, gemv_w4f32_moe_wacc, gemv_w4f32_rows) and glu_f32, for
 // a decode that does not round its activations to int8. See cuda/gemv_w4f32.cu.
 //
 //go:embed testdata/gemv_w4f32.ptx

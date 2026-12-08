@@ -12,8 +12,12 @@
 //   - q4_ple_gate:     the n-gram block's per-stream gate, sigmoid(signed sqrt(key_s·query_s/√H)), times the value.
 //   - q4_ple_conv:     the n-gram block's dilated causal depthwise conv over the gated norms, added with the gated value into the
 //                      streams, and this position's gated norm pushed into its ring slot.
+//   - q4_dequant_w4:   a hyper-connection matrix held as int4 (upW's layout) widened to the floats WeightMat.Row gives, for the
+//                      fast prefill class's f32 GEMMs. Decode multiplies it with gemv_w4f32.
 //
 // Every float multiply-add is an explicit intrinsic (TestKernelFMALint).
+
+#include <cuda_fp16.h>
 
 extern "C" {
 
@@ -143,6 +147,25 @@ __global__ void q4_ple_conv(const float* __restrict__ gnorm, const float* __rest
     }
     hyper[c] = __fadd_rn(hyper[c], __fadd_rn(gated[c], q4_silu(acc)));
     if (histLen > 0) ring[(long)(pos % histLen) * n + c] = gnorm[c];
+}
+
+// q4_w4_value is weight k of an int4 row held in upW's layout (gemv_w4f32.cu: word k/8; within it, k%8 < 4 is byte k%8's low
+// nibble and the rest byte k%8-4's high nibble; a stored nibble is the value + 8), times its group's f16 scale (one per 32):
+// WeightMat.Row's float32(nib-8) * scale, the same rounding.
+__device__ __forceinline__ float q4_w4_value(const unsigned int* __restrict__ wr, const __half* __restrict__ sr, int k) {
+    const unsigned int word = wr[k >> 3];
+    const int j = k & 7;
+    const int shift = j < 4 ? 8 * j : 8 * (j - 4) + 4;
+    return __fmul_rn((float)((int)((word >> shift) & 0xFu) - 8), __half2float(sr[k >> 5]));
+}
+
+// q4_dequant_w4: dst[n*K + k] = W[n,k] widened as q4_w4_value widens it, for an int4 W ([N][K/8] words, [N][K/32] f16 scales; K a
+// multiple of 32). A thread per weight.
+__global__ void q4_dequant_w4(const unsigned int* __restrict__ W, const __half* __restrict__ gs, int N, int K, float* __restrict__ dst) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)N * K) return;
+    const int n = (int)(i / K), k = (int)(i - (long)n * K);
+    dst[i] = q4_w4_value(W + (long)n * (K >> 3), gs + (long)n * (K >> 5), k);
 }
 
 } // extern "C"
