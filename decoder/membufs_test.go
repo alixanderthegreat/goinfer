@@ -112,7 +112,20 @@ func stateSpecsByFamily(a *darch.Architecture, l int) []StateSpec {
 		return []StateSpec{{Name: "window", Floats: (p.DConv - 1) * p.Mixer().ConvDim()}, {Name: "state", Floats: p.NHeads * p.HeadDim * p.DState}}
 	}
 	switch {
-	case a.Qwen35 != nil && a.Qwen4 == nil && a.IsLinearLayer(l):
+	case a.Qwen4 != nil:
+		// Qwen4-MoE: DeltaNet's window and state on a linear layer, QSA's unfinished block on the others, and the n-gram block's
+		// conv ring on a layer that has one.
+		q, p := a.Qwen4, a.Qwen35
+		keyDim, valueDim := p.NumKeyHeads*p.KeyHeadDim, p.NumValueHeads*p.ValueHeadDim
+		out := []StateSpec{{Name: "qsa-tail", Floats: max(q.IndexerCompressRatio, 1) * q.IndexerHeadDim}}
+		if a.IsLinearLayer(l) {
+			out = []StateSpec{{Name: "window", Floats: (p.ConvKernel - 1) * (2*keyDim + valueDim)}, {Name: "state", Floats: p.NumValueHeads * p.KeyHeadDim * p.ValueHeadDim}}
+		}
+		if q.PLEIndexOf(l) >= 0 {
+			out = append(out, StateSpec{Name: "ple-ring", Floats: (q.PLEConvKernelSize - 1) * q.NgramSize * q.HCCount * a.HiddenDim})
+		}
+		return out
+	case a.Qwen35 != nil && a.IsLinearLayer(l):
 		p := a.Qwen35
 		keyDim, valueDim := p.NumKeyHeads*p.KeyHeadDim, p.NumValueHeads*p.ValueHeadDim
 		return []StateSpec{{Name: "window", Floats: (p.ConvKernel - 1) * (2*keyDim + valueDim)}, {Name: "state", Floats: p.NumValueHeads * p.KeyHeadDim * p.ValueHeadDim}}
@@ -135,10 +148,10 @@ func stateSpecsByFamily(a *darch.Architecture, l int) []StateSpec {
 	return nil
 }
 
-// checkpointByFamily is the family-keyed checkpoint list: every state buffer, except on a KDA, short-conv or Inkling 2 model, which
-// keeps none.
+// checkpointByFamily is the family-keyed checkpoint list: every state buffer, except on a KDA, short-conv, Inkling 2 or Qwen4-MoE model,
+// which keeps none.
 func checkpointByFamily(a *darch.Architecture) []int64 {
-	if a.KDA != nil || a.LFM2 != nil || a.Inkling2 != nil {
+	if a.KDA != nil || a.LFM2 != nil || a.Inkling2 != nil || a.Qwen4 != nil {
 		return nil
 	}
 	var out []int64

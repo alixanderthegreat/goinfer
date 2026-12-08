@@ -45,10 +45,11 @@ type LayerShape struct {
 	ShortConv        struct{ Dim, LCache int }
 	// The per-row activations' widths: the residual width, the query heads, and the dense FFN's width (its up rows).
 	Hidden, Heads, FFN int
-	MLA                struct{ QLoRA, Rank, QKHead, VHead int } // the q LoRA rank (0 for none), the KV LoRA rank, a q·k head, a value head
-	Gemma4MoE          struct{ Experts, TopK, ExpertFFN int }   // Gemma 4's MoE block: its routed experts, top k, and an expert's FFN width
-	Inkling2           struct{ DRel, MaxStates, MaxBank int }   // Inkling 2's relative-bias width and depth-mix state capacities
-	PerLayerEmbed      int                                      // Gemma 4's per-layer-embedding width
+	MLA                struct{ QLoRA, Rank, QKHead, VHead int }    // the q LoRA rank (0 for none), the KV LoRA rank, a q·k head, a value head
+	Gemma4MoE          struct{ Experts, TopK, ExpertFFN int }      // Gemma 4's MoE block: its routed experts, top k, and an expert's FFN width
+	Inkling2           struct{ DRel, MaxStates, MaxBank int }      // Inkling 2's relative-bias width and depth-mix state capacities
+	Qwen4              struct{ IdxKeyElems, IdxTail, PLERing int } // Qwen4-MoE: a position's share of a compressed indexer key, the raw keys of the unfinished block, the n-gram conv ring (0 without the block)
+	PerLayerEmbed      int                                         // Gemma 4's per-layer-embedding width
 }
 
 // HeadShape is the widths of what no layer owns: the residual stream, the vocabulary, and the embedding stage's per-layer inputs.
@@ -126,10 +127,22 @@ func Buffers(op Op, s LayerShape) []Buf {
 		}
 		return out
 	case OpQwen4:
+		// A linear layer keeps DeltaNet's window and state; a QSA layer its K and V rows, the indexer's compressed key (one per
+		// block of positions, priced per position) and its unfinished block's raw keys. The n-gram block's conv ring is positional:
+		// a rewind would leave it holding the abandoned positions, so none of this state is checkpointed.
+		q4 := s.Qwen4
+		var bufs []Buf
 		if op.Attn.Window < 0 {
-			return rows(nil, "qwen4-hc", 4*s.Hidden)
+			d := s.DeltaNet
+			keys, vals := d.KeyHeads*d.KeyHeadDim, d.ValueHeads*d.ValueHeadDim
+			bufs = []Buf{state("window", (d.ConvKernel-1)*(2*keys+vals), false), state("state", d.ValueHeads*d.KeyHeadDim*d.ValueHeadDim, false)}
+		} else {
+			bufs = append(kv(0), Buf{Name: "qsa-keys", Unit: PerPosition, Prec: PrecF32, Elems: q4.IdxKeyElems}, state("qsa-tail", q4.IdxTail, false))
 		}
-		return rows(kv(0), "qwen4-hc", 4*s.Hidden)
+		if q4.PLERing > 0 {
+			bufs = append(bufs, state("ple-ring", q4.PLERing, false))
+		}
+		return rows(bufs, "qwen4-hc", 4*s.Hidden)
 	case OpMLA:
 		m := s.MLA
 		return rows([]Buf{{Name: "latent", Unit: PerPosition, Prec: PrecF32, Elems: s.MLALatent}},

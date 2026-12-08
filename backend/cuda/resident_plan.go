@@ -68,6 +68,13 @@ func (s *buildState) planLayer(l int, hls []hlayer, loadAbort <-chan struct{}, e
 		hls[l] = hl
 		return nil
 	}
+	if s.q4P != nil {
+		if e := s.planQwen4Layer(l, &hl, sharedStack, sharedOne, planExperts); e != nil {
+			return e
+		}
+		hls[l] = hl
+		return nil
+	}
 	lw := &w.Layers[s.ml(l)]
 	hl.isMoE = isMoE && lw.Experts != nil // same key as decoder/mlp.go; false on dense prefix layers
 	g4b, isG4 := bv.Layer(s.ml(l)).Gemma4MoEBundle()

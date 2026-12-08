@@ -527,6 +527,12 @@ var qsaPTX []byte
 //go:embed testdata/qsa_kv16.ptx
 var qsaKV16PTX []byte
 
+// qwen4PTX: the Qwen4-MoE decode steps that are not a GEMV, a DeltaNet step or QSA (qwen4.cu): the hyper-connection norms, mixes and
+// injects, the sigmoid-gated DeltaNet output norm, and the n-gram block's gate and dilated conv. It reads no KV cache, so it has no twin.
+//
+//go:embed testdata/qwen4.ptx
+var qwen4PTX []byte
+
 // nativeMoEPTX: the slot-indexed expert GEMVs over GGUF native low-bit blocks (Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS/XS/S), with f32
 // activations and the per-expert output scale; their lookup tables are a blob internal/nativetab builds from aikit (native_experts.go).
 //

@@ -61,6 +61,7 @@ type buildState struct {
 	sconvP                          *shortConvParams
 	mambaP                          *mambaParams
 	inkP                            *inkling2Params
+	q4P                             *qwen4Params
 
 	sandwich, postOnly, qkNormWhole, layerNorm, parallelBlock bool
 	logitScale                                                float32
@@ -187,7 +188,13 @@ func (s *buildState) admit() error {
 	if inkErr != nil {
 		return decline(inkErr)
 	}
-	if isMoE && !isG4MoE && inkP == nil {
+	// Qwen4-MoE runs its own layer (qwen4.go): an f32 router and experts whose narrow widths it plans itself, so the generic MoE
+	// checks below do not apply; buildQwen4Params declines what that path does not run.
+	q4P, q4Err := buildQwen4Params(s)
+	if q4Err != nil {
+		return decline(q4Err)
+	}
+	if isMoE && !isG4MoE && inkP == nil && q4P == nil {
 		// Decline anything the dispatch does not implement loudly rather than dropping it; FeatMoE is one flag and cannot
 		// express these sub-shapes. The gated shared expert (Qwen-MoE) is a derived feature (FeatMoEGatedShared,
 		// decoder/features.go) that CUDA does not declare, so the admission check above declines it before this switch; a copy
@@ -311,6 +318,7 @@ func (s *buildState) admit() error {
 	s.sconvP = sconvP
 	s.mambaP = mambaP
 	s.inkP = inkP
+	s.q4P = q4P
 	s.sandwich, s.postOnly, s.qkNormWhole, s.layerNorm, s.parallelBlock = sandwich, postOnly, qkNormWhole, layerNorm, parallelBlock
 	s.logitScale, s.actG32 = logitScale, actG32
 	// An MTP head's block beside a W16A32 target runs W16A32 too: it shares that target's bf16 LM head (newCUDAMTP).
@@ -753,6 +761,11 @@ func (s *buildState) bindFamilyState(r *cudaResident) error {
 			return e
 		}
 	}
+	if s.q4P != nil {
+		if e := r.loadQwen4Kernels(s.q4P); e != nil {
+			return e
+		}
+	}
 	if r.isMLA {
 		mlamod, me := r.compileKV(r.kvPTX(mlaPTX, mlaKV16PTX))
 		if me != nil {
@@ -813,7 +826,12 @@ func (s *buildState) uploadLayers(r *cudaResident) error {
 		r.lmW = r.upW(hlm)
 	}
 	r.closeWeightArena() // the final norm is not in the walk that sized it
-	r.finalNorm = r.up32(hFinal)
+	if r.q4 != nil {
+		// Qwen4-MoE has no final norm: its final mixer feeds the head.
+		r.q4.final = r.upQwen4HC(s.q4P.final)
+	} else {
+		r.finalNorm = r.up32(hFinal)
+	}
 	if r.ink != nil {
 		r.ink.outputResQuery = r.up32(r.ink.params.outputResQuery)
 	}
@@ -831,6 +849,16 @@ func (s *buildState) uploadLayer(r *cudaResident, l int) error {
 	L := cudaLayer{idx: l, mixer: h.mixer, ffn: h.ffn, steps: h.steps, prefillSteps: cudaPrefillStepsOf(m.Program().Layers[s.ml(l)]), walk: lw}
 	if l == prefillStepsEmptyLayerForTest {
 		L.prefillSteps = nil
+	}
+	if h.q4 != nil {
+		if e := s.uploadQwen4Layer(r, l, h, &L); e != nil {
+			return e
+		}
+		if e := s.layerGeometry(r, l, h, &L); e != nil {
+			return e
+		}
+		r.layers[l] = L
+		return nil
 	}
 	if h.mixer == decoder.MixerInkling2 {
 		if e := s.uploadInkling2Layer(r, l, h, &L); e != nil {
@@ -1393,7 +1421,7 @@ func (s *buildState) selectFusion(r *cudaResident) error {
 		// reuses as its own input (FeatParallelBlock: segA's r.aq/r.aSc); the fused path has nowhere to hand it back.
 		r.fuseQKV = false
 	}
-	if r.isMLA || r.ink != nil {
+	if r.isMLA || r.ink != nil || r.q4 != nil {
 		r.fuseQKV = false
 	}
 	if r.actG32 {
@@ -1419,7 +1447,7 @@ func (s *buildState) selectFusion(r *cudaResident) error {
 	// EXCLUSIVE_PROCESS tenancy or MPS, so a shared-GPU box under DEFAULT declines to the live path
 	// (docs/cuda-graphs-investigation.md).
 	// A windowed layer's K/V pointer moves with its base, so a captured graph would replay a stale one: graphs decline under windowed KV.
-	r.graphs = os.Getenv("GOINFER_CUDA_GRAPHS") != "" && !r.g4cap && !r.isMLA && !r.kvWin && r.mamba == nil && r.ink == nil &&
+	r.graphs = os.Getenv("GOINFER_CUDA_GRAPHS") != "" && !r.g4cap && !r.isMLA && !r.kvWin && r.mamba == nil && r.ink == nil && r.q4 == nil &&
 		!(r.dnet != nil && r.KVSlots() > 1) // a captured segment holds one slot's window and state
 	r.graphsSync = os.Getenv("GOINFER_CUDA_GRAPHS_SYNC") != "" // debug: serialize replays (bisect ordering hazards)
 	r.graphMask = os.Getenv("GOINFER_CUDA_GRAPHS_ONLY")        // debug: replay only these segments (A/B/C), rest live

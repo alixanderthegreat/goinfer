@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/townsendmerino/aikit/v2/linalg"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/kvmgr"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
@@ -221,4 +222,52 @@ func CUDABuildDemand(q CUDABuildQuery) CUDABuildDemandResult {
 	}
 	d.CheckpointPerSlot = d.CheckpointBytes > 0
 	return d
+}
+
+// CUDAQwen4DenseBytes is what a Qwen4-MoE resident leases on the dense line past WeightBytesSplit's count of the same tensors (backend/cuda
+// qwen4.go): the hyper-connection, indexer, n-gram key and value, router and shared-gate matrices go up as f32; a projection whose int4 K
+// is not a multiple of 32 goes up as int8 rows with a scale each; each QSA layer adds its f32 rotation table. The n-gram table stays on
+// the host, read a row per token, so its bytes come off. 0 on any other model or backend.
+func CUDAQwen4DenseBytes(backend string, w *darch.Weights) int64 {
+	if backend != "cuda" || w == nil || w.Arch == nil || w.Arch.Qwen4Head == nil {
+		return 0
+	}
+	f32 := func(ms ...*linalg.WeightMat) (n int64) {
+		for _, m := range ms {
+			n += 4*int64(m.Rows())*int64(m.Cols()) - WMBytes(m)
+		}
+		return n
+	}
+	narrow := func(ms ...*linalg.WeightMat) (n int64) {
+		for _, m := range ms {
+			if m.Kind() == "int4" && m.Cols()%32 != 0 {
+				n += int64(m.Rows())*(int64(m.Cols())+4) - WMBytes(m)
+			}
+		}
+		return n
+	}
+	qh := w.Arch.Qwen4Head
+	n := f32(&qh.FinalMixer.InputMixDown, &qh.FinalMixer.InputMixUp)
+	for l, ql := range qh.Layers {
+		if ql == nil || l >= len(w.Layers) {
+			continue
+		}
+		lw := &w.Layers[l]
+		n += f32(&ql.AttnHC.InputMixDown, &ql.AttnHC.InputMixUp, &ql.AttnHC.BlockInject, &ql.MLPHC.InputMixDown, &ql.MLPHC.InputMixUp,
+			&ql.MLPHC.BlockInject, &lw.Router, &lw.SharedGate)
+		n += narrow(&lw.SharedExpert.Down)
+		if ql.Indexer != nil {
+			n += f32(&ql.Indexer.IndexQKProj) + 4*int64(len(LayerRopeInvFreq(w.Arch, l)))
+		}
+		if q := lw.QAttn; q != nil {
+			n += narrow(&q.OProj)
+		}
+		if d := lw.Delta; d != nil {
+			n += narrow(&d.OutProj)
+		}
+		if p := ql.PLE; p != nil {
+			n += f32(&p.KeyProj, &p.ValueProj) - F32SliceBytes(p.NgramTable)
+		}
+	}
+	return n
 }

@@ -111,7 +111,7 @@ func (v BackendModelView) AttnTempParams() (beta, origMaxPos float64) {
 }
 
 func (v BackendModelView) EmbedLen() int {
-	n := v.m.w.Arch.HiddenDim
+	n := v.m.w.Arch.HiddenDim + v.m.w.Arch.ResidentIDFloats()
 	if g4 := v.m.w.Arch.Gemma4; g4 != nil {
 		n += v.m.w.Arch.NumLayers * g4.HiddenSizePerLayerInput
 	}

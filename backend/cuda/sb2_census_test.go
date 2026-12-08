@@ -1718,7 +1718,7 @@ func cudaOpLayer(o program.Op) []program.Op {
 	norm := program.Op{Kind: program.OpNorm, Norm: program.NormParams{Slot: program.SlotPreAttn, Form: program.NormRMS}}
 	res := program.Op{Kind: program.OpResidual}
 	switch o.Kind {
-	case program.OpGemma4MoE, program.OpPLE, program.OpLayerScale, program.OpInkling2:
+	case program.OpGemma4MoE, program.OpPLE, program.OpLayerScale, program.OpInkling2, program.OpQwen4:
 		return []program.Op{o}
 	case program.OpProjQKV, program.OpProjO, program.OpAttention:
 		o = program.Op{Kind: program.OpAttention}

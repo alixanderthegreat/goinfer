@@ -33,6 +33,14 @@ func LayerShapeOf(a *darch.Architecture, l int, ops []program.Op) program.LayerS
 			s.PerLayerEmbed = a.Gemma4.HiddenSizePerLayerInput
 		case program.OpGemma4MoE:
 			s.Gemma4MoE.Experts, s.Gemma4MoE.TopK, s.Gemma4MoE.ExpertFFN = a.MoE.NumExperts, a.MoE.TopK, a.MoE.IntermediateDim
+		case program.OpQwen4:
+			p, d, q4 := a.Qwen35, &s.DeltaNet, a.Qwen4
+			d.KeyHeads, d.KeyHeadDim, d.ValueHeads, d.ValueHeadDim, d.ConvKernel = p.NumKeyHeads, p.KeyHeadDim, p.NumValueHeads, p.ValueHeadDim, p.ConvKernel
+			cr := max(q4.IndexerCompressRatio, 1)
+			s.Qwen4.IdxKeyElems, s.Qwen4.IdxTail = (q4.IndexerHeadDim+cr-1)/cr, cr*q4.IndexerHeadDim
+			if q4.PLEIndexOf(l) >= 0 {
+				s.Qwen4.PLERing = (q4.PLEConvKernelSize - 1) * q4.NgramSize * q4.HCCount * a.HiddenDim
+			}
 		case program.OpInkling2:
 			p, ik := a.Inkling2, &s.Inkling2
 			ik.DRel, ik.MaxStates = p.DRel, p.PhysLayers+1

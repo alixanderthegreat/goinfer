@@ -17,10 +17,12 @@ var stateSpecsOf = residentModel.StateSpecs
 // recurrentFloats is one recurrent layer's conv window and state, in floats, as the list gives them.
 type recurrentFloats struct{ win, state int }
 
-// recurrentFloatsOf reads layer l's window and state from stateSpecsOf. Gated-DeltaNet and Mamba-2 both keep exactly those two.
+// recurrentFloatsOf reads layer l's window and state from stateSpecsOf. Gated-DeltaNet and Mamba-2 both keep exactly those two; a
+// Qwen4-MoE linear layer keeps them first, and its n-gram block's ring after them (qwen4.go allocates that one).
 func recurrentFloatsOf(m residentModel, l int) (recurrentFloats, error) {
 	specs := stateSpecsOf(m, l)
-	if len(specs) != 2 || specs[0].Name != "window" || specs[1].Name != "state" {
+	extra := len(specs) == 3 && specs[2].Name == "ple-ring" && m.BackendView().Weights().Arch.Qwen4 != nil
+	if len(specs) != 2 && !extra || specs[0].Name != "window" || specs[1].Name != "state" {
 		return recurrentFloats{}, fmt.Errorf("cuda: layer %d's recurrent state is %v, and the block holds a window and a state", l, specs)
 	}
 	return recurrentFloats{win: specs[0].Floats, state: specs[1].Floats}, nil

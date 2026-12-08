@@ -66,7 +66,7 @@ func MetalKVRowBytes(b program.Buf, delivered string) int64 {
 // to hold with slots expert slots per layer (0 = every expert resident) and a ctx-position KV cache.
 func (m *Model) ResidentNeedBytes(backend string, slots, ctx int, kvF16, kvI8 bool) int64 {
 	need := m.ResidentWeightBytesPaged(slots) - m.kquantSavings(backend) - memprice.MambaProjSavings(backend, m.w) +
-		m.ResidentKVBytes(backend, ctx, kvF16, kvI8) + m.stateBytes(backend)
+		m.ResidentKVBytes(backend, ctx, kvF16, kvI8) + m.stateBytes(backend) + memprice.CUDAQwen4DenseBytes(backend, m.w)
 	switch backend {
 	case "metal":
 		need += m.ResidentHostCopyBytes(slots) + m.MetalDecodeScratchBytes(slots) + memprice.MetalDerivedDenseBytes(m.w, m.Program())

@@ -260,6 +260,7 @@ type cudaLayer struct {
 	gSegA, gSegB, gSegC *gpu.Graph
 
 	ink *inkling2VisitLayer
+	q4  *qwen4Layer // a Qwen4-MoE layer's own weights and state (qwen4.go); nil on every other model
 }
 
 // lookupKnob reads one operator knob from the model's snapshot. A resident built by hand in a test, with no
@@ -833,7 +834,7 @@ func (r *cudaResident) resetState() error {
 	if e := r.resetShortConvState(); e != nil {
 		return e
 	}
-	if e := r.resetInkling2State(); e != nil {
+	if e := r.resetFamilyState(); e != nil {
 		return e
 	}
 	if recurrentResetEverySlotForTest {
@@ -1285,10 +1286,7 @@ func (r *cudaResident) launchRow(put func() error, pos, ropePos int, head bool) 
 	// their K/V in the cache, and the head is a big-vocab matmul + ~1 MB readback + softcap. The layer
 	// loop above already wrote this position's K/V identically, so decode stays byte-identical.
 	if head {
-		if e := r.inkling2Final(); e != nil {
-			return e
-		}
-		if e := r.headLogits(); e != nil {
+		if e := r.familyHead(); e != nil {
 			return e
 		}
 		r.profMark(&r.profHead)
@@ -1299,7 +1297,7 @@ func (r *cudaResident) launchRow(put func() error, pos, ropePos int, head bool) 
 // uploadEmb copies the token's embedding row into r.x as a copy on r.stream: stream order puts it after every launch queued before it
 // (the previous token's, which read r.x) and before every launch after it, with no device synchronization around it.
 func (r *cudaResident) uploadEmb(emb []float32) error {
-	return gpu.UploadPageableAsync(r.stream, r.x, r.applyInkling2EmbedNorm(emb))
+	return gpu.UploadPageableAsync(r.stream, r.x, r.applyInkling2EmbedNorm(r.q4.takeID(emb, r.hidden)))
 }
 
 // step returns full logits — the general contract (sampler / constrained decode / logprobs).

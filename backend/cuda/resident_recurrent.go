@@ -74,36 +74,8 @@ func (r *cudaResident) deltaNetMixer(Ly *cudaLayer, l int) error {
 	if e := r.deltaNetIn(Ly); e != nil {
 		return e
 	}
-	if e := r.launch(r.dnConv, g1cfg(dp.convDim, 256),
-		Arg(r.dnMixed), Arg(Ly.dnConvW), Arg(Ly.dnWin), Arg(r.dnConvOut),
-		gpu.ArgValue(int32(dp.convDim)), gpu.ArgValue(int32(dp.convK))); e != nil {
+	if e := r.deltaNetRecur(Ly); e != nil {
 		return e
-	}
-	if e := r.launch(r.dnGates, g1cfg(dp.nv, 64),
-		Arg(r.dnBt), Arg(r.dnAt), Arg(Ly.dnDtBias), Arg(Ly.dnNegExpA), Arg(r.dnHeadP),
-		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(Ly.dnBetaScale)); e != nil {
-		return e
-	}
-	if e := r.launch(r.dnNorm, LaunchConfig{GridX: uint32(dp.nk), GridY: 1, GridZ: 1,
-		BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 2 * 128 * 4},
-		Arg(r.dnConvOut), Arg(r.dnQn), Arg(r.dnKn),
-		gpu.ArgValue(int32(dp.nk)), gpu.ArgValue(int32(dp.hk)), gpu.ArgValue(int32(dp.keyDim)),
-		gpu.ArgValue(dp.qScale)); e != nil {
-		return e
-	}
-	// v is the conv output's third slice; vBase points at it rather than copying it out.
-	ruleArgs := []KernelArg{Arg(r.dnQn), Arg(r.dnKn), Arg(r.dnConvOut), Arg(r.dnHeadP), Arg(Ly.dnState), Arg(r.dnCore),
-		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(int32(dp.hk)), gpu.ArgValue(int32(dp.hv)),
-		gpu.ArgValue(int32(dp.rep)), gpu.ArgValue(int32(2 * dp.keyDim))}
-	var ruleErr error
-	if r.dnRuleSmemOK(dp.hk, dp.hv) {
-		ruleErr = r.launch(r.dnRuleSmem, LaunchConfig{GridX: uint32(dp.valueDim / dnRuleSmemRows), GridY: 1, GridZ: 1,
-			BlockX: dnRuleSmemRows, BlockY: 1, BlockZ: 1, SharedMemBytes: uint32(dnRuleSmemBytes(dp.hk))}, ruleArgs...)
-	} else {
-		ruleErr = r.launch(r.dnRule, g1cfg(dp.valueDim, 128), ruleArgs...)
-	}
-	if ruleErr != nil {
-		return ruleErr
 	}
 	gnCfg := LaunchConfig{GridX: uint32(dp.nv), GridY: 1, GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 128 * 4}
 	gnArgs := []KernelArg{Arg(r.dnCore), Arg(r.dnZOut), Arg(Ly.dnNormW), Arg(r.dnGated),
@@ -137,6 +109,41 @@ func (r *cudaResident) deltaNetMixer(Ly *cudaLayer, l int) error {
 		return r.launch(r.fRes, g1cfg(r.hidden, 256), Arg(r.x), Arg(r.oO), gpu.ArgValue(int32(r.hidden)))
 	}
 	return r.doG(Ly.dnOut, r.dnGq, r.dnGSc, nullBias, r.x, 1)
+}
+
+// deltaNetRecur is the Gated DeltaNet step between the input projections and the output norm: the causal conv over the window, the
+// write and decay gates, the q/k L2 norms, and the delta rule into r.dnCore. Qwen4-MoE's linear layers run it too (qwen4.go).
+func (r *cudaResident) deltaNetRecur(Ly *cudaLayer) error {
+	dp := r.dnet
+	if e := r.launch(r.dnConv, g1cfg(dp.convDim, 256),
+		Arg(r.dnMixed), Arg(Ly.dnConvW), Arg(Ly.dnWin), Arg(r.dnConvOut),
+		gpu.ArgValue(int32(dp.convDim)), gpu.ArgValue(int32(dp.convK))); e != nil {
+		return e
+	}
+	if e := r.launch(r.dnGates, g1cfg(dp.nv, 64),
+		Arg(r.dnBt), Arg(r.dnAt), Arg(Ly.dnDtBias), Arg(Ly.dnNegExpA), Arg(r.dnHeadP),
+		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(Ly.dnBetaScale)); e != nil {
+		return e
+	}
+	if e := r.launch(r.dnNorm, LaunchConfig{GridX: uint32(dp.nk), GridY: 1, GridZ: 1,
+		BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 2 * 128 * 4},
+		Arg(r.dnConvOut), Arg(r.dnQn), Arg(r.dnKn),
+		gpu.ArgValue(int32(dp.nk)), gpu.ArgValue(int32(dp.hk)), gpu.ArgValue(int32(dp.keyDim)),
+		gpu.ArgValue(dp.qScale)); e != nil {
+		return e
+	}
+	// v is the conv output's third slice; vBase points at it rather than copying it out.
+	ruleArgs := []KernelArg{Arg(r.dnQn), Arg(r.dnKn), Arg(r.dnConvOut), Arg(r.dnHeadP), Arg(Ly.dnState), Arg(r.dnCore),
+		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(int32(dp.hk)), gpu.ArgValue(int32(dp.hv)),
+		gpu.ArgValue(int32(dp.rep)), gpu.ArgValue(int32(2 * dp.keyDim))}
+	var ruleErr error
+	if r.dnRuleSmemOK(dp.hk, dp.hv) {
+		ruleErr = r.launch(r.dnRuleSmem, LaunchConfig{GridX: uint32(dp.valueDim / dnRuleSmemRows), GridY: 1, GridZ: 1,
+			BlockX: dnRuleSmemRows, BlockY: 1, BlockZ: 1, SharedMemBytes: uint32(dnRuleSmemBytes(dp.hk))}, ruleArgs...)
+	} else {
+		ruleErr = r.launch(r.dnRule, g1cfg(dp.valueDim, 128), ruleArgs...)
+	}
+	return ruleErr
 }
 
 // deltaNetIn is deltaNetMixer's input projections: the pre-norm, then qkv, the two gate projections and z, on the int8
@@ -270,6 +277,9 @@ type captureState struct {
 // dnetState is the Gated-DeltaNet mixer: its kernels (per token, row-batched and the speculative verify's), the family's
 // parameters, the verify arena and the per-token scratch. Zero for every other family.
 type dnetState struct {
+	// q4 is Qwen4-MoE's pipelines, final mixer, hyper-connection state and scratch (qwen4.go), a model whose linear layers are
+	// Gated DeltaNet; nil on every other model.
+	q4 *qwen4Resident
 	// Gated-DeltaNet mixer (deltanet.ptx, its own module). Loaded only for that family; every other model leaves
 	// these zero and never dispatches them.
 	dnConv, dnGates, dnNorm, dnRule, dnGNorm Pipeline

@@ -955,7 +955,7 @@ func (m *Model) embedResident(id int) []float32 { return m.embedResidentInto(id,
 // applied. A resident that gathers the next token's embedding itself (GreedyChainAvailable) is exact only then.
 func (m *Model) embedIsTableRow() bool {
 	sc := m.w.Arch.EffectiveEmbedScale()
-	return (sc == 0 || sc == 1) && len(m.w.Arch.EmbedNorm) == 0
+	return (sc == 0 || sc == 1) && len(m.w.Arch.EmbedNorm) == 0 && m.w.Arch.ResidentIDFloats() == 0
 }
 
 // embedResidentInto is embedResident with a caller-owned destination: dst is reused when its
@@ -986,7 +986,7 @@ func (m *Model) embedResidentScratch(id int, dst, pleScratch []float32) []float3
 	h := row[:hidden]
 	m.w.Embed.Row(id, h)
 	m.w.Arch.ApplyEmbedScaleNorm(h, normact.RMS)
-	if n > hidden {
+	if n > hidden && !m.w.Arch.PutResidentID(row[hidden:], id) {
 		tail := row[hidden:]
 		e := m.cpuEngine()
 		e.Gemma4PLEInputsScratch(h, id, tail, pleScratch)
