@@ -2168,3 +2168,70 @@ func TestQwen4HCInt4_mixMatrices(t *testing.T) {
 		})
 	}
 }
+
+// TestQwen4ExpertSlots_matchLoop decodes one token sequence twice on each Qwen4-MoE fixture, the routed experts in one launch a stage
+// (qwen4ExpertSlots) and then one slot at a time (qwen4ExpertLoop, the path before goinfer #136), and requires every logit of every
+// position to be the same bits: the batched path is the loop's arithmetic in fewer launches.
+func TestQwen4ExpertSlots_matchLoop(t *testing.T) {
+	if err := gc.Init(); err != nil {
+		t.Skipf("cuInit failed (no driver): %v", err)
+	}
+	for _, fx := range []struct {
+		name  string
+		micro bool
+	}{{"qwen4-moe-tiny", false}, {"qwen4_moe-tiny", true}} {
+		t.Run(fx.name, func(t *testing.T) {
+			src := "../../decoder/testdata/" + fx.name
+			if _, err := os.Stat(src + "/model.safetensors"); err != nil {
+				t.Skipf("no qwen4_moe fixture at %s: %v", src, err)
+			}
+			dir := t.TempDir()
+			var err error
+			if fx.micro {
+				err = qwen4RelayoutMicroCUDA(src, dir)
+			} else {
+				err = os.CopyFS(dir, os.DirFS(src))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			r, ok := m.ResidentForwardForTest().(*cudaResident)
+			if !ok || r.q4 == nil {
+				t.Fatalf("the fixture did not go resident as Qwen4-MoE: %s", m.ResidentDecline())
+			}
+			if !r.qwen4ExpertsBatched() {
+				t.Fatalf("the fixture's experts (top-%d, inter %d) do not take the batched path", r.topK, r.moeInter)
+			}
+			_, _, _, _, _, _, vocab := m.Dims()
+			run := func() [][]float32 {
+				r.Reset()
+				var out [][]float32
+				for i := range 64 {
+					lg, err := r.Forward(m.EmbedResidentForTest((i*131+7)%vocab), i)
+					if err != nil {
+						t.Fatalf("forward[%d]: %v", i, err)
+					}
+					out = append(out, slices.Clone(lg))
+				}
+				return out
+			}
+			batched := run()
+			r.q4.expertLoop = true
+			loop := run()
+			r.q4.expertLoop = false
+			for i := range batched {
+				for j := range batched[i] {
+					if math.Float32bits(batched[i][j]) != math.Float32bits(loop[i][j]) {
+						t.Fatalf("position %d logit %d: batched %v, loop %v", i, j, batched[i][j], loop[i][j])
+					}
+				}
+			}
+			t.Logf("top-%d, inter %d: %d positions, every logit bit-equal", r.topK, r.moeInter, len(batched))
+		})
+	}
+}

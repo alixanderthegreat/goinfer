@@ -126,6 +126,7 @@ type qwen4Resident struct {
 
 	pRep, pGroupNorm, pDownAct, pMix, pInject, pGNormSig, pPLEGate, pPLEConv      Pipeline
 	pDequantW4, pW4F32, pW4F32Rows                                                Pipeline
+	pSlotsGU, pGluRows, pSlotsDown                                                Pipeline
 	pIdxQuery, pIdxCompress, pIdxTail, pIdxScores, pTopK, pUnion, pAttn, pCombine Pipeline
 
 	final qwen4HC
@@ -150,8 +151,13 @@ type qwen4Resident struct {
 	blkHost []int32
 	blkN    int
 
-	rows   *qwen4RowKernels // the batched prefill's pipelines (qwen4_prefill.go); nil when they did not load
-	selTap qwen4SelTap      // a test's view of every block selection and routing (qwen4TapBlocks); nil in production
+	rows *qwen4RowKernels // the batched prefill's pipelines (qwen4_prefill.go); nil when they did not load
+
+	// The routed experts of a decode row in one launch a stage (qwen4MoE): every slot's gate||up rows, GLU outputs (int8, a scale
+	// each) and its scratch. expertLoop runs them one slot at a time instead, as before goinfer #136 (a test's comparison).
+	eGU, eQ, eSc, eScr Buffer
+	expertLoop         bool
+	selTap             qwen4SelTap // a test's view of every block selection and routing (qwen4TapBlocks); nil in production
 	// attnMMA gives the fast-class prefill attn_qsa_rows_mma (qwen4AttnModeFor); off unless a test sets it (SetQwen4AttnMMAForTest).
 	attnMMA bool
 }
@@ -446,6 +452,10 @@ func (r *cudaResident) loadQwen4Kernels(p *qwen4Params) error {
 	if err != nil {
 		return fmt.Errorf("cuda: JIT gemv_w4f32.ptx for qwen4: %w", err)
 	}
+	emod, err := r.dev.CompileLibrary(moeRowsPTX)
+	if err != nil {
+		return fmt.Errorf("cuda: JIT moe_rows.ptx for qwen4: %w", err)
+	}
 	for _, f := range []struct {
 		dst  *Pipeline
 		mod  Library
@@ -455,6 +465,7 @@ func (r *cudaResident) loadQwen4Kernels(p *qwen4Params) error {
 		{&q.pInject, mod, "q4_hc_inject"}, {&q.pGNormSig, mod, "q4_gnorm_sig"}, {&q.pPLEGate, mod, "q4_ple_gate"},
 		{&q.pPLEConv, mod, "q4_ple_conv"}, {&q.pDequantW4, mod, "q4_dequant_w4"},
 		{&q.pW4F32, wmod, "gemv_w4f32"}, {&q.pW4F32Rows, wmod, "gemv_w4f32_rows"},
+		{&q.pSlotsGU, emod, "gemv_w4a8_moe_slots"}, {&q.pGluRows, emod, "glu_quant_rows"}, {&q.pSlotsDown, emod, "gemv_w4a8_moe_wacc_slots"},
 		{&q.pIdxQuery, qmod, "qsa_idx_query"}, {&q.pIdxCompress, qmod, "qsa_idx_compress"}, {&q.pIdxTail, qmod, "qsa_idx_tail"},
 		{&q.pIdxScores, qmod, "qsa_idx_scores"}, {&q.pTopK, qmod, "qsa_topk"}, {&q.pUnion, qmod, "qsa_union"},
 		{&q.pAttn, qmod, "attn_qsa_rows"}, {&q.pCombine, qmod, "attn_qsa_combine"},
@@ -564,6 +575,9 @@ func (r *cudaResident) allocQwen4Scratch() error {
 	q.down, q.inj, q.mixed, q.sub = r.af(p.lowrank), r.af(p.hc), r.af(H), r.af(H)
 	q.pleEmb, q.pleVal = r.af(max(p.pleEmbed, 1)), r.af(H)
 	q.pleKey, q.pleQuery, q.pleGated, q.pleGNorm = r.af(hcH), r.af(hcH), r.af(hcH), r.af(hcH)
+	if k, inter := r.topK, r.moeInter; k > 0 && inter > 0 {
+		q.eGU, q.eQ, q.eSc, q.eScr = r.af(k*2*inter), r.ai(k*inter/4), r.af(k), r.af(k*inter)
+	}
 	q.idxOut, q.qo = r.af((p.idxNH+1)*p.idxHD), r.af(p.idxNH*p.idxHD)
 	q.maxBlocks = r.ctxCap/p.cr + 1 // kvChargedBytes prices each QSA layer's keys at this
 	q.scores, q.sel = r.af(q.maxBlocks), r.au32(launchgeom.QSASelWords(q.maxBlocks))
@@ -1064,6 +1078,66 @@ func (r *cudaResident) qwen4MoE(Ly *cudaLayer) error {
 	if e := r.qwen4TapRoute(Ly.idx, len(q.ids)-1, 1, r.rIdx); e != nil {
 		return e
 	}
+	if r.qwen4ExpertsBatched() {
+		if e := r.qwen4ExpertSlots(Ly); e != nil {
+			return e
+		}
+	} else if e := r.qwen4ExpertLoop(Ly); e != nil {
+		return e
+	}
+	if !Ly.hasShared {
+		return nil
+	}
+	if e := r.doG(Ly.shGU, r.mq, r.mSc, nullBias, r.shGUout, 0); e != nil {
+		return e
+	}
+	if e := r.launchGluSplit(r.shGUout, r.sharedInter, r.shQ, r.shSc, r.shScr); e != nil {
+		return e
+	}
+	if e := r.doG(Ly.shDown, r.shQ, r.shSc, nullBias, r.shDownOut, 0); e != nil {
+		return e
+	}
+	if e := r.qwen4Gemv(Ly.q4.shGate, q.mixed, 1, H, r.shGl); e != nil {
+		return e
+	}
+	return r.launch(r.fSharedCombine, g1cfg(H, 256), Arg(q.sub), Arg(r.shDownOut), Arg(r.shGl), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(0)))
+}
+
+// qwen4ExpertsBatched reports whether qwen4MoE runs the routed experts in one launch a stage (qwen4ExpertSlots): the slot kernels loaded,
+// a slot's int8 GLU row a whole number of words (inter a multiple of 8), the plain int8 GLU (not per-32 activation groups, not gpt-oss's clamped SwiGLU, which glu_quant_rows does not take), and no test
+// asking for the loop.
+func (r *cudaResident) qwen4ExpertsBatched() bool {
+	q := r.q4
+	return q.pSlotsGU != (Pipeline{}) && q.eGU != (Buffer{}) && r.moeInter%8 == 0 && !r.actG32 && r.gptOssSw == (Pipeline{}) && !q.expertLoop
+}
+
+// qwen4ExpertSlots is the routed experts of the row in q.mq (scale r.mSc) into q.sub in three launches: every slot's gate||up rows
+// (gemv_w4a8_moe_slots), every slot's GLU quantized to its own int8 row and scale (glu_quant_rows), and the down projections folded in
+// slot order by their router weights (gemv_w4a8_moe_wacc_slots). Each value is the one qwen4ExpertLoop's launches store, bit for bit;
+// the loop zeroes q.sub first, the fold starts from zero.
+func (r *cudaResident) qwen4ExpertSlots(Ly *cudaLayer) error {
+	q, H, k := r.q4, r.hidden, r.topK
+	gu, inter := 2*r.moeInter, r.moeInter
+	if e := r.launch(q.pSlotsGU, LaunchConfig{GridX: uint32((gu + 7) / 8), GridY: uint32(k), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+		Arg(Ly.expGU.W), Arg(r.mq), Arg(Ly.expGU.ws16), Arg(r.mSc), Arg(r.rIdx), gpu.ArgValue(int32(gu)), gpu.ArgValue(int32(gu)),
+		gpu.ArgValue(int32(H/8)), gpu.ArgValue(int32(H/32)), Arg(q.eGU)); e != nil {
+		return e
+	}
+	if e := r.launch(q.pGluRows, LaunchConfig{GridX: uint32(k), GridY: 1, GridZ: 1, BlockX: glueQuantThreads, BlockY: 1, BlockZ: 1,
+		SharedMemBytes: glueQuantThreads * 4},
+		Arg(q.eGU), gpu.ArgValue(int32(gu)), gpu.ArgValue(int32(0)), gpu.ArgValue(int32(inter)), gpu.ArgValue(int32(inter)), gpu.ArgValue(r.act),
+		Arg(q.eQ), Arg(q.eSc), Arg(q.eScr)); e != nil {
+		return e
+	}
+	return r.launch(q.pSlotsDown, LaunchConfig{GridX: uint32((H + 7) / 8), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+		Arg(Ly.expDown.W), Arg(q.eQ), Arg(Ly.expDown.ws16), Arg(q.eSc), Arg(r.rIdx), Arg(r.rWgt), gpu.ArgValue(int32(k)), gpu.ArgValue(int32(H)),
+		gpu.ArgValue(int32(H)), gpu.ArgValue(int32(inter/8)), gpu.ArgValue(int32((inter+31)/32)), Arg(q.sub))
+}
+
+// qwen4ExpertLoop is the routed experts one slot at a time, three launches each after zeroing q.sub: the path before goinfer #136, kept
+// for a model qwen4ExpertsBatched declines and as the batched path's reference.
+func (r *cudaResident) qwen4ExpertLoop(Ly *cudaLayer) error {
+	q, H := r.q4, r.hidden
 	if e := r.stream.ZeroAsync(q.sub, H*4); e != nil {
 		return e
 	}
@@ -1085,22 +1159,7 @@ func (r *cudaResident) qwen4MoE(Ly *cudaLayer) error {
 			return e
 		}
 	}
-	if !Ly.hasShared {
-		return nil
-	}
-	if e := r.doG(Ly.shGU, r.mq, r.mSc, nullBias, r.shGUout, 0); e != nil {
-		return e
-	}
-	if e := r.launchGluSplit(r.shGUout, r.sharedInter, r.shQ, r.shSc, r.shScr); e != nil {
-		return e
-	}
-	if e := r.doG(Ly.shDown, r.shQ, r.shSc, nullBias, r.shDownOut, 0); e != nil {
-		return e
-	}
-	if e := r.qwen4Gemv(Ly.q4.shGate, q.mixed, 1, H, r.shGl); e != nil {
-		return e
-	}
-	return r.launch(r.fSharedCombine, g1cfg(H, 256), Arg(q.sub), Arg(r.shDownOut), Arg(r.shGl), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(0)))
+	return nil
 }
 
 // qwen4PLE is the n-gram block at pos: the token's rows gathered on the host and uploaded, the key and value projections, the
