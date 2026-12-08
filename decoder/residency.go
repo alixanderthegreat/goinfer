@@ -952,10 +952,10 @@ func (m *Model) PrefillPath() (batched bool, reason string) {
 func (m *Model) embedResident(id int) []float32 { return m.embedResidentInto(id, nil) }
 
 // embedIsTableRow reports whether embedResidentInto is exactly m.w.Embed.Row: no embedding multiplier of either kind is
-// applied. A resident that gathers the next token's embedding itself (GreedyChainAvailable) is exact only then.
+// applied, and no token id rides at the row's end (Qwen4-MoE). A resident that gathers the next token's embedding itself (GreedyChainAvailable) is exact only then.
 func (m *Model) embedIsTableRow() bool {
 	sc := m.w.Arch.EffectiveEmbedScale()
-	return (sc == 0 || sc == 1) && len(m.w.Arch.EmbedNorm) == 0
+	return (sc == 0 || sc == 1) && len(m.w.Arch.EmbedNorm) == 0 && m.w.Arch.Qwen4 == nil
 }
 
 // embedResidentInto is embedResident with a caller-owned destination: dst is reused when its
@@ -965,6 +965,7 @@ func (m *Model) embedIsTableRow() bool {
 // (embed → Forward → discard, one token at a time) — never where more than one live embedding
 // must exist at once.
 //
+// A Qwen4-MoE row is [h ‖ id]: its n-gram block hashes the token ids, which the backend reads from the row's last float.
 // A Gemma 4 E-model's row is [h ‖ PLE inputs], EmbedLen() long: the per-layer inputs need the token id,
 // which the resident interface does not carry, so the host computes them here with the CPU's own helper
 // (gemma4PLEInputs) and the backend reads them from the row's tail.
@@ -986,6 +987,10 @@ func (m *Model) embedResidentScratch(id int, dst, pleScratch []float32) []float3
 	h := row[:hidden]
 	m.w.Embed.Row(id, h)
 	m.w.Arch.ApplyEmbedScaleNorm(h, normact.RMS)
+	if m.w.Arch.Qwen4 != nil {
+		row[hidden] = float32(id) // exact: a vocabulary id is below 2^24
+		return row
+	}
 	if n > hidden {
 		tail := row[hidden:]
 		e := m.cpuEngine()

@@ -362,7 +362,11 @@ func (r *cudaResident) headLogits() error {
 		}
 		return r.gemvF(r.lmW, r.xF, ArgNull(), r.logits, 0)
 	}
-	if e := r.norm(r.x, r.finalNorm, r.aq, r.aSc); e != nil {
+	if r.q4 != nil { // Qwen4-MoE's final mixer wrote r.x, and no norm follows it
+		if e := r.qwen4Quant(r.x, r.hidden, r.aq, r.aSc); e != nil {
+			return e
+		}
+	} else if e := r.norm(r.x, r.finalNorm, r.aq, r.aSc); e != nil {
 		return e
 	}
 	return r.doG(r.lmW, r.aq, r.aSc, ArgNull(), r.logits, 0)

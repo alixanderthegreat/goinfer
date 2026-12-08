@@ -58,6 +58,9 @@ func kvChargedBytes(cap, slots int, layers []cudaLayer) int64 {
 			continue
 		}
 		n += 2 * buf
+		if q := Ly.q4; q != nil && !q.linear { // a Qwen4-MoE QSA layer's compressed indexer keys (allocQwen4Scratch)
+			n += chargedBytes(int64(cap/q.cr+1) * int64(q.idxHD) * 4)
+		}
 	}
 	return n + chargedBytes(int64(slots*kvGroups*kvBlocksFor(cap))*4)
 }

@@ -348,6 +348,10 @@ func kvCheckDeclared(l int, bufs []program.Buf, Ly *cudaLayer) error {
 	default:
 		kv := program.Buf{Prec: program.PrecKV, Elems: Ly.kvDim, Heads: Ly.nKV, Window: int(Ly.window)}
 		need["k"], need["v"] = kv, kv
+		if Ly.q4 != nil {
+			// A Qwen4-MoE QSA layer's compressed indexer keys, priced per position; allocQwen4Scratch holds them.
+			need["qsa-keys"] = rows["qsa-keys"]
+		}
 	}
 	for name, b := range rows {
 		w, ok := need[name]

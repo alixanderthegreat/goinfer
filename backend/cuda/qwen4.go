@@ -1,0 +1,990 @@
+//go:build cuda
+
+package cuda
+
+import (
+	"fmt"
+	"math"
+
+	"github.com/townsendmerino/aikit/v2/linalg"
+	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
+	"github.com/townsendmerino/goinfer/backend/cuda/internal/launchgeom"
+	"github.com/townsendmerino/goinfer/decoder"
+	darch "github.com/townsendmerino/goinfer/decoder/arch"
+	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
+	"github.com/townsendmerino/goinfer/internal/runtime/mem"
+	"github.com/townsendmerino/goinfer/internal/runtime/program"
+)
+
+// A Qwen4-MoE layer (program.OpQwen4) runs as one step, qwen4Visit, over the model's four-stream hyper-connection state: the
+// optional n-gram block, the attention hyper-connection, a Gated DeltaNet or a QSA attention, the MLP hyper-connection and the
+// sparse MoE. The DeltaNet, the gated attention's projections, norms and rotation, and the routed experts run on the kernels the
+// Qwen3.5 hybrids use; QSA's indexer and attention on qsa.cu's; the hyper-connections and the n-gram block on qwen4.cu's. The
+// small matrices of the hyper-connections, the indexer and the n-gram block are held as f32 and multiplied by gemv_f32_f32. The
+// layer's mixer kind (cudaMixerOf) is DeltaNet on a linear layer and attention on a QSA one, so the recurrent state, the KV pools and
+// the layer geometry are the ones those kinds take.
+
+// qwen4Params is the model-level Qwen4-MoE geometry admit resolves.
+type qwen4Params struct {
+	hc, lowrank           int
+	idxNH, idxHD, idxHalf int
+	budget, cr            int
+	ngram, perNgram       int
+	pleEmbed, pleK        int
+	eos                   int
+	sigmoidGate           bool
+	eps                   float64
+	invFreq               []float64 // the rotation's inverse frequencies, for the indexer's double-precision rotation
+	final                 hostQwen4HC
+}
+
+// hostQwen4HC is one hyper-connection mixer's planned weights, the matrices widened to f32: the per-stream norm [hc*H], the
+// low-rank down [lowrank, hc*H] and up [hc*H, lowrank] mixes, and the per-stream inject [hc, hc*H] (empty on the final mixer).
+type hostQwen4HC struct {
+	norm, down, up, inject []float32
+}
+
+// hostQwen4Layer is one layer's planned Qwen4-MoE weights beside the DeltaNet, attention and MoE ones on hlayer: its two
+// hyper-connection mixers, the indexer (a QSA layer), the n-gram block's matrices and tables (its layer), and the shared expert's
+// f32 gate.
+type hostQwen4Layer struct {
+	linear              bool
+	attn, mlp           hostQwen4HC
+	idxQK, idxQN, idxKN []float32
+	ple                 *hostQwen4PLE
+	shGate              []float32
+}
+
+// hostQwen4PLE is the n-gram block's planned weights; its embedding table stays where the load holds it (in memory or mapped from
+// the file) and the rows each token needs are gathered on the host.
+type hostQwen4PLE struct {
+	key, val                     []float32
+	normKey, normQuery, normConv []float32
+	conv                         []float32
+}
+
+// qwen4HC is a hyper-connection mixer's device weights.
+type qwen4HC struct {
+	norm, down, up, inject Buffer
+	hasInject              bool
+}
+
+// qwen4Layer is one layer's device state beside cudaLayer's DeltaNet, attention and MoE buffers.
+type qwen4Layer struct {
+	linear              bool
+	attn, mlp           qwen4HC
+	idxQK, idxQN, idxKN Buffer
+	keys, tail          Buffer // the compressed indexer keys, one row of idxHD per complete block, and the unfinished block's raw keys
+	keyBlocks           int    // the blocks keys holds
+	cr, idxHD           int    // the positions a block compresses and a compressed key's width
+	tailFloats          int
+	ple                 *qwen4PLE
+	shGate              Buffer
+}
+
+// qwen4PLE is the n-gram block's device weights, its conv ring, and the load's table the rows are gathered from.
+type qwen4PLE struct {
+	key, val                     Buffer
+	normKey, normQuery, normConv Buffer
+	conv, ring                   Buffer
+	ringFloats                   int
+	w                            *archparts.Qwen4PLEWeights
+	host                         []float32 // the token's gathered n-gram rows, uploaded into qwen4Resident.pleEmb
+}
+
+// qwen4Resident is the model-level Qwen4-MoE state on cudaResident: the pipelines, the final mixer, the hyper-connection state and
+// the per-token scratch.
+type qwen4Resident struct {
+	p *qwen4Params
+
+	pRep, pGroupNorm, pDownAct, pMix, pInject, pGNormSig, pPLEGate, pPLEConv      Pipeline
+	pIdxQuery, pIdxCompress, pIdxTail, pIdxScores, pTopK, pUnion, pAttn, pCombine Pipeline
+
+	final qwen4HC
+	invF  Buffer // f64 [idxHalf]
+
+	hyper, norm, down, up, inj, mixed, sub Buffer
+	pleEmb, pleKey, pleVal, pleQuery       Buffer
+	pleGated, pleGNorm                     Buffer
+	idxOut, qo, scores, sel                Buffer
+	ent, emask, ecount, part               Buffer
+	maxBlocks, maxSplits, entCap           int
+	sms                                    int
+
+	tok int   // the token whose row was uploaded last
+	ids []int // the sequence's token ids by position, for the n-gram hashes
+}
+
+// buildQwen4Params resolves a Qwen4-MoE model's geometry, or nil for any other model, and declines what this path does not run.
+func buildQwen4Params(s *buildState) (*qwen4Params, error) {
+	m := s.m
+	bv := m.BackendView()
+	w := bv.Weights()
+	a := w.Arch
+	if a.Qwen4 == nil {
+		return nil, nil
+	}
+	q4, head := a.Qwen4, a.Qwen4Head
+	dims := bv.Dims()
+	H := dims.Hidden
+	mo, isMoE := bv.MoE()
+	switch {
+	case head == nil || len(head.Layers) != dims.Layers:
+		return nil, fmt.Errorf("cuda qwen4: the hyper-connection and indexer weights are not loaded")
+	case a.Qwen35 == nil:
+		return nil, fmt.Errorf("cuda qwen4: no Gated DeltaNet geometry")
+	case !isMoE || mo.NumExperts <= 0 || mo.TopK <= 0:
+		return nil, fmt.Errorf("cuda qwen4: the model has no MoE geometry")
+	case s.part.split():
+		return nil, fmt.Errorf("cuda qwen4: a layer split is not built")
+	case s.headOf != nil:
+		return nil, fmt.Errorf("cuda qwen4: an MTP head is not built")
+	case m.ActQuantGroup() == 32:
+		return nil, fmt.Errorf("cuda qwen4: per-32 activations are not built")
+	case m.Quant() == "bf16":
+		return nil, fmt.Errorf("cuda qwen4: a bf16 (W16A32) load is not built")
+	case m.KVDeliveredFor("cuda") == mem.KVI8:
+		return nil, fmt.Errorf("cuda qwen4: int8 KV is not built")
+	case m.MoECacheExperts():
+		return nil, fmt.Errorf("cuda qwen4: expert streaming is not built")
+	case H%32 != 0:
+		return nil, fmt.Errorf("cuda qwen4: hidden %d is not a multiple of 32", H)
+	case q4.HCCount < 1 || q4.HCLowrank < 1:
+		return nil, fmt.Errorf("cuda qwen4: hc_count %d, hc_lowrank %d", q4.HCCount, q4.HCLowrank)
+	case q4.IndexerKVHeads != 1:
+		return nil, fmt.Errorf("cuda qwen4: the indexer has %d key heads; qsa.cu takes one", q4.IndexerKVHeads)
+	case q4.IndexerCompressRatio < 1 || q4.IndexerBudget < q4.IndexerCompressRatio:
+		return nil, fmt.Errorf("cuda qwen4: indexer budget %d, compress ratio %d", q4.IndexerBudget, q4.IndexerCompressRatio)
+	case q4.IndexerNHeads*q4.IndexerHeadDim > 1024:
+		return nil, fmt.Errorf("cuda qwen4: the indexer's %dx%d query exceeds qsa_idx_query's 1024 threads", q4.IndexerNHeads, q4.IndexerHeadDim)
+	case q4.NgramSize < 2 || q4.HeadsPerNgram < 1 || q4.PLEConvKernelSize < 1:
+		return nil, fmt.Errorf("cuda qwen4: n-gram size %d, heads %d, conv %d", q4.NgramSize, q4.HeadsPerNgram, q4.PLEConvKernelSize)
+	}
+	for l := range dims.Layers {
+		if a.IsLinearLayer(l) {
+			continue
+		}
+		hd, nKV := bv.Layer(l).HeadDim(), bv.Layer(l).KVHeads()
+		if hd%32 != 0 || hd > 256 || dims.Heads%nKV != 0 {
+			return nil, fmt.Errorf("cuda qwen4: layer %d: QSA attention takes a head dim a multiple of 32 up to 256 (%d) and whole query groups (%d/%d)", l, hd, dims.Heads, nKV)
+		}
+	}
+	var inv []float64
+	for l := range dims.Layers {
+		if !a.IsLinearLayer(l) {
+			inv = a.RoPEInvFreq(l)
+			break
+		}
+	}
+	if 2*len(inv) > q4.IndexerHeadDim {
+		return nil, fmt.Errorf("cuda qwen4: the rotation's %d pairs exceed the indexer head dim %d", len(inv), q4.IndexerHeadDim)
+	}
+	final, err := qwen4HCOf(&head.FinalMixer, q4.HCCount, q4.HCLowrank, H, false)
+	if err != nil {
+		return nil, fmt.Errorf("cuda qwen4: final mixer: %w", err)
+	}
+	return &qwen4Params{
+		hc: q4.HCCount, lowrank: q4.HCLowrank,
+		idxNH: q4.IndexerNHeads, idxHD: q4.IndexerHeadDim, idxHalf: len(inv),
+		budget: q4.IndexerBudget, cr: q4.IndexerCompressRatio,
+		ngram: q4.NgramSize, perNgram: q4.HeadsPerNgram,
+		pleEmbed: q4.PLEEmbedDim, pleK: q4.PLEConvKernelSize,
+		eos: q4.EOSTokenID, sigmoidGate: q4.OutputGateSigmoid,
+		eps: float64(bv.NormEps()), invFreq: inv, final: final,
+	}, nil
+}
+
+// qwen4F32 is w's values as f32, row-major: its own slice when it holds f32, else each row widened.
+func qwen4F32(w *linalg.WeightMat) []float32 {
+	if f, ok := w.F32(); ok {
+		return f
+	}
+	rows, cols := w.Rows(), w.Cols()
+	out := make([]float32, rows*cols)
+	for r := range rows {
+		w.Row(r, out[r*cols:(r+1)*cols])
+	}
+	return out
+}
+
+// qwen4Mat is w widened to f32 after checking its shape.
+func qwen4Mat(name string, w *linalg.WeightMat, rows, cols int) ([]float32, error) {
+	if w.Rows() != rows || w.Cols() != cols {
+		return nil, fmt.Errorf("%s is %dx%d, want %dx%d", name, w.Rows(), w.Cols(), rows, cols)
+	}
+	return qwen4F32(w), nil
+}
+
+// qwen4HCOf plans one hyper-connection mixer; inject says whether it has the per-stream inject (every mixer but the final one).
+func qwen4HCOf(g *archparts.Qwen4GatedResidualWeights, hc, lowrank, H int, inject bool) (hostQwen4HC, error) {
+	var out hostQwen4HC
+	var err error
+	if len(g.HCNorm) != hc*H {
+		return out, fmt.Errorf("hc norm has %d values, want %d", len(g.HCNorm), hc*H)
+	}
+	out.norm = g.HCNorm
+	if out.down, err = qwen4Mat("input mix down", &g.InputMixDown, lowrank, hc*H); err != nil {
+		return out, err
+	}
+	if out.up, err = qwen4Mat("input mix up", &g.InputMixUp, hc*H, lowrank); err != nil {
+		return out, err
+	}
+	if !inject {
+		return out, nil
+	}
+	out.inject, err = qwen4Mat("block inject", &g.BlockInject, hc, hc*H)
+	return out, err
+}
+
+// qwen4Narrow is a weight the int4 GEMVs cannot read (a K that is not a multiple of 32) widened to f32, so planning quantizes it to
+// int8 rows; any other weight is returned as it is.
+func qwen4Narrow(w *linalg.WeightMat) *linalg.WeightMat {
+	if w.Kind() != "int4" || w.Cols()%32 == 0 {
+		return w
+	}
+	f := linalg.WrapF32(qwen4F32(w), w.Rows(), w.Cols())
+	return &f
+}
+
+// planQwen4Layer plans layer l of a Qwen4-MoE model: the DeltaNet's or the gated attention's projections and tables, the routed
+// and shared experts, and the layer's own hyper-connection, indexer and n-gram weights.
+func (s *buildState) planQwen4Layer(l int, hl *hlayer, sharedStack func(ws ...*linalg.WeightMat) (hostW, error), sharedOne func(w *linalg.WeightMat) (hostW, error), planExperts bool) error {
+	m, w, p := s.m, s.w, s.q4P
+	bv := m.BackendView()
+	H, nE := s.H, s.nE
+	a := w.Arch
+	ql := a.Qwen4Head.Layers[l]
+	lw := &w.Layers[l]
+	hq := &hostQwen4Layer{linear: a.IsLinearLayer(l)}
+	if (hl.mixer == decoder.MixerDeltaNet) != hq.linear {
+		return decline(fmt.Errorf("layer %d: the program's mixer is %v and the layer is linear: %v", l, hl.mixer, hq.linear))
+	}
+	var err error
+	if hq.attn, err = qwen4HCOf(&ql.AttnHC, p.hc, p.lowrank, H, true); err != nil {
+		return decline(fmt.Errorf("layer %d attention mixer: %w", l, err))
+	}
+	if hq.mlp, err = qwen4HCOf(&ql.MLPHC, p.hc, p.lowrank, H, true); err != nil {
+		return decline(fmt.Errorf("layer %d MLP mixer: %w", l, err))
+	}
+	var proj []projEnt
+	if hq.linear {
+		qkv, z, outP, inB, inA, cW, dtB, negA, nW := bv.Layer(l).Qwen35DeltaWeights()
+		if qkv == nil || len(cW) == 0 || len(dtB) == 0 || len(negA) == 0 || len(nW) == 0 {
+			return decline(fmt.Errorf("layer %d: the DeltaNet weights are not loaded", l))
+		}
+		hl.dnConvW, hl.dnDtBias, hl.dnNegExpA, hl.dnNormW = cW, dtB, negA, nW
+		hl.dnBetaScale = 1
+		bWM, aWM := linalg.WrapF32(inB, len(dtB), H), linalg.WrapF32(inA, len(dtB), H)
+		proj = []projEnt{{&hl.dnQKV, qkv}, {&hl.dnZ, z}, {&hl.dnOut, qwen4Narrow(outP)}, {&hl.dnB, &bWM}, {&hl.dnA, &aWM}}
+	} else {
+		qP, kP, vP, oP, qN, kN := bv.Layer(l).Qwen35AttnWeights()
+		ix := ql.Indexer
+		if qP == nil || ix == nil {
+			return decline(fmt.Errorf("layer %d: the QSA attention or indexer weights are not loaded", l))
+		}
+		hd := bv.Layer(l).HeadDim()
+		if len(qN) != hd || len(kN) != hd || len(ix.QLayerNorm) != p.idxHD || len(ix.KLayerNorm) != p.idxHD {
+			return decline(fmt.Errorf("layer %d: QK-norm widths %d/%d and indexer norm widths %d/%d", l, len(qN), len(kN), len(ix.QLayerNorm), len(ix.KLayerNorm)))
+		}
+		hl.qNorm, hl.kNorm, hl.qGate = qN, kN, true
+		hl.invFreq = bv.Layer(l).RopeInvFreq()
+		if hq.idxQK, err = qwen4Mat("index_qk_proj", &ix.IndexQKProj, (p.idxNH+1)*p.idxHD, H); err != nil {
+			return decline(fmt.Errorf("layer %d: %w", l, err))
+		}
+		hq.idxQN, hq.idxKN = ix.QLayerNorm, ix.KLayerNorm
+		proj = []projEnt{{&hl.q, qP}, {&hl.k, kP}, {&hl.v, vP}, {&hl.o, qwen4Narrow(oP)}}
+	}
+	for _, pe := range proj {
+		if *pe.dst, err = s.planProj(pe.src); err != nil {
+			return decline(fmt.Errorf("layer %d: %w", l, err))
+		}
+	}
+	if pw := ql.PLE; pw != nil {
+		hp := &hostQwen4PLE{normKey: pw.NormKey, normQuery: pw.NormQuery, normConv: pw.NormConv, conv: pw.Conv1D}
+		if hp.key, err = qwen4Mat("ple key_proj", &pw.KeyProj, p.hc*H, p.pleEmbed); err == nil {
+			hp.val, err = qwen4Mat("ple value_proj", &pw.ValueProj, H, p.pleEmbed)
+		}
+		if err == nil && (len(hp.normKey) != p.hc*H || len(hp.normQuery) != p.hc*H || len(hp.normConv) != p.hc*H || len(hp.conv) != p.hc*H*p.pleK) {
+			err = fmt.Errorf("ple norms %d/%d/%d and conv %d", len(hp.normKey), len(hp.normQuery), len(hp.normConv), len(hp.conv))
+		}
+		if err == nil && pw.HeadDim*(p.ngram-1)*p.perNgram != p.pleEmbed {
+			err = fmt.Errorf("ple head dim %d x %d heads is not the embed width %d", pw.HeadDim, (p.ngram-1)*p.perNgram, p.pleEmbed)
+		}
+		if err != nil {
+			return decline(fmt.Errorf("layer %d: %w", l, err))
+		}
+		hq.ple = hp
+	}
+	if err := s.planQwen4MoE(l, hl, hq, lw, sharedStack, sharedOne, planExperts); err != nil {
+		return err
+	}
+	if len(lw.Experts) != nE {
+		return decline(fmt.Errorf("layer %d: %d experts, want %d", l, len(lw.Experts), nE))
+	}
+	hl.q4 = hq
+	return nil
+}
+
+// planQwen4MoE plans layer l's router (f32), routed experts (int4, a narrow down projection as planInk2NarrowWeight admits it)
+// and sigmoid-gated shared expert.
+func (s *buildState) planQwen4MoE(l int, hl *hlayer, hq *hostQwen4Layer, lw *darch.LayerWeights, sharedStack func(ws ...*linalg.WeightMat) (hostW, error), sharedOne func(w *linalg.WeightMat) (hostW, error), planExperts bool) error {
+	H, nE, moeInter, sharedInter := s.H, s.nE, s.moeInter, s.sharedInter
+	var err error
+	if hl.router, err = qwen4Mat("router", &lw.Router, nE, H); err != nil {
+		return decline(fmt.Errorf("layer %d: %w", l, err))
+	}
+	hl.routerBs = make([]float32, nE)
+	gu := make([]*linalg.WeightMat, 0, 2*nE)
+	dn := make([]*linalg.WeightMat, 0, nE)
+	for e := range lw.Experts {
+		ex := &lw.Experts[e]
+		gu = append(gu, &ex.Gate, &ex.Up)
+		dn = append(dn, &ex.Down)
+	}
+	if hl.expGU, err = planInk2ExpertStack(gu, planExperts, nE); err == nil {
+		hl.expDown, err = planInk2ExpertStack(dn, planExperts, nE)
+	}
+	if err != nil {
+		return decline(fmt.Errorf("layer %d experts: %w", l, err))
+	}
+	if hl.expGU.kind != "int4" || hl.expDown.kind != "int4" || hl.expGU.N != nE*2*moeInter || hl.expDown.N != nE*H {
+		return decline(fmt.Errorf("layer %d: experts %q/%q of %d/%d rows; the resident MoE GEMVs take int4 stacks of %d/%d (load with Quant: \"int4\")",
+			l, hl.expGU.kind, hl.expDown.kind, hl.expGU.N, hl.expDown.N, nE*2*moeInter, nE*H))
+	}
+	hl.isMoE = true
+	if sharedInter == 0 {
+		return nil
+	}
+	se := &lw.SharedExpert
+	if se.Gate.Rows() != sharedInter || se.Down.Cols() != sharedInter {
+		return decline(fmt.Errorf("layer %d: shared expert gate %dx%d, down %dx%d, want width %d", l, se.Gate.Rows(), se.Gate.Cols(), se.Down.Rows(), se.Down.Cols(), sharedInter))
+	}
+	if hl.shGU, err = sharedStack(&se.Gate, &se.Up); err == nil {
+		hl.shDown, err = sharedOne(qwen4Narrow(&se.Down))
+	}
+	if err != nil {
+		return decline(fmt.Errorf("layer %d shared expert: %w", l, err))
+	}
+	if hq.shGate, err = qwen4Mat("shared expert gate", &lw.SharedGate, 1, H); err != nil {
+		return decline(fmt.Errorf("layer %d: %w", l, err))
+	}
+	hl.hasShared = true
+	return nil
+}
+
+// loadQwen4Kernels compiles qwen4.ptx and qsa.ptx (or qsa_kv16.ptx), binds router_f32's gemv_f32_f32, and uploads the rotation's
+// double table. The scratch is allocated by allocQwen4Scratch once the context is final.
+func (r *cudaResident) loadQwen4Kernels(p *qwen4Params) error {
+	defer r.onLine(mem.LineScratch)()
+	q := &qwen4Resident{p: p}
+	mod, err := r.dev.CompileLibrary(qwen4PTX)
+	if err != nil {
+		return fmt.Errorf("cuda: JIT qwen4.ptx: %w", err)
+	}
+	qmod, err := r.compileKV(r.kvPTX(qsaPTX, qsaKV16PTX))
+	if err != nil {
+		return fmt.Errorf("cuda: JIT qsa.ptx: %w", err)
+	}
+	for _, f := range []struct {
+		dst  *Pipeline
+		mod  Library
+		name string
+	}{
+		{&q.pRep, mod, "q4_rep"}, {&q.pGroupNorm, mod, "q4_group_norm"}, {&q.pDownAct, mod, "q4_hc_down_act"}, {&q.pMix, mod, "q4_hc_mix"},
+		{&q.pInject, mod, "q4_hc_inject"}, {&q.pGNormSig, mod, "q4_gnorm_sig"}, {&q.pPLEGate, mod, "q4_ple_gate"},
+		{&q.pPLEConv, mod, "q4_ple_conv"},
+		{&q.pIdxQuery, qmod, "qsa_idx_query"}, {&q.pIdxCompress, qmod, "qsa_idx_compress"}, {&q.pIdxTail, qmod, "qsa_idx_tail"},
+		{&q.pIdxScores, qmod, "qsa_idx_scores"}, {&q.pTopK, qmod, "qsa_topk"}, {&q.pUnion, qmod, "qsa_union"},
+		{&q.pAttn, qmod, "attn_qsa_rows"}, {&q.pCombine, qmod, "attn_qsa_combine"},
+	} {
+		if *f.dst, err = r.dev.NewComputePipeline(f.mod, f.name); err != nil {
+			return fmt.Errorf("cuda: qwen4 kernel %q: %w", f.name, err)
+		}
+	}
+	if r.fRouterF32 == (Pipeline{}) {
+		rmod, re := r.dev.CompileLibrary(routerF32PTX)
+		if re != nil {
+			return fmt.Errorf("cuda: JIT router_f32.ptx for qwen4: %w", re)
+		}
+		if r.fRouterF32, err = r.dev.NewComputePipeline(rmod, "gemv_f32_f32"); err != nil {
+			return fmt.Errorf("cuda: qwen4 gemv_f32_f32: %w", err)
+		}
+	}
+	q.invF = wbuf[float64](r, len(p.invFreq))
+	r.recordUpload(gpu.Upload(q.invF, p.invFreq))
+	q.sms = max(r.dev.SMCount(), 1)
+	r.q4 = q
+	return nil
+}
+
+// uploadQwen4Layer uploads layer l's planned weights into L: the DeltaNet's (with its window and state) or the gated attention's,
+// the MoE's, and the layer's Qwen4-MoE ones.
+func (s *buildState) uploadQwen4Layer(r *cudaResident, l int, h *hlayer, L *cudaLayer) error {
+	hq, p := h.q4, s.q4P
+	ql := &qwen4Layer{linear: hq.linear}
+	ql.attn, ql.mlp = r.upQwen4HC(hq.attn), r.upQwen4HC(hq.mlp)
+	if hq.linear {
+		L.dnQKV, L.dnZ, L.dnOut = r.upW(h.dnQKV), r.upW(h.dnZ), r.upW(h.dnOut)
+		L.dnB, L.dnA = r.upW(h.dnB), r.upW(h.dnA)
+		L.dnConvW, L.dnDtBias = r.up32(h.dnConvW), r.up32(h.dnDtBias)
+		L.dnNegExpA, L.dnNormW = r.up32(h.dnNegExpA), r.up32(h.dnNormW)
+		L.dnBetaScale, L.dnGNormEps = h.dnBetaScale, r.eps
+		L.dnWin = r.upOn(mem.LineState, make([]float32, r.recFloats[l].win))
+		L.dnState = r.upOn(mem.LineState, make([]float32, r.recFloats[l].state))
+	} else {
+		L.q, L.k, L.o = r.upW(h.q), r.upW(h.k), r.upW(h.o)
+		L.invF = r.up32(h.invFreq)
+		L.mscale, L.qGate = 1, true
+		L.qNorm, L.kNorm = r.up32(h.qNorm), r.up32(h.kNorm)
+		ql.idxQK, ql.idxQN, ql.idxKN = r.up32(hq.idxQK), r.up32(hq.idxQN), r.up32(hq.idxKN)
+		ql.tailFloats = p.cr * p.idxHD
+		ql.cr, ql.idxHD = p.cr, p.idxHD
+		ql.tail = r.upOn(mem.LineState, make([]float32, ql.tailFloats))
+	}
+	if hp := hq.ple; hp != nil {
+		ql.ple = &qwen4PLE{
+			key: r.up32(hp.key), val: r.up32(hp.val),
+			normKey: r.up32(hp.normKey), normQuery: r.up32(hp.normQuery), normConv: r.up32(hp.normConv),
+			conv: r.up32(hp.conv), w: s.w.Arch.Qwen4Head.Layers[l].PLE,
+		}
+		ql.ple.ringFloats = (p.pleK - 1) * p.ngram * p.hc * s.H
+		ql.ple.host = make([]float32, p.pleEmbed)
+		ql.ple.ring = r.upOn(mem.LineState, make([]float32, max(ql.ple.ringFloats, 1)))
+	}
+	L.isMoE = true
+	L.routerW, L.routerB = r.up32(h.router), r.up32(h.routerBs)
+	L.expGU, L.expDown = r.upExperts(h.expGU), r.upExperts(h.expDown)
+	if h.hasShared {
+		L.hasShared = true
+		L.shGU, L.shDown = r.upW(h.shGU), r.upW(h.shDown)
+		ql.shGate = r.up32(hq.shGate)
+	}
+	L.q4 = ql
+	return nil
+}
+
+// upQwen4HC uploads one hyper-connection mixer.
+func (r *cudaResident) upQwen4HC(h hostQwen4HC) qwen4HC {
+	out := qwen4HC{norm: r.up32(h.norm), down: r.up32(h.down), up: r.up32(h.up)}
+	if len(h.inject) > 0 {
+		out.inject, out.hasInject = r.up32(h.inject), true
+	}
+	return out
+}
+
+// allocQwen4Scratch allocates the hyper-connection state, the per-token scratch and every QSA layer's compressed-key cache, sized to
+// the context the KV pools were given.
+func (r *cudaResident) allocQwen4Scratch() error {
+	q := r.q4
+	if q == nil {
+		return nil
+	}
+	p, H := q.p, r.hidden
+	defer r.onLine(mem.LineScratch)()
+	hcH := p.hc * H
+	q.hyper, q.norm, q.up = r.af(hcH), r.af(hcH), r.af(hcH)
+	q.down, q.inj, q.mixed, q.sub = r.af(p.lowrank), r.af(p.hc), r.af(H), r.af(H)
+	q.pleEmb, q.pleVal = r.af(max(p.pleEmbed, 1)), r.af(H)
+	q.pleKey, q.pleQuery, q.pleGated, q.pleGNorm = r.af(hcH), r.af(hcH), r.af(hcH), r.af(hcH)
+	q.idxOut, q.qo = r.af((p.idxNH+1)*p.idxHD), r.af(p.idxNH*p.idxHD)
+	q.maxBlocks = r.ctxCap/p.cr + 1 // kvChargedBytes prices each QSA layer's keys at this
+	q.scores, q.sel = r.af(q.maxBlocks), r.au32(launchgeom.QSASelWords(q.maxBlocks))
+	q.entCap = p.budget/p.cr + 1
+	q.ent, q.emask, q.ecount = r.ai(q.entCap), r.au32(q.entCap), r.ai(1)
+	maxQ, maxHd := 0, 0
+	for l := range r.layers {
+		if Ly := &r.layers[l]; Ly.q4 != nil && !Ly.q4.linear {
+			maxQ, maxHd = max(maxQ, Ly.qDim), max(maxHd, Ly.hd)
+		}
+	}
+	q.maxSplits = launchgeom.QSAMaxSplits
+	q.part = r.af(max(q.maxSplits, 2) * (maxQ + 2*maxQ/max(maxHd, 1)))
+	defer r.onLine(mem.LineState)()
+	for l := range r.layers {
+		if ql := r.layers[l].q4; ql != nil && !ql.linear {
+			ql.keyBlocks = q.maxBlocks
+			ql.keys = r.af(q.maxBlocks * p.idxHD)
+		}
+	}
+	return nil
+}
+
+// resetQwen4State zeroes what a new sequence must not read: the hyper-connection state, every n-gram conv ring and QSA tail, and
+// the host's token history. The DeltaNet state is resetState's.
+func (r *cudaResident) resetQwen4State() error {
+	q := r.q4
+	if q == nil {
+		return nil
+	}
+	q.ids = q.ids[:0]
+	zero := zeroFloats()
+	for l := range r.layers {
+		ql := r.layers[l].q4
+		if ql == nil {
+			continue
+		}
+		if ql.tail != (Buffer{}) {
+			if e := gpu.Upload(ql.tail, zero(ql.tailFloats)); e != nil {
+				return e
+			}
+		}
+		if ql.ple != nil && ql.ple.ringFloats > 0 {
+			if e := gpu.Upload(ql.ple.ring, zero(ql.ple.ringFloats)); e != nil {
+				return e
+			}
+		}
+	}
+	return nil
+}
+
+// checkQwen4Walk holds a Qwen4-MoE layer's single operation to what its upload holds.
+func (r *cudaResident) checkQwen4Walk(Ly *cudaLayer, ops []program.Op) error {
+	if Ly.q4 == nil || r.q4 == nil {
+		return fmt.Errorf("layer holds no Qwen4-MoE weights")
+	}
+	if len(ops) != 1 || ops[0].Kind != program.OpQwen4 {
+		return fmt.Errorf("layer has %d operations, want 1 opQwen4", len(ops))
+	}
+	if linear := ops[0].Attn.Window < 0; linear != Ly.q4.linear {
+		return fmt.Errorf("the operation's layer is linear: %v, and the upload's: %v", linear, Ly.q4.linear)
+	}
+	return nil
+}
+
+// qwen4NgramRows gathers the n-gram block's embedding rows for the token at pos into dst: the hashes of the 2..n-grams ending at the
+// token, each earlier token replaced by EOS when an EOS or the sequence's start lies between, then each head's row of the table.
+func qwen4NgramRows(dst []float32, ids []int, pos int, p *qwen4Params, w *archparts.Qwen4PLEWeights) error {
+	var shifted [16]int64
+	if p.ngram > len(shifted) {
+		return fmt.Errorf("cuda qwen4: n-gram size %d", p.ngram)
+	}
+	shifted[0] = int64(ids[pos])
+	for s := 1; s < p.ngram; s++ {
+		shifted[s] = int64(p.eos)
+		if pos-s < 0 {
+			continue
+		}
+		cut := false
+		for j := pos - s; j < pos; j++ {
+			cut = cut || ids[j] == p.eos
+		}
+		if !cut {
+			shifted[s] = int64(ids[pos-s])
+		}
+	}
+	hd := w.HeadDim
+	for n := 2; n <= p.ngram; n++ {
+		mixed := shifted[0] * w.LayerMultipliers[0]
+		for k := 1; k < n; k++ {
+			mixed ^= shifted[k] * w.LayerMultipliers[k]
+		}
+		for h := range p.perNgram {
+			hi := (n-2)*p.perNgram + h
+			row := mixed % w.HeadVocabSizes[hi]
+			if row < 0 {
+				row += w.HeadVocabSizes[hi]
+			}
+			row += w.HeadOffsets[hi]
+			if e := qwen4TableRow(dst[hi*hd:(hi+1)*hd], w, row); e != nil {
+				return e
+			}
+		}
+	}
+	return nil
+}
+
+// qwen4TableRow reads row of the n-gram table into dst, from the load's in-memory table or its mapped shards.
+func qwen4TableRow(dst []float32, w *archparts.Qwen4PLEWeights, row int64) error {
+	hd := w.HeadDim
+	if len(w.NgramTable) > 0 {
+		if off := int(row) * hd; row >= 0 && off+hd <= len(w.NgramTable) {
+			copy(dst, w.NgramTable[off:off+hd])
+			return nil
+		}
+		return fmt.Errorf("cuda qwen4: n-gram row %d outside the table", row)
+	}
+	for i := range w.DiskShards {
+		sh := &w.DiskShards[i]
+		if row >= sh.RowStart && row < sh.RowStart+sh.Rows {
+			v, err := sh.Tensor.SubF32(int(row-sh.RowStart)*hd, hd)
+			if err != nil {
+				return fmt.Errorf("cuda qwen4: n-gram shard row %d: %w", row, err)
+			}
+			copy(dst, v)
+			return nil
+		}
+	}
+	return fmt.Errorf("cuda qwen4: n-gram row %d in no shard", row)
+}
+
+// qwen4InvSqrt is 1/sqrt(n) as f32.
+func qwen4InvSqrt(n int) float32 { return float32(1 / math.Sqrt(float64(n))) }
+
+// qwen4TakeID strips the token id a Qwen4-MoE embedding row carries at its end (decoder.EmbedLen) and keeps it for the n-gram block.
+func (q *qwen4Resident) qwen4TakeID(emb []float32, H int) ([]float32, error) {
+	if len(emb) != H+1 {
+		return nil, fmt.Errorf("cuda qwen4: the embedding row has %d floats, want hidden %d and the token id", len(emb), H)
+	}
+	q.tok = int(emb[H])
+	return emb[:H], nil
+}
+
+// qwen4Visit runs layer l of a Qwen4-MoE model at pos: the CPU forward's RunLayer (internal/runtime/qwen4) on the hyper-connection
+// state q.hyper, which layer 0 fills from the embedding row in r.x.
+func (r *cudaResident) qwen4Visit(Ly *cudaLayer, l, pos int) error {
+	q, ql := r.q4, Ly.q4
+	p, H := q.p, r.hidden
+	if l == 0 {
+		if pos > len(q.ids) {
+			return fmt.Errorf("cuda qwen4: position %d after a history of %d tokens", pos, len(q.ids))
+		}
+		q.ids = append(q.ids[:pos], q.tok)
+		if e := r.launch(q.pRep, g1cfg(p.hc*H, 256), Arg(r.x), Arg(q.hyper), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(p.hc))); e != nil {
+			return e
+		}
+	}
+	if ql.ple != nil {
+		if e := r.qwen4PLE(ql.ple, pos); e != nil {
+			return e
+		}
+	}
+	if e := r.qwen4Mix(&ql.attn, q.mixed); e != nil {
+		return e
+	}
+	var e error
+	if ql.linear {
+		e = r.qwen4DeltaNet(Ly)
+	} else {
+		e = r.qwen4QSA(Ly, l, pos)
+	}
+	if e != nil {
+		return e
+	}
+	if e := r.qwen4Inject(); e != nil {
+		return e
+	}
+	if e := r.qwen4Mix(&ql.mlp, q.mixed); e != nil {
+		return e
+	}
+	if e := r.qwen4MoE(Ly); e != nil {
+		return e
+	}
+	return r.qwen4Inject()
+}
+
+// qwen4Final mixes the four streams into r.x through the final mixer, the LM head's input (Qwen4-MoE has no final norm).
+func (r *cudaResident) qwen4Final() error {
+	if r.q4 == nil {
+		return nil
+	}
+	return r.qwen4Mix(&r.q4.final, r.x)
+}
+
+// qwen4Mix is a hyper-connection mixer's read of the streams (applyGatedResidual up to the sublayer): the per-stream norm into q.norm,
+// the low-rank mix into dst, and, for a mixer that injects, the per-stream inject logits into q.inj.
+func (r *cudaResident) qwen4Mix(hc *qwen4HC, dst Buffer) error {
+	q := r.q4
+	p, H := q.p, r.hidden
+	hcH := p.hc * H
+	invHC := float32(1 / float64(p.hc))
+	if e := r.launch(q.pGroupNorm, LaunchConfig{GridX: uint32(p.hc), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 8},
+		Arg(q.hyper), Arg(hc.norm), Arg(q.norm), gpu.ArgValue(int32(H)), gpu.ArgValue(p.eps)); e != nil {
+		return e
+	}
+	if e := r.qwen4Gemv(hc.down, q.norm, p.lowrank, hcH, q.down); e != nil {
+		return e
+	}
+	if e := r.launch(q.pDownAct, g1cfg(p.lowrank, 256), Arg(q.down), gpu.ArgValue(int32(p.lowrank)), gpu.ArgValue(invHC)); e != nil {
+		return e
+	}
+	if e := r.qwen4Gemv(hc.up, q.down, hcH, p.lowrank, q.up); e != nil {
+		return e
+	}
+	if e := r.launch(q.pMix, g1cfg(H, 256), Arg(q.up), Arg(q.norm), Arg(dst), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(p.hc)), gpu.ArgValue(invHC)); e != nil {
+		return e
+	}
+	if !hc.hasInject {
+		return nil
+	}
+	return r.qwen4Gemv(hc.inject, q.norm, p.hc, hcH, q.inj)
+}
+
+// qwen4Inject adds the sublayer's output q.sub into every stream, scaled by that stream's inject gate.
+func (r *cudaResident) qwen4Inject() error {
+	q := r.q4
+	p, H := q.p, r.hidden
+	return r.launch(q.pInject, g1cfg(p.hc*H, 256), Arg(q.hyper), Arg(q.sub), Arg(q.inj), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(p.hc)),
+		gpu.ArgValue(float32(1/float64(p.hc))))
+}
+
+// qwen4Gemv is dst[N] = W[N,K]·a[K], all f32 (gemv_f32_f32).
+func (r *cudaResident) qwen4Gemv(w, a Buffer, N, K int, dst Buffer) error {
+	return r.launch(r.fRouterF32, LaunchConfig{GridX: uint32(N), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 4},
+		Arg(w), Arg(a), gpu.ArgValue(int32(N)), gpu.ArgValue(int32(K)), Arg(dst))
+}
+
+// qwen4Quant quantizes n floats of src into the int8 activation (dq, dsc) the projections read.
+func (r *cudaResident) qwen4Quant(src Buffer, n int, dq, dsc Buffer) error {
+	return r.launch(r.fQ, r.actCfg(256, 256*4, n), Arg(src), gpu.ArgValue(int32(n)), Arg(dq), Arg(dsc))
+}
+
+// qwen4DeltaNet is a linear layer's Gated DeltaNet on the mixed input q.mixed, its output projected into q.sub. The output norm is gated
+// by sigmoid(z) (output_gate_type "sigmoid") or silu(z).
+func (r *cudaResident) qwen4DeltaNet(Ly *cudaLayer) error {
+	q, dp := r.q4, r.dnet
+	nullBias := ArgNull()
+	if e := r.qwen4Quant(q.mixed, r.hidden, r.aq, r.aSc); e != nil {
+		return e
+	}
+	for _, pr := range []struct {
+		w   cudaWQ
+		dst Buffer
+	}{{Ly.dnQKV, r.dnMixed}, {Ly.dnB, r.dnBt}, {Ly.dnA, r.dnAt}, {Ly.dnZ, r.dnZOut}} {
+		if e := r.doG(pr.w, r.aq, r.aSc, nullBias, pr.dst, 0); e != nil {
+			return e
+		}
+	}
+	if e := r.deltaNetRecur(Ly); e != nil {
+		return e
+	}
+	gn, sh := r.dnGNorm, uint32(128*4)
+	if q.p.sigmoidGate {
+		gn, sh = q.pGNormSig, 128*8
+	}
+	if e := r.launch(gn, LaunchConfig{GridX: uint32(dp.nv), GridY: 1, GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: sh},
+		Arg(r.dnCore), Arg(r.dnZOut), Arg(Ly.dnNormW), Arg(r.dnGated),
+		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(int32(dp.hv)), gpu.ArgValue(Ly.dnGNormEps)); e != nil {
+		return e
+	}
+	if e := r.qwen4Quant(r.dnGated, dp.valueDim, r.dnGq, r.dnGSc); e != nil {
+		return e
+	}
+	return r.doG(Ly.dnOut, r.dnGq, r.dnGSc, nullBias, q.sub, 0)
+}
+
+// qwen4QSA is a QSA layer's gated attention on q.mixed, its output projected into q.sub: q (with its interleaved gate), k and v, the
+// per-head (1+w) norms, the partial rotation and the cache store, then the indexer (its query, the block's compressed key or the
+// tail's raw one, the block scores and the top budget/cr blocks) and the sparse attention over the chosen blocks and the tail. At
+// or under the budget every block is chosen, which is the dense attention.
+func (r *cudaResident) qwen4QSA(Ly *cudaLayer, l, pos int) error {
+	q, ql := r.q4, Ly.q4
+	p := q.p
+	nullBias := ArgNull()
+	if e := r.qwen4Quant(q.mixed, r.hidden, r.aq, r.aSc); e != nil {
+		return e
+	}
+	if e := r.doG(Ly.q, r.aq, r.aSc, nullBias, r.dnQg, 0); e != nil {
+		return e
+	}
+	if e := r.launch(r.dnQSplit, g1cfg(Ly.qDim, 256), Arg(r.dnQg), Arg(r.qB), Arg(r.dnAGate), gpu.ArgValue(int32(Ly.qDim)), gpu.ArgValue(int32(Ly.hd))); e != nil {
+		return e
+	}
+	if e := r.doG(Ly.k, r.aq, r.aSc, nullBias, r.kB, 0); e != nil {
+		return e
+	}
+	if e := r.doG(Ly.v, r.aq, r.aSc, nullBias, r.vB, 0); e != nil {
+		return e
+	}
+	if e := r.launch(r.fQKN, LaunchConfig{GridX: uint32(r.nH + Ly.nKV), GridY: 1, GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 128 * 8},
+		Arg(r.qB), Arg(r.kB), Arg(Ly.qNorm), Arg(Ly.kNorm), gpu.ArgValue(int32(r.nH)), gpu.ArgValue(int32(Ly.nKV)), gpu.ArgValue(int32(Ly.hd)),
+		gpu.ArgValue(r.eps), gpu.ArgValue(int32(1))); e != nil {
+		return e
+	}
+	if e := r.decodeRopeStore(Ly, l, pos, pos, 1); e != nil {
+		return e
+	}
+	if e := r.qwen4Gemv(ql.idxQK, q.mixed, (p.idxNH+1)*p.idxHD, r.hidden, q.idxOut); e != nil {
+		return e
+	}
+	if e := r.qwen4Indexer(Ly, pos); e != nil {
+		return e
+	}
+	if e := r.qwen4SparseAttn(Ly, l, pos); e != nil {
+		return e
+	}
+	if e := r.launch(r.dnAttnGate, g1cfg(Ly.qDim, 256), Arg(r.cctx), Arg(r.dnAGate), gpu.ArgValue(int32(Ly.qDim))); e != nil {
+		return e
+	}
+	if e := r.qwen4Quant(r.cctx, Ly.qDim, r.cq, r.cSc); e != nil {
+		return e
+	}
+	return r.doG(Ly.o, r.cq, r.cSc, nullBias, q.sub, 0)
+}
+
+// qwen4Plan is one decode row's QSA shapes at pos (one row, one tile), as qsa.cu's launches take them.
+type qwen4Plan struct {
+	nBlk, ldS, W, R, entCap, splits, bFirst, bEnd, tailRow0, kBudget int
+}
+
+func (r *cudaResident) qwen4PlanAt(Ly *cudaLayer, pos int) qwen4Plan {
+	q := r.q4
+	p := q.p
+	pl := qwen4Plan{kBudget: p.budget / p.cr}
+	pl.nBlk = (pos + 1) / p.cr
+	pl.ldS = max(pl.nBlk, 1)
+	pl.W = launchgeom.QSASelWords(pl.nBlk)
+	pl.R = launchgeom.QSATileRows(r.nH / Ly.nKV)
+	pl.entCap = launchgeom.QSAEntCap(min(pl.R, 1), pl.kBudget, pl.nBlk)
+	pl.splits = min(launchgeom.QSASplits(1, Ly.nKV, pl.entCap*p.cr, q.sms), q.maxSplits)
+	pl.bFirst, pl.bEnd = pos/p.cr, (pos+1)/p.cr
+	pl.tailRow0 = max(pl.bEnd*p.cr-pos, 0)
+	return pl
+}
+
+// qwen4Indexer runs layer Ly's lightning indexer for the row at pos: its query, the block it completes (compressed into the layer's
+// keys) or its raw key kept in the tail, the scores of every complete block, and the row's selection bitmap.
+func (r *cudaResident) qwen4Indexer(Ly *cudaLayer, pos int) error {
+	q, ql := r.q4, Ly.q4
+	p := q.p
+	pl := r.qwen4PlanAt(Ly, pos)
+	i32 := func(v int) KernelArg { return gpu.ArgValue(int32(v)) }
+	ldqk := (p.idxNH + 1) * p.idxHD
+	if pl.nBlk > ql.keyBlocks {
+		return fmt.Errorf("cuda qwen4: position %d needs %d indexer key blocks, the cache holds %d", pos, pl.nBlk, ql.keyBlocks)
+	}
+	if e := r.launch(q.pIdxQuery, onecfg(p.idxNH*p.idxHD, 0), Arg(q.idxOut), i32(ldqk), Arg(ql.idxQN), Arg(q.invF), i32(p.idxNH), i32(p.idxHD),
+		i32(p.idxHalf), i32(pos), gpu.ArgValue(p.eps), i32(1), gpu.ArgValue(1.0), Arg(q.qo)); e != nil {
+		return e
+	}
+	if pl.bEnd > pl.bFirst {
+		if e := r.launch(q.pIdxCompress, LaunchConfig{GridX: uint32(pl.bEnd - pl.bFirst), GridY: 1, GridZ: 1, BlockX: uint32(p.idxHD), BlockY: 1, BlockZ: 1},
+			Arg(q.idxOut), i32(ldqk), i32(p.idxNH*p.idxHD), Arg(ql.tail), Arg(ql.idxKN), Arg(q.invF), i32(p.idxHD), i32(p.idxHalf), i32(p.cr),
+			i32(pos), i32(pl.bFirst), gpu.ArgValue(p.eps), i32(1), gpu.ArgValue(1.0), Arg(ql.keys)); e != nil {
+			return e
+		}
+	}
+	if pl.tailRow0 < 1 {
+		if e := r.launch(q.pIdxTail, LaunchConfig{GridX: uint32(1 - pl.tailRow0), GridY: 1, GridZ: 1, BlockX: uint32(p.idxHD), BlockY: 1, BlockZ: 1},
+			Arg(q.idxOut), i32(ldqk), i32(p.idxNH*p.idxHD), i32(p.idxHD), i32(p.cr), i32(pos), i32(pl.tailRow0), Arg(ql.tail)); e != nil {
+			return e
+		}
+	}
+	if pl.nBlk > 0 {
+		if e := r.launch(q.pIdxScores, LaunchConfig{GridX: uint32((pl.nBlk + launchgeom.QSAScoreBlocks - 1) / launchgeom.QSAScoreBlocks),
+			GridY: uint32((1 + launchgeom.QSAScoreRows - 1) / launchgeom.QSAScoreRows), GridZ: 1, BlockX: launchgeom.QSAThreads, BlockY: 1, BlockZ: 1},
+			Arg(q.qo), Arg(ql.keys), i32(p.idxNH), i32(p.idxHD), i32(p.cr), i32(pos), i32(1), gpu.ArgValue(qwen4InvSqrt(p.idxHD)), i32(pl.ldS),
+			Arg(q.scores)); e != nil {
+			return e
+		}
+	}
+	return r.launch(q.pTopK, onecfg(launchgeom.QSAThreads, 0), Arg(q.scores), i32(pl.ldS), i32(pos), i32(p.cr), i32(pl.kBudget), i32(pl.W), Arg(q.sel))
+}
+
+// qwen4SparseAttn attends the row at pos over the blocks its bitmap chose and its unfinished block, from layer l's paged cache, into
+// r.cctx.
+func (r *cudaResident) qwen4SparseAttn(Ly *cudaLayer, l, pos int) error {
+	q := r.q4
+	p := q.p
+	pl := r.qwen4PlanAt(Ly, pos)
+	i32 := func(v int) KernelArg { return gpu.ArgValue(int32(v)) }
+	if e := r.launch(q.pUnion, onecfg(launchgeom.QSAThreads, 0), Arg(q.sel), i32(pl.W), i32(1), i32(pl.R), i32(pl.entCap), Arg(q.ent), Arg(q.emask),
+		Arg(q.ecount)); e != nil {
+		return e
+	}
+	if e := r.launch(q.pAttn, LaunchConfig{GridX: uint32(Ly.nKV), GridY: 1, GridZ: uint32(pl.splits), BlockX: launchgeom.QSAThreads, BlockY: 1, BlockZ: 1,
+		SharedMemBytes: launchgeom.QSAAttnShmem(Ly.hd)},
+		Arg(r.qB), Arg(r.kvK(l)), Arg(r.kvV(l)), Arg(r.kvT(l)), Arg(q.ent), Arg(q.emask), Arg(q.ecount), i32(pl.entCap), i32(r.nH), i32(Ly.nKV),
+		i32(Ly.hd), i32(pos), i32(1), i32(pl.R), i32(p.cr), gpu.ArgValue(r.attnScale), Arg(r.cctx), Arg(q.part)); e != nil {
+		return e
+	}
+	if pl.splits <= 1 {
+		return nil
+	}
+	return r.launch(q.pCombine, LaunchConfig{GridX: uint32(r.nH), GridY: 1, GridZ: 1, BlockX: uint32(Ly.hd), BlockY: 1, BlockZ: 1}, Arg(q.part), i32(pl.splits),
+		i32(r.nH), i32(Ly.hd), Arg(r.cctx))
+}
+
+// qwen4MoE is the sparse MoE on q.mixed into q.sub: the f32 router's softmax top-k, each routed expert's SwiGLU weight-accumulated, and
+// the shared expert scaled by sigmoid(SharedGate·x).
+func (r *cudaResident) qwen4MoE(Ly *cudaLayer) error {
+	q := r.q4
+	H := r.hidden
+	nullBias := ArgNull()
+	if e := r.qwen4Quant(q.mixed, H, r.mq, r.mSc); e != nil {
+		return e
+	}
+	if e := r.qwen4Gemv(Ly.routerW, q.mixed, r.nE, H, r.rLogits); e != nil {
+		return e
+	}
+	if e := r.launch(r.fRoute, onecfg(1, 0), Arg(r.rLogits), Arg(Ly.routerB), Arg(r.rIdx), Arg(r.rWgt),
+		gpu.ArgValue(int32(r.nE)), gpu.ArgValue(int32(r.topK)), gpu.ArgValue(r.moeSigmoid), gpu.ArgValue(r.moeNormTopK), gpu.ArgValue(r.moeScale),
+		gpu.ArgValue(int32(r.nGroup)), gpu.ArgValue(int32(r.topkGroup))); e != nil {
+		return e
+	}
+	if e := r.stream.ZeroAsync(q.sub, H*4); e != nil {
+		return e
+	}
+	gu := 2 * r.moeInter
+	for j := range r.topK {
+		if e := r.launch(r.fMoEGemv, LaunchConfig{GridX: uint32((gu + 7) / 8), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+			Arg(Ly.expGU.W), Arg(r.mq), Arg(Ly.expGU.ws16), Arg(r.mSc), Arg(r.rIdx), gpu.ArgValue(int32(j)), gpu.ArgValue(int32(gu)),
+			gpu.ArgValue(int32(gu)), gpu.ArgValue(int32(H/8)), gpu.ArgValue(int32(H/32)), Arg(r.moeGU)); e != nil {
+			return e
+		}
+		if e := r.launchGluSplit(r.moeGU, r.moeInter, r.moeQ, r.moeSc, r.moeScr); e != nil {
+			return e
+		}
+		// A narrow expert (an inter not a multiple of 32) is one short group: the kernel reads (inter+31)/32 groups of inter/8 words.
+		if e := r.launch(r.fMoEWacc, LaunchConfig{GridX: uint32((H + 7) / 8), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+			Arg(Ly.expDown.W), Arg(r.moeQ), Arg(Ly.expDown.ws16), Arg(r.moeSc), Arg(r.rIdx), Arg(r.rWgt), gpu.ArgValue(int32(j)),
+			gpu.ArgValue(int32(H)), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(r.moeInter/8)), gpu.ArgValue(int32((r.moeInter+31)/32)),
+			Arg(q.sub)); e != nil {
+			return e
+		}
+	}
+	if !Ly.hasShared {
+		return nil
+	}
+	if e := r.doG(Ly.shGU, r.mq, r.mSc, nullBias, r.shGUout, 0); e != nil {
+		return e
+	}
+	if e := r.launchGluSplit(r.shGUout, r.sharedInter, r.shQ, r.shSc, r.shScr); e != nil {
+		return e
+	}
+	if e := r.doG(Ly.shDown, r.shQ, r.shSc, nullBias, r.shDownOut, 0); e != nil {
+		return e
+	}
+	if e := r.qwen4Gemv(Ly.q4.shGate, q.mixed, 1, H, r.shGl); e != nil {
+		return e
+	}
+	return r.launch(r.fSharedCombine, g1cfg(H, 256), Arg(q.sub), Arg(r.shDownOut), Arg(r.shGl), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(0)))
+}
+
+// qwen4PLE is the n-gram block at pos: the token's rows gathered on the host and uploaded, the key and value projections, the
+// per-stream gate against the normed streams, and the dilated conv, all added into q.hyper.
+func (r *cudaResident) qwen4PLE(pw *qwen4PLE, pos int) error {
+	q := r.q4
+	p, H := q.p, r.hidden
+	hcH := p.hc * H
+	if e := qwen4NgramRows(pw.host, q.ids, pos, p, pw.w); e != nil {
+		return e
+	}
+	if e := gpu.UploadPageableAsync(r.stream, q.pleEmb, pw.host); e != nil {
+		return e
+	}
+	nrm := func(src, w, dst Buffer) error {
+		return r.launch(q.pGroupNorm, LaunchConfig{GridX: uint32(p.hc), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 8},
+			Arg(src), Arg(w), Arg(dst), gpu.ArgValue(int32(H)), gpu.ArgValue(p.eps))
+	}
+	if e := r.qwen4Gemv(pw.key, q.pleEmb, hcH, p.pleEmbed, q.pleKey); e != nil {
+		return e
+	}
+	if e := nrm(q.pleKey, pw.normKey, q.pleKey); e != nil {
+		return e
+	}
+	if e := r.qwen4Gemv(pw.val, q.pleEmb, H, p.pleEmbed, q.pleVal); e != nil {
+		return e
+	}
+	if e := nrm(q.hyper, pw.normQuery, q.pleQuery); e != nil {
+		return e
+	}
+	if e := r.launch(q.pPLEGate, LaunchConfig{GridX: uint32(p.hc), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 4},
+		Arg(q.pleKey), Arg(q.pleQuery), Arg(q.pleVal), Arg(q.pleGated), gpu.ArgValue(int32(H)), gpu.ArgValue(qwen4InvSqrt(H))); e != nil {
+		return e
+	}
+	if e := nrm(q.pleGated, pw.normConv, q.pleGNorm); e != nil {
+		return e
+	}
+	return r.launch(q.pPLEConv, g1cfg(hcH, 256), Arg(q.pleGNorm), Arg(q.pleGated), Arg(pw.conv), Arg(pw.ring), Arg(q.hyper), gpu.ArgValue(int32(hcH)),
+		gpu.ArgValue(int32(p.pleK)), gpu.ArgValue(int32(p.ngram)), gpu.ArgValue(int32(pos)))
+}

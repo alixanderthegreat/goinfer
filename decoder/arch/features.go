@@ -107,7 +107,7 @@ const (
 	// controllers on a looped core, relative-bias attention with per-token sinks, causal short convolutions, and SITU MoE.
 	FeatInkling2 ResidentFeature = "inkling2"
 	// FeatQwen4 covers a Qwen4-MoE layer (opQwen4): 4-stream gated residual hyper-connections,
-	// QSA block-sparse attention indexer, and PLE n-gram embedding. CPU-only for now.
+	// QSA block-sparse attention indexer, and PLE n-gram embedding. CUDA runs it through its op table (program.CUDA).
 	FeatQwen4 ResidentFeature = "qwen4"
 )
 

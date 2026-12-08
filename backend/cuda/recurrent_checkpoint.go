@@ -38,6 +38,12 @@ func (r *cudaResident) allocRecurrentCheckpoint() {
 	if !r.recurrent() {
 		return
 	}
+	if r.q4 != nil {
+		// The checkpoint copies the DeltaNet state only; a Qwen4-MoE layer's streams, indexer tail and n-gram ring would not rewind.
+		r.ckptDeclined = "a Qwen4-MoE model's hyper-connection, indexer and n-gram state is not checkpointed"
+		logs.WarnText(ckptDeclinedLine(r.ckptDeclined))
+		return
+	}
 	if r.recurrentLiveBytes() == 0 {
 		return
 	}

@@ -110,8 +110,13 @@ func (v BackendModelView) AttnTempParams() (beta, origMaxPos float64) {
 	return v.m.w.Arch.AttnTempBeta, v.m.w.Arch.AttnTempOrigMaxPos
 }
 
+// EmbedLen is the resident embedding row's length: the hidden width, with a Gemma 4 E-model's per-layer inputs after it, or a
+// Qwen4-MoE model's token id (as a float) for the n-gram block's hashes, which the backend reads from the row's end.
 func (v BackendModelView) EmbedLen() int {
 	n := v.m.w.Arch.HiddenDim
+	if v.m.w.Arch.Qwen4 != nil {
+		return n + 1
+	}
 	if g4 := v.m.w.Arch.Gemma4; g4 != nil {
 		n += v.m.w.Arch.NumLayers * g4.HiddenSizePerLayerInput
 	}

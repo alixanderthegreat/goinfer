@@ -130,6 +130,8 @@ type hlayer struct {
 
 	// Inkling 2: non-nil only on the first visit of each physical layer.
 	ink *hostInkling2Phys
+	// Qwen4-MoE: the layer's hyper-connection, indexer and n-gram weights (qwen4.go); nil on every other model.
+	q4 *hostQwen4Layer
 }
 
 // BuildResident builds a resident CUDA decoder from a loaded Model: host-packs the int4/int8/f32 projections, spawns a
@@ -300,6 +302,9 @@ func (s *buildState) build(planOnly bool, mp *memPlanRun) (*cudaResident, error)
 		if e = s.allocDecodeScratch(r); e != nil {
 			return e
 		}
+		if e = r.allocQwen4Scratch(); e != nil {
+			return e
+		}
 		if e = s.grantSlots(r); e != nil {
 			return e
 		}
@@ -415,7 +420,8 @@ var prePlanPoolOffForTest bool
 // (decoder.Model.ResidentKVSlotsRequestFor), forced to 1 on expert streaming (MoECacheExperts), which takes whatever VRAM is
 // left, so every extra KV slot is an expert-cache slot lost.
 func cudaKVSlotsRequest(m residentModel) int {
-	if m.MoECacheExperts() {
+	// A Qwen4-MoE resident holds one sequence: its hyper-connection streams, indexer tails and n-gram rings are not per slot (qwen4.go).
+	if m.MoECacheExperts() || m.BackendView().Weights().Arch.Qwen4 != nil {
 		return 1
 	}
 	return m.ResidentKVSlotsRequestFor("cuda")
@@ -458,6 +464,13 @@ func cudaMixerOf(ops []program.Op) (mixer decoder.ResidentMixer, ffn, ok bool) {
 		return decoder.MixerMLA, ffn, true
 	case program.MixerInkling2:
 		return decoder.MixerInkling2, false, true
+	case program.MixerQwen4:
+		// A Qwen4-MoE layer runs as one step (qwen4.go); its kind is the state it keeps, a linear layer DeltaNet's and a QSA
+		// layer attention's, so the recurrent state, the KV pools and the geometry follow those kinds.
+		if ops[0].Attn.Window < 0 {
+			return decoder.MixerDeltaNet, true, true
+		}
+		return decoder.MixerAttention, true, true
 	}
 	return 0, ffn, false
 }

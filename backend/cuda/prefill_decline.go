@@ -37,6 +37,9 @@ func (r *cudaResident) prefillFlagsDecline() error {
 	if r.ink != nil {
 		return fmt.Errorf("cuda prefill: Inkling 2 visits run sequentially: %w", errPrefillDeclined)
 	}
+	if r.q4 != nil {
+		return fmt.Errorf("cuda prefill: Qwen4-MoE layers run sequentially: %w", errPrefillDeclined)
+	}
 	if r.actG32 && !r.prefillG32Ready {
 		// The per-vector batched quantizers would write one scale a row where the per-32 GEMVs read 2·K/32.
 		return fmt.Errorf("cuda prefill: the per-32 batched kernels did not load: %w", errPrefillDeclined)
@@ -143,6 +146,9 @@ func (r *cudaResident) checkPrefillShmem(startPos, M int, fused func(hd int) boo
 func nonBatchableKind(Ly *cudaLayer, actG32, w16 bool) string {
 	// A Mamba-2 mixer and a feed-forward-only block have no batched kernels: their prompts take the sequential path, named here
 	// and not left to the absent q/k/v weights reading as "absent/unquantized".
+	if Ly.q4 != nil {
+		return "Qwen4-MoE layer"
+	}
 	switch Ly.mixer {
 	case decoder.MixerMamba:
 		return "Mamba-2 mixer"
