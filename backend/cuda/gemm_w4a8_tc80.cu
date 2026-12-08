@@ -64,11 +64,13 @@ __device__ __forceinline__ float i2f_exact(int c) {
 __device__ __forceinline__ unsigned unpack_lo(unsigned w) { return __vsub4(w & 0x0F0F0F0Fu, 0x08080808u); }
 __device__ __forceinline__ unsigned unpack_hi(unsigned w) { return __vsub4((w >> 4) & 0x0F0F0F0Fu, 0x08080808u); }
 
-template <int BM>
+// gemm_tc80_impl is the block at weight rows blockIdx.x*TC_BN.. and token rows m0..m0+BM-1. With ROWIDX, token row m's outputs go to
+// dst row rowIdx[m] (rowIdx null: row m).
+template <int BM, bool ROWIDX>
 __device__ __forceinline__ void gemm_tc80_impl(const unsigned int* __restrict__ W, const int* __restrict__ A,
                                                const __half* __restrict__ gs, const float* __restrict__ aScale,
                                                const float* __restrict__ bias, int N, int Kwords, int Kgroups, int M,
-                                               float* __restrict__ dst, int accum) {
+                                               float* __restrict__ dst, int accum, int m0, const unsigned int* __restrict__ rowIdx) {
     static_assert(BM % 16 == 0, "token tiles go in ldmatrix.x4 pairs of 8");
     constexpr int NT = BM / 8;  // 8-token n-tiles of the mma
     __shared__ __align__(16) unsigned char Ws[TC_BN * TC_RS];
@@ -76,7 +78,6 @@ __device__ __forceinline__ void gemm_tc80_impl(const unsigned int* __restrict__ 
     __shared__ float Ss[TC_BN][TC_G + 1];
 
     const int n0 = blockIdx.x * TC_BN;
-    const int m0 = blockIdx.y * BM;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int lr = lane >> 2, tig = lane & 3;
     const int aWords = 2 * Kwords;  // activation words per token row (4 int8 each)
@@ -189,7 +190,8 @@ __device__ __forceinline__ void gemm_tc80_impl(const unsigned int* __restrict__ 
             const int m = m0 + j * 8 + tig * 2 + (e & 1);
             if (n >= N || m >= M) continue;
             const float val = __fmaf_rn(acc[j][e], aScale[m], bias ? bias[n] : 0.f);
-            dst[(long)m * N + n] = accum ? dst[(long)m * N + n] + val : val;
+            const long row = ROWIDX && rowIdx != nullptr ? (long)rowIdx[m] : (long)m;
+            dst[row * N + n] = accum ? dst[row * N + n] + val : val;
         }
     }
 }
@@ -198,23 +200,51 @@ __device__ __forceinline__ void gemm_tc80_impl(const unsigned int* __restrict__ 
 extern "C" __global__ void __launch_bounds__(TC_WARPS * 32) gemm_w4a8_tc80_bm16(
     const unsigned int* __restrict__ W, const int* __restrict__ A, const __half* __restrict__ gs, const float* __restrict__ aScale,
     const float* __restrict__ bias, int N, int Kwords, int Kgroups, int M, float* __restrict__ dst, int accum) {
-    gemm_tc80_impl<16>(W, A, gs, aScale, bias, N, Kwords, Kgroups, M, dst, accum);
+    gemm_tc80_impl<16, false>(W, A, gs, aScale, bias, N, Kwords, Kgroups, M, dst, accum, blockIdx.y * 16, nullptr);
 }
 
 extern "C" __global__ void __launch_bounds__(TC_WARPS * 32) gemm_w4a8_tc80_bm32(
     const unsigned int* __restrict__ W, const int* __restrict__ A, const __half* __restrict__ gs, const float* __restrict__ aScale,
     const float* __restrict__ bias, int N, int Kwords, int Kgroups, int M, float* __restrict__ dst, int accum) {
-    gemm_tc80_impl<32>(W, A, gs, aScale, bias, N, Kwords, Kgroups, M, dst, accum);
+    gemm_tc80_impl<32, false>(W, A, gs, aScale, bias, N, Kwords, Kgroups, M, dst, accum, blockIdx.y * 32, nullptr);
 }
 
 extern "C" __global__ void __launch_bounds__(TC_WARPS * 32) gemm_w4a8_tc80_bm48(
     const unsigned int* __restrict__ W, const int* __restrict__ A, const __half* __restrict__ gs, const float* __restrict__ aScale,
     const float* __restrict__ bias, int N, int Kwords, int Kgroups, int M, float* __restrict__ dst, int accum) {
-    gemm_tc80_impl<48>(W, A, gs, aScale, bias, N, Kwords, Kgroups, M, dst, accum);
+    gemm_tc80_impl<48, false>(W, A, gs, aScale, bias, N, Kwords, Kgroups, M, dst, accum, blockIdx.y * 48, nullptr);
 }
 
 extern "C" __global__ void __launch_bounds__(TC_WARPS * 32) gemm_w4a8_tc80_bm64(
     const unsigned int* __restrict__ W, const int* __restrict__ A, const __half* __restrict__ gs, const float* __restrict__ aScale,
     const float* __restrict__ bias, int N, int Kwords, int Kgroups, int M, float* __restrict__ dst, int accum) {
-    gemm_tc80_impl<64>(W, A, gs, aScale, bias, N, Kwords, Kgroups, M, dst, accum);
+    gemm_tc80_impl<64, false>(W, A, gs, aScale, bias, N, Kwords, Kgroups, M, dst, accum, blockIdx.y * 64, nullptr);
+}
+
+// gemm_w4a8_tc80_grouped_bm<BM>: many experts' GEMMs in one launch. Grid y is tiles: tiles[3y..3y+2] = (expert e, first row r0, rows n),
+// n <= BM (n 0: the block does nothing). The tile multiplies rows r0..r0+n-1 of A and aScale by expert e's N weight rows of the stacked W
+// and gs (expert e's rows start at row e*N), no bias, into dst rows r0.. or, with rowIdx, rowIdx[r0]..: each output the value the
+// ungrouped kernels give that row alone.
+template <int BM>
+__device__ __forceinline__ void gemm_tc80_grouped(const unsigned int* __restrict__ W, const int* __restrict__ A, const __half* __restrict__ gs,
+                                                  const float* __restrict__ aScale, const int* __restrict__ tiles,
+                                                  const unsigned int* __restrict__ rowIdx, int N, int Kwords, int Kgroups,
+                                                  float* __restrict__ dst) {
+    const int e = tiles[3 * blockIdx.y], r0 = tiles[3 * blockIdx.y + 1], n = tiles[3 * blockIdx.y + 2];
+    if (n <= 0) return;
+    gemm_tc80_impl<BM, true>(W + (long)e * N * Kwords, A + (long)r0 * 2 * Kwords, gs + (long)e * N * Kgroups, aScale + r0, nullptr, N,
+                             Kwords, Kgroups, n, rowIdx != nullptr ? dst : dst + (long)r0 * N, 0, 0,
+                             rowIdx != nullptr ? rowIdx + r0 : nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(TC_WARPS * 32) gemm_w4a8_tc80_grouped_bm32(
+    const unsigned int* __restrict__ W, const int* __restrict__ A, const __half* __restrict__ gs, const float* __restrict__ aScale,
+    const int* __restrict__ tiles, const unsigned int* __restrict__ rowIdx, int N, int Kwords, int Kgroups, float* __restrict__ dst) {
+    gemm_tc80_grouped<32>(W, A, gs, aScale, tiles, rowIdx, N, Kwords, Kgroups, dst);
+}
+
+extern "C" __global__ void __launch_bounds__(TC_WARPS * 32) gemm_w4a8_tc80_grouped_bm64(
+    const unsigned int* __restrict__ W, const int* __restrict__ A, const __half* __restrict__ gs, const float* __restrict__ aScale,
+    const int* __restrict__ tiles, const unsigned int* __restrict__ rowIdx, int N, int Kwords, int Kgroups, float* __restrict__ dst) {
+    gemm_tc80_grouped<64>(W, A, gs, aScale, tiles, rowIdx, N, Kwords, Kgroups, dst);
 }

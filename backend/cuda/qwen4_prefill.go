@@ -25,8 +25,11 @@ import (
 // qwen4RowKernels is the batched prefill's pipelines: qwen4_rows.cu's, and qsa.cu's prefill-only ones (zero when they did not load,
 // when qsa_idx_scores and the exact attention serve).
 type qwen4RowKernels struct {
-	rep, groupNorm, mix, inject, gnormSig, pleGate, pleConv, gemm, sgemm, gather, scatter, route, shared Pipeline
-	scoresWide, attnMMA                                                                                  Pipeline
+	pre, groupNorm, mix, gnormSig, pleGate, pleConv, gemm, sgemm, sgemmWide, gather, route, fold Pipeline
+	scoresWide, attnMMA                                                                          Pipeline
+	// grouped32 and grouped64 are gemm_w4a8_tc80's grouped tiles, every routed expert's rows in one launch (sm_80 and newer; zero
+	// elsewhere, where the routed experts keep the exact grouped kernels).
+	grouped32, grouped64 Pipeline
 }
 
 // loadQwen4RowKernels compiles qwen4_rows.ptx and binds qsa.cu's prefill kernels from qmod, or returns nil when a required kernel
@@ -41,9 +44,9 @@ func (r *cudaResident) loadQwen4RowKernels(qmod Library) *qwen4RowKernels {
 		dst  *Pipeline
 		name string
 	}{
-		{&k.rep, "q4_rep_rows"}, {&k.groupNorm, "q4_group_norm_rows"}, {&k.mix, "q4_hc_mix_rows"}, {&k.inject, "q4_hc_inject_rows"},
+		{&k.pre, "q4_hc_pre_rows"}, {&k.groupNorm, "q4_group_norm_rows"}, {&k.mix, "q4_hc_mix_rows"},
 		{&k.gnormSig, "q4_gnorm_sig_rows"}, {&k.pleGate, "q4_ple_gate_rows"}, {&k.pleConv, "q4_ple_conv_rows"},
-		{&k.gemm, "q4_gemm_f32_rows"}, {&k.sgemm, "q4_sgemm_f32"}, {&k.gather, "q4_gather_rows"}, {&k.scatter, "q4_scatter_rows"}, {&k.route, "q4_route_rows"}, {&k.shared, "q4_shared_combine_rows"},
+		{&k.gemm, "q4_gemm_f32_rows"}, {&k.sgemm, "q4_sgemm_f32"}, {&k.sgemmWide, "q4_sgemm_f32_wide"}, {&k.gather, "q4_gather_rows"}, {&k.route, "q4_route_rows"}, {&k.fold, "q4_moe_fold_rows"},
 	} {
 		if *f.dst, err = r.dev.NewComputePipeline(mod, f.name); err != nil {
 			return nil
@@ -54,6 +57,13 @@ func (r *cudaResident) loadQwen4RowKernels(qmod Library) *qwen4RowKernels {
 	}
 	if p, e := r.dev.NewComputePipeline(qmod, "attn_qsa_rows_mma"); e == nil {
 		k.attnMMA = p
+	}
+	if tmod, ok := r.tc80Module(); ok {
+		g32, e32 := r.dev.NewComputePipeline(tmod, "gemm_w4a8_tc80_grouped_bm32")
+		g64, e64 := r.dev.NewComputePipeline(tmod, "gemm_w4a8_tc80_grouped_bm64")
+		if e32 == nil && e64 == nil {
+			k.grouped32, k.grouped64 = g32, g64
+		}
 	}
 	return k
 }
@@ -68,10 +78,12 @@ func (r *cudaResident) qwen4StaticDecline() error {
 	switch {
 	case q.rows == nil:
 		why = "the batched Qwen4-MoE kernels did not load"
-	case r.bMoeRows == (Pipeline{}) || r.bGluRows == (Pipeline{}) || r.bMoeFold == (Pipeline{}):
+	case r.bMoeRows == (Pipeline{}) || r.bGluRows == (Pipeline{}):
 		why = "the grouped expert kernels did not load"
 	case r.nGroup > 1:
 		why = "group-limited routing has no row-batched router"
+	case q.p.hc > launchgeom.Qwen4PreMaxStreams:
+		why = fmt.Sprintf("%d hyper-connection streams exceed q4_hc_pre_rows' %d", q.p.hc, launchgeom.Qwen4PreMaxStreams)
 	case r.nE > launchgeom.Qwen4RouteMaxExperts:
 		why = fmt.Sprintf("%d experts exceed q4_route_rows' %d", r.nE, launchgeom.Qwen4RouteMaxExperts)
 	case r.actG32 || r.w16:
@@ -138,6 +150,7 @@ func qwen4NonBatchableKind(Ly *cudaLayer, actG32, w16 bool) string {
 // qwen4PassBufs is a Qwen4-MoE pass's M-row scratch and host staging, allocated by allocQwen4 and released with the pass.
 type qwen4PassBufs struct {
 	hyper, norm, down, up, inj, mixed, sub Buffer // the streams [M][hc*H] and a mixer's operands, per row
+	injPending                             bool   // sub holds a layer's MoE output, which the next layer's first mixer injects
 	pleEmb, pleKey, pleVal, pleGated       Buffer // the n-gram block's rows; its query and conv norms reuse norm and up
 	idxOut, qo, scores, sel                Buffer // the indexer's projection, queries, block scores and selection bitmaps
 	ent, emask, ecount, part               Buffer // the attention's tile unions and split partials
@@ -148,9 +161,10 @@ type qwen4PassBufs struct {
 
 	attn     qwen4AttnMode // the QSA attention's kernel and tiling (qwen4AttnModeFor)
 	sgemm    bool          // the wide f32 GEMMs take q4_sgemm_f32 (the fast class's GEMM lever, useGemmMMA's conditions)
-	fastExp  bool          // the routed experts take the tensor-core GEMMs on gathered rows (qwen4ExpertsTC)
+	fastExp  bool          // the routed experts take the grouped tensor-core GEMMs on gathered rows (qwen4ExpertsTC)
 	gA, gS   Buffer        // fastExp: every routed pair's activation row and scale, in expert order
-	pairOut  Buffer        // fastExp: every pair's gate||up row, then its down row
+	pairOut  Buffer        // fastExp: every pair's gate||up row
+	tiles    Buffer        // fastExp: the grouped GEMMs' tiles, (expert, first pair, pairs) each
 	pq, psc  Buffer        // fastExp: every pair's quantized GLU output and scale
 	pscr     Buffer
 	partRows int // the rows one exact-class attention launch takes: part holds their splits
@@ -229,7 +243,7 @@ func (p *prefillPass) allocQwen4() {
 	r, M, b := p.r, p.M, &p.q4
 	b.attn = r.qwen4AttnModeFor()
 	b.sgemm = !r.forceExactKernels && r.fastGemm && r.aboveFastPrefillFloor()
-	b.fastExp = r.useGemmMMA("int4", r.hidden, M) && r.qwen4ExpertsTCShape()
+	b.fastExp = r.useGemmMMA("int4", r.hidden, M) && r.qwen4ExpertsTCShape() && r.q4.rows.grouped64 != (Pipeline{})
 	splits := func(Ly *cudaLayer) int { _, _, _, ns := r.qwen4AttnShape(Ly, p.startPos, M, b.attn); return ns }
 	for _, a := range r.qwen4Scratch(b, M, p.startPos, splits) {
 		if a.ints {
@@ -344,7 +358,8 @@ func (r *cudaResident) qwen4Scratch(b *qwen4PassBufs, M, startPos int, splits fu
 	if b.fastExp {
 		i(&b.gA, P*H/4)
 		f(&b.gS, P)
-		f(&b.pairOut, P*max(gu, H))
+		f(&b.pairOut, P*gu)
+		i(&b.tiles, 3*launchgeom.Qwen4GroupedTilesMax(P, r.nE))
 		i(&b.pq, P*inter/4)
 		f(&b.psc, P)
 		f(&b.pscr, P*inter)
@@ -418,10 +433,11 @@ func (p *prefillPass) qwen4Inputs() error {
 	return gpu.UploadPageableAsync(r.stream, b.hyper, streams)
 }
 
-// stepQwen4 is qwen4Visit over the pass's rows.
+// stepQwen4 is qwen4Visit over the pass's rows. The streams' update before each mixer runs in the mixer's q4_hc_pre_rows: the
+// embedding rows on the model's first layer, the sublayer's output inject, and the MoE output's inject, which waits for the next
+// layer's first mixer unless this is the range's last layer or the next one opens with the n-gram block.
 func (p *prefillPass) stepQwen4(l int, Ly *cudaLayer, g *prefillLayerGeom) error {
 	r, b, ql := p.r, &p.q4, Ly.q4
-	pp, H := r.q4.p, p.hidden
 	// timed runs one part of the step under a profile category (profTic: a no-op unless a test profiles the prefill). The mixers, the
 	// n-gram block and the injects count as glue, the DeltaNet and QSA as their projections (gemv), recurrence (rec) and indexer and
 	// attention (attn), and the routed and shared experts as moe.
@@ -431,46 +447,83 @@ func (p *prefillPass) stepQwen4(l int, Ly *cudaLayer, g *prefillLayerGeom) error
 		r.profToc(cat, t)
 		return e
 	}
-	steps := []struct {
-		cat profCat
-		f   func() error
-	}{
-		{glueCat, func() error {
-			if l > 0 || r.part.lo > 0 {
-				return nil
-			}
-			return r.launch(r.q4.rows.rep, g1cfg(p.M*pp.hc*H, 256), Arg(p.xB), Arg(b.hyper), i32(H), i32(pp.hc), i32(p.M))
-		}},
-		{glueCat, func() error {
-			if ql.ple == nil {
-				return nil
+	pend := qwen4PendNone
+	switch {
+	case l == 0 && r.part.lo == 0:
+		pend = qwen4PendRep
+	case b.injPending:
+		pend = qwen4PendInject
+	}
+	b.injPending = false
+	if ql.ple != nil {
+		if e := timed(glueCat, func() error {
+			if e := p.qwen4PreRows(pend, nil); e != nil {
+				return e
 			}
 			return p.qwen4PLERows(ql.ple)
-		}},
-		{glueCat, func() error { return p.qwen4MixRows(&ql.attn, b.mixed) }},
-		{-1, func() error {
-			if ql.linear {
-				return p.qwen4DeltaNetRows(Ly, timed)
-			}
-			return p.qwen4QSARows(l, Ly, g)
-		}},
-		{glueCat, p.qwen4InjectRows},
-		{glueCat, func() error { return p.qwen4MixRows(&ql.mlp, b.mixed) }},
-		{moeCat, func() error { return p.qwen4MoERows(Ly) }},
-		{glueCat, p.qwen4InjectRows},
-	}
-	for _, s := range steps {
-		var e error
-		if s.cat < 0 {
-			e = s.f()
-		} else {
-			e = timed(s.cat, s.f)
-		}
-		if e != nil {
+		}); e != nil {
 			return e
 		}
+		pend = qwen4PendNone
 	}
-	return nil
+	if e := timed(glueCat, func() error { return p.qwen4MixRows(&ql.attn, pend, b.mixed) }); e != nil {
+		return e
+	}
+	var e error
+	if ql.linear {
+		e = p.qwen4DeltaNetRows(Ly, timed)
+	} else {
+		e = p.qwen4QSARows(l, Ly, g)
+	}
+	if e != nil {
+		return e
+	}
+	if e := timed(glueCat, func() error { return p.qwen4MixRows(&ql.mlp, qwen4PendInject, b.mixed) }); e != nil {
+		return e
+	}
+	if e := timed(moeCat, func() error { return p.qwen4MoERows(Ly) }); e != nil {
+		return e
+	}
+	if l+1 < len(r.layers) && r.layers[l+1].q4.ple == nil {
+		b.injPending = true
+		return nil
+	}
+	return timed(glueCat, func() error { return p.qwen4PreRows(qwen4PendInject, nil) })
+}
+
+// qwen4Pend is the update q4_hc_pre_rows makes to the streams before a mixer reads them.
+type qwen4Pend int
+
+const (
+	qwen4PendNone   qwen4Pend = iota
+	qwen4PendRep              // the embedding rows replicated into every stream (q4_rep)
+	qwen4PendInject           // the sublayer output b.sub injected by the gates in b.inj (q4_hc_inject)
+)
+
+// qwen4PreRows applies pend to the pass's streams and, for a mixer hc, its norm into b.norm and its inject logits into b.inj: one
+// q4_hc_pre_rows launch. With pend none and no mixer it launches nothing.
+func (p *prefillPass) qwen4PreRows(pend qwen4Pend, hc *qwen4HC) error {
+	r, b := p.r, &p.q4
+	if pend == qwen4PendNone && hc == nil {
+		return nil
+	}
+	pp := r.q4.p
+	rep, sub, inj, normW, injW := ArgNull(), ArgNull(), ArgNull(), ArgNull(), ArgNull()
+	switch pend {
+	case qwen4PendRep:
+		rep = Arg(p.xB)
+	case qwen4PendInject:
+		sub, inj = Arg(b.sub), Arg(b.inj)
+	}
+	if hc != nil {
+		normW = Arg(hc.norm)
+		if hc.hasInject {
+			injW = Arg(hc.inject)
+		}
+	}
+	return r.launch(r.q4.rows.pre, LaunchConfig{GridX: uint32(p.M), GridY: 1, GridZ: 1, BlockX: launchgeom.Qwen4PreThreads, BlockY: 1, BlockZ: 1},
+		Arg(b.hyper), rep, sub, inj, normW, injW, Arg(b.norm), Arg(b.inj), i32(p.hidden), i32(pp.hc), gpu.ArgValue(float32(1/float64(pp.hc))),
+		gpu.ArgValue(pp.eps))
 }
 
 func i32(v int) KernelArg { return gpu.ArgValue(int32(v)) }
@@ -482,12 +535,17 @@ func (r *cudaResident) qwen4GemmRows(w, a Buffer, N, K, M int, dst Buffer) error
 		Arg(w), Arg(a), i32(N), i32(K), i32(M), Arg(dst))
 }
 
-// qwen4Gemm is qwen4GemmRows, or in the fast class for at least Qwen4SgemmMinN weight rows, q4_sgemm_f32: the same sums in another
-// order. The router keeps qwen4GemmRows in both classes, so a row's experts are decode's.
+// qwen4Gemm is qwen4GemmRows, or in the fast class for at least Qwen4SgemmMinN weight rows, q4_sgemm_f32 or, on a GEMM wide enough
+// to fill the device with its blocks, q4_sgemm_f32_wide: the same sums in another order, the two kernels' alike. The router keeps
+// qwen4GemmRows in both classes, so a row's experts are decode's.
 func (p *prefillPass) qwen4Gemm(w, a Buffer, N, K, M int, dst Buffer) error {
 	r := p.r
 	if !p.q4.sgemm || N < launchgeom.Qwen4SgemmMinN {
 		return r.qwen4GemmRows(w, a, N, K, M, dst)
+	}
+	if gx, gy, ok := launchgeom.Qwen4SgemmWideGrid(N, M, r.q4.sms); ok {
+		return r.launch(r.q4.rows.sgemmWide, LaunchConfig{GridX: gx, GridY: gy, GridZ: 1, BlockX: launchgeom.Qwen4SgemmThreads, BlockY: 1, BlockZ: 1},
+			Arg(w), Arg(a), i32(N), i32(K), i32(M), Arg(dst))
 	}
 	gx, gy := launchgeom.Qwen4SgemmGrid(N, M)
 	return r.launch(r.q4.rows.sgemm, LaunchConfig{GridX: gx, GridY: gy, GridZ: 1, BlockX: launchgeom.Qwen4SgemmThreads, BlockY: 1, BlockZ: 1},
@@ -506,14 +564,15 @@ func (r *cudaResident) qwen4QuantRows(src Buffer, n, M int, dq, dsc Buffer) erro
 		Arg(src), i32(n), Arg(dq), Arg(dsc), i32(M))
 }
 
-// qwen4MixRows is qwen4Mix over the pass's rows: the streams' norm into norm, the low-rank mix into dst, and the inject logits.
-func (p *prefillPass) qwen4MixRows(hc *qwen4HC, dst Buffer) error {
+// qwen4MixRows is qwen4Mix over the pass's rows after pend (qwen4PreRows): the streams' norm into b.norm and the inject logits, then
+// the low-rank mix into dst.
+func (p *prefillPass) qwen4MixRows(hc *qwen4HC, pend qwen4Pend, dst Buffer) error {
 	r, M, b := p.r, p.M, &p.q4
 	q := r.q4
 	pp, H := q.p, p.hidden
 	hcH := pp.hc * H
 	invHC := float32(1 / float64(pp.hc))
-	if e := r.qwen4NormRows(b.hyper, hc.norm, b.norm, pp.hc, M); e != nil {
+	if e := p.qwen4PreRows(pend, hc); e != nil {
 		return e
 	}
 	if e := p.qwen4Gemm(hc.down, b.norm, pp.lowrank, hcH, M, b.down); e != nil {
@@ -525,22 +584,8 @@ func (p *prefillPass) qwen4MixRows(hc *qwen4HC, dst Buffer) error {
 	if e := p.qwen4Gemm(hc.up, b.down, hcH, pp.lowrank, M, b.up); e != nil {
 		return e
 	}
-	if e := r.launch(q.rows.mix, LaunchConfig{GridX: uint32((H + 255) / 256), GridY: uint32(M), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
-		Arg(b.up), Arg(b.norm), Arg(dst), i32(H), i32(pp.hc), gpu.ArgValue(invHC)); e != nil {
-		return e
-	}
-	if !hc.hasInject {
-		return nil
-	}
-	return p.qwen4Gemm(hc.inject, b.norm, pp.hc, hcH, M, b.inj)
-}
-
-// qwen4InjectRows adds each row's sublayer output into its streams (qwen4Inject).
-func (p *prefillPass) qwen4InjectRows() error {
-	r, b := p.r, &p.q4
-	pp, H := r.q4.p, p.hidden
-	return r.launch(r.q4.rows.inject, g1cfg(p.M*pp.hc*H, 256), Arg(b.hyper), Arg(b.sub), Arg(b.inj), i32(H), i32(pp.hc),
-		gpu.ArgValue(float32(1/float64(pp.hc))), i32(p.M))
+	return r.launch(q.rows.mix, LaunchConfig{GridX: uint32((H + 255) / 256), GridY: uint32(M), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+		Arg(b.up), Arg(b.norm), Arg(dst), i32(H), i32(pp.hc), gpu.ArgValue(invHC))
 }
 
 // qwen4PLERows is the n-gram block over the pass's rows (qwen4PLE): every row's table rows gathered on the host and uploaded once,
@@ -782,8 +827,8 @@ func (p *prefillPass) qwen4AttnRows(l int, Ly *cudaLayer) error {
 }
 
 // qwen4MoERows is qwen4MoE over the pass's rows: the f32 router and the routing of every row, the rows bucketed by expert on the host,
-// three grouped launches per routed expert into the rank-major outputs, the fold into sub in rank order (decode's fused
-// multiply-add per expert), then the shared expert's rows.
+// the routed experts into the rank-major outputs (qwen4ExpertsRows), the shared expert's rows, then one q4_moe_fold_rows: the fold
+// into sub in rank order (decode's fused multiply-add per expert) and the gated shared expert after it.
 func (p *prefillPass) qwen4MoERows(Ly *cudaLayer) error {
 	r, M, b := p.r, p.M, &p.q4
 	q, H := r.q4, p.hidden
@@ -810,32 +855,25 @@ func (p *prefillPass) qwen4MoERows(Ly *cudaLayer) error {
 	if e := p.qwen4ExpertsRows(Ly); e != nil {
 		return e
 	}
-	if e := r.stream.ZeroAsync(b.sub, M*H*4); e != nil {
-		return e
-	}
-	for j := range r.topK {
-		if e := r.launch(r.bMoeFold, g1cfg(M*H, 256), Arg(b.sub), Arg(b.moeOut.At(j*M*H*4)), Arg(b.rWgt), i32(j), i32(r.topK), i32(H), i32(M*H)); e != nil {
+	shDown, shGl := ArgNull(), ArgNull()
+	if Ly.hasShared {
+		si := r.sharedInter
+		if e := r.bGemvB(Ly.shGU, p.mqB, p.mScB, ArgNull(), b.shGU, M, 0); e != nil {
 			return e
 		}
+		if e := r.launch(r.bGluRows, LaunchConfig{GridX: uint32(M), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 32 * 4},
+			Arg(b.shGU), i32(2*si), i32(0), i32(si), i32(si), gpu.ArgValue(r.act), Arg(b.shQ), Arg(b.shSc), Arg(b.shScr)); e != nil {
+			return e
+		}
+		if e := r.bGemvB(Ly.shDown, b.shQ, b.shSc, ArgNull(), b.shDown, M, 0); e != nil {
+			return e
+		}
+		if e := p.qwen4Gemm(Ly.q4.shGate, b.mixed, 1, H, M, b.shGl); e != nil {
+			return e
+		}
+		shDown, shGl = Arg(b.shDown), Arg(b.shGl)
 	}
-	if !Ly.hasShared {
-		return nil
-	}
-	si := r.sharedInter
-	if e := r.bGemvB(Ly.shGU, p.mqB, p.mScB, ArgNull(), b.shGU, M, 0); e != nil {
-		return e
-	}
-	if e := r.launch(r.bGluRows, LaunchConfig{GridX: uint32(M), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 32 * 4},
-		Arg(b.shGU), i32(2*si), i32(0), i32(si), i32(si), gpu.ArgValue(r.act), Arg(b.shQ), Arg(b.shSc), Arg(b.shScr)); e != nil {
-		return e
-	}
-	if e := r.bGemvB(Ly.shDown, b.shQ, b.shSc, ArgNull(), b.shDown, M, 0); e != nil {
-		return e
-	}
-	if e := p.qwen4Gemm(Ly.q4.shGate, b.mixed, 1, H, M, b.shGl); e != nil {
-		return e
-	}
-	return r.launch(q.rows.shared, g1cfg(M*H, 256), Arg(b.sub), Arg(b.shDown), Arg(b.shGl), i32(H), i32(M))
+	return r.launch(q.rows.fold, g1cfg(M*H, 256), Arg(b.sub), Arg(b.moeOut), Arg(b.rWgt), shDown, shGl, i32(r.topK), i32(H), i32(M))
 }
 
 // qwen4ExpertsRows runs every routed (row, rank) pair of b.hostIdx on the grouped kernels, one gate||up, GLU and down launch per
@@ -981,8 +1019,8 @@ func (p *prefillPass) qwen4TailHandoff() error {
 }
 
 // qwen4ExpertsTC is qwen4ExpertsRows in the fast class: every pair's activation row gathered in expert order (b.pairRow, uploaded),
-// each expert's gate||up as a batched GEMM over its rows on its slice of the stack (bGemvB, the tensor-core GEMM from its row floor),
-// one GLU over every pair, each expert's down GEMM, and the down rows scattered to moeOut's rank-major rows (b.pairDst).
+// one grouped tensor-core GEMM for every expert's gate||up rows (its slice of the stack), one GLU over every pair, and one grouped
+// down GEMM writing each pair's row straight to moeOut's rank-major row (b.pairDst). Each row's values are gemm_w4a8_tc80's for it.
 func (p *prefillPass) qwen4ExpertsTC(Ly *cudaLayer, experts []uint32, start []int) error {
 	r, b := p.r, &p.q4
 	H, inter := p.hidden, r.moeInter
@@ -991,29 +1029,33 @@ func (p *prefillPass) qwen4ExpertsTC(Ly *cudaLayer, experts []uint32, start []in
 		Arg(p.mqB), Arg(p.mScB), Arg(b.pairRow), i32(H/4), Arg(b.gA), Arg(b.gS)); e != nil {
 		return e
 	}
-	// slice is expert e's rows of stack w (n rows of K): its words and f16 group scales.
-	slice := func(w cudaWQ, e uint32, n int) cudaWQ {
-		v := w
-		v.W, v.ws16 = w.W.At(int(e)*n*(w.K/8)*4), w.ws16.At(int(e)*n*(w.K/32)*2)
-		v.N = n
-		return v
-	}
+	bm := launchgeom.Qwen4GroupedTile(P, len(experts))
+	var tiles []int32
 	for i, ex := range experts {
-		p0, n := start[i], start[i+1]-start[i]
-		if e := r.bGemvB(slice(Ly.expGU, ex, gu), b.gA.At(p0*H), b.gS.At(p0*4), ArgNull(), b.pairOut.At(p0*gu*4), n, 0); e != nil {
-			return e
+		for p0 := start[i]; p0 < start[i+1]; p0 += bm {
+			tiles = append(tiles, int32(ex), int32(p0), int32(min(bm, start[i+1]-p0)))
 		}
+	}
+	if e := gpu.Upload(b.tiles, tiles); e != nil {
+		return e
+	}
+	pipe := r.q4.rows.grouped64
+	if bm == 32 {
+		pipe = r.q4.rows.grouped32
+	}
+	// grouped is one launch over every tile, expert e's rows of stack w (n weight rows a expert, w.K columns) against its pairs.
+	grouped := func(w cudaWQ, n int, a, as Buffer, rowIdx KernelArg, dst Buffer) error {
+		gx, _ := launchgeom.GemmTC80Grid(n, 1, bm)
+		r.fastGemmLaunches++
+		return r.launch(pipe, LaunchConfig{GridX: gx, GridY: uint32(len(tiles) / 3), GridZ: 1, BlockX: launchgeom.GemmTC80Threads, BlockY: 1, BlockZ: 1},
+			Arg(w.W), Arg(a), Arg(w.ws16), Arg(as), Arg(b.tiles), rowIdx, i32(n), i32(w.K/8), i32(w.K/32), Arg(dst))
+	}
+	if e := grouped(Ly.expGU, gu, b.gA, b.gS, ArgNull(), b.pairOut); e != nil {
+		return e
 	}
 	if e := r.launch(r.bGluRows, LaunchConfig{GridX: uint32(P), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 32 * 4},
 		Arg(b.pairOut), i32(gu), i32(0), i32(inter), i32(inter), gpu.ArgValue(r.act), Arg(b.pq), Arg(b.psc), Arg(b.pscr)); e != nil {
 		return e
 	}
-	for i, ex := range experts {
-		p0, n := start[i], start[i+1]-start[i]
-		if e := r.bGemvB(slice(Ly.expDown, ex, H), b.pq.At(p0*inter), b.psc.At(p0*4), ArgNull(), b.pairOut.At(p0*H*4), n, 0); e != nil {
-			return e
-		}
-	}
-	return r.launch(r.q4.rows.scatter, LaunchConfig{GridX: uint32((H + 255) / 256), GridY: uint32(P), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
-		Arg(b.pairOut), Arg(b.pairDst), i32(H), Arg(b.moeOut))
+	return grouped(Ly.expDown, H, b.pq, b.psc, Arg(b.pairDst), b.moeOut)
 }
