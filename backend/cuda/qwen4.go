@@ -135,8 +135,6 @@ func buildQwen4Params(s *buildState) (*qwen4Params, error) {
 		return nil, fmt.Errorf("cuda qwen4: no Gated DeltaNet geometry")
 	case !isMoE || mo.NumExperts <= 0 || mo.TopK <= 0:
 		return nil, fmt.Errorf("cuda qwen4: the model has no MoE geometry")
-	case s.part.split():
-		return nil, fmt.Errorf("cuda qwen4: a layer split is not built")
 	case s.headOf != nil:
 		return nil, fmt.Errorf("cuda qwen4: an MTP head is not built")
 	case m.ActQuantGroup() == 32:
@@ -253,9 +251,10 @@ func (s *buildState) planQwen4Layer(l int, hl *hlayer, sharedStack func(ws ...*l
 	bv := m.BackendView()
 	H, nE := s.H, s.nE
 	a := w.Arch
-	ql := a.Qwen4Head.Layers[l]
-	lw := &w.Layers[l]
-	hq := &hostQwen4Layer{linear: a.IsLinearLayer(l)}
+	ml := s.ml(l) // the model's layer: l is this range's local index
+	ql := a.Qwen4Head.Layers[ml]
+	lw := &w.Layers[ml]
+	hq := &hostQwen4Layer{linear: a.IsLinearLayer(ml)}
 	if (hl.mixer == decoder.MixerDeltaNet) != hq.linear {
 		return decline(fmt.Errorf("layer %d: the program's mixer is %v and the layer is linear: %v", l, hl.mixer, hq.linear))
 	}
@@ -268,7 +267,7 @@ func (s *buildState) planQwen4Layer(l int, hl *hlayer, sharedStack func(ws ...*l
 	}
 	var proj []projEnt
 	if hq.linear {
-		qkv, z, outP, inB, inA, cW, dtB, negA, nW := bv.Layer(l).Qwen35DeltaWeights()
+		qkv, z, outP, inB, inA, cW, dtB, negA, nW := bv.Layer(ml).Qwen35DeltaWeights()
 		if qkv == nil || len(cW) == 0 || len(dtB) == 0 || len(negA) == 0 || len(nW) == 0 {
 			return decline(fmt.Errorf("layer %d: the DeltaNet weights are not loaded", l))
 		}
@@ -277,17 +276,17 @@ func (s *buildState) planQwen4Layer(l int, hl *hlayer, sharedStack func(ws ...*l
 		bWM, aWM := linalg.WrapF32(inB, len(dtB), H), linalg.WrapF32(inA, len(dtB), H)
 		proj = []projEnt{{&hl.dnQKV, qkv}, {&hl.dnZ, z}, {&hl.dnOut, qwen4Narrow(outP)}, {&hl.dnB, &bWM}, {&hl.dnA, &aWM}}
 	} else {
-		qP, kP, vP, oP, qN, kN := bv.Layer(l).Qwen35AttnWeights()
+		qP, kP, vP, oP, qN, kN := bv.Layer(ml).Qwen35AttnWeights()
 		ix := ql.Indexer
 		if qP == nil || ix == nil {
 			return decline(fmt.Errorf("layer %d: the QSA attention or indexer weights are not loaded", l))
 		}
-		hd := bv.Layer(l).HeadDim()
+		hd := bv.Layer(ml).HeadDim()
 		if len(qN) != hd || len(kN) != hd || len(ix.QLayerNorm) != p.idxHD || len(ix.KLayerNorm) != p.idxHD {
 			return decline(fmt.Errorf("layer %d: QK-norm widths %d/%d and indexer norm widths %d/%d", l, len(qN), len(kN), len(ix.QLayerNorm), len(ix.KLayerNorm)))
 		}
 		hl.qNorm, hl.kNorm, hl.qGate = qN, kN, true
-		hl.invFreq = bv.Layer(l).RopeInvFreq()
+		hl.invFreq = bv.Layer(ml).RopeInvFreq()
 		if hq.idxQK, err = qwen4Mat("index_qk_proj", &ix.IndexQKProj, (p.idxNH+1)*p.idxHD, H); err != nil {
 			return decline(fmt.Errorf("layer %d: %w", l, err))
 		}
@@ -445,7 +444,7 @@ func (s *buildState) uploadQwen4Layer(r *cudaResident, l int, h *hlayer, L *cuda
 		ql.ple = &qwen4PLE{
 			key: r.up32(hp.key), val: r.up32(hp.val),
 			normKey: r.up32(hp.normKey), normQuery: r.up32(hp.normQuery), normConv: r.up32(hp.normConv),
-			conv: r.up32(hp.conv), w: s.w.Arch.Qwen4Head.Layers[l].PLE,
+			conv: r.up32(hp.conv), w: s.w.Arch.Qwen4Head.Layers[s.ml(l)].PLE,
 		}
 		ql.ple.ringFloats = (p.pleK - 1) * p.ngram * p.hc * s.H
 		ql.ple.host = make([]float32, p.pleEmbed)
@@ -498,7 +497,8 @@ func (r *cudaResident) allocQwen4Scratch() error {
 		}
 	}
 	q.maxSplits = launchgeom.QSAMaxSplits
-	q.part = r.af(max(q.maxSplits, 2) * (maxQ + 2*maxQ/max(maxHd, 1)))
+	// A split range may hold no QSA layer; its partials buffer still takes one float.
+	q.part = r.af(max(max(q.maxSplits, 2)*(maxQ+2*maxQ/max(maxHd, 1)), 1))
 	defer r.onLine(mem.LineKV)() // the compressed keys grow with the context, as the plan's "qsa-keys" row does (program.Buffers)
 	for l := range r.layers {
 		if ql := r.layers[l].q4; ql != nil && !ql.linear {
@@ -655,8 +655,9 @@ func (r *cudaResident) familyHead() error {
 	return r.headLogits()
 }
 
-// qwen4Visit runs layer l of a Qwen4-MoE model at pos: the CPU forward's RunLayer (internal/runtime/qwen4) on the hyper-connection
-// state q.hyper, which layer 0 fills from the embedding row in r.x.
+// qwen4Visit runs local layer l of a Qwen4-MoE model at pos: the CPU forward's RunLayer (internal/runtime/qwen4) on the
+// hyper-connection state q.hyper, which the model's first layer fills from the embedding row in r.x and a later split range takes
+// from the range before (uploadEmb). Every range keeps the token history, so the one holding an n-gram block hashes it.
 func (r *cudaResident) qwen4Visit(Ly *cudaLayer, l, pos int) error {
 	q, ql := r.q4, Ly.q4
 	p, H := q.p, r.hidden
@@ -668,8 +669,10 @@ func (r *cudaResident) qwen4Visit(Ly *cudaLayer, l, pos int) error {
 			return fmt.Errorf("cuda qwen4: position %d after a history of %d tokens", pos, len(q.ids))
 		}
 		q.ids = append(q.ids[:pos], q.tok)
-		if e := r.launch(q.pRep, g1cfg(p.hc*H, 256), Arg(r.x), Arg(q.hyper), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(p.hc))); e != nil {
-			return e
+		if r.part.lo == 0 {
+			if e := r.launch(q.pRep, g1cfg(p.hc*H, 256), Arg(r.x), Arg(q.hyper), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(p.hc))); e != nil {
+				return e
+			}
 		}
 	}
 	if ql.ple != nil {
@@ -706,7 +709,38 @@ func (r *cudaResident) qwen4Final() error {
 	if r.q4 == nil {
 		return nil
 	}
+	if r.q4.final.norm == (Buffer{}) {
+		return fmt.Errorf("cuda qwen4: layer split range %d-%d holds no final mixer; the last range runs it", r.part.lo, r.part.hi-1)
+	}
 	return r.qwen4Mix(&r.q4.final, r.x)
+}
+
+// handoffFloats is the row a Qwen4-MoE split range hands the next: the four streams, then the token id the n-gram history
+// needs.
+func (q *qwen4Resident) handoffFloats(H int) int { return q.p.hc*H + 1 }
+
+// downloadHandoff reads this range's streams and token id into out (handoffFloats long), after the token's launches.
+func (r *cudaResident) downloadHandoff(out []float32) error {
+	q := r.q4
+	n := q.p.hc * r.hidden
+	if e := gpu.Download(q.hyper, out[:n]); e != nil {
+		return e
+	}
+	out[n] = float32(q.tok)
+	return nil
+}
+
+// uploadStreams writes the row the range before handed on (downloadHandoff's) into q.hyper on r.stream and keeps its token id. A row
+// of another width is refused before any copy.
+func (r *cudaResident) uploadStreams(row []float32) error {
+	q := r.q4
+	n := q.p.hc * r.hidden
+	if len(row) != n+1 {
+		q.tok = -1
+		return fmt.Errorf("cuda qwen4: split range %d-%d takes the streams and the token id (%d floats), got %d", r.part.lo, r.part.hi-1, n+1, len(row))
+	}
+	q.tok = int(row[n])
+	return gpu.UploadPageableAsync(r.stream, q.hyper, row[:n])
 }
 
 // qwen4Mix is a hyper-connection mixer's read of the streams (applyGatedResidual up to the sublayer): the per-stream norm into q.norm,

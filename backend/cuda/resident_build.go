@@ -827,8 +827,10 @@ func (s *buildState) uploadLayers(r *cudaResident) error {
 	}
 	r.closeWeightArena() // the final norm is not in the walk that sized it
 	if r.q4 != nil {
-		// Qwen4-MoE has no final norm: its final mixer feeds the head.
-		r.q4.final = r.upQwen4HC(s.q4P.final)
+		// Qwen4-MoE has no final norm: its final mixer feeds the head, on the range that holds it.
+		if s.part.holdsHead(s.m.BackendView().Dims().Layers) {
+			r.q4.final = r.upQwen4HC(s.q4P.final)
+		}
 	} else {
 		r.finalNorm = r.up32(hFinal)
 	}
@@ -1147,6 +1149,16 @@ func (s *buildState) sizeAttnScratch(r *cudaResident) error {
 			}
 			if d := bv.Layer(s.ml(l)).HeadDim(); d > maxHd {
 				maxHd = d
+			}
+		}
+		if maxQDim == 0 && s.part.split() {
+			// A split range may hold only recurrent layers: its shared scratch takes the model's softmax layers' widths.
+			for ml := range bv.Dims().Layers {
+				if x, _, ok := cudaMixerOf(m.Program().Layers[ml]); !ok || x != decoder.MixerAttention {
+					continue
+				}
+				hd := bv.Layer(ml).HeadDim()
+				maxQDim, maxKVDim, maxHd = max(maxQDim, nH*hd), max(maxKVDim, bv.Layer(ml).KVHeads()*hd), max(maxHd, hd)
 			}
 		}
 		if maxQDim == 0 {

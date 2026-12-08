@@ -1297,6 +1297,9 @@ func (r *cudaResident) launchRow(put func() error, pos, ropePos int, head bool) 
 // uploadEmb copies the token's embedding row into r.x as a copy on r.stream: stream order puts it after every launch queued before it
 // (the previous token's, which read r.x) and before every launch after it, with no device synchronization around it.
 func (r *cudaResident) uploadEmb(emb []float32) error {
+	if r.q4 != nil && r.part.lo > 0 {
+		return r.uploadStreams(emb) // a later split range takes the streams, not an embedding row
+	}
 	return gpu.UploadPageableAsync(r.stream, r.x, r.applyInkling2EmbedNorm(r.q4.takeID(emb, r.hidden)))
 }
 
