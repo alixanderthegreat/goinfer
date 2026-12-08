@@ -101,7 +101,7 @@ func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture,
 	skipRow4 = skipRow4 || !RepackForDecode(sink) // every builder below takes it from here
 	if sink != nil {
 		switch {
-		case arch.Name == "gpt2", arch.Name == "internlm2", arch.GPTOSS != nil:
+		case arch.Name == "gpt2", arch.Name == "internlm2", arch.GPTOSS != nil, arch.Qwen4 != nil:
 			return nil, ErrDirNoStream{Family: arch.Name}
 		}
 	}

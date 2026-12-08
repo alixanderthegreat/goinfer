@@ -94,7 +94,7 @@ func loadWeights(dir string, o weightLoadOpts) (*darch.Weights, error) {
 	// Release the source mapping now when nothing can alias it, instead of holding it for the model's whole life. The mapping
 	// is the bf16 checkpoint, while the quantized weights decode reads are a separate, much smaller allocation; holding the
 	// source lets dead pages compete with hot weights for page cache (higher RSS and slower decode).
-	if why := mmapAliasRisk(st); why == "" && !islandsMayAliasSource(w) && os.Getenv("GOINFER_P13_OFF") == "" {
+	if why := mmapAliasRisk(st); why == "" && !islandsMayAliasSource(w) && !pagesFromSource(w) && os.Getenv("GOINFER_P13_OFF") == "" {
 		_ = st.Close()
 		w.ST = nil
 	}
@@ -139,6 +139,20 @@ func islandsMayAliasSource(w *darch.Weights) bool {
 					return true
 				}
 			}
+		}
+	}
+	return false
+}
+
+// pagesFromSource reports whether w reads tensors from the mapping after the load: a Qwen4-MoE n-gram table too large to
+// copy keeps its row blocks as views of the source (archparts.Qwen4PLEWeights.DiskShards), so the source stays mapped.
+func pagesFromSource(w *darch.Weights) bool {
+	if w.Arch == nil || w.Arch.Qwen4Head == nil {
+		return false
+	}
+	for _, ql := range w.Arch.Qwen4Head.Layers {
+		if ql != nil && ql.PLE != nil && len(ql.PLE.DiskShards) > 0 {
+			return true
 		}
 	}
 	return false

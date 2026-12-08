@@ -304,7 +304,7 @@ func parseMerges(raw json.RawMessage) ([][2]string, error) {
 
 // Load reads a SentencePiece/BPE model. path may point directly at a
 // tokenizer.json or at a directory containing one (e.g. the HF checkpoint
-// dir). A file that starts with the GGUF magic is loaded with LoadGGUF, from
+// dir), or its tokenizer-compat/ subdirectory when the root has none. A file that starts with the GGUF magic is loaded with LoadGGUF, from
 // its header alone. The legacy tokenizer.model (SP protobuf) is not supported — the HF
 // tokenizer.json carries the same vocab plus the explicit merge table and
 // pipeline, which is what we match for parity.
@@ -319,6 +319,11 @@ func Load(path string) (*Tokenizer, error) {
 	if err != nil {
 		// A Qwen2-class repo without a tokenizer.json (Qwen3-ASR's) is assembled from its vocab.json + merges.txt, as transformers does.
 		if isNotExist(err) && jsonPath != path {
+			// A repo whose own tokenizer is not a tokenizer.json (Qwen4's tiktoken file and remote code) ships the HF form in
+			// tokenizer-compat/, with its tokenizer_config.json and chat template beside it.
+			if compat := filepath.Join(path, compatTokenizerDir, "tokenizer.json"); fileExists(compat) {
+				return Load(compat)
+			}
 			if t, verr := LoadVocabMerges(path); verr == nil {
 				return t, nil
 			} else if !errors.Is(verr, ErrNoVocabMerges) {
@@ -332,6 +337,15 @@ func Load(path string) (*Tokenizer, error) {
 		return nil, fmt.Errorf("tokenizer.Load: %w", err)
 	}
 	return parseTokenizerJSON(raw, jsonPath, filepath.Dir(jsonPath))
+}
+
+// compatTokenizerDir is the subdirectory a checkpoint keeps its Hugging Face tokenizer.json in when its root tokenizer is
+// another format.
+const compatTokenizerDir = "tokenizer-compat"
+
+func fileExists(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.Mode().IsRegular()
 }
 
 // hasGGUFMagic reports whether the file at path starts with "GGUF", reading only those four bytes.

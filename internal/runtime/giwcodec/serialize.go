@@ -230,6 +230,9 @@ func (wr *Writer) WriteHeadGlobals(w *darch.Weights, id string) error {
 	if wr.Arch == nil {
 		wr.Arch = w.Arch
 	}
+	if e := qwen4TableRefusal(wr.Arch); e != nil {
+		return e
+	}
 	cfgJSON, err := json.Marshal(w.Cfg)
 	if err != nil {
 		return fmt.Errorf("decoder: marshal config: %w", err)

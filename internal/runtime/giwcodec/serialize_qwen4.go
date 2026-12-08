@@ -213,7 +213,54 @@ func validateQwen4Head(arch *darch.Architecture) *SerializeError {
 			if e := shapeReq(fmt.Sprintf("Qwen4Head.Layers[%d].PLE.NormConv", i), len(ql.PLE.NormConv), hcDim); e != nil {
 				return e
 			}
+			if e := validateQwen4NgramTable(fmt.Sprintf("Qwen4Head.Layers[%d].PLE", i), ql.PLE, q4); e != nil {
+				return e
+			}
 		}
+	}
+	return nil
+}
+
+// validateQwen4NgramTable checks a bundle's in-memory n-gram table against what the forward reads from it: HeadDim
+// columns, and every row the hash heads reach (the largest offset plus vocab size). A bundle without the table refuses here
+// by name rather than failing at the first token; qwen4TableRefusal keeps the writer from producing one.
+func validateQwen4NgramTable(prefix string, p *archparts.Qwen4PLEWeights, q4 *archparts.Qwen4Params) *SerializeError {
+	heads := (q4.NgramSize - 1) * q4.HeadsPerNgram
+	if heads <= 0 || p.HeadDim != q4.PLEEmbedDim/heads || len(p.HeadOffsets) != heads || len(p.HeadVocabSizes) != heads {
+		return &SerializeError{fmt.Sprintf("%s: head dim %d with %d offsets and %d vocab sizes, arch expects dim %d over %d hash heads",
+			prefix, p.HeadDim, len(p.HeadOffsets), len(p.HeadVocabSizes), q4.PLEEmbedDim/max(heads, 1), heads)}
+	}
+	var need int64
+	for h := range heads {
+		if p.HeadOffsets[h] < 0 || p.HeadVocabSizes[h] <= 0 {
+			return &SerializeError{fmt.Sprintf("%s: hash head %d has offset %d and vocab size %d", prefix, h, p.HeadOffsets[h], p.HeadVocabSizes[h])}
+		}
+		need = max(need, p.HeadOffsets[h]+p.HeadVocabSizes[h])
+	}
+	if len(p.NgramTable) == 0 {
+		return &SerializeError{fmt.Sprintf("%s.NgramTable: absent; the hash heads index %d rows. A .giw carries the n-gram table "+
+			"only in memory, so a bundle written from a disk-paged table has none: load the safetensors directory directly", prefix, need)}
+	}
+	if int64(p.NgramRows) < need || len(p.NgramTable) != p.NgramRows*p.HeadDim {
+		return &SerializeError{fmt.Sprintf("%s.NgramTable: %d values for %d rows of %d, and the hash heads index %d rows",
+			prefix, len(p.NgramTable), p.NgramRows, p.HeadDim, need)}
+	}
+	return nil
+}
+
+// qwen4TableRefusal is why w's Qwen4-MoE n-gram table cannot go into a .giw, or nil. A table larger than the loader copies
+// into memory pages from the source safetensors (Qwen4PLEWeights.DiskShards); the bundle format has a field for an
+// in-memory table only, so writing one would drop the table without a word.
+func qwen4TableRefusal(arch *darch.Architecture) *SerializeError {
+	if arch == nil || arch.Qwen4Head == nil {
+		return nil
+	}
+	for i, ql := range arch.Qwen4Head.Layers {
+		if ql == nil || ql.PLE == nil || len(ql.PLE.DiskShards) == 0 {
+			continue
+		}
+		return &SerializeError{fmt.Sprintf("qwen4_moe layer %d: the n-gram table (%d rows in %d blocks) pages from the source "+
+			"safetensors, and a .giw carries only an in-memory table: load the safetensors directory directly", i, ql.PLE.NgramRows, len(ql.PLE.DiskShards))}
 	}
 	return nil
 }
