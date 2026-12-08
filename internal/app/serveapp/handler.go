@@ -64,6 +64,12 @@ func NewHandler(args []string) (http.Handler, io.Closer, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, nil, err
 	}
+	// -kv-host-bytes resolves as the binary resolves it (parseServeFlags): without this the prefix snapshot budget stays 0 in process.
+	kvHost, kvHostHow, err := resolveKVHostBytes(cfg.kvHostBytesFlag, decoder.HostRAMBytes())
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg.kvHostBytes, cfg.kvHostBytesHow, cfg.kvDemote = kvHost, kvHostHow, kvDemoteAsked(cfg.kvHostBytesFlag)
 	srv, err := newServer(resolveGemma3VisionQuant(cfg, os.Stderr))
 	if err != nil {
 		return nil, nil, err

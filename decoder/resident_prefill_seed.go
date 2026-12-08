@@ -67,7 +67,7 @@ func warnPrefillDeclined(n int, err error) {
 // decode: plausible, wrong, HTTP 200. This mirrors the CPU rule: the canBatchN caller in forwardn.go declines batched prefill
 // whenever cache.lora != nil, because compute-time LoRA is wired only into the sequential forward.
 func (m *Model) residentPrefillSeed(ctx context.Context, prompt []int, from int, hasAdapter bool) ([]float32, error) {
-	return m.residentPrefillSeedMarked(ctx, prompt, from, hasAdapter, nil)
+	return m.residentPrefillRetrying(ctx, prompt, from, hasAdapter, nil, nil)
 }
 
 // prefillSeedFrom is where a prefill seed of prompt starts: from, or 0 when from is outside the prompt (the seed token, whose logits
@@ -91,6 +91,34 @@ func cutMarks(mk *prefillMark) []*prefillMark {
 		}
 	}
 	return out
+}
+
+// residentPrefillRetrying is residentPrefillSeedMarked run again over the whole prompt when it continued from reused rows (the slot's own,
+// a copy, a restored snapshot) and failed for a reason a cold run does not share (prefillRetriesCold): those rows may be what it could
+// not continue from, and a turn must not end with no answer while a cold prefill can give one. The retry drops the snapshots that could
+// restore the same prefix (Host.ColdRetry) and, given acq, records that nothing was reused. Only the cold run's error is returned.
+func (m *Model) residentPrefillRetrying(ctx context.Context, prompt []int, from int, hasAdapter bool, mk *prefillMark, acq *kvAcquired) ([]float32, error) {
+	logits, err := m.residentPrefillSeedMarked(ctx, prompt, from, hasAdapter, mk)
+	if !prefillRetriesCold(prompt, from, err) {
+		return logits, err
+	}
+	dropped := m.resHost().ColdRetry(prompt, from, kvScopeOf(ctx))
+	logs.Warnf("goinfer: a %d-token prompt's prefill from reused position %d failed, so it is prefilled from position 0 (%d held snapshot(s) "+
+		"it could have restored dropped): %v", len(prompt), from, dropped, err)
+	if acq != nil {
+		acq.Reuse, acq.SnapRows, acq.Shared = 0, 0, 0
+	}
+	return m.residentPrefillSeedMarked(ctx, prompt, 0, hasAdapter, mk)
+}
+
+// prefillRetriesCold reports whether a prefill of prompt from position from that ended in err is run again from position 0: it continued
+// from reused rows, and it failed for a reason other than its context ending or the KV pool refusing the conversation, which a cold run
+// meets the same way.
+func prefillRetriesCold(prompt []int, from int, err error) bool {
+	if err == nil || from <= 0 || from >= len(prompt) {
+		return false
+	}
+	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrKVPoolFull)
 }
 
 // residentPrefillSeedMarked is residentPrefillSeed that, given a mark, has a resident that can (PrefillMarkedAvailable) call it back between two

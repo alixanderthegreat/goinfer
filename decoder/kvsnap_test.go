@@ -90,7 +90,7 @@ func (f *snapFake) RestoreKV(h ResidentKVSnapshot, slot, end int) error {
 	}
 	f.restored++
 	switch f.plant {
-	case "noop":
+	case "noop", "lose": // "lose": the slot also refuses to continue past what it holds (kvsnap_coldretry_test.go)
 		return nil
 	case "short":
 		f.hist[slot] = slices.Clone(s.hist[:end-kvmgr.BlockRows])

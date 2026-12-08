@@ -1917,6 +1917,7 @@
       "embeddinggemma2",
       "internal/app/fitcmd",
       "internal/app/loadflags",
+      "internal/app/serveapp",
       "internal/audio",
       "internal/clef",
       "internal/cost",

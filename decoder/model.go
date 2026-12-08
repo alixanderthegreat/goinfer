@@ -995,7 +995,7 @@ func (m *Model) generateInto(ctx context.Context, out chan<- int, g *Generation,
 			r.resCost = m.residentCostFor(cost.FromContext(r.ctx), false)
 			r.err = costSpan(r.resCost, cost.FromContext(r.ctx), cost.Prefill, func() (int, error) {
 				var perr error
-				r.logits, perr = m.residentPrefillSeedMarked(r.ctx, r.prompt, acq.Reuse, r.lora != nil, mk)
+				r.logits, perr = m.residentPrefillRetrying(r.ctx, r.prompt, acq.Reuse, r.lora != nil, mk, &acq)
 				return prefillComputed(len(r.prompt), acq.Reuse), perr
 			})
 			if r.err != nil {
