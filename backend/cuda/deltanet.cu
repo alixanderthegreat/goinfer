@@ -694,3 +694,62 @@ extern "C" __global__ void delta_gnorm_rows_t(const float* __restrict__ coreAll,
         out[obase + i] = __fmul_rn(g, dn_silu(z[base + i]));
     }
 }
+
+// delta_rule_smem4: delta_rule_smem with the state moved between global and shared memory as float4 (hk a multiple of 4): a fourth of
+// the load and store instructions, four times the bytes in flight per instruction. At a block of one warp (dnRuleSmemRows 32) the
+// copies are the kernel's time, not the two FMA chains. The chains, and every operation and its order per row, are delta_rule_smem's,
+// so state and output are bit-identical to it (and to delta_rule).
+extern "C" __global__ void delta_rule_smem4(const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+                                            const float* __restrict__ headP, float* __restrict__ state, float* __restrict__ yout,
+                                            int nv, int hk, int hv, int rep, int vBase) {
+    extern __shared__ float sm[];
+    const int RB = blockDim.x, tid = threadIdx.x;
+    const int row0 = blockIdx.x * RB;
+    if (row0 >= nv * hv) return;
+    const int headV = row0 / hv, headK = headV / rep;
+    const int stride = hk + 1, hk4 = hk >> 2;
+    float* Ss = sm;
+    float* ks = sm + RB * stride;
+    float* qs = ks + hk;
+    float4* slab4 = reinterpret_cast<float4*>(state + (size_t)row0 * hk);
+#pragma unroll 4
+    for (int i = tid; i < RB * hk4; i += RB) {
+        const float4 x = slab4[i];
+        float* d = Ss + (i / hk4) * stride + (i % hk4) * 4;
+        d[0] = x.x;
+        d[1] = x.y;
+        d[2] = x.z;
+        d[3] = x.w;
+    }
+    for (int i = tid; i < hk; i += RB) {
+        ks[i] = kn[headK * hk + i];
+        qs[i] = qn[headK * hk + i];
+    }
+    __syncthreads();
+    const int vd = row0 + tid - headV * hv;
+    const float beta = headP[headV * 2 + 0];
+    const float gt = headP[headV * 2 + 1];
+    float* S = Ss + tid * stride;
+    float kvdot = 0.f;
+#pragma unroll 8
+    for (int kd = 0; kd < hk; kd++) {
+        float s = __fmul_rn(S[kd], gt);
+        S[kd] = s;
+        kvdot = __fmaf_rn(s, ks[kd], kvdot);
+    }
+    const float delta = __fmul_rn(__fadd_rn(v[vBase + headV * hv + vd], -kvdot), beta);
+    float o = 0.f;
+#pragma unroll 8
+    for (int kd = 0; kd < hk; kd++) {
+        float s = __fmaf_rn(ks[kd], delta, S[kd]);
+        S[kd] = s;
+        o = __fmaf_rn(s, qs[kd], o);
+    }
+    yout[headV * hv + vd] = o;
+    __syncthreads();
+#pragma unroll 4
+    for (int i = tid; i < RB * hk4; i += RB) {
+        const float* s4 = Ss + (i / hk4) * stride + (i % hk4) * 4;
+        slab4[i] = make_float4(s4[0], s4[1], s4[2], s4[3]);
+    }
+}

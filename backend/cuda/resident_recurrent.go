@@ -138,7 +138,11 @@ func (r *cudaResident) deltaNetRecur(Ly *cudaLayer) error {
 		gpu.ArgValue(int32(dp.rep)), gpu.ArgValue(int32(2 * dp.keyDim))}
 	var ruleErr error
 	if r.dnRuleSmemOK(dp.hk, dp.hv) {
-		ruleErr = r.launch(r.dnRuleSmem, LaunchConfig{GridX: uint32(dp.valueDim / dnRuleSmemRows), GridY: 1, GridZ: 1,
+		rule := r.dnRuleSmem
+		if r.dnRuleSmem4 != (Pipeline{}) && dp.hk%4 == 0 {
+			rule = r.dnRuleSmem4
+		}
+		ruleErr = r.launch(rule, LaunchConfig{GridX: uint32(dp.valueDim / dnRuleSmemRows), GridY: 1, GridZ: 1,
 			BlockX: dnRuleSmemRows, BlockY: 1, BlockZ: 1, SharedMemBytes: uint32(dnRuleSmemBytes(dp.hk))}, ruleArgs...)
 	} else {
 		ruleErr = r.launch(r.dnRule, g1cfg(dp.valueDim, 128), ruleArgs...)
@@ -292,6 +296,9 @@ type dnetState struct {
 	// dnRuleSmem is delta_rule with its state rows staged through shared memory: bit-identical to dnRule and ~2.8x faster at a
 	// 27B's 48x128x128 state (65.5 -> 23.5 µs a layer); decode takes it when dnRuleSmemRows divides hv (dnRuleSmemOK).
 	dnRuleSmem Pipeline
+	// dnRuleSmem4 is delta_rule_smem moving the state as float4 (hk a multiple of 4), bit-identical to it: at one warp a block the
+	// copies are the kernel's time (goinfer #141). Decode takes it over dnRuleSmem where both apply.
+	dnRuleSmem4 Pipeline
 	// Row-batched twins of the five, for prompt prefill (prefillDeltaNetRows): one launch per layer covers M rows.
 	dnConvRows, dnGatesRows, dnNormRows, dnRuleRows, dnGNormRows Pipeline
 	dnRuleRows128                                                Pipeline // the scan with its state row in registers (hk == hv == 128)

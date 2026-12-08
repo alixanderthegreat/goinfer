@@ -1593,12 +1593,12 @@ func TestQ4KTC80v2_matchesV1(t *testing.T) {
 	}
 }
 
-// TestDeltaRuleSmem_matchesDeltaRule: delta_rule_smem (state rows staged through shared memory) runs delta_rule's FMA chains per
-// row unchanged, so the updated state and the output are bit-identical to delta_rule's, at a 27B's 48x128x128 and at small
-// shapes, for each rows-a-block. With GOINFER_G32_SHAPE_SPEED set it times both at the 27B's shape.
+// TestDeltaRuleSmem_matchesDeltaRule: delta_rule_smem (state rows staged through shared memory) and delta_rule_smem4 (the same, its
+// copies float4) run delta_rule's FMA chains per row unchanged, so the updated state and the output are bit-identical to delta_rule's,
+// at a 27B's 48x128x128, Qwen4-35B-A3B's 32x128x128 and at small shapes, for each rows-a-block. With GOINFER_G32_SHAPE_SPEED set it times both at the 27B's shape.
 func TestDeltaRuleSmem_matchesDeltaRule(t *testing.T) {
 	_, rf := prefillG32Rig(t)
-	var old, smem Pipeline
+	var old, smem, smem4 Pipeline
 	if err := rf.do(func() error {
 		mod, e := rf.dev.CompileLibrary(deltaNetPTX)
 		if e != nil {
@@ -1607,13 +1607,17 @@ func TestDeltaRuleSmem_matchesDeltaRule(t *testing.T) {
 		if old, e = rf.dev.NewComputePipeline(mod, "delta_rule"); e != nil {
 			return e
 		}
-		smem, e = rf.dev.NewComputePipeline(mod, "delta_rule_smem")
+		if smem, e = rf.dev.NewComputePipeline(mod, "delta_rule_smem"); e != nil {
+			return e
+		}
+		smem4, e = rf.dev.NewComputePipeline(mod, "delta_rule_smem4")
 		return e
 	}); err != nil {
 		t.Fatal(err)
 	}
 	rng := rand.New(rand.NewSource(53))
-	for _, sh := range []struct{ nv, nk, hk, hv int }{{48, 16, 128, 128}, {4, 2, 64, 64}, {6, 6, 32, 128}} {
+	// A 27B's 48x128x128, Qwen4-35B-A3B's 32x128x128 (16 key heads), and small shapes.
+	for _, sh := range []struct{ nv, nk, hk, hv int }{{48, 16, 128, 128}, {32, 16, 128, 128}, {4, 2, 64, 64}, {6, 6, 32, 128}} {
 		err := rf.do(func() error {
 			rep := sh.nv / sh.nk
 			keyDim, valueDim := sh.nk*sh.hk, sh.nv*sh.hv
@@ -1663,30 +1667,35 @@ func TestDeltaRuleSmem_matchesDeltaRule(t *testing.T) {
 				if sh.hv%rb != 0 || (rb*(sh.hk+1)+2*sh.hk)*4 > 48<<10 {
 					continue // the default dynamic shared memory limit
 				}
-				sB, yB := rf.tup32(st0), rf.tf(valueDim)
-				for step := 0; step < 3; step++ {
-					if e := rf.launch(smem, smemCfg(rb), args(sB, yB)...); e != nil {
+				for _, k := range []struct {
+					name string
+					pl   Pipeline
+				}{{"delta_rule_smem", smem}, {"delta_rule_smem4", smem4}} {
+					sB, yB := rf.tup32(st0), rf.tf(valueDim)
+					for step := 0; step < 3; step++ {
+						if e := rf.launch(k.pl, smemCfg(rb), args(sB, yB)...); e != nil {
+							return e
+						}
+					}
+					gotS, gotY := make([]float32, len(st0)), make([]float32, valueDim)
+					if e := rf.stream.Sync(); e != nil {
 						return e
 					}
-				}
-				gotS, gotY := make([]float32, len(st0)), make([]float32, valueDim)
-				if e := rf.stream.Sync(); e != nil {
-					return e
-				}
-				if e := gpu.Download(sB, gotS); e != nil {
-					return e
-				}
-				if e := gpu.Download(yB, gotY); e != nil {
-					return e
-				}
-				if j := sameBits32(wantS, gotS); j >= 0 {
-					t.Errorf("nv=%d hk=%d hv=%d rows %d: state[%d] delta_rule %v, smem %v", sh.nv, sh.hk, sh.hv, rb, j, wantS[j], gotS[j])
-				}
-				if j := sameBits32(wantY, gotY); j >= 0 {
-					t.Errorf("nv=%d hk=%d hv=%d rows %d: y[%d] delta_rule %v, smem %v", sh.nv, sh.hk, sh.hv, rb, j, wantY[j], gotY[j])
+					if e := gpu.Download(sB, gotS); e != nil {
+						return e
+					}
+					if e := gpu.Download(yB, gotY); e != nil {
+						return e
+					}
+					if j := sameBits32(wantS, gotS); j >= 0 {
+						t.Errorf("nv=%d hk=%d hv=%d rows %d: state[%d] delta_rule %v, %s %v", sh.nv, sh.hk, sh.hv, rb, j, wantS[j], k.name, gotS[j])
+					}
+					if j := sameBits32(wantY, gotY); j >= 0 {
+						t.Errorf("nv=%d hk=%d hv=%d rows %d: y[%d] delta_rule %v, %s %v", sh.nv, sh.hk, sh.hv, rb, j, wantY[j], k.name, gotY[j])
+					}
 				}
 			}
-			t.Logf("nv=%d nk=%d hk=%d hv=%d: delta_rule_smem equals delta_rule to the bit over three steps", sh.nv, sh.nk, sh.hk, sh.hv)
+			t.Logf("nv=%d nk=%d hk=%d hv=%d: delta_rule_smem and delta_rule_smem4 equal delta_rule to the bit over three steps", sh.nv, sh.nk, sh.hk, sh.hv)
 			if os.Getenv("GOINFER_G32_SHAPE_SPEED") == "" || sh.nv != 48 {
 				return nil
 			}
