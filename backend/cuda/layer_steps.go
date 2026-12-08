@@ -249,7 +249,7 @@ func (r *cudaResident) runStep(st cudaStep, Ly *cudaLayer, l, pos, ropePos int, 
 	case stepInkling2:
 		return r.inkling2Visit(Ly, l, pos)
 	case stepQwen4:
-		return r.qwen4Visit(Ly, l, pos)
+		return r.qwen4Visit(Ly, l, pos, ropePos)
 	case stepTail:
 		return r.layerTail(Ly, l, gC, r.x)
 	}

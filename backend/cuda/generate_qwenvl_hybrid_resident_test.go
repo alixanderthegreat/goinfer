@@ -3,6 +3,7 @@
 package cuda
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -703,5 +704,282 @@ func TestGenerateQwenVL_hybridImageTurnResumesAtKeep(t *testing.T) {
 	}
 	if coldB := turn("image last, reference", q2, 2400, -1, 0); !slices.Equal(resumedB, coldB) {
 		t.Errorf("image last: resumed at the block's start %v, cold %v", resumedB, coldB)
+	}
+}
+
+// qwen4VLSrc is the micro Qwen4-MoE image checkpoint (scripts/qwen4/pin_micro_vision.py) and its transformers golden.
+const qwen4VLSrc = "../../decoder/testdata/qwen4_moe-vl-tiny"
+
+type qwen4VLCase struct {
+	ids      []int
+	imgTok   int
+	imgStart int
+	nImg     int
+	grid     [][3]int
+	feats    []float32
+	cont     []int // transformers' greedy continuation (bf16 weights, f32 forward)
+	mropePos [][3]int
+}
+
+func readQwen4VLCase(t *testing.T) qwen4VLCase {
+	t.Helper()
+	f, err := os.Open(qwen4VLSrc + "/golden.json.gz")
+	if err != nil {
+		t.Skipf("no qwen4_moe image golden: %v", err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g struct {
+		InputIDs      []int       `json:"input_ids"`
+		ImageToken    int         `json:"image_token_id"`
+		ImageStart    int         `json:"image_token_start"`
+		NImageTokens  int         `json:"n_image_tokens"`
+		GridTHW       [][3]int    `json:"grid_thw"`
+		ImageFeatures [][]float32 `json:"image_features"`
+		Continuation  []int       `json:"continuation"`
+	}
+	if err := json.NewDecoder(gz).Decode(&g); err != nil {
+		t.Fatal(err)
+	}
+	c := qwen4VLCase{ids: g.InputIDs, imgTok: g.ImageToken, imgStart: g.ImageStart, nImg: g.NImageTokens, grid: g.GridTHW, cont: g.Continuation}
+	for _, r := range g.ImageFeatures {
+		c.feats = append(c.feats, r...)
+	}
+	if c.mropePos, err = decoder.MRopePositionsForTest(c.ids, c.imgTok, c.grid, 2); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// positions is the m-RoPE table of ids (the image prompt's ids, then text), and the delta past the image.
+func (c qwen4VLCase) positions(t *testing.T, ids []int) [][3]int {
+	t.Helper()
+	p, err := decoder.MRopePositionsForTest(ids, c.imgTok, c.grid, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// qwen4VLDelta is the decode rotation offset past the image: a text row at index i rotates at i+delta.
+func (c qwen4VLCase) delta() int {
+	last := c.mropePos[len(c.mropePos)-1]
+	return last[0] + 1 - len(c.ids)
+}
+
+func qwen4VLDir(t *testing.T) string {
+	t.Helper()
+	if _, err := os.Stat(qwen4VLSrc + "/model.safetensors"); err != nil {
+		t.Skipf("no qwen4_moe image fixture: %v", err)
+	}
+	dir := t.TempDir()
+	if err := qwen4RelayoutMicroCUDA(qwen4VLSrc, dir); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestQwen4VL_residentMatchesCPU: an image turn on the resident (the m-RoPE prefill through the Qwen4-MoE pass, then decode by
+// ForwardMRoPE) against the CPU forward, which TestQwen4VL_imageParity holds to transformers. The two differ by int4 activation
+// rounding, which moves a near tie in the indexer's selection or the routing now and then, so a row is held to argmax agreement
+// and cosine >= 0.99 (the text parity's bar), and the rotation is proven by a control: the same prefill with the image rows at
+// their index positions (no m-RoPE table) must sit clearly further from the CPU. Every prompt row from the image's end is a prefix
+// prefill, whole and in chunks of 8 that cut the image and the indexer's blocks; the continuation decodes 8 tokens, each step
+// against the CPU prefill of the longer prompt; and GenerateQwenVL takes the resident route and streams the resident's tokens.
+// The control works through the indexer's selection: the micro model's attention rotation (4 frequencies at theta 1e7) barely
+// moves its logits, and with every expert routed and the budget past the prompt the two prefills differ by less than the noise.
+func TestQwen4VL_residentMatchesCPU(t *testing.T) {
+	requireCUDADevice(t)
+	c := readQwen4VLCase(t)
+	end := c.imgStart + c.nImg
+	scalar := make([][3]int, len(c.ids))
+	for i := range scalar {
+		scalar[i] = [3]int{i, i, i}
+	}
+	{
+		dir := qwen4VLDir(t)
+		cpuM, err := decoder.Load(dir, decoder.Options{Backend: "cpu", Quant: "int4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cpuM.Close()
+		cpuLogits := func(ids []int) []float32 {
+			l, err := cpuM.PrefillLogitsQwenVLForTest(context.Background(), ids, c.feats, c.imgStart, c.nImg, c.positions(t, ids), cpuM.NewCache(len(ids)))
+			if err != nil {
+				t.Fatalf("cpu prefill of %d tokens: %v", len(ids), err)
+			}
+			return slices.Clone(l)
+		}
+		want := make([][]float32, len(c.ids)+1)
+		for n := end; n <= len(c.ids); n++ {
+			want[n] = cpuLogits(c.ids[:n])
+		}
+		for _, arm := range []struct {
+			name  string
+			knobs decoder.Knobs
+		}{
+			{"exact", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"}},
+			{"exact-chunk8", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0", "GOINFER_PREFILL_CHUNK": "8"}},
+			{"fast", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL_FLOOR": "0"}},
+		} {
+			t.Run(arm.name, func(t *testing.T) {
+				gpuM, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 512, Knobs: &arm.knobs})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer gpuM.Close()
+				r := mustResident(t, gpuM)
+				if !r.HybridMRoPEPrefill() {
+					t.Fatal("the Qwen4-MoE resident does not claim the hybrid m-RoPE prefill")
+				}
+				if r.mropeMode != 1 {
+					t.Fatalf("m-RoPE mode %d for Qwen4-MoE's interleaved layout, want 1", r.mropeMode)
+				}
+				prefill := func(n int, table [][3]int) []float32 {
+					r.Reset()
+					l, _, err := gpuM.ResidentMRoPEPrefillForTest(context.Background(), r, c.ids[:n], c.feats, c.imgStart, c.nImg, table[:n])
+					if err != nil {
+						t.Fatalf("resident m-RoPE prefill of %d tokens: %v", n, err)
+					}
+					return slices.Clone(l)
+				}
+				var sumGood, sumCtl float64
+				worst, rows := 1.0, 0
+				for n := end; n <= len(c.ids); n++ {
+					got, ctl := prefill(n, c.mropePos), prefill(n, scalar)
+					cs, cc := logitCos(got, want[n]), logitCos(ctl, want[n])
+					sumGood, sumCtl, worst, rows = sumGood+cs, sumCtl+cc, min(worst, cs), rows+1
+					if cs < 0.99 || argmaxF32(got) != argmaxF32(want[n]) {
+						t.Errorf("prompt row %d: cosine %.6f, argmax %d (cpu %d)", n-1, cs, argmaxF32(got), argmaxF32(want[n]))
+					}
+				}
+				good, ctl := sumGood/float64(rows), sumCtl/float64(rows)
+				t.Logf("%d prompt rows: mean cosine %.6f (worst %.6f); with no m-RoPE table %.6f", rows, good, worst, ctl)
+				if 1-ctl < 4*(1-good) {
+					t.Errorf("the rotation is not shown: mean cosine %.6f with the table, %.6f without (want the miss 4x the noise)", good, ctl)
+				}
+
+				logits := prefill(len(c.ids), c.mropePos)
+				ids := slices.Clone(c.ids)
+				for i := range 8 {
+					next := argmaxF32(logits)
+					ids = append(ids, next)
+					pos := len(ids) - 1
+					if logits, err = r.ForwardMRoPE(gpuM.EmbedResidentForTest(next), pos, pos+c.delta()); err != nil {
+						t.Fatalf("decode step %d: %v", i, err)
+					}
+					cpu := cpuLogits(ids)
+					if cs := logitCos(logits, cpu); cs < 0.99 {
+						t.Errorf("decode step %d: cosine %.6f, argmax %d (cpu %d)", i, cs, argmaxF32(logits), argmaxF32(cpu))
+					} else if argmaxF32(logits) != argmaxF32(cpu) {
+						t.Logf("decode step %d: cosine %.6f, argmax %d (cpu %d): a near tie", i, cs, argmaxF32(logits), argmaxF32(cpu))
+					}
+				}
+				stream, gen := gpuM.GenerateQwenVL(context.Background(), c.ids, c.imgStart, c.nImg, 1,
+					func() ([]float32, error) { return c.feats, nil }, c.grid, 2, c.imgTok, 8, decoder.SamplingParams{})
+				var got []int
+				for id := range stream {
+					got = append(got, id)
+				}
+				if e := gen.Err(); e != nil {
+					t.Fatalf("generation: %v", e)
+				}
+				if !gen.ImgPrefillResident {
+					t.Errorf("GenerateQwenVL did not prefill the image on the resident (decline: %q)", gen.ImgPrefillDecline)
+				}
+				if trace := ids[len(c.ids):]; !slices.Equal(got, trace[:len(got)]) || len(got) == 0 {
+					t.Errorf("GenerateQwenVL streamed %v, the resident's own prefill and decode %v", got, trace)
+				}
+				t.Logf("continuation %v (transformers' %v)", got, c.cont)
+			})
+		}
+	}
+}
+
+// TestQwen4VL_splitMatchesWhole: the image turn's m-RoPE prefill and its ForwardMRoPE decode on a layer split give the whole
+// model's logits bit for bit, each range rotating its own attention and indexer by the table.
+func TestQwen4VL_splitMatchesWhole(t *testing.T) {
+	requireCUDADevice(t)
+	c := readQwen4VLCase(t)
+	host, err := decoder.Load(qwen4VLDir(t), decoder.Options{Backend: "cpu", Quant: "int4", Knobs: &decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	H := host.Config().HiddenDim
+	rows := make([][]float32, len(c.ids))
+	for i, id := range c.ids {
+		rows[i] = host.EmbedResidentForTest(id)
+		if i >= c.imgStart && i < c.imgStart+c.nImg {
+			k := i - c.imgStart
+			copy(rows[i][:H], c.feats[k*H:(k+1)*H])
+		}
+	}
+	type runner struct {
+		prefill func(context.Context, [][]float32, int, [][3]int) ([]float32, error)
+		forward func([]float32, int, int) ([]float32, error)
+		reset   func()
+	}
+	trace := func(r runner) [][]float32 {
+		r.reset()
+		l, err := r.prefill(context.Background(), rows, 0, c.mropePos)
+		if err != nil {
+			t.Fatalf("m-RoPE prefill: %v", err)
+		}
+		out := [][]float32{slices.Clone(l)}
+		for i := range 8 {
+			pos := len(c.ids) + i
+			if l, err = r.forward(host.EmbedResidentForTest(argmaxF32(l)), pos, pos+c.delta()); err != nil {
+				t.Fatalf("decode step %d: %v", i, err)
+			}
+			out = append(out, slices.Clone(l))
+		}
+		return out
+	}
+	s := &buildState{m: host}
+	whole, err := s.build(false, nil)
+	_ = s.kq.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !whole.HybridMRoPEPrefill() {
+		whole.Close()
+		t.Fatal("the whole model does not claim the hybrid m-RoPE prefill")
+	}
+	want := trace(runner{whole.PrefillMRoPELast, whole.ForwardMRoPE, whole.Reset})
+	whole.Close()
+	nLayers := host.Config().NumLayers
+	for _, counts := range [][]int{{4, 4}, {3, 3, 2}} {
+		t.Run(fmt.Sprint(counts), func(t *testing.T) {
+			sr := &splitResident{}
+			defer sr.Close()
+			lo := 0
+			for i, n := range counts {
+				p := layerPart{lo: lo, hi: lo + n, dev: 0, head: i == len(counts)-1}
+				lo += n
+				s := &buildState{m: host, part: p}
+				r, err := s.build(false, nil)
+				_ = s.kq.Close()
+				if err != nil {
+					t.Fatalf("range %d-%d: %v", p.lo, p.hi-1, err)
+				}
+				sr.parts = append(sr.parts, r)
+			}
+			if lo != nLayers {
+				t.Fatalf("the split covers %d of %d layers", lo, nLayers)
+			}
+			if !sr.hybridMRoPEPrefill() {
+				t.Fatal("the split does not claim the hybrid m-RoPE prefill")
+			}
+			got := trace(runner{sr.PrefillMRoPELast, sr.ForwardMRoPE, sr.Reset})
+			for i := range want {
+				if !slices.EqualFunc(want[i], got[i], func(a, b float32) bool { return math.Float32bits(a) == math.Float32bits(b) }) {
+					t.Errorf("logit row %d (0 the prefill's, then decode) differs from the whole model's: cosine %.8f", i, logitCos(got[i], want[i]))
+				}
+			}
+		})
 	}
 }

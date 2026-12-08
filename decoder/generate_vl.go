@@ -373,7 +373,7 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 			if ok && m.tryClaimResident() {
 				acq := m.resHost().AcquireIn(ids, claims, 0, nil, scope)
 				m.resHost().ForgetIDs()
-				rows, ferr := vlprep.ResumeRows(m.embedN, ids, spans, acq.Reuse, m.w.Arch.HiddenDim, feats)
+				rows, ferr := vlprep.ResidentResumeRows(m.w.Arch, m.embedN, ids, spans, acq.Reuse, feats)
 				if ferr == nil { // the checkpoint goes where the next turn will find it (CheckpointCut)
 					resumed = true
 					vs.Arm(ids, acq.Reuse)

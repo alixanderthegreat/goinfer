@@ -101,10 +101,11 @@ func (r *cudaResident) qwen4StaticDecline() error {
 	return nil
 }
 
-// qwen4PassDecline is prefillCore's Qwen4-MoE guard on the call: a step's rows, image blocks, m-RoPE or a rope shift, a tail other
-// than the last row's logits or none (or, on a split range before the last, every row's streams for the next range), and an armed
-// capture decline.
-func (r *cudaResident) qwen4PassDecline(tail int, blocks [][2]int, mropePos [][3]int, rows []stepRow) error {
+// qwen4PassDecline is prefillCore's Qwen4-MoE guard on the call: a step's rows, bidirectional image blocks or a rope shift, a pass
+// with no m-RoPE table after an image turn's rows, a tail other than the last row's logits or none (or, on a split range before the
+// last, every row's streams for the next range), and an armed capture decline. An image turn's m-RoPE table is taken: the rows
+// rotate at their triples (rope_kv_mrope_batched, and the indexer's own).
+func (r *cudaResident) qwen4PassDecline(startPos, tail int, blocks [][2]int, mropePos [][3]int, rows []stepRow) error {
 	if r.q4 == nil {
 		return nil
 	}
@@ -112,8 +113,10 @@ func (r *cudaResident) qwen4PassDecline(tail int, blocks [][2]int, mropePos [][3
 	switch {
 	case rows != nil:
 		why = "a batched step"
-	case len(blocks) > 0 || mropePos != nil || r.ropeShift != 0 || r.spanPass:
-		why = "image blocks, m-RoPE or a rope shift"
+	case len(blocks) > 0 || r.ropeShift != 0 || r.spanPass:
+		why = "bidirectional image blocks or a rope shift"
+	case mropePos == nil && startPos > 0 && r.q4.blkN > 0:
+		why = "a pass with no m-RoPE table after an image turn's rows"
 	case tail == tailResidualAll && (!r.part.split() || r.q4.final.norm != (Buffer{})):
 		why = "every row's hidden state outside a split range's handoff"
 	case tail != tailLastLogits && tail != tailKVOnly && tail != tailResidualAll:
@@ -417,6 +420,9 @@ func (p *prefillPass) qwen4Inputs() error {
 	var streams []float32
 	if r.part.lo > 0 {
 		streams = make([]float32, 0, p.M*w)
+	}
+	if e := p.qwen4RopeBlocks(); e != nil {
+		return e
 	}
 	q.ids = q.ids[:p.startPos]
 	for m, e := range p.embeddings {
@@ -739,14 +745,14 @@ func (p *prefillPass) qwen4IndexerRows(Ly *cudaLayer) error {
 		return fmt.Errorf("cuda qwen4: position %d needs %d indexer key blocks, the cache holds %d", s+M-1, bEnd, ql.keyBlocks)
 	}
 	if e := r.launch(q.pIdxQuery, LaunchConfig{GridX: uint32(M), GridY: 1, GridZ: 1, BlockX: uint32(pp.idxNH * pp.idxHD), BlockY: 1, BlockZ: 1},
-		Arg(b.idxOut), i32(ldqk), Arg(ql.idxQN), Arg(q.invF), i32(pp.idxNH), i32(pp.idxHD), i32(pp.idxHalf), i32(s), gpu.ArgValue(pp.eps), i32(1),
-		gpu.ArgValue(1.0), Arg(b.qo)); e != nil {
+		append([]KernelArg{Arg(b.idxOut), i32(ldqk), Arg(ql.idxQN), Arg(q.invF), i32(pp.idxNH), i32(pp.idxHD), i32(pp.idxHalf), i32(s),
+			gpu.ArgValue(pp.eps), i32(1), gpu.ArgValue(1.0), Arg(b.qo)}, p.qwen4RowRope()...)...); e != nil {
 		return e
 	}
 	if bEnd > bFirst {
 		if e := r.launch(q.pIdxCompress, LaunchConfig{GridX: uint32(bEnd - bFirst), GridY: 1, GridZ: 1, BlockX: uint32(pp.idxHD), BlockY: 1, BlockZ: 1},
-			Arg(b.idxOut), i32(ldqk), i32(pp.idxNH*pp.idxHD), Arg(ql.tail), Arg(ql.idxKN), Arg(q.invF), i32(pp.idxHD), i32(pp.idxHalf), i32(pp.cr),
-			i32(s), i32(bFirst), gpu.ArgValue(pp.eps), i32(1), gpu.ArgValue(1.0), Arg(ql.keys)); e != nil {
+			append([]KernelArg{Arg(b.idxOut), i32(ldqk), i32(pp.idxNH * pp.idxHD), Arg(ql.tail), Arg(ql.idxKN), Arg(q.invF), i32(pp.idxHD),
+				i32(pp.idxHalf), i32(pp.cr), i32(s), i32(bFirst), gpu.ArgValue(pp.eps), i32(1), gpu.ArgValue(1.0), Arg(ql.keys)}, r.qwen4BlockRope(0)...)...); e != nil {
 			return e
 		}
 	}
@@ -1062,4 +1068,42 @@ func (p *prefillPass) qwen4ExpertsTC(Ly *cudaLayer, experts []uint32, start []in
 		return e
 	}
 	return grouped(Ly.expDown, H, b.pq, b.psc, Arg(b.pairDst), b.moeOut)
+}
+
+// qwen4RowRope is qsa_idx_query's rotation arguments for the pass: each row's m-RoPE triple (the pass's rposT/H/W) and the layout
+// when the pass has an m-RoPE table, or none, which rotates row m at startPos+m.
+func (p *prefillPass) qwen4RowRope() []KernelArg {
+	r := p.r
+	if p.mropeWin == nil {
+		return []KernelArg{ArgNull(), ArgNull(), ArgNull(), gpu.ArgValue(int32(0)), gpu.ArgValue(int32(0)), gpu.ArgValue(int32(0))}
+	}
+	return []KernelArg{Arg(p.rposT), Arg(p.rposH), Arg(p.rposW), gpu.ArgValue(r.mropeSec0), gpu.ArgValue(r.mropeSec1), gpu.ArgValue(r.mropeMode)}
+}
+
+// qwen4RopeBlocks records, for a pass with an m-RoPE table (p.mropePos, absolute from position 0), the triple of the first row of
+// every block that starts before the pass's end, and uploads them for the indexer keys this pass and later steps compress
+// (qwen4BlockRope). Taken from the whole table each pass, so a pass resumed after a restore reads nothing a former sequence left.
+// A pass with no table leaves none (from position 0) or is declined after an image turn's rows (qwen4PassDecline).
+func (p *prefillPass) qwen4RopeBlocks() error {
+	q, s, M := p.r.q4, p.startPos, p.M
+	if p.mropePos == nil {
+		if s == 0 {
+			q.blkN = 0
+		}
+		return nil
+	}
+	cr := q.p.cr
+	nb := (s + M + cr - 1) / cr
+	if nb > q.maxBlocks || len(p.mropePos) < s+M {
+		return fmt.Errorf("cuda qwen4: an m-RoPE table of %d rows for a pass to %d (%d indexer blocks, the cache holds %d)", len(p.mropePos), s+M, nb, q.maxBlocks)
+	}
+	for b := range nb {
+		t := p.mropePos[b*cr]
+		q.blkHost[3*b], q.blkHost[3*b+1], q.blkHost[3*b+2] = int32(t[0]), int32(t[1]), int32(t[2])
+	}
+	q.blkN = nb
+	if nb == 0 {
+		return nil
+	}
+	return gpu.UploadPageableAsync(p.r.stream, q.blkRope, q.blkHost[:3*nb])
 }

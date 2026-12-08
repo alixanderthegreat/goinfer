@@ -3,6 +3,8 @@ package vlprep
 import (
 	"fmt"
 	"sync"
+
+	darch "github.com/townsendmerino/goinfer/decoder/arch"
 )
 
 // OnceFeatures wraps a lazy feature closure so that it runs at most once: every call after the first returns the first's result,
@@ -98,4 +100,38 @@ func PrefillCut(rows [][]float32, from, q int, step func(rows [][]float32, pos i
 		save(from + len(rows))
 	}
 	return logits, err
+}
+
+// ResidentSplicedRows is SplicedRows for a resident pass: each row as wide as the resident takes it (withResidentIDs).
+func ResidentSplicedRows(a *darch.Architecture, embedN func([]int) []float32, ids []int, spans []ImageSpan, feats []float32) ([][]float32, error) {
+	rows, err := SplicedRows(embedN, ids, spans, feats, a.HiddenDim)
+	return withResidentIDs(a, rows, ids), err
+}
+
+// ResidentResumeRows is ResumeRows for a resident pass: each row as wide as the resident takes it (withResidentIDs).
+func ResidentResumeRows(a *darch.Architecture, embedN func([]int) []float32, ids []int, spans []ImageSpan, from int, feats []float32) ([][]float32, error) {
+	rows, err := ResumeRows(embedN, ids, spans, from, a.HiddenDim, feats)
+	if err != nil {
+		return nil, err
+	}
+	return withResidentIDs(a, rows, ids[from:]), nil
+}
+
+// withResidentIDs widens rows (row i ids[i]'s, the hidden width) to the resident row when that row carries its token id after the
+// hidden width (Qwen4-MoE, whose n-gram layers hash it; an image row carries its placeholder's id, as transformers' ple_input_ids
+// do). Rows of any other model, or nil rows, are returned as they are.
+func withResidentIDs(a *darch.Architecture, rows [][]float32, ids []int) [][]float32 {
+	extra := a.ResidentIDFloats()
+	if extra == 0 || rows == nil {
+		return rows
+	}
+	n := a.HiddenDim + extra
+	slab := make([]float32, len(rows)*n)
+	out := make([][]float32, len(rows))
+	for i, r := range rows {
+		out[i] = slab[i*n : (i+1)*n : (i+1)*n]
+		copy(out[i], r[:a.HiddenDim])
+		a.PutResidentID(out[i][a.HiddenDim:], ids[i])
+	}
+	return out
 }

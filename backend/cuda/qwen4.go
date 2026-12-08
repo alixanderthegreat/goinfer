@@ -115,6 +115,13 @@ type qwen4Resident struct {
 	ids   []int // the sequence's token ids by position, for the n-gram hashes
 	ngram qwen4NgramState
 
+	// An image turn's indexer keys rotate at their block's first row's m-RoPE triple (transformers keeps the group-start cos/sin):
+	// blkRope holds the triples of the first blkN blocks (int32 [maxBlocks][3], blkHost its host copy), written by the passes
+	// that ran with an m-RoPE table (qwen4RopeBlocks); a later block's first row is text at its position plus the turn's delta.
+	blkRope Buffer
+	blkHost []int32
+	blkN    int
+
 	rows   *qwen4RowKernels // the batched prefill's pipelines (qwen4_prefill.go); nil when they did not load
 	selTap qwen4SelTap      // a test's view of every block selection and routing (qwen4TapBlocks); nil in production
 	// attnMMA gives the fast-class prefill attn_qsa_rows_mma (qwen4AttnModeFor); off unless a test sets it (SetQwen4AttnMMAForTest).
@@ -505,6 +512,7 @@ func (r *cudaResident) allocQwen4Scratch() error {
 	q.scores, q.sel = r.af(q.maxBlocks), r.au32(launchgeom.QSASelWords(q.maxBlocks))
 	q.entCap = p.budget/p.cr + 1
 	q.ent, q.emask, q.ecount = r.ai(q.entCap), r.au32(q.entCap), r.ai(1)
+	q.blkRope, q.blkHost = r.ai(3*q.maxBlocks), make([]int32, 3*q.maxBlocks)
 	maxQ, maxHd := 0, 0
 	for l := range r.layers {
 		if Ly := &r.layers[l]; Ly.q4 != nil && !Ly.q4.linear {
@@ -532,6 +540,7 @@ func (r *cudaResident) resetQwen4State() error {
 		return nil
 	}
 	q.ids = q.ids[:0]
+	q.blkN = 0
 	zero := zeroFloats()
 	for l := range r.layers {
 		ql := r.layers[l].q4
@@ -645,10 +654,11 @@ func (r *cudaResident) familyHead() error {
 	return r.headLogits()
 }
 
-// qwen4Visit runs local layer l of a Qwen4-MoE model at pos: the CPU forward's RunLayer (internal/runtime/qwen4) on the
-// hyper-connection state q.hyper, which the model's first layer fills from the embedding row in r.x and a later split range takes
-// from the range before (uploadEmb). Every range keeps the token history, so the one holding an n-gram block hashes it.
-func (r *cudaResident) qwen4Visit(Ly *cudaLayer, l, pos int) error {
+// qwen4Visit runs local layer l of a Qwen4-MoE model at pos, rotating at ropePos (pos but past an image, where ForwardMRoPE
+// gives the text row's m-RoPE position): the CPU forward's RunLayer (internal/runtime/qwen4) on the hyper-connection state
+// q.hyper, which the model's first layer fills from the embedding row in r.x and a later split range takes from the range before
+// (uploadEmb). Every range keeps the token history, so the one holding an n-gram block hashes it.
+func (r *cudaResident) qwen4Visit(Ly *cudaLayer, l, pos, ropePos int) error {
 	q, ql := r.q4, Ly.q4
 	p, H := q.p, r.hidden
 	if l == 0 {
@@ -677,7 +687,7 @@ func (r *cudaResident) qwen4Visit(Ly *cudaLayer, l, pos int) error {
 	if ql.linear {
 		e = r.qwen4DeltaNet(Ly)
 	} else {
-		e = r.qwen4QSA(Ly, l, pos)
+		e = r.qwen4QSA(Ly, l, pos, ropePos)
 	}
 	if e != nil {
 		return e
@@ -819,7 +829,7 @@ func (r *cudaResident) qwen4DeltaNet(Ly *cudaLayer) error {
 // per-head (1+w) norms, the partial rotation and the cache store, then the indexer (its query, the block's compressed key or the
 // tail's raw one, the block scores and the top budget/cr blocks) and the sparse attention over the chosen blocks and the tail. At
 // or under the budget every block is chosen, which is the dense attention.
-func (r *cudaResident) qwen4QSA(Ly *cudaLayer, l, pos int) error {
+func (r *cudaResident) qwen4QSA(Ly *cudaLayer, l, pos, ropePos int) error {
 	q, ql := r.q4, Ly.q4
 	p := q.p
 	nullBias := ArgNull()
@@ -843,13 +853,13 @@ func (r *cudaResident) qwen4QSA(Ly *cudaLayer, l, pos int) error {
 		gpu.ArgValue(r.eps), gpu.ArgValue(int32(1))); e != nil {
 		return e
 	}
-	if e := r.decodeRopeStore(Ly, l, pos, pos, 1); e != nil {
+	if e := r.decodeRopeStore(Ly, l, pos, ropePos, 1); e != nil {
 		return e
 	}
 	if e := r.qwen4Gemv(ql.idxQK, q.mixed, (p.idxNH+1)*p.idxHD, r.hidden, q.idxOut); e != nil {
 		return e
 	}
-	if e := r.qwen4Indexer(Ly, pos); e != nil {
+	if e := r.qwen4Indexer(Ly, pos, ropePos); e != nil {
 		return e
 	}
 	if e := r.qwen4SparseAttn(Ly, l, pos); e != nil {
@@ -884,9 +894,10 @@ func (r *cudaResident) qwen4PlanAt(Ly *cudaLayer, pos int) qwen4Plan {
 	return pl
 }
 
-// qwen4Indexer runs layer Ly's lightning indexer for the row at pos: its query, the block it completes (compressed into the layer's
-// keys) or its raw key kept in the tail, the scores of every complete block, and the row's selection bitmap.
-func (r *cudaResident) qwen4Indexer(Ly *cudaLayer, pos int) error {
+// qwen4Indexer runs layer Ly's lightning indexer for the row at pos: its query (rotated at ropePos), the block it completes
+// (compressed into the layer's keys) or its raw key kept in the tail, the scores of every complete block, and the row's selection
+// bitmap.
+func (r *cudaResident) qwen4Indexer(Ly *cudaLayer, pos, ropePos int) error {
 	q, ql := r.q4, Ly.q4
 	p := q.p
 	pl := r.qwen4PlanAt(Ly, pos)
@@ -896,13 +907,14 @@ func (r *cudaResident) qwen4Indexer(Ly *cudaLayer, pos int) error {
 		return fmt.Errorf("cuda qwen4: position %d needs %d indexer key blocks, the cache holds %d", pos, pl.nBlk, ql.keyBlocks)
 	}
 	if e := r.launch(q.pIdxQuery, onecfg(p.idxNH*p.idxHD, 0), Arg(q.idxOut), i32(ldqk), Arg(ql.idxQN), Arg(q.invF), i32(p.idxNH), i32(p.idxHD),
-		i32(p.idxHalf), i32(pos), gpu.ArgValue(p.eps), i32(1), gpu.ArgValue(1.0), Arg(q.qo)); e != nil {
+		i32(p.idxHalf), i32(ropePos), gpu.ArgValue(p.eps), i32(1), gpu.ArgValue(1.0), Arg(q.qo), ArgNull(), ArgNull(), ArgNull(),
+		i32(0), i32(0), i32(0)); e != nil {
 		return e
 	}
 	if pl.bEnd > pl.bFirst {
 		if e := r.launch(q.pIdxCompress, LaunchConfig{GridX: uint32(pl.bEnd - pl.bFirst), GridY: 1, GridZ: 1, BlockX: uint32(p.idxHD), BlockY: 1, BlockZ: 1},
-			Arg(q.idxOut), i32(ldqk), i32(p.idxNH*p.idxHD), Arg(ql.tail), Arg(ql.idxKN), Arg(q.invF), i32(p.idxHD), i32(p.idxHalf), i32(p.cr),
-			i32(pos), i32(pl.bFirst), gpu.ArgValue(p.eps), i32(1), gpu.ArgValue(1.0), Arg(ql.keys)); e != nil {
+			append([]KernelArg{Arg(q.idxOut), i32(ldqk), i32(p.idxNH * p.idxHD), Arg(ql.tail), Arg(ql.idxKN), Arg(q.invF), i32(p.idxHD), i32(p.idxHalf),
+				i32(p.cr), i32(pos), i32(pl.bFirst), gpu.ArgValue(p.eps), i32(1), gpu.ArgValue(1.0), Arg(ql.keys)}, r.qwen4BlockRope(ropePos-pos)...)...); e != nil {
 			return e
 		}
 	}
@@ -1046,4 +1058,17 @@ func (r *cudaResident) qwen4PLE(pw *qwen4PLE, pos int) error {
 	}
 	return r.launch(q.pPLEConv, g1cfg(hcH, 256), Arg(q.pleGNorm), Arg(q.pleGated), Arg(pw.conv), Arg(pw.ring), Arg(q.hyper), gpu.ArgValue(int32(hcH)),
 		gpu.ArgValue(int32(p.pleK)), gpu.ArgValue(int32(p.ngram)), gpu.ArgValue(int32(pos)))
+}
+
+// qwen4BlockRope is qsa_idx_compress's rotation arguments: the first blkN blocks' m-RoPE triples, then delta for a later block's
+// first row (its position plus delta), and the model's m-RoPE layout. A sequence that ran no m-RoPE pass has none, and every block
+// rotates at its first position plus delta, which is 0 outside an image turn.
+func (r *cudaResident) qwen4BlockRope(delta int) []KernelArg {
+	q := r.q4
+	bpos := ArgNull()
+	if q.blkN > 0 {
+		bpos = Arg(q.blkRope)
+	}
+	return []KernelArg{bpos, gpu.ArgValue(int32(q.blkN)), gpu.ArgValue(int32(delta)), gpu.ArgValue(r.mropeSec0), gpu.ArgValue(r.mropeSec1),
+		gpu.ArgValue(r.mropeMode)}
 }

@@ -2,9 +2,11 @@
 // selects. The reference is the CPU indexer (Qwen4MoeTextQSAIndexer, then select_compression_indices, in transformers). One
 // layer's call covers the query rows [startPos, startPos+M), M = 1 for decode:
 //
-//   - qsa_idx_query:    the indexer's query heads of each row, q-normed and rotated at the row's position.
+//   - qsa_idx_query:    the indexer's query heads of each row, q-normed and rotated at the row's position (its m-RoPE triple in
+//                       an image turn).
 //   - qsa_idx_compress: each block the call completes: its raw key rows mean-pooled, k-normed, rotated at the block's first
-//                       position, written to the compressed key cache. Rows before startPos come from the tail slots.
+//                       position (that row's m-RoPE triple in an image turn), written to the compressed key cache. Rows before
+//                       startPos come from the tail slots.
 //   - qsa_idx_tail:     the raw key rows of the block still filling, kept in its slots for the next call.
 //   - qsa_idx_scores:   score[row][b] = Σ_h relu(q_h·k_b) · scale over the row's complete blocks, row tiles × block tiles.
 //   - qsa_idx_scores_wide: the same scores, bit for bit, in wider tiles with float4 shared reads, for a prefill chunk.
@@ -45,11 +47,22 @@
 
 extern "C" {
 
+// qsa_mrope_pos is frequency f's rotation position for the m-RoPE triple (pT, pH, pW), rope_mrope_prefill.cu's mrope_pos: mode 0
+// contiguous sections (f < sec0 temporal, f < sec1 height, else width), mode 1 interleaved (f%3 == 1 && f < sec0 height,
+// f%3 == 2 && f < sec1 width, else temporal). A text row's three are equal, so it rotates at its one position under either mode.
+__device__ __forceinline__ int qsa_mrope_pos(int f, int pT, int pH, int pW, int sec0, int sec1, int mode) {
+    if (mode == 0) return (f < sec0) ? pT : (f < sec1 ? pH : pW);
+    if (f % 3 == 1 && f < sec0) return pH;
+    if (f % 3 == 2 && f < sec1) return pW;
+    return pT;
+}
+
 // qsa_norm_rope normalises then rotates one head of n values (thread d holds x, sx is the head's n values in shared memory, inv
-// the head's 1/rms): y = (x*inv)*(addOne ? 1+w : w), then the NeoX rotation of the first 2*rhalf dims at pos, cos and sin in
-// double. Returns the thread's output value.
+// the head's 1/rms): y = (x*inv)*(addOne ? 1+w : w), then the NeoX rotation of the first 2*rhalf dims, frequency f at
+// qsa_mrope_pos(f, pT, pH, pW), cos and sin in double. Returns the thread's output value.
 __device__ __forceinline__ float qsa_norm_rope(float* sx, int d, float x, float inv, const float* w, int addOne,
-                                               const double* invFreq, int rhalf, int pos, double mscale) {
+                                               const double* invFreq, int rhalf, int pT, int pH, int pW, int sec0, int sec1,
+                                               int mode, double mscale) {
     const float wv = addOne ? __fadd_rn(1.0f, w[d]) : w[d];
     const float y = __fmul_rn(__fmul_rn(x, inv), wv);
     __syncthreads();
@@ -59,6 +72,7 @@ __device__ __forceinline__ float qsa_norm_rope(float* sx, int d, float x, float 
     const int f = d < rhalf ? d : d - rhalf;
     // sincospi reduces its argument exactly, so no Payne-Hanek slow path (and no local memory) is linked in.
     double s, c;
+    const int pos = qsa_mrope_pos(f, pT, pH, pW, sec0, sec1, mode);
     const double turns = (double)pos * invFreq[f];
     sincospi(turns * 0.318309886183790671537767526745, &s, &c);
     c = c * mscale;
@@ -76,9 +90,12 @@ __device__ __forceinline__ void qsa_inv_rms(const float* sx, int n, double eps, 
 }
 
 // qsa_idx_query: grid M rows, heads*dim threads. qk holds each row's index_qk_proj output at stride ldqk (the query heads first);
-// qo receives [M][heads*dim].
+// qo receives [M][heads*dim]. Row r rotates at startPos+r, or, when rT is not null, at its m-RoPE triple (rT[r], rH[r], rW[r])
+// under (sec0, sec1, mode).
 __global__ void qsa_idx_query(const float* __restrict__ qk, int ldqk, const float* __restrict__ w, const double* __restrict__ invFreq,
-                              int heads, int dim, int rhalf, int startPos, double eps, int addOne, double mscale, float* __restrict__ qo) {
+                              int heads, int dim, int rhalf, int startPos, double eps, int addOne, double mscale, float* __restrict__ qo,
+                              const int* __restrict__ rT, const int* __restrict__ rH, const int* __restrict__ rW, int sec0, int sec1,
+                              int mode) {
     __shared__ float sx[QSA_MAX_IDX];
     __shared__ float sInv[QSA_MAX_IDX / 16];
     const int r = blockIdx.x, t = threadIdx.x;
@@ -88,15 +105,19 @@ __global__ void qsa_idx_query(const float* __restrict__ qk, int ldqk, const floa
     __syncthreads();
     if (d == 0) qsa_inv_rms(sx + off, dim, eps, &sInv[h]);
     __syncthreads();
-    const float y = qsa_norm_rope(sx + off, d, x, sInv[h], w, addOne, invFreq, rhalf, startPos + r, mscale);
+    const int pT = rT ? rT[r] : startPos + r, pH = rT ? rH[r] : pT, pW = rT ? rW[r] : pT;
+    const float y = qsa_norm_rope(sx + off, d, x, sInv[h], w, addOne, invFreq, rhalf, pT, pH, pW, sec0, sec1, mode, mscale);
     qo[(long)r * heads * dim + t] = y;
 }
 
 // qsa_idx_compress: grid = the blocks this call completes, from bFirst; dim threads. A block's rows at positions before startPos
-// are read from tail (slot pos % block), the others from qk's key head (column qkOff). keys is [blocks][dim].
+// are read from tail (slot pos % block), the others from qk's key head (column qkOff). keys is [blocks][dim]. Block b rotates at
+// its first position b*block plus delta, or, for b below nbpos, at the m-RoPE triple bpos[3b..3b+2] of its first row under
+// (sec0, sec1, mode): transformers keeps the group-start cos/sin.
 __global__ void qsa_idx_compress(const float* __restrict__ qk, int ldqk, int qkOff, const float* __restrict__ tail,
                                  const float* __restrict__ w, const double* __restrict__ invFreq, int dim, int rhalf, int block,
-                                 int startPos, int bFirst, double eps, int addOne, double mscale, float* __restrict__ keys) {
+                                 int startPos, int bFirst, double eps, int addOne, double mscale, float* __restrict__ keys,
+                                 const int* __restrict__ bpos, int nbpos, int delta, int sec0, int sec1, int mode) {
     __shared__ float sx[QSA_MAX_IDX];
     __shared__ float sInv;
     const int b = bFirst + blockIdx.x, d = threadIdx.x;
@@ -111,7 +132,9 @@ __global__ void qsa_idx_compress(const float* __restrict__ qk, int ldqk, int qkO
     __syncthreads();
     if (d == 0) qsa_inv_rms(sx, dim, eps, &sInv);
     __syncthreads();
-    const float y = qsa_norm_rope(sx, d, m, sInv, w, addOne, invFreq, rhalf, b * block, mscale);
+    const bool tri = bpos != nullptr && b < nbpos;
+    const int pT = tri ? bpos[3 * b] : b * block + delta, pH = tri ? bpos[3 * b + 1] : pT, pW = tri ? bpos[3 * b + 2] : pT;
+    const float y = qsa_norm_rope(sx, d, m, sInv, w, addOne, invFreq, rhalf, pT, pH, pW, sec0, sec1, mode, mscale);
     keys[(long)b * dim + d] = y;
 }
 
