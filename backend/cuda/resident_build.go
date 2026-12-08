@@ -699,8 +699,7 @@ func (s *buildState) bindFamilyState(r *cudaResident) error {
 		loadD(&r.dnGates, "delta_gates")
 		loadD(&r.dnNorm, "delta_norm")
 		loadD(&r.dnRule, "delta_rule")
-		// Optional: without it (a zero pipeline) decode keeps delta_rule, the same bits slower.
-		r.dnRuleSmem, _ = r.dev.NewComputePipeline(dmod, "delta_rule_smem")
+		r.dnRuleSmem, _ = r.dev.NewComputePipeline(dmod, "delta_rule_smem")   // optional: a zero one keeps delta_rule, the same bits slower
 		r.dnRuleSmem4, _ = r.dev.NewComputePipeline(dmod, "delta_rule_smem4") // optional too: delta_rule_smem's bits, float4 copies
 		loadD(&r.dnGNorm, "delta_gnorm")
 		loadD(&r.dnGNormT, "delta_gnorm_t")
