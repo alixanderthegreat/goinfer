@@ -526,7 +526,7 @@ func (r *cudaResident) upW(h hostW) cudaWQ {
 }
 
 // upExperts uploads an expert stack, VRAM-slot-cached (C′) when cacheExperts is set and the weight is int4 (the
-// only kind the resident MoE GEMVs accept), else fully VRAM-resident. The GEMVs read device memory only: a
+// only kind the resident MoE GEMVs accept), else fully VRAM-resident (a planned stack streamed, streamStack). The GEMVs read device memory only: a
 // zero-copy direct read of the host stack was tried and mis-read by gemv_w4a8_moe at width
 // ( NewMappedHostBuffer's doc).
 func (r *cudaResident) upExperts(h hostW) cudaWQ {
@@ -538,8 +538,7 @@ func (r *cudaResident) upExperts(h hostW) cudaWQ {
 		return r.cacheWQ(h)
 	}
 	if h.srcs != nil {
-		r.recordUpload(fmt.Errorf("cuda: a planned expert stack reached an upload that is not the expert cache"))
-		return cudaWQ{kind: h.kind, N: h.N, K: h.K}
+		return r.streamStack(h)
 	}
 	return r.upW(h)
 }

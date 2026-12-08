@@ -437,6 +437,56 @@ func planWeightStack(ws ...*linalg.WeightMat) (hostW, error) {
 	return out, nil
 }
 
+// streamStack is upW for a planned int4 expert stack resident on the device (h.srcs, from planInk2ExpertStack's planning): the
+// stack's two device buffers, filled a run of whole members at a time through the staging blocks (streamBlocks), so the host
+// holds a few blocks of packed data, not a packed copy of the stack. Each member lands at the rows packWeightStack's row-stacking
+// gives it and is packed by wpack.PackInt4Into, Pack's int4 layout, so the device bytes are packWeightStack's. A member that is
+// not canonical int4 of the planned width is recorded as an upload error.
+func (r *cudaResident) streamStack(h hostW) cudaWQ {
+	w := cudaWQ{kind: h.kind, N: h.N, K: h.K}
+	if h.kind != "int4" || len(h.srcs) == 0 {
+		r.recordUpload(fmt.Errorf("cuda: a planned %s expert stack of %d members has no streamed upload", h.kind, len(h.srcs)))
+		return w
+	}
+	w.W, w.ws16 = wbuf[uint32](r, h.nWpk), wbuf[uint16](r, h.nWs16)
+	wpr, gpr := h.K/8, (h.K+31)/32
+	rowOff := make([]int, len(h.srcs)+1)
+	for i, s := range h.srcs {
+		rowOff[i+1] = rowOff[i] + s.Rows()
+	}
+	per := max(1, stagePackWords/max(1, h.srcs[0].Rows()*wpr)) // members a block holds
+	r.streamBlocks(len(h.srcs), per, func(st *packStage, m0, n int) {
+		rows := rowOff[m0+n] - rowOff[m0]
+		st.outW, st.outH = st.words(rows*wpr), st.halves(rows*gpr)
+		st.err = packStackRun(h.srcs, rowOff, h.K, m0, n, st.outW, st.outH)
+	}, func(st *packStage, m0, n int) {
+		if st.err != nil {
+			r.recordUpload(fmt.Errorf("cuda: streaming expert stack members %d..%d: %w", m0, m0+n-1, st.err))
+			st.err = nil
+			return
+		}
+		r.recordUpload(gpu.Upload(w.W.At(rowOff[m0]*wpr*4), st.outW))
+		r.recordUpload(gpu.Upload(w.ws16.At(rowOff[m0]*gpr*2), st.outH))
+	})
+	return w
+}
+
+// packStackRun packs members [m0, m0+n) of a planned int4 stack whose member i starts at row rowOff[i] into words and halves,
+// which hold exactly those members' rows: streamStack's staging-block body. A member that is not canonical int4 of width K is
+// an error, and the block is then not uploaded.
+func packStackRun(srcs []*linalg.WeightMat, rowOff []int, K, m0, n int, words []uint32, halves []uint16) error {
+	wpr, gpr := K/8, (K+31)/32
+	for i := m0; i < m0+n; i++ {
+		q4, s16, _, ok := srcs[i].Int4F16()
+		a, b := rowOff[i]-rowOff[m0], rowOff[i+1]-rowOff[m0]
+		if !ok || srcs[i].Cols() != K || len(q4) < (b-a)*wpr*4 || len(s16) != (b-a)*gpr {
+			return fmt.Errorf("member %d is not canonical int4 of width %d", i, K)
+		}
+		wpack.PackInt4Into(words[a*wpr:b*wpr], halves[a*gpr:b*gpr], q4, s16)
+	}
+	return nil
+}
+
 // packStackWorkers bounds the goroutines that pack one expert stack: the sources are mapped files, so more than a few readers only adds page-fault traffic.
 const packStackWorkers = 8
 

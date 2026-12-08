@@ -2,6 +2,7 @@ package wbuild
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 
 	"github.com/townsendmerino/aikit/v2/linalg"
@@ -150,6 +151,11 @@ func buildQwen4Weights(cfg *config.Config, arch *darch.Architecture, st *safeten
 			ql.PLE = ple
 		}
 		head.Layers[i] = ql
+		// Every matrix above was widened to f32 before it was quantized, a layer's experts alone several times their quantized
+		// size, and all of it is garbage now. Collected only when the heap doubles (GOGC), it would hold the process at about
+		// twice the finished weights by the last layer; collected here, the next layer reuses it and the peak is the weights
+		// plus one layer's widening. The live heap is mostly pointer-free weight bytes, so a collection costs little.
+		runtime.GC()
 	}
 	arch.Qwen4Head = head
 	return w, nil
