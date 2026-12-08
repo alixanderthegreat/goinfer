@@ -189,7 +189,8 @@ func shapeTestTooBig(dir string) bool {
 var shapeTestNotDecoders = map[string]bool{
 	"embeddinggemma2-tiny": true, "gemma4-audio-tiny": true, "gemma4-vision-tiny": true, "glm-ocr-vision-tiny": true,
 	"qwen3vl-vision-tiny": true, "siglip-tiny": true, "whisper-tiny-rand": true, "whisper-tiny-ts": true,
-	"qwen4_moe-tiny": true, // a decoder the qwen4_moe loader cannot read as saved (decoder qwen4MicroLayoutGap); its relaid copy is TestQwen4Micro_parity's
+	"qwen4_moe-tiny":    true, // a decoder the qwen4_moe loader cannot read as saved (decoder qwen4MicroLayoutGap); its relaid copy is TestQwen4Micro_parity's
+	"qwen4_moe-vl-tiny": true, // qwen4_moe-tiny's layout under a vision tower; its relaid copy is TestQwen4VL_imageParity's
 }
 
 // shapeTestNotResidentShape are decoder fixtures whose layer placement ShapeOf intentionally declines because resident encoders
