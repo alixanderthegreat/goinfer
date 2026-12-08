@@ -74,7 +74,6 @@ var (
 	inkling2KV16PTX          = readPTX("inkling2_kv16")
 	qsaPTX                   = readPTX("qsa")
 	qsaKV16PTX               = readPTX("qsa_kv16")
-	qwen4PTX                 = readPTX("qwen4")
 	prefillBatchedCapPTX     = readPTX("prefill_batched_cap")
 	prefillBatchedKV16CapPTX = readPTX("prefill_batched_kv16_cap")
 	prefillBatchedKV16PTX    = readPTX("prefill_batched_kv16")

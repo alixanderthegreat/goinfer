@@ -111,6 +111,26 @@ const (
 	FeatQwen4 ResidentFeature = "qwen4"
 )
 
+// ResidentIDFloats is the floats a resident embedding row carries after the hidden width for the token id: one for Qwen4-MoE, whose
+// n-gram block hashes the ids on the backend, none for any other model. The row's length (decoder.BackendModelView.EmbedLen) counts
+// them, and an embedding that carries one is not the table's row alone.
+func (a *Architecture) ResidentIDFloats() int {
+	if a.Qwen4 != nil {
+		return 1
+	}
+	return 0
+}
+
+// PutResidentID writes id into tail, a resident row's floats after the hidden width, when the row carries it (ResidentIDFloats),
+// and reports whether it did. A vocabulary id is below 2^24, so the float is exact.
+func (a *Architecture) PutResidentID(tail []float32, id int) bool {
+	if a.ResidentIDFloats() == 0 {
+		return false
+	}
+	tail[0] = float32(id)
+	return true
+}
+
 // ResidentFeatures derives the features this architecture actually needs from its own flags.
 func (a *Architecture) ResidentFeatures() []ResidentFeature {
 	var f []ResidentFeature

@@ -55,7 +55,7 @@ Regenerate with `go test ./decoder -run HardwareMatrix -update`.
 | Qwen3-VL MoE | ✅ | ✅ resident | ✅ resident | ✅ resident |
 | Qwen3.5-MoE | ✅ | ✅ resident | ✅ resident | ✅ resident |
 | Qwen3.8 | ✅ | ✅ resident | ✅ resident | ✅ resident |
-| Qwen4-MoE | ✅ | CPU | CPU | CPU |
+| Qwen4-MoE | ✅ | CPU | ✅ resident | CPU |
 | SmolLM3 | ✅ | ✅ resident | ✅ resident | ✅ resident |
 | Spark-X2.5 | ✅ | CPU | CPU | CPU |
 | Voxtral | ✅ | ✅ resident | ✅ resident | ✅ resident |
@@ -128,7 +128,6 @@ admission runs.
 | Olmicro | WebGPU | missing: `attn-output-gate-sigmoid` |
 | Phi-3 / Phi-4 | WebGPU, CUDA, Metal | activation hazard: int8 activations, per row (see the note) |
 | Qwen4-MoE | WebGPU | missing: `qwen4` |
-| Qwen4-MoE | CUDA | layer 0: operation 0 (qwen4): cuda has no step for it |
 | Qwen4-MoE | Metal | layer 0: operation 0 (qwen4): metal has no step for it |
 | Spark-X2.5 | WebGPU | runner shape: local and global RoPE tables differ in length; missing: `attn-output-gate-sigmoid`, `gated-gelu-erf` |
 | Spark-X2.5 | CUDA | runner shape: local and global RoPE tables differ in length; layer 0: operation 8 (ffn): cuda has no GELU activation in its gated block |

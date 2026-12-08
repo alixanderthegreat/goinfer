@@ -521,6 +521,12 @@ testdata/qwen3next-tiny int4/slots4
 testdata/qwen3next-tiny int4/ssm
 testdata/qwen3next-tiny int4/windowed
 testdata/qwen3next-tiny int4/windowed+expert-cache
+testdata/qwen4-moe-tiny int4
+testdata/qwen4-moe-tiny int4/kv-i8
+testdata/qwen4-moe-tiny int4/slots2
+testdata/qwen4-moe-tiny int4/slots4
+testdata/qwen4-moe-tiny int4/ssm
+testdata/qwen4-moe-tiny int4/windowed
 testdata/smollm3-tiny f32
 testdata/smollm3-tiny f32/g32
 testdata/smollm3-tiny int4

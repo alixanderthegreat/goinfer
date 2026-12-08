@@ -277,6 +277,9 @@ type captureState struct {
 // dnetState is the Gated-DeltaNet mixer: its kernels (per token, row-batched and the speculative verify's), the family's
 // parameters, the verify arena and the per-token scratch. Zero for every other family.
 type dnetState struct {
+	// q4 is Qwen4-MoE's pipelines, final mixer, hyper-connection state and scratch (qwen4.go), a model whose linear layers are
+	// Gated DeltaNet; nil on every other model.
+	q4 *qwen4Resident
 	// Gated-DeltaNet mixer (deltanet.ptx, its own module). Loaded only for that family; every other model leaves
 	// these zero and never dispatches them.
 	dnConv, dnGates, dnNorm, dnRule, dnGNorm Pipeline

@@ -27,6 +27,7 @@ func kvBytesForCtxOracle(a *darch.Architecture, ctx int, f16, i8 bool) int64 {
 			continue
 		}
 		width := int64(a.KVDimAt(l))
+		total += qwen4IdxKeyBytes(a, l) * int64(ctx)
 		if a.MLA != nil {
 			total += 4 * width * int64(ctx)
 			continue
@@ -48,6 +49,17 @@ func kvBytesForCtxOracle(a *darch.Architecture, ctx int, f16, i8 bool) int64 {
 		total += 2 * rows * row
 	}
 	return total
+}
+
+// qwen4IdxKeyBytes is a Qwen4-MoE QSA layer's compressed indexer key a position: one f32 key of IndexerHeadDim per
+// IndexerCompressRatio positions, priced per position, at every K/V precision; 0 on any other layer.
+func qwen4IdxKeyBytes(a *darch.Architecture, l int) int64 {
+	q := a.Qwen4
+	if q == nil || a.IsLinearLayer(l) {
+		return 0
+	}
+	cr := max(q.IndexerCompressRatio, 1)
+	return 4 * int64((q.IndexerHeadDim+cr-1)/cr)
 }
 
 // TestKVBytesForCtx_isTheDeclaredRows is G-MP2c: over every census fixture that loads, each context around its window and each precision a caller can ask, the CPU's

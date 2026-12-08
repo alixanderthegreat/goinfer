@@ -45,6 +45,10 @@ type SublayerSpan struct {
 	Parallel bool
 }
 
+// oneBackendStep names the one backend that has a step for an operation whose step is the whole layer: Qwen4-MoE's layer runs on
+// CUDA only (cuda's qwen4.go), so the fusion table refuses it on any other backend.
+var oneBackendStep = map[OpKind]string{OpQwen4: "CUDA"}
+
 // SublayersOf matches one layer's operations against the fusion table. A sublayer runs to its residual add; one with a mixer is
 // that mixer's step, one with an FFN the FFN form's step, and a parallel block's single sublayer (attention and a gated dense
 // FFN, whose residual adds both outputs) is the attention step up to its FFN and the dense FFN step from there. Gemma 4's MoE
@@ -54,6 +58,9 @@ func SublayersOf(ops []Op, backend string) ([]SublayerSpan, error) {
 	for i := 0; i < len(ops); {
 		switch ops[i].Kind {
 		case OpGemma4MoE, OpPLE, OpLayerScale, OpInkling2, OpQwen4:
+			if on, ok := oneBackendStep[ops[i].Kind]; ok && on != backend {
+				return nil, fmt.Errorf("operation %d (%v) has no step on %s", i, ops[i].Kind, backend)
+			}
 			spans = append(spans, SublayerSpan{Kind: map[OpKind]Sublayer{OpGemma4MoE: SublayerGemma4MoE, OpPLE: SublayerPLE,
 				OpLayerScale: SublayerLayerScale, OpInkling2: SublayerInkling2, OpQwen4: SublayerQwen4}[ops[i].Kind], From: i, To: i + 1})
 			i++

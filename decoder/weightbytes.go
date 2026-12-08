@@ -38,7 +38,7 @@ func (m *Model) ResidentDenseWeightBytesFor(backend string) int64 {
 		n += memprice.MetalDerivedDenseBytes(m.w, m.Program())
 	}
 	if backend == "cuda" {
-		n += memprice.CUDADerivedTableBytes(m.w, m.Program())
+		n += memprice.CUDADerivedTableBytes(m.w, m.Program()) + memprice.CUDAQwen4DenseBytes(backend, m.w)
 	}
 	return n
 }

@@ -341,7 +341,6 @@ type cudaResident struct {
 	shortConvState
 	mambaState
 	ink *inkling2Resident
-	q4  *qwen4Resident   // Qwen4-MoE's pipelines, final mixer, hyper-connection state and scratch (qwen4.go)
 	nat *nativeKernelSet // native_moe.ptx, loaded with the first native expert stack
 	ckptState
 	loraBind
@@ -835,10 +834,7 @@ func (r *cudaResident) resetState() error {
 	if e := r.resetShortConvState(); e != nil {
 		return e
 	}
-	if e := r.resetQwen4State(); e != nil {
-		return e
-	}
-	if e := r.resetInkling2State(); e != nil {
+	if e := r.resetFamilyState(); e != nil {
 		return e
 	}
 	if recurrentResetEverySlotForTest {
@@ -1290,13 +1286,7 @@ func (r *cudaResident) launchRow(put func() error, pos, ropePos int, head bool) 
 	// their K/V in the cache, and the head is a big-vocab matmul + ~1 MB readback + softcap. The layer
 	// loop above already wrote this position's K/V identically, so decode stays byte-identical.
 	if head {
-		if e := r.inkling2Final(); e != nil {
-			return e
-		}
-		if e := r.qwen4Final(); e != nil {
-			return e
-		}
-		if e := r.headLogits(); e != nil {
+		if e := r.familyHead(); e != nil {
 			return e
 		}
 		r.profMark(&r.profHead)
@@ -1307,13 +1297,7 @@ func (r *cudaResident) launchRow(put func() error, pos, ropePos int, head bool) 
 // uploadEmb copies the token's embedding row into r.x as a copy on r.stream: stream order puts it after every launch queued before it
 // (the previous token's, which read r.x) and before every launch after it, with no device synchronization around it.
 func (r *cudaResident) uploadEmb(emb []float32) error {
-	if r.q4 != nil {
-		var e error
-		if emb, e = r.q4.qwen4TakeID(emb, r.hidden); e != nil {
-			return e
-		}
-	}
-	return gpu.UploadPageableAsync(r.stream, r.x, r.applyInkling2EmbedNorm(emb))
+	return gpu.UploadPageableAsync(r.stream, r.x, r.applyInkling2EmbedNorm(r.q4.takeID(emb, r.hidden)))
 }
 
 // step returns full logits — the general contract (sampler / constrained decode / logprobs).

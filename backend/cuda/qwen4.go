@@ -499,7 +499,7 @@ func (r *cudaResident) allocQwen4Scratch() error {
 	}
 	q.maxSplits = launchgeom.QSAMaxSplits
 	q.part = r.af(max(q.maxSplits, 2) * (maxQ + 2*maxQ/max(maxHd, 1)))
-	defer r.onLine(mem.LineState)()
+	defer r.onLine(mem.LineKV)() // the compressed keys grow with the context, as the plan's "qsa-keys" row does (program.Buffers)
 	for l := range r.layers {
 		if ql := r.layers[l].q4; ql != nil && !ql.linear {
 			ql.keyBlocks = q.maxBlocks
@@ -620,13 +620,39 @@ func qwen4TableRow(dst []float32, w *archparts.Qwen4PLEWeights, row int64) error
 // qwen4InvSqrt is 1/sqrt(n) as f32.
 func qwen4InvSqrt(n int) float32 { return float32(1 / math.Sqrt(float64(n))) }
 
-// qwen4TakeID strips the token id a Qwen4-MoE embedding row carries at its end (decoder.EmbedLen) and keeps it for the n-gram block.
-func (q *qwen4Resident) qwen4TakeID(emb []float32, H int) ([]float32, error) {
+// takeID strips the token id a Qwen4-MoE embedding row carries after its H floats (darch.Architecture.ResidentIDFloats) and keeps it
+// for the n-gram block; a row without one leaves no id, which qwen4Visit refuses. Any other model's row (q nil) is returned as it is.
+func (q *qwen4Resident) takeID(emb []float32, H int) []float32 {
+	if q == nil {
+		return emb
+	}
 	if len(emb) != H+1 {
-		return nil, fmt.Errorf("cuda qwen4: the embedding row has %d floats, want hidden %d and the token id", len(emb), H)
+		q.tok = -1
+		return emb
 	}
 	q.tok = int(emb[H])
-	return emb[:H], nil
+	return emb[:H]
+}
+
+// resetFamilyState zeroes the per-sequence state of the families whose layers keep more than a window and a state: Qwen4-MoE's and
+// Inkling 2's.
+func (r *cudaResident) resetFamilyState() error {
+	if e := r.resetQwen4State(); e != nil {
+		return e
+	}
+	return r.resetInkling2State()
+}
+
+// familyHead is the LM head for the row in r.x, after the step a family takes before it (Inkling 2's output depth mix, Qwen4-MoE's
+// final mixer).
+func (r *cudaResident) familyHead() error {
+	if e := r.inkling2Final(); e != nil {
+		return e
+	}
+	if e := r.qwen4Final(); e != nil {
+		return e
+	}
+	return r.headLogits()
 }
 
 // qwen4Visit runs layer l of a Qwen4-MoE model at pos: the CPU forward's RunLayer (internal/runtime/qwen4) on the hyper-connection
@@ -635,6 +661,9 @@ func (r *cudaResident) qwen4Visit(Ly *cudaLayer, l, pos int) error {
 	q, ql := r.q4, Ly.q4
 	p, H := q.p, r.hidden
 	if l == 0 {
+		if q.tok < 0 {
+			return fmt.Errorf("cuda qwen4: the embedding row carries no token id")
+		}
 		if pos > len(q.ids) {
 			return fmt.Errorf("cuda qwen4: position %d after a history of %d tokens", pos, len(q.ids))
 		}
