@@ -10,6 +10,7 @@
 //   - qsa_idx_tail:     the raw key rows of the block still filling, kept in its slots for the next call.
 //   - qsa_idx_scores:   score[row][b] = Σ_h relu(q_h·k_b) · scale over the row's complete blocks, row tiles × block tiles.
 //   - qsa_idx_scores_wide: the same scores, bit for bit, in wider tiles with float4 shared reads, for a prefill chunk.
+//   - qsa_idx_scores_row: the same scores, bit for bit, one thread a block, for a decoded row.
 //   - qsa_topk:         each row's selection as a bitmap over blocks: the top K complete blocks (an exact radix select, equal
 //                       scores taking the lower block first), every complete block at or under the budget, and the row's own
 //                       unfinished block, which is outside the budget. A row that completes a block makes it an ordinary
@@ -853,4 +854,39 @@ extern "C" __global__ void __launch_bounds__(QSA_MMA_WARPS * 32)
         attn_qsa_mma_impl<256>(q, kc, vc, kvt, ent, emask, ecount, entCap, nH, nKV, startPos, M, R, block, scale, ctx, part);
         break;
     }
+}
+
+// qsa_idx_scores_row: qsa_idx_scores for a decoded row, one thread a complete block, grid (ceil(nBlk/QSA_THREADS), M), QSA_THREADS
+// threads; the row's query (heads*dim <= QSA_MAX_IDX) is staged in shared memory, the block's key read as float4 (dim a multiple of 4).
+// Each score is qsa_idx_scores' float sequence: every head's dot multiplied and added unfused in dim order, the heads' relu terms
+// added in head order, the sum multiplied once by scale; so every score is the same bits, without a 32-row tile for one row.
+extern "C" __global__ void __launch_bounds__(QSA_THREADS) qsa_idx_scores_row(const float* __restrict__ qo, const float* __restrict__ keys,
+                                                                            int heads, int dim, int block, int startPos, int M,
+                                                                            float scale, int ldS, float* __restrict__ scores) {
+    __shared__ float sQ[QSA_MAX_IDX];
+    const int row = blockIdx.y;
+    if (row >= M) return;
+    const int nb = (startPos + row + 1) / block;
+    const int b0 = blockIdx.x * QSA_THREADS;
+    if (b0 >= nb) return; // the whole CTA, before its barrier
+    for (int e = threadIdx.x; e < heads * dim; e += QSA_THREADS) sQ[e] = qo[(long)row * heads * dim + e];
+    __syncthreads();
+    const int blk = b0 + threadIdx.x;
+    if (blk >= nb) return;
+    const float4* kr = reinterpret_cast<const float4*>(keys + (long)blk * dim);
+    float acc = 0.0f;
+    for (int h = 0; h < heads; h++) {
+        const float* qh = sQ + h * dim;
+        float dot = 0.0f;
+        for (int c4 = 0; c4 < dim / 4; c4++) {
+            const float4 k = kr[c4];
+            const int c = 4 * c4;
+            dot = __fadd_rn(dot, __fmul_rn(qh[c], k.x));
+            dot = __fadd_rn(dot, __fmul_rn(qh[c + 1], k.y));
+            dot = __fadd_rn(dot, __fmul_rn(qh[c + 2], k.z));
+            dot = __fadd_rn(dot, __fmul_rn(qh[c + 3], k.w));
+        }
+        acc = __fadd_rn(acc, fmaxf(dot, 0.0f));
+    }
+    scores[(long)row * ldS + blk] = __fmul_rn(acc, scale);
 }

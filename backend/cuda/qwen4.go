@@ -127,6 +127,7 @@ type qwen4Resident struct {
 	pRep, pGroupNorm, pDownAct, pMix, pInject, pGNormSig, pPLEGate, pPLEConv      Pipeline
 	pDequantW4, pW4F32, pW4F32Rows                                                Pipeline
 	pSlotsGU, pGluRows, pSlotsDown                                                Pipeline
+	pIdxScoresRow                                                                 Pipeline // qsa_idx_scores for a decoded row (goinfer #138)
 	pIdxQuery, pIdxCompress, pIdxTail, pIdxScores, pTopK, pUnion, pAttn, pCombine Pipeline
 
 	final qwen4HC
@@ -467,7 +468,8 @@ func (r *cudaResident) loadQwen4Kernels(p *qwen4Params) error {
 		{&q.pW4F32, wmod, "gemv_w4f32"}, {&q.pW4F32Rows, wmod, "gemv_w4f32_rows"},
 		{&q.pSlotsGU, emod, "gemv_w4a8_moe_slots"}, {&q.pGluRows, emod, "glu_quant_rows"}, {&q.pSlotsDown, emod, "gemv_w4a8_moe_wacc_slots"},
 		{&q.pIdxQuery, qmod, "qsa_idx_query"}, {&q.pIdxCompress, qmod, "qsa_idx_compress"}, {&q.pIdxTail, qmod, "qsa_idx_tail"},
-		{&q.pIdxScores, qmod, "qsa_idx_scores"}, {&q.pTopK, qmod, "qsa_topk"}, {&q.pUnion, qmod, "qsa_union"},
+		{&q.pIdxScores, qmod, "qsa_idx_scores"}, {&q.pIdxScoresRow, qmod, "qsa_idx_scores_row"}, {&q.pTopK, qmod, "qsa_topk"},
+		{&q.pUnion, qmod, "qsa_union"},
 		{&q.pAttn, qmod, "attn_qsa_rows"}, {&q.pCombine, qmod, "attn_qsa_combine"},
 	} {
 		if *f.dst, err = r.dev.NewComputePipeline(f.mod, f.name); err != nil {
@@ -1021,10 +1023,7 @@ func (r *cudaResident) qwen4Indexer(Ly *cudaLayer, pos, ropePos int) error {
 		}
 	}
 	if pl.nBlk > 0 {
-		if e := r.launch(q.pIdxScores, LaunchConfig{GridX: uint32((pl.nBlk + launchgeom.QSAScoreBlocks - 1) / launchgeom.QSAScoreBlocks),
-			GridY: uint32((1 + launchgeom.QSAScoreRows - 1) / launchgeom.QSAScoreRows), GridZ: 1, BlockX: launchgeom.QSAThreads, BlockY: 1, BlockZ: 1},
-			Arg(q.qo), Arg(ql.keys), i32(p.idxNH), i32(p.idxHD), i32(p.cr), i32(pos), i32(1), gpu.ArgValue(qwen4InvSqrt(p.idxHD)), i32(pl.ldS),
-			Arg(q.scores)); e != nil {
+		if e := r.qwen4IdxScores(q.qo, ql.keys, pos, 1, pl.nBlk, pl.ldS, q.scores); e != nil {
 			return e
 		}
 	}
@@ -1032,6 +1031,22 @@ func (r *cudaResident) qwen4Indexer(Ly *cudaLayer, pos, ropePos int) error {
 		return e
 	}
 	return r.qwen4TapBlocks(Ly.idx, pos, 1, q.sel, pl.W)
+}
+
+// qwen4IdxScores is the indexer's scores of M rows from startPos over their complete blocks (nBlk for the last): qsa_idx_scores_row, a
+// thread a block, for a decoded row whose key dim it takes; qsa_idx_scores' row-by-block tiles otherwise. Both store the same bits.
+func (r *cudaResident) qwen4IdxScores(qo, keys Buffer, startPos, M, nBlk, ldS int, scores Buffer) error {
+	q := r.q4
+	p := q.p
+	args := []KernelArg{Arg(qo), Arg(keys), i32(p.idxNH), i32(p.idxHD), i32(p.cr), i32(startPos), i32(M), gpu.ArgValue(qwen4InvSqrt(p.idxHD)),
+		i32(ldS), Arg(scores)}
+	if M == 1 && q.pIdxScoresRow != (Pipeline{}) && p.idxHD%4 == 0 && p.idxNH*p.idxHD <= launchgeom.QSAMaxIndexThreads {
+		return r.launch(q.pIdxScoresRow, LaunchConfig{GridX: uint32((nBlk + launchgeom.QSAThreads - 1) / launchgeom.QSAThreads), GridY: 1, GridZ: 1,
+			BlockX: launchgeom.QSAThreads, BlockY: 1, BlockZ: 1}, args...)
+	}
+	return r.launch(q.pIdxScores, LaunchConfig{GridX: uint32((nBlk + launchgeom.QSAScoreBlocks - 1) / launchgeom.QSAScoreBlocks),
+		GridY: uint32((M + launchgeom.QSAScoreRows - 1) / launchgeom.QSAScoreRows), GridZ: 1, BlockX: launchgeom.QSAThreads, BlockY: 1, BlockZ: 1},
+		args...)
 }
 
 // qwen4SparseAttn attends the row at pos over the blocks its bitmap chose and its unfinished block, from layer l's paged cache, into
