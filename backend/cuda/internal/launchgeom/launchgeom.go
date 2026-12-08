@@ -237,6 +237,15 @@ const (
 	QSAMaxIndexThreads = 1024
 )
 
+// qsa_idx_scores_wide scores a QSAScoreWideRows x QSAScoreWideBlocks tile (QSA_SCW_ROWS, QSA_SCW_BLKS); a call of at least
+// QSAScoreWideMinRows rows takes it in place of qsa_idx_scores (whose narrower tile wastes less on a decode step). Both give the same
+// scores.
+const (
+	QSAScoreWideRows    = 64
+	QSAScoreWideBlocks  = 128
+	QSAScoreWideMinRows = 64
+)
+
 // QSAMinSplitKeys and QSAMaxSplits bound attn_qsa_rows' key splits: each split attends at least QSAMinSplitKeys keys.
 const (
 	QSAMinSplitKeys = 64
@@ -267,6 +276,29 @@ func QSASplits(tiles, nKV, keys, sms int) int {
 // QSAAttnShmem is attn_qsa_rows' dynamic shared memory in bytes at head dim hd: QSAChunk K and V rows, and a position and a
 // row mask a key.
 func QSAAttnShmem(hd int) uint32 { return uint32(2*QSAChunk*hd*4 + 2*QSAChunk*4) }
+
+// attn_qsa_rows_mma (qsa.cu), the tensor-core twin of attn_qsa_rows: QSAMMAWarps warps a CTA (QSA_MMA_WARPS), each warp one tile of 8
+// (row, query head) pairs, taking QSAMMAKeys keys a step (QSA_MMA_KEYS). TestQSA_matchesCuDefines holds them to the .cu.
+const (
+	QSAMMAWarps   = 4
+	QSAMMAThreads = 32 * QSAMMAWarps
+	QSAMMAKeys    = 16
+)
+
+// QSAMMATileRows is the query rows of one attn_qsa_rows_mma tile when group query heads share a KV head, and whether the kernel serves
+// the group at all: a tile is 8 (row, head) pairs, so group must divide 8.
+func QSAMMATileRows(group int) (int, bool) {
+	if group < 1 || 8%group != 0 {
+		return 0, false
+	}
+	return 8 / group, true
+}
+
+// QSAMMAHeadDim reports whether attn_qsa_rows_mma has an instance for head dim hd.
+func QSAMMAHeadDim(hd int) bool { return hd == 32 || hd == 64 || hd == 128 || hd == 256 }
+
+// QSAMMABlocks is attn_qsa_rows_mma's grid y for tiles tiles: QSAMMAWarps tiles a CTA.
+func QSAMMABlocks(tiles int) int { return (tiles + QSAMMAWarps - 1) / QSAMMAWarps }
 
 // PTXSourceName is the .cu a shipped module is built from, and whether it is the attention-softcap twin, whose kernels take a
 // trailing float attnCap parameter: <k>.ptx, <k>_kv16.ptx (-DKV_F16), <k>_cap.ptx and <k>_kv16_cap.ptx (-DATTN_SOFTCAP) all
