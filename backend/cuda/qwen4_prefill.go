@@ -70,8 +70,6 @@ func (r *cudaResident) qwen4StaticDecline() error {
 		why = "the batched Qwen4-MoE kernels did not load"
 	case r.bMoeRows == (Pipeline{}) || r.bGluRows == (Pipeline{}) || r.bMoeFold == (Pipeline{}):
 		why = "the grouped expert kernels did not load"
-	case r.part.split():
-		why = "a Qwen4-MoE layer split runs its prompt sequentially"
 	case r.nGroup > 1:
 		why = "group-limited routing has no row-batched router"
 	case r.nE > launchgeom.Qwen4RouteMaxExperts:
@@ -91,7 +89,8 @@ func (r *cudaResident) qwen4StaticDecline() error {
 }
 
 // qwen4PassDecline is prefillCore's Qwen4-MoE guard on the call: a step's rows, image blocks, m-RoPE or a rope shift, a tail other
-// than the last row's logits or none, and an armed capture decline.
+// than the last row's logits or none (or, on a split range before the last, every row's streams for the next range), and an armed
+// capture decline.
 func (r *cudaResident) qwen4PassDecline(tail int, blocks [][2]int, mropePos [][3]int, rows []stepRow) error {
 	if r.q4 == nil {
 		return nil
@@ -102,7 +101,9 @@ func (r *cudaResident) qwen4PassDecline(tail int, blocks [][2]int, mropePos [][3
 		why = "a batched step"
 	case len(blocks) > 0 || mropePos != nil || r.ropeShift != 0 || r.spanPass:
 		why = "image blocks, m-RoPE or a rope shift"
-	case tail != tailLastLogits && tail != tailKVOnly:
+	case tail == tailResidualAll && (!r.part.split() || r.q4.final.norm != (Buffer{})):
+		why = "every row's hidden state outside a split range's handoff"
+	case tail != tailLastLogits && tail != tailKVOnly && tail != tailResidualAll:
 		why = "a tail other than the last row's logits"
 	case len(r.capBTaps) > 0 || len(r.hidCapTaps) > 0 || r.layerCap:
 		why = "a hidden-state capture"
@@ -254,28 +255,44 @@ func (p *prefillPass) allocQwen4() {
 	}
 }
 
-// qwen4Inputs takes the pass's token ids from its embedding rows (each carries its id after the hidden width, takeID) into the
-// token history the n-gram hashes read.
+// qwen4Inputs takes the pass's token ids into the token history the n-gram hashes read. The model's first range reads them from
+// its embedding rows (each carries its id after the hidden width); a later split range's rows are the streams the range before
+// handed on (qwen4TailHandoff) with the id after them, which it uploads into the pass's streams.
 func (p *prefillPass) qwen4Inputs() error {
-	q, H := p.r.q4, p.hidden
+	r, b := p.r, &p.q4
+	q, H := r.q4, p.hidden
 	if p.startPos > len(q.ids) {
 		return fmt.Errorf("cuda qwen4: a pass at position %d after a history of %d tokens", p.startPos, len(q.ids))
 	}
+	w, what := H, "the hidden width"
+	if r.part.lo > 0 {
+		w, what = q.p.hc*H, "the four streams"
+	}
+	var streams []float32
+	if r.part.lo > 0 {
+		streams = make([]float32, 0, p.M*w)
+	}
 	q.ids = q.ids[:p.startPos]
 	for m, e := range p.embeddings {
-		if len(e) != H+1 {
-			return fmt.Errorf("cuda qwen4: prompt row %d has %d floats, want the hidden width %d and its token id", m, len(e), H)
+		if len(e) != w+1 {
+			return fmt.Errorf("cuda qwen4: prompt row %d has %d floats, want %s (%d) and its token id", m, len(e), what, w)
 		}
-		q.ids = append(q.ids, int(e[H]))
+		q.ids = append(q.ids, int(e[w]))
+		if streams != nil {
+			streams = append(streams, e[:w]...)
+		}
 	}
-	return nil
+	if streams == nil {
+		return nil
+	}
+	return gpu.UploadPageableAsync(r.stream, b.hyper, streams)
 }
 
 // stepQwen4 is qwen4Visit over the pass's rows.
 func (p *prefillPass) stepQwen4(l int, Ly *cudaLayer, g *prefillLayerGeom) error {
 	r, b, ql := p.r, &p.q4, Ly.q4
 	pp, H := r.q4.p, p.hidden
-	if l == 0 {
+	if l == 0 && r.part.lo == 0 {
 		if e := r.launch(r.q4.rows.rep, g1cfg(p.M*pp.hc*H, 256), Arg(p.xB), Arg(b.hyper), i32(H), i32(pp.hc), i32(p.M)); e != nil {
 			return e
 		}
@@ -761,4 +778,23 @@ func (r *cudaResident) qwen4TapRoute(l, pos0, M int, idx Buffer) error {
 		tap(l, pos0+m, false, ids[m*r.topK:(m+1)*r.topK])
 	}
 	return nil
+}
+
+// qwen4TailHandoff ends a pass on a split range before the last: every row's four streams and its token id, the rows the next
+// range's pass takes (qwen4Inputs), as downloadHandoff is for one token.
+func (p *prefillPass) qwen4TailHandoff() error {
+	r, M := p.r, p.M
+	hcH := r.q4.p.hc * p.hidden
+	all := make([]float32, M*hcH)
+	if e := gpu.Download(p.q4.hyper, all); e != nil {
+		return e
+	}
+	p.outs = make([][]float32, M)
+	for m := range M {
+		row := make([]float32, hcH+1)
+		copy(row, all[m*hcH:(m+1)*hcH])
+		row[hcH] = float32(r.q4.ids[p.startPos+m])
+		p.outs[m] = row
+	}
+	return r.launchErr
 }

@@ -861,6 +861,9 @@ func (p *prefillPass) captureTaps(l int) error {
 
 // tailResidualAll ends a tailResidualAll pass: every row's residual, downloaded.
 func (p *prefillPass) tailResidualAll() error {
+	if p.r.q4 != nil {
+		return p.qwen4TailHandoff()
+	}
 	r, M, hidden, xB, xhost := p.r, p.M, p.hidden, p.xB, p.xhost
 	// The only tail that reads the whole residual on the host: the argmax and all-logits heads read xB on the device, and
 	// the last-row tails copy one row device-to-device. Downloading all M rows for them was pageable D2H after every pass

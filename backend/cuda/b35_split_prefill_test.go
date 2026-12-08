@@ -4,7 +4,6 @@ package cuda
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -488,7 +487,9 @@ func TestKV8Real_cutEqualsUninterrupted(t *testing.T) {
 // before one with all of them, and cut three ways. On each: 128 decoded tokens carrying the end-of-sequence id three times (the
 // n-gram history restarts on every range alike), then after Reset a 50-token prefill through ForwardNoLogits and 30 decoded tokens,
 // then after Reset a replay of the opening 16 tokens and 8 greedy steps through ForwardArgmax. Every logit row is compared by its
-// bits. The batched prefill must decline before any range writes, so the decoder's sequential fallback starts clean.
+// bits. Then the batched prefill (exact class: GOINFER_CUDA_FAST_PREFILL=0) of a 150-token prompt past the indexer budget, pipelined
+// and range after range, each range handing every row's streams and token id to the next (qwen4TailHandoff), and 16 decoded tokens
+// after it: every logit row equals the whole model's batched prefill's bits.
 //
 // The ranges' prices are checked too: each range leases no more weights than its fit check priced (layerPart.priced), and the
 // ranges' weights add up to the whole model's (no layer, mixer or head counted twice or lost).
@@ -518,7 +519,7 @@ func TestQwen4Split_matchesWhole(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			host, err := decoder.Load(dir, decoder.Options{Backend: "cpu", Quant: "int4"})
+			host, err := decoder.Load(dir, decoder.Options{Backend: "cpu", Quant: "int4", Knobs: &decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -602,7 +603,7 @@ func qwen4WeightsLeased(t *testing.T, r *cudaResident) int64 {
 
 func qwen4SplitMatchesWhole(t *testing.T, host *decoder.Model, eos int, splits [][]int) {
 	nLayers := host.Config().NumLayers
-	var want qwen4SplitTrace
+	var want, wantPF qwen4SplitTrace
 	var wholeLeased int64
 	func() {
 		s := &buildState{m: host}
@@ -614,6 +615,7 @@ func qwen4SplitMatchesWhole(t *testing.T, host *decoder.Model, eos int, splits [
 		defer whole.Close()
 		wholeLeased = qwen4WeightsLeased(t, whole)
 		want = qwen4SplitRun(t, host, eos, qwen4SplitRunner{whole.Forward, whole.ForwardNoLogits, whole.ForwardArgmax, whole.Reset})
+		wantPF = qwen4SplitPrefillRun(t, host, eos, whole.PrefillLast, whole.Forward, whole.Reset)
 	}()
 
 	for _, counts := range splits {
@@ -646,10 +648,22 @@ func qwen4SplitMatchesWhole(t *testing.T, host *decoder.Model, eos int, splits [
 				t.Errorf("the ranges lease %d B of weights, the whole model %d B (difference %d B)", leased, wholeLeased, d)
 			}
 
-			_, err := sr.PrefillLast(context.Background(), [][]float32{host.EmbedResidentForTest(1), host.EmbedResidentForTest(2)}, 0)
-			if !errors.Is(err, errPrefillDeclined) {
-				t.Fatalf("batched prefill through the split: %v, want a decline before any range writes", err)
+			for _, pipelined := range []bool{true, false} {
+				sr.pipelineOff = !pipelined
+				b0, p0 := sr.batchedPrefills.Load(), sr.pipelinedPrefills.Load()
+				gotPF := qwen4SplitPrefillRun(t, host, eos, sr.PrefillLast, sr.Forward, sr.Reset)
+				if sr.batchedPrefills.Load() != b0+1 || (sr.pipelinedPrefills.Load() != p0) != pipelined {
+					t.Errorf("pipelined %v: %d batched and %d pipelined prefills, want 1 and %d", pipelined, sr.batchedPrefills.Load()-b0,
+						sr.pipelinedPrefills.Load()-p0, boolInt(pipelined))
+				}
+				for i := range wantPF.rows {
+					if !slices.EqualFunc(wantPF.rows[i], gotPF.rows[i], func(a, b float32) bool { return math.Float32bits(a) == math.Float32bits(b) }) {
+						t.Errorf("pipelined %v: batched prefill's logit row %d differs from the whole model's", pipelined, i)
+						break
+					}
+				}
 			}
+			sr.pipelineOff = false
 
 			dec := splitDecodeSub{s: sr}
 			got := qwen4SplitRun(t, host, eos, qwen4SplitRunner{sr.Forward, dec.ForwardNoLogits, dec.ForwardArgmax, sr.Reset})
@@ -677,4 +691,36 @@ func qwen4SplitMatchesWhole(t *testing.T, host *decoder.Model, eos int, splits [
 			}
 		})
 	}
+}
+
+// qwen4SplitPrefillRun is a 150-token prompt past the indexer budget (the end-of-sequence id in it twice) through prefill, then 16
+// greedy tokens through forward: the prompt's last logits and every decoded row.
+func qwen4SplitPrefillRun(t *testing.T, host *decoder.Model, eos int, prefill func(context.Context, [][]float32, int) ([]float32, error),
+	forward func([]float32, int) ([]float32, error), reset func()) qwen4SplitTrace {
+	t.Helper()
+	const n = 150
+	_, _, _, _, _, _, vocab := host.Dims()
+	embs := make([][]float32, n)
+	for i := range embs {
+		id := (i*97 + 5) % vocab
+		if i == 40 || i == 111 {
+			id = eos
+		}
+		embs[i] = host.EmbedResidentForTest(id)
+	}
+	reset()
+	l, err := prefill(context.Background(), embs, 0)
+	if err != nil {
+		t.Fatalf("batched prefill: %v", err)
+	}
+	tr := qwen4SplitTrace{rows: [][]float32{slices.Clone(l)}}
+	for j := range 16 {
+		id := argmaxF32(tr.rows[len(tr.rows)-1])
+		tr.ids = append(tr.ids, id)
+		if l, err = forward(host.EmbedResidentForTest(id), n+j); err != nil {
+			t.Fatalf("decode %d after the prefill: %v", j, err)
+		}
+		tr.rows = append(tr.rows, slices.Clone(l))
+	}
+	return tr
 }
