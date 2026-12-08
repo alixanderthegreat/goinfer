@@ -170,6 +170,20 @@ func launchGeomHashes() map[string]string {
 			w("shmem%d=%d;", hd, launchgeom.QSAAttnShmem(hd))
 		}
 	})
+	sum("qsaMMA", func(w func(string, ...any)) {
+		w("warps=%d threads=%d keys=%d;scw=%d,%d,%d;", launchgeom.QSAMMAWarps, launchgeom.QSAMMAThreads, launchgeom.QSAMMAKeys,
+			launchgeom.QSAScoreWideRows, launchgeom.QSAScoreWideBlocks, launchgeom.QSAScoreWideMinRows)
+		for _, g := range []int{1, 2, 3, 4, 8, 16, 32} {
+			r, ok := launchgeom.QSAMMATileRows(g)
+			w("rows%d=%d,%v;", g, r, ok)
+		}
+		for _, hd := range []int{32, 64, 96, 128, 256, 512} {
+			w("hd%d=%v;", hd, launchgeom.QSAMMAHeadDim(hd))
+		}
+		for _, n := range []int{1, 3, 4, 5, 64, 512} {
+			w("blocks%d=%d;", n, launchgeom.QSAMMABlocks(n))
+		}
+	})
 	// f32ToF16RNE on every float32 bit pattern, in chunks.
 	d := sha256.New()
 	buf := make([]byte, 2<<20)
