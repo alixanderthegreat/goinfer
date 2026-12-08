@@ -236,7 +236,8 @@ func (b *cudaBackend) buildResidentMode(m residentModel, planOnly bool, mp *memP
 					return finish(fmt.Errorf("layer split: layers %d-%d on device %d: %w", p.lo, p.hi-1, p.dev, err))
 				}
 				sr.parts = append(sr.parts, r)
-				logs.Infof("[cuda] layer split: layers %d-%d resident on device %d (%s)", p.lo, p.hi-1, p.dev, r.dev.Name())
+				logs.Infof("[cuda] layer split: layers %d-%d resident on device %d (%s), weights priced %.2f GiB", p.lo, p.hi-1, p.dev,
+					r.dev.Name(), float64(r.part.priced)/(1<<30))
 			}
 			return sr, true, nil
 		}

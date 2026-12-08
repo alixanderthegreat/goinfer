@@ -828,7 +828,7 @@ func (s *buildState) uploadLayers(r *cudaResident) error {
 	r.closeWeightArena() // the final norm is not in the walk that sized it
 	if r.q4 != nil {
 		// Qwen4-MoE has no final norm: its final mixer feeds the head.
-		r.q4.final = r.upQwen4HC(s.q4P.final)
+		s.uploadQwen4Final(r)
 	} else {
 		r.finalNorm = r.up32(hFinal)
 	}
@@ -1149,7 +1149,7 @@ func (s *buildState) sizeAttnScratch(r *cudaResident) error {
 				maxHd = d
 			}
 		}
-		if maxQDim == 0 {
+		if maxQDim, maxKVDim, maxHd = s.rangeAttnWidths(maxQDim, maxKVDim, maxHd); maxQDim == 0 {
 			return fmt.Errorf("cuda: every layer is a recurrent mixer or a feed-forward block — no softmax layer to size attention scratch from; a hybrid with none is a loader bug, not a valid shape")
 		}
 		if dnAttnGate {

@@ -30,6 +30,7 @@ type layerPart struct {
 	lo, hi int
 	dev    int
 	head   bool
+	priced int64 // the weights the build priced for this range (rangeWeightBytes), set by its fit check
 }
 
 func (p layerPart) split() bool { return p.hi > 0 }
@@ -74,9 +75,9 @@ func (r *cudaResident) createDevice() (*Device, error) {
 	return CreateSystemDefaultDevice()
 }
 
-// forwardHidden runs this runner's layers for one token and returns the residual stream after them (hidden floats): what the
-// next range takes as its input row. It writes this position's K/V like Forward and skips the head, which a range that is not
-// the last does not hold.
+// forwardHidden runs this runner's layers for one token and returns the residual stream after them (hidden floats; a Qwen4-MoE
+// model's four streams and the token id, downloadHandoff): what the next range takes as its input row. It writes this position's
+// K/V like Forward and skips the head, which a range that is not the last does not hold.
 func (r *cudaResident) forwardHidden(input []float32, pos int) ([]float32, error) {
 	return r.forwardHiddenAt(input, pos, pos)
 }
@@ -93,7 +94,11 @@ func (r *cudaResident) forwardHiddenAt(input []float32, pos, ropePos int) ([]flo
 			return nil, r.resetErr
 		}
 	}
-	out := make([]float32, r.hidden)
+	n, get := r.hidden, func(out []float32) error { return gpu.Download(r.x, out) }
+	if r.q4 != nil {
+		n, get = r.q4.handoffFloats(r.hidden), r.downloadHandoff
+	}
+	out := make([]float32, n)
 	err := r.do(func() error {
 		if e := r.launchToken(input, pos, ropePos, false); e != nil {
 			return e
@@ -101,9 +106,36 @@ func (r *cudaResident) forwardHiddenAt(input []float32, pos, ropePos int) ([]flo
 		if e := r.stream.Sync(); e != nil {
 			return e
 		}
-		return gpu.Download(r.x, out)
+		return get(out)
 	})
 	return out, err
+}
+
+// rowPut is the put launchRow takes for a token's input row: the embedding row into r.x (uploadEmb), or on a Qwen4-MoE range past
+// the first, the four streams and the token id the range before handed on (uploadStreams).
+func (r *cudaResident) rowPut(row []float32) func() error {
+	if r.q4 != nil && r.part.lo > 0 {
+		return func() error { return r.uploadStreams(row) }
+	}
+	return func() error { return r.uploadEmb(row) }
+}
+
+// rangeAttnWidths is sizeAttnScratch's widest softmax layer (the attention width, the KV width and the head dim) as this build's
+// layers give it, or on a split range that holds only recurrent layers (a zero width), the model's softmax layers' widths, so the
+// shared scratch is the whole model's.
+func (s *buildState) rangeAttnWidths(maxQDim, maxKVDim, maxHd int) (int, int, int) {
+	if maxQDim > 0 || !s.part.split() {
+		return maxQDim, maxKVDim, maxHd
+	}
+	bv := s.m.BackendView()
+	for ml := range bv.Dims().Layers {
+		if x, _, ok := cudaMixerOf(s.m.Program().Layers[ml]); !ok || x != decoder.MixerAttention {
+			continue
+		}
+		hd := bv.Layer(ml).HeadDim()
+		maxQDim, maxKVDim, maxHd = max(maxQDim, s.nH*hd), max(maxKVDim, bv.Layer(ml).KVHeads()*hd), max(maxHd, hd)
+	}
+	return maxQDim, maxKVDim, maxHd
 }
 
 // splitPlan reads GOINFER_CUDA_SPLIT: the number of layers on each device, in device order, comma separated ("33,32"), or
@@ -385,23 +417,36 @@ func splitCtxCap(request, modelCtx int) int {
 }
 
 // checkRangeWeightsFit is the weights check of bindKernels. A whole-model build prices the model's dense weights (checkWeightsFit on
-// the resident). A split range prices only the weights it planned, against its own device's free memory, with its layers' share
-// of the plan's allocation rounding (decoder.Model.PlanSlack, by layer count): the plan stays the one place that rounding is computed.
+// the resident). A split range prices only the weights it planned (rangeWeightBytes), against its own device's free memory, and
+// keeps the price in r.part.priced.
 func (s *buildState) checkRangeWeightsFit(r *cudaResident) error {
 	if !s.part.split() {
 		return r.checkWeightsFit(s.m)
 	}
 	free, _, err := r.dev.Context().MemInfo()
+	r.part.priced = s.rangeWeightBytes()
+	return fitdecide.WeightsFitDecision(r.part.priced, 0, int64(free), err == nil, r.ctxMargin())
+}
+
+// rangeWeightBytes is a split range's share of the weights: every buffer it planned, the head's step on the range that runs it (a
+// Qwen4-MoE model's final mixer), and its layers' share of the plan's allocation rounding (decoder.Model.PlanSlack, by layer
+// count), so the plan stays the one place that rounding is computed.
+func (s *buildState) rangeWeightBytes() int64 {
+	parts := []any{s.hls, s.hlm}
+	total := s.m.BackendView().Dims().Layers
+	if s.q4P != nil && s.part.holdsHead(total) {
+		parts = append(parts, &s.q4P.final)
+	}
 	var weights int64
-	walkWeightBuffers([]any{s.hls, s.hlm}, func(n int64, _ bool) {
+	walkWeightBuffers(parts, func(n int64, _ bool) {
 		if n > 0 {
 			weights += weightAligned(n)
 		}
 	})
-	if total := s.m.BackendView().Dims().Layers; total > 0 {
+	if total > 0 {
 		weights += s.m.PlanSlack("cuda") * int64(s.nLayers) / int64(total)
 	}
-	return fitdecide.WeightsFitDecision(weights, 0, int64(free), err == nil, r.ctxMargin())
+	return weights
 }
 
 // resolveContext sets r.ctxCap and its margin. A whole-model build plans the context against free VRAM (resolveCtxCapFitFree). The

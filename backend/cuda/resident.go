@@ -1242,7 +1242,7 @@ func (r *cudaResident) launchToken(emb []float32, pos, ropePos int, head bool) e
 		// row (what every other model passes) would silently read the previous token's inputs: refuse by length, here, for every entry point.
 		return fmt.Errorf("cuda: Gemma 4 E-model embedding row has %d floats, want %d (hidden %d + %d layers x PLE width %d)", len(emb), r.embLen, r.hidden, r.nLayers, r.pleP)
 	}
-	return r.launchRow(func() error { return r.uploadEmb(emb) }, pos, ropePos, head)
+	return r.launchRow(r.rowPut(emb), pos, ropePos, head)
 }
 
 // launchRow is launchToken with the token's input row written into r.x by put, queued on r.stream before the layers: an upload
