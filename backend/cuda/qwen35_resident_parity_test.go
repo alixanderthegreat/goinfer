@@ -1238,15 +1238,6 @@ func qwen4ResidentParityCUDA(t *testing.T, ckpt string, eos int, dense bool) {
 	}
 }
 
-// qwen4LoadHost loads dir on the CPU at int4: the host model TestQwen4Split_matchesWhole builds its residents from.
-func qwen4LoadHost(dir string) (qwen4SplitHost, error) {
-	m, err := decoder.Load(dir, decoder.Options{Backend: "cpu", Quant: "int4"})
-	if err != nil {
-		return nil, err
-	}
-	return m, nil
-}
-
 // qwen4DenseConfig rewrites dir's config so nothing in the forward is a discrete choice: the indexer budget past budget positions,
 // and every expert routed.
 func qwen4DenseConfig(dir string, budget int) error {
