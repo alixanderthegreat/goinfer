@@ -113,6 +113,11 @@ type qwen4Resident struct {
 
 	tok int   // the token whose row was uploaded last
 	ids []int // the sequence's token ids by position, for the n-gram hashes
+
+	rows   *qwen4RowKernels // the batched prefill's pipelines (qwen4_prefill.go); nil when they did not load
+	selTap qwen4SelTap      // a test's view of every block selection and routing (qwen4TapBlocks); nil in production
+	// attnMMA gives the fast-class prefill attn_qsa_rows_mma (qwen4AttnModeFor); off unless a test sets it (SetQwen4AttnMMAForTest).
+	attnMMA bool
 }
 
 // buildQwen4Params resolves a Qwen4-MoE model's geometry, or nil for any other model, and declines what this path does not run.
@@ -409,6 +414,7 @@ func (r *cudaResident) loadQwen4Kernels(p *qwen4Params) error {
 			return fmt.Errorf("cuda: qwen4 gemv_f32_f32: %w", err)
 		}
 	}
+	q.rows = r.loadQwen4RowKernels(qmod)
 	q.invF = wbuf[float64](r, len(p.invFreq))
 	r.recordUpload(gpu.Upload(q.invF, p.invFreq))
 	q.sms = max(r.dev.SMCount(), 1)
@@ -937,7 +943,10 @@ func (r *cudaResident) qwen4Indexer(Ly *cudaLayer, pos int) error {
 			return e
 		}
 	}
-	return r.launch(q.pTopK, onecfg(launchgeom.QSAThreads, 0), Arg(q.scores), i32(pl.ldS), i32(pos), i32(p.cr), i32(pl.kBudget), i32(pl.W), Arg(q.sel))
+	if e := r.launch(q.pTopK, onecfg(launchgeom.QSAThreads, 0), Arg(q.scores), i32(pl.ldS), i32(pos), i32(p.cr), i32(pl.kBudget), i32(pl.W), Arg(q.sel)); e != nil {
+		return e
+	}
+	return r.qwen4TapBlocks(Ly.idx, pos, 1, q.sel, pl.W)
 }
 
 // qwen4SparseAttn attends the row at pos over the blocks its bitmap chose and its unfinished block, from layer l's paged cache, into
@@ -979,6 +988,9 @@ func (r *cudaResident) qwen4MoE(Ly *cudaLayer) error {
 	if e := r.launch(r.fRoute, onecfg(1, 0), Arg(r.rLogits), Arg(Ly.routerB), Arg(r.rIdx), Arg(r.rWgt),
 		gpu.ArgValue(int32(r.nE)), gpu.ArgValue(int32(r.topK)), gpu.ArgValue(r.moeSigmoid), gpu.ArgValue(r.moeNormTopK), gpu.ArgValue(r.moeScale),
 		gpu.ArgValue(int32(r.nGroup)), gpu.ArgValue(int32(r.topkGroup))); e != nil {
+		return e
+	}
+	if e := r.qwen4TapRoute(Ly.idx, len(q.ids)-1, 1, r.rIdx); e != nil {
 		return e
 	}
 	if e := r.stream.ZeroAsync(q.sub, H*4); e != nil {

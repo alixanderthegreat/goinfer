@@ -468,6 +468,9 @@ func (r *cudaResident) prefillCore(ctx context.Context, embeddings [][]float32, 
 	if e := r.prefillStaticDecline(); e != nil {
 		return nil, nil, e
 	}
+	if e := r.qwen4PassDecline(tail, blocks, mropePos, rows); e != nil {
+		return nil, nil, e
+	}
 	// img: this pass's attention is the image-block kernel's (attn_img_batched, or attn_span_batched in a span pass, which takes
 	// it even when no span falls in this pass).
 	img := len(blocks) > 0 || r.spanPass
@@ -512,8 +515,8 @@ func (r *cudaResident) prefillCore(ctx context.Context, embeddings [][]float32, 
 		defer p.release()
 		r.launchErr = nil // clear the sticky accumulator first (like launchToken), so a prior
 		// decode's discarded launch error isn't re-reported by this prefill.
-		var psFused func(hd int) bool // the fused question of an ordinary pass, for the row-batched attention's plan below
-		if rows == nil {
+		var psFused func(hd int) bool   // the fused question of an ordinary pass, for the row-batched attention's plan below
+		if rows == nil && r.q4 == nil { // a Qwen4-MoE pass attends through QSA (qwen4AttnRows)
 			// Inside the pass, where passPromptLen and forceExactKernels are set: the guard asks useAttnFused exactly what the launch
 			// will, so a layer the fused kernel serves is not held to the exact kernel's span bound. An image-block pass never takes it.
 			var fused func(hd int) bool

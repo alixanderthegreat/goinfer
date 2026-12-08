@@ -275,6 +275,7 @@ const (
 	pstepAttn                            // q/k/v, rope and attention by lane (the step's rows through decode's gap), the output projection
 	pstepMoE                             // the MoE FFN, Gemma 4's block included: per row off the batched residual, or expert-major
 	pstepDenseFFN                        // the dense FFN, with the PLE branch and the layer scale
+	pstepQwen4                           // a Qwen4-MoE layer over the rows (stepQwen4): its own mixers, n-gram block, DeltaNet or QSA, and MoE
 )
 
 func (s prefillStep) String() string {
@@ -287,6 +288,8 @@ func (s prefillStep) String() string {
 		return "MoE FFN"
 	case pstepDenseFFN:
 		return "dense FFN"
+	case pstepQwen4:
+		return "Qwen4-MoE layer"
 	}
 	return fmt.Sprintf("prefillStep(%d)", uint8(s))
 }
@@ -296,6 +299,9 @@ func (s prefillStep) String() string {
 // prefillStaticDecline sends its model to the sequential path.
 func cudaPrefillStepsOf(ops []program.Op) []prefillStep {
 	pattern, _, err := cudaSublayersOf(ops)
+	if err == nil && slices.Equal(pattern, []program.Sublayer{program.SublayerQwen4}) {
+		return []prefillStep{pstepQwen4}
+	}
 	if err != nil || len(pattern) < 2 {
 		return nil
 	}
@@ -342,6 +348,9 @@ func cudaPrefillStepsOf(ops []program.Op) []prefillStep {
 // prefillStepsFromFlags is the steps the batched prefill's former branches chose for a built layer: the DeltaNet rows or the
 // attention half, then the MoE or the dense FFN. The build checks the program's steps against it.
 func prefillStepsFromFlags(L *cudaLayer) []prefillStep {
+	if L.q4 != nil {
+		return []prefillStep{pstepQwen4}
+	}
 	steps := []prefillStep{pstepAttn, pstepDenseFFN}
 	if L.isDeltaNet() {
 		steps[0] = pstepDeltaNet

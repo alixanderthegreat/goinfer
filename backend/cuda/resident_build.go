@@ -501,7 +501,7 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 	// The context margin, on the planned geometry, before the context is planned (ctxMarginFor): the setup job replaces r.layers,
 	// and the fused-attention flags are set again where the modules load. Read recurrent floats before starting the executor
 	// goroutine so an early error never leaks the locked OS thread.
-	r.layers = planLayerGeometry(m, hls, nH, r)
+	r.layers, r.q4Plan = planLayerGeometry(m, hls, nH, r), s.qwen4ScratchPlan()
 	if e := r.readRecurrentFloats(m); e != nil {
 		return nil, decline(e)
 	}

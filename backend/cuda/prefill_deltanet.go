@@ -35,40 +35,7 @@ func (r *cudaResident) prefillDeltaNetRows(Ly *cudaLayer, xB, aqB, aScB Buffer, 
 	}
 	r.profToc(gemvCat, t)
 	t = r.profTic()
-	// The recurrence, five launches for all M rows. The conv ring and the delta rule walk the rows in order inside
-	// each thread; the gates and both norms are row-independent. Bit-identical to five launches per row.
-	// A speculative verify (recurrent_spec.go) takes the twins: they fold the previous verify's committed rows (pend, pM)
-	// into the window and state first, then the conv reads its window and the pass's earlier rows and the scan starts from the
-	// committed state, and neither stores this pass's rows.
-	convCfg := g1cfg(dp.convDim, 256)
-	convArgs := []KernelArg{Arg(b.mix), Arg(Ly.dnConvW), Arg(Ly.dnWin), Arg(b.conv),
-		gpu.ArgValue(int32(dp.convDim)), gpu.ArgValue(int32(dp.convK)), gpu.ArgValue(int32(M))}
-	if r.dnSpecOn {
-		pMix, pConvM := pend.mix, pM
-		if pM == 0 || r.dnSpecPlantForTest == dnSpecPlantFoldSkipsConv {
-			pMix, pConvM = b.mix, 0
-		}
-		if e := r.launch(r.dnConvRowsSpec, convCfg, append(convArgs, Arg(pMix), gpu.ArgValue(int32(pConvM)))...); e != nil {
-			return e
-		}
-	} else if e := r.launch(r.dnConvRows, convCfg, convArgs...); e != nil {
-		return e
-	}
-	if e := r.launch(r.dnGatesRows, g1cfg(M*dp.nv, 64),
-		Arg(b.bt), Arg(b.at), Arg(Ly.dnDtBias), Arg(Ly.dnNegExpA), Arg(b.headP),
-		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(int32(M)), gpu.ArgValue(Ly.dnBetaScale)); e != nil {
-		return e
-	}
-	if e := r.launch(r.dnNormRows, LaunchConfig{GridX: uint32(dp.nk), GridY: uint32(M), GridZ: 1,
-		BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 2 * 128 * 4},
-		Arg(b.conv), Arg(b.qn), Arg(b.kn),
-		gpu.ArgValue(int32(dp.nk)), gpu.ArgValue(int32(dp.hk)), gpu.ArgValue(int32(dp.keyDim)),
-		gpu.ArgValue(int32(dp.convDim)), gpu.ArgValue(dp.qScale)); e != nil {
-		return e
-	}
-	// For hk == hv == 128 (every released model) the scan holds each state row in registers across the rows (the measured cost
-	// of the generic scan).
-	if e := r.launchRuleRows(r.dnSpecOn, b.qn, b.kn, b.conv, b.headP, Ly.dnState, b.core, M, pend, pM); e != nil {
+	if e := r.deltaNetRecurRows(Ly, M, b, pend, pM); e != nil {
 		return e
 	}
 	gnCfg := LaunchConfig{GridX: uint32(dp.nv), GridY: uint32(M), GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 128 * 4}
@@ -126,6 +93,49 @@ func (r *cudaResident) deltaNetInRows(Ly *cudaLayer, xB, aqB, aScB Buffer, M int
 		if e != nil {
 			return e
 		}
+	}
+	return nil
+}
+
+// deltaNetRecurRows is the recurrence of prefillDeltaNetRows over the M rows of b (b.mix, b.bt, b.at hold the input projections): the
+// conv ring into b.conv, the gates into b.headP, the q/k norms into b.qn/b.kn and the delta rule into b.core.
+func (r *cudaResident) deltaNetRecurRows(Ly *cudaLayer, M int, b, pend dnPrefillBufs, pM int) error {
+	dp := r.dnet
+	// The recurrence, five launches for all M rows. The conv ring and the delta rule walk the rows in order inside
+	// each thread; the gates and both norms are row-independent. Bit-identical to five launches per row.
+	// A speculative verify (recurrent_spec.go) takes the twins: they fold the previous verify's committed rows (pend, pM)
+	// into the window and state first, then the conv reads its window and the pass's earlier rows and the scan starts from the
+	// committed state, and neither stores this pass's rows.
+	convCfg := g1cfg(dp.convDim, 256)
+	convArgs := []KernelArg{Arg(b.mix), Arg(Ly.dnConvW), Arg(Ly.dnWin), Arg(b.conv),
+		gpu.ArgValue(int32(dp.convDim)), gpu.ArgValue(int32(dp.convK)), gpu.ArgValue(int32(M))}
+	if r.dnSpecOn {
+		pMix, pConvM := pend.mix, pM
+		if pM == 0 || r.dnSpecPlantForTest == dnSpecPlantFoldSkipsConv {
+			pMix, pConvM = b.mix, 0
+		}
+		if e := r.launch(r.dnConvRowsSpec, convCfg, append(convArgs, Arg(pMix), gpu.ArgValue(int32(pConvM)))...); e != nil {
+			return e
+		}
+	} else if e := r.launch(r.dnConvRows, convCfg, convArgs...); e != nil {
+		return e
+	}
+	if e := r.launch(r.dnGatesRows, g1cfg(M*dp.nv, 64),
+		Arg(b.bt), Arg(b.at), Arg(Ly.dnDtBias), Arg(Ly.dnNegExpA), Arg(b.headP),
+		gpu.ArgValue(int32(dp.nv)), gpu.ArgValue(int32(M)), gpu.ArgValue(Ly.dnBetaScale)); e != nil {
+		return e
+	}
+	if e := r.launch(r.dnNormRows, LaunchConfig{GridX: uint32(dp.nk), GridY: uint32(M), GridZ: 1,
+		BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 2 * 128 * 4},
+		Arg(b.conv), Arg(b.qn), Arg(b.kn),
+		gpu.ArgValue(int32(dp.nk)), gpu.ArgValue(int32(dp.hk)), gpu.ArgValue(int32(dp.keyDim)),
+		gpu.ArgValue(int32(dp.convDim)), gpu.ArgValue(dp.qScale)); e != nil {
+		return e
+	}
+	// For hk == hv == 128 (every released model) the scan holds each state row in registers across the rows (the measured cost
+	// of the generic scan).
+	if e := r.launchRuleRows(r.dnSpecOn, b.qn, b.kn, b.conv, b.headP, Ly.dnState, b.core, M, pend, pM); e != nil {
+		return e
 	}
 	return nil
 }

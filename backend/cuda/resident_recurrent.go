@@ -280,6 +280,9 @@ type dnetState struct {
 	// q4 is Qwen4-MoE's pipelines, final mixer, hyper-connection state and scratch (qwen4.go), a model whose linear layers are
 	// Gated DeltaNet; nil on every other model.
 	q4 *qwen4Resident
+	// q4Plan is the Qwen4-MoE geometry the batched prefill's scratch is priced from (qwen4Scratch), set when the build plans its
+	// layers, before r.q4 exists; nil on every other model.
+	q4Plan *qwen4ScratchPlan
 	// Gated-DeltaNet mixer (deltanet.ptx, its own module). Loaded only for that family; every other model leaves
 	// these zero and never dispatches them.
 	dnConv, dnGates, dnNorm, dnRule, dnGNorm Pipeline

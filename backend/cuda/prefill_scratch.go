@@ -162,7 +162,7 @@ func (r *cudaResident) PrefillScratchBytes(rows int) int64 {
 			sum += scratchBufBytes(n)
 		}
 	}
-	if n := r.attnSKScratchRows(M); n > 0 {
+	if n := r.attnSKScratchRows(M); n > 0 && r.q4Plan == nil { // a Qwen4-MoE pass attends through QSA (allocScratch)
 		sum += scratchBufBytes(n*r.nH*256) + scratchBufBytes(n*r.nH*2) // skO, skML
 	}
 	if r.sandwich || r.postOnly || r.parallelBlock {
@@ -173,6 +173,9 @@ func (r *cudaResident) PrefillScratchBytes(rows int) int64 {
 	}
 	if r.pleP > 0 {
 		sum += scratchBufBytes(r.nLayers*M*r.pleP) + scratchBufBytes(M*r.pleP)
+	}
+	if r.q4Plan != nil {
+		sum += r.qwen4ScratchBytes(M, M)
 	}
 	return sum
 }

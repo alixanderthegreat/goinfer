@@ -300,6 +300,36 @@ func QSAMMAHeadDim(hd int) bool { return hd == 32 || hd == 64 || hd == 128 || hd
 // QSAMMABlocks is attn_qsa_rows_mma's grid y for tiles tiles: QSAMMAWarps tiles a CTA.
 func QSAMMABlocks(tiles int) int { return (tiles + QSAMMAWarps - 1) / QSAMMAWarps }
 
+// The Qwen4-MoE batched prefill's kernels (qwen4_rows.cu): q4_gemm_f32_rows runs Qwen4GemmThreads threads (Q4G_THREADS, the lanes of
+// gemv_f32_f32's reduction, so it is launched at 256 to match) over Qwen4GemmRowsN weight rows by Qwen4GemmRowsM activation rows a block
+// (Q4G_TN, Q4G_TM); q4_route_rows routes at most Qwen4RouteMaxExperts experts (Q4R_MAX_E). TestQwen4Rows_matchesCuDefines holds them
+// to the .cu.
+const (
+	Qwen4GemmThreads     = 256
+	Qwen4GemmRowsN       = 4
+	Qwen4GemmRowsM       = 8
+	Qwen4RouteMaxExperts = 512
+)
+
+// q4_sgemm_f32, the fast class's f32 GEMM: Qwen4SgemmBM activation rows by Qwen4SgemmBN weight rows a block of Qwen4SgemmThreads
+// threads (Q4S_BM, Q4S_BN, Q4S_THREADS). The prefill gives it the GEMMs of at least Qwen4SgemmMinN weight rows, one block's width.
+const (
+	Qwen4SgemmBM      = 64
+	Qwen4SgemmBN      = 64
+	Qwen4SgemmThreads = 256
+	Qwen4SgemmMinN    = Qwen4SgemmBN
+)
+
+// Qwen4SgemmGrid is q4_sgemm_f32's grid for N weight rows and M activation rows.
+func Qwen4SgemmGrid(N, M int) (x, y uint32) {
+	return uint32((N + Qwen4SgemmBN - 1) / Qwen4SgemmBN), uint32((M + Qwen4SgemmBM - 1) / Qwen4SgemmBM)
+}
+
+// Qwen4GemmGrid is q4_gemm_f32_rows' grid for N weight rows and M activation rows.
+func Qwen4GemmGrid(N, M int) (x, y uint32) {
+	return uint32((N + Qwen4GemmRowsN - 1) / Qwen4GemmRowsN), uint32((M + Qwen4GemmRowsM - 1) / Qwen4GemmRowsM)
+}
+
 // PTXSourceName is the .cu a shipped module is built from, and whether it is the attention-softcap twin, whose kernels take a
 // trailing float attnCap parameter: <k>.ptx, <k>_kv16.ptx (-DKV_F16), <k>_cap.ptx and <k>_kv16_cap.ptx (-DATTN_SOFTCAP) all
 // come from <k>.cu (build_ptx.sh).
