@@ -995,7 +995,11 @@ func (m *Model) generateInto(ctx context.Context, out chan<- int, g *Generation,
 			r.resCost = m.residentCostFor(cost.FromContext(r.ctx), false)
 			r.err = costSpan(r.resCost, cost.FromContext(r.ctx), cost.Prefill, func() (int, error) {
 				var perr error
-				r.logits, perr = m.residentPrefillSeedMarked(r.ctx, r.prompt, acq.Reuse, r.lora != nil, mk)
+				var cold bool
+				r.logits, cold, perr = m.residentPrefillSeedMarked(r.ctx, r.prompt, acq.Reuse, r.lora != nil, mk)
+				if cold { // the reused rows could not be continued from: the turn reports the cold prefill it ran
+					acq.Reuse, acq.SnapRows, acq.Shared = 0, 0, 0
+				}
 				return prefillComputed(len(r.prompt), acq.Reuse), perr
 			})
 			if r.err != nil {

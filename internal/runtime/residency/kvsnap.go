@@ -122,6 +122,27 @@ func (h *Host) RestoreSnapshot(prompt []int, imgs []ImageClaim, adapterID uint64
 	}
 }
 
+// ColdRetry readies the bound slot for prompt's prefill from position 0 after one that continued from reused rows at from failed, under
+// scope sc: the generation's record says it reuses nothing, and every held snapshot that shares at least from leading ids with prompt is
+// dropped, since a restore from it may be what could not be continued from, and a later turn would restore it again. It returns how many it
+// dropped. The caller has forgotten the slot's record before the failed prefill, as every write must.
+func (h *Host) ColdRetry(prompt []int, from int, sc KVScope) int {
+	a := h.KVSlots()
+	a.Acquired(a.Bound(), 0, prompt)
+	st := *h.KVSnaps
+	if st == nil {
+		return 0
+	}
+	n := 0
+	for _, c := range st.Candidates(h.KVRootIn(0, sc.Namespace), prompt) {
+		if c.LCP >= from {
+			st.Drop(c.Entry)
+			n++
+		}
+	}
+	return n
+}
+
 // SnapshotPrompt takes an end-of-prompt snapshot of prompt's full blocks from slot before decode begins.
 func (h *Host) SnapshotPrompt(slot int, prompt []int, adapterID uint64, sc KVScope, acq KVAcquired) {
 	if h.hasRecurrentState() {
