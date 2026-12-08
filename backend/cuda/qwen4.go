@@ -111,8 +111,9 @@ type qwen4Resident struct {
 	maxBlocks, maxSplits, entCap           int
 	sms                                    int
 
-	tok int   // the token whose row was uploaded last
-	ids []int // the sequence's token ids by position, for the n-gram hashes
+	tok   int   // the token whose row was uploaded last
+	ids   []int // the sequence's token ids by position, for the n-gram hashes
+	ngram qwen4NgramState
 
 	rows   *qwen4RowKernels // the batched prefill's pipelines (qwen4_prefill.go); nil when they did not load
 	selTap qwen4SelTap      // a test's view of every block selection and routing (qwen4TapBlocks); nil in production
@@ -565,43 +566,18 @@ func (r *cudaResident) checkQwen4Walk(Ly *cudaLayer, ops []program.Op) error {
 	return nil
 }
 
-// qwen4NgramRows gathers the n-gram block's embedding rows for the token at pos into dst: the hashes of the 2..n-grams ending at the
-// token, each earlier token replaced by EOS when an EOS or the sequence's start lies between, then each head's row of the table.
+// qwen4NgramRows gathers the n-gram block's embedding rows for the token at pos into dst: each head's row of the table
+// (qwen4NgramRowIDs).
 func qwen4NgramRows(dst []float32, ids []int, pos int, p *qwen4Params, w *archparts.Qwen4PLEWeights) error {
-	var shifted [16]int64
-	if p.ngram > len(shifted) {
-		return fmt.Errorf("cuda qwen4: n-gram size %d", p.ngram)
-	}
-	shifted[0] = int64(ids[pos])
-	for s := 1; s < p.ngram; s++ {
-		shifted[s] = int64(p.eos)
-		if pos-s < 0 {
-			continue
-		}
-		cut := false
-		for j := pos - s; j < pos; j++ {
-			cut = cut || ids[j] == p.eos
-		}
-		if !cut {
-			shifted[s] = int64(ids[pos-s])
-		}
+	var buf [64]int64
+	rows, err := qwen4NgramRowIDs(buf[:0], ids, pos, p, w)
+	if err != nil {
+		return err
 	}
 	hd := w.HeadDim
-	for n := 2; n <= p.ngram; n++ {
-		mixed := shifted[0] * w.LayerMultipliers[0]
-		for k := 1; k < n; k++ {
-			mixed ^= shifted[k] * w.LayerMultipliers[k]
-		}
-		for h := range p.perNgram {
-			hi := (n-2)*p.perNgram + h
-			row := mixed % w.HeadVocabSizes[hi]
-			if row < 0 {
-				row += w.HeadVocabSizes[hi]
-			}
-			row += w.HeadOffsets[hi]
-			if e := qwen4TableRow(dst[hi*hd:(hi+1)*hd], w, row); e != nil {
-				return e
-			}
+	for hi, row := range rows {
+		if e := qwen4TableRow(dst[hi*hd:(hi+1)*hd], w, row); e != nil {
+			return e
 		}
 	}
 	return nil

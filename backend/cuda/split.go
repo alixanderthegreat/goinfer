@@ -213,6 +213,9 @@ type splitResident struct {
 	pipelinedPrefills atomic.Int64
 	// pipelineOff runs every prefill range after range, as before the pipeline: a test's comparison.
 	pipelineOff bool
+	// passRowsDense chunks a pipelined prefill at a dense model's per-pass cost (pipelinePassRows) whatever the ranges hold: a test's
+	// comparison.
+	passRowsDense bool
 
 	// capAt places each armed capture tap: its range and its slot among that range's taps (SetBatchedCapture, mtp.go).
 	capAt [][2]int
@@ -507,9 +510,12 @@ func (s *splitResident) PrefillLast(ctx context.Context, embeddings [][]float32,
 		}
 	}()
 
+	for _, p := range s.parts {
+		defer p.qwen4Prefetch(embeddings, startPos)()
+	}
 	w := s.pipelineWidth()
 	if w > 0 {
-		w = pipelineChunk(len(embeddings), w, len(s.parts))
+		w = pipelineChunk(len(embeddings), w, len(s.parts), s.pipelinePassCost())
 	}
 	if w > 0 && len(embeddings) > w {
 		logits, committed, err := s.prefillPipelined(ctx, embeddings, startPos, w)

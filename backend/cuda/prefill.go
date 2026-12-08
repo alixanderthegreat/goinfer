@@ -72,6 +72,7 @@ type prefillProf struct {
 	gemv, attn, glue time.Duration
 	rec              time.Duration // the Gated-DeltaNet recurrence (prefillDeltaNetRows), apart from attention
 	moe              time.Duration // the whole routed-expert FFN of an MoE layer (route, expert DMA, expert GEMVs, fold), which gemv no longer includes
+	ngram            time.Duration // a Qwen4-MoE pass's host gather of its n-gram rows (qwen4GatherRows), inside glue
 }
 
 type profCat int
@@ -233,6 +234,9 @@ func (r *cudaResident) prefillChunked(ctx context.Context, embeddings [][]float3
 // prefillChunkedMarked is prefillChunked that calls at(mark) after the non-final pass that ends at position mark (none with mark <= 0). at runs on the
 // caller's goroutine with no pass in flight, so a snapshot it takes is an executor job ordered after the pass that wrote the rows.
 func (r *cudaResident) prefillChunkedMarked(ctx context.Context, embeddings [][]float32, startPos int, finalTail int, mropePos [][3]int, mark int, at func(pos int)) ([]float32, error) {
+	if !r.part.split() {
+		defer r.qwen4Prefetch(embeddings, startPos)()
+	}
 	return r.prefillChunkedRows(ctx, len(embeddings), func(lo, hi int) [][]float32 { return embeddings[lo:hi] }, startPos, finalTail, mropePos, mark, at)
 }
 

@@ -435,7 +435,7 @@ func TestPipelineBounds(t *testing.T) {
 		{48, 256, 2, 16}, {64, 256, 2, 16}, {128, 256, 2, 32}, {250, 256, 2, 32}, {600, 128, 2, 48},
 		{2304, 256, 2, 128}, {20000, 256, 2, 256}, {10, 256, 2, 16}, {2304, 256, 1, 256}, {1000, 256, 3, 48},
 	} {
-		if got := pipelineChunk(tc.n, tc.w, tc.np); got != tc.want {
+		if got := pipelineChunk(tc.n, tc.w, tc.np, pipelinePassRows); got != tc.want {
 			t.Errorf("pipelineChunk(%d, %d, %d) = %d, want %d", tc.n, tc.w, tc.np, got, tc.want)
 		}
 	}
