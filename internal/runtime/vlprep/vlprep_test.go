@@ -195,3 +195,37 @@ func TestPrefillCut(t *testing.T) {
 		t.Errorf("a failed prefill: err %v, %v", err, log)
 	}
 }
+
+// TestResidentSplicedRows_carryIDs: a Qwen4-MoE resident row is the hidden width and the row's token id (an image row's
+// placeholder's), the image features spliced in; another model's rows stay the hidden width.
+func TestResidentSplicedRows_carryIDs(t *testing.T) {
+	embedN := func(ids []int) []float32 {
+		out := make([]float32, 0, 2*len(ids))
+		for _, id := range ids {
+			out = append(out, float32(id), float32(-id))
+		}
+		return out
+	}
+	ids := []int{7, 9, 9, 3}
+	spans := []ImageSpan{{Pos: 1, Len: 2}}
+	feats := []float32{0.5, 0.25, 0.125, 0.0625}
+	q4 := &darch.Architecture{HiddenDim: 2, Qwen4: &archparts.Qwen4Params{}}
+	rows, err := ResidentSplicedRows(q4, embedN, ids, spans, feats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]float32{{7, -7, 7}, {0.5, 0.25, 9}, {0.125, 0.0625, 9}, {3, -3, 3}}
+	for i := range want {
+		if !slices.Equal(rows[i], want[i]) {
+			t.Errorf("row %d = %v, want %v", i, rows[i], want[i])
+		}
+	}
+	rows, err = ResidentResumeRows(q4, embedN, ids, spans, 3, nil)
+	if err != nil || len(rows) != 1 || !slices.Equal(rows[0], []float32{3, -3, 3}) {
+		t.Errorf("resume from row 3: %v, %v", rows, err)
+	}
+	plain, err := ResidentSplicedRows(&darch.Architecture{HiddenDim: 2}, embedN, ids, spans, feats)
+	if err != nil || len(plain[0]) != 2 {
+		t.Errorf("a model without the id: rows %v, %v", plain, err)
+	}
+}

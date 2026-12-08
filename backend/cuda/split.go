@@ -274,6 +274,14 @@ func (s *splitResident) hybridMRoPEPrefill() bool {
 	if !s.mropePrefillReady() {
 		return false
 	}
+	if q4 := s.parts[0].q4; q4 != nil { // Qwen4-MoE: every range's own pass takes the table (HybridMRoPEPrefill)
+		for _, p := range s.parts {
+			if !p.HybridMRoPEPrefill() {
+				return false
+			}
+		}
+		return true
+	}
 	delta := false
 	for _, p := range s.parts {
 		for l := range p.layers {

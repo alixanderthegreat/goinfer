@@ -468,7 +468,7 @@ func (r *cudaResident) prefillCore(ctx context.Context, embeddings [][]float32, 
 	if e := r.prefillStaticDecline(); e != nil {
 		return nil, nil, e
 	}
-	if e := r.qwen4PassDecline(tail, blocks, mropePos, rows); e != nil {
+	if e := r.qwen4PassDecline(startPos, tail, blocks, mropePos, rows); e != nil {
 		return nil, nil, e
 	}
 	// img: this pass's attention is the image-block kernel's (attn_img_batched, or attn_span_batched in a span pass, which takes

@@ -361,11 +361,12 @@ func (l *qsaLayer) launchIndexer(p qsaPlan, b *qsaCallBufs, launch func(string, 
 		one = 1
 	}
 	launch("qsa_idx_query", adCfg(p.M, 1, 1, g.heads*g.dim, 0), gc.Arg(b.qk), ad(g.ldqk()), gc.Arg(l.qn), gc.Arg(l.invF), ad(g.heads),
-		ad(g.dim), ad(g.rhalf), ad(p.startPos), gc.ArgValue(qsaEps), ad(one), gc.ArgValue(1.0), gc.Arg(b.qo))
+		ad(g.dim), ad(g.rhalf), ad(p.startPos), gc.ArgValue(qsaEps), ad(one), gc.ArgValue(1.0), gc.Arg(b.qo), gc.ArgDevicePtr(0), gc.ArgDevicePtr(0),
+		gc.ArgDevicePtr(0), ad(0), ad(0), ad(0)) // no m-RoPE table: row m rotates at startPos+m
 	if p.bEnd > p.bFirst {
 		launch("qsa_idx_compress", adCfg(p.bEnd-p.bFirst, 1, 1, g.dim, 0), gc.Arg(b.qk), ad(g.ldqk()), ad(g.heads*g.dim), gc.Arg(l.tail),
 			gc.Arg(l.kn), gc.Arg(l.invF), ad(g.dim), ad(g.rhalf), ad(g.block), ad(p.startPos), ad(p.bFirst), gc.ArgValue(qsaEps), ad(one),
-			gc.ArgValue(1.0), gc.Arg(l.keys))
+			gc.ArgValue(1.0), gc.Arg(l.keys), gc.ArgDevicePtr(0), ad(0), ad(0), ad(0), ad(0), ad(0)) // block b at its first position
 	}
 	if p.tailRow0 < p.M {
 		launch("qsa_idx_tail", adCfg(p.M-p.tailRow0, 1, 1, g.dim, 0), gc.Arg(b.qk), ad(g.ldqk()), ad(g.heads*g.dim), ad(g.dim), ad(g.block),

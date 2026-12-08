@@ -55,7 +55,7 @@ func (m *Model) residentMRoPEPrefillDeep(ctx context.Context, r any, ids []int, 
 		}
 		return nil, 0, fmt.Errorf("decoder: the resident DeepStack prefill takes one image and the prompt has %d; using the CPU prefill and upload", len(spans))
 	}
-	rows, err := vlprep.SplicedRows(m.embedN, ids, spans, imageFeats, m.w.Arch.HiddenDim)
+	rows, err := vlprep.ResidentSplicedRows(m.w.Arch, m.embedN, ids, spans, imageFeats)
 	if err != nil {
 		return nil, 0, err
 	}

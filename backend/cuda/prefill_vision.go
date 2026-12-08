@@ -264,10 +264,14 @@ func (r *cudaResident) PrefillMRoPEDeepstackLast(ctx context.Context, embeddings
 // rows (prefillDeltaNetRows) and rotates the full-attention layers by the m-RoPE positions in the model's layout
 // (rope_kv_mrope_batched, mode 1 for Qwen3.5's interleaved one); gated by
 // TestGenerateQwenVL_hybridResidentPrefillMatchesCPU. A hybrid with MoE layers is not claimed (no MoE hybrid image gate
-// exists) and stays on the CPU prefill.
+// exists) and stays on the CPU prefill, except Qwen4-MoE, whose own pass (stepQwen4) rotates its attention and its indexer by the
+// table (TestQwen4VL_residentMatchesCPU).
 func (r *cudaResident) HybridMRoPEPrefill() bool {
 	if !r.mropePrefillReady {
 		return false
+	}
+	if r.q4 != nil {
+		return r.q4.rows != nil
 	}
 	delta := false
 	for l := range r.layers {
