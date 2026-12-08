@@ -11,7 +11,6 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 )
 
@@ -54,7 +53,7 @@ func TestQwen4Split_matchesWhole(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			host, err := decoder.Load(dir, decoder.Options{Backend: "cpu", Quant: "int4"})
+			host, err := qwen4LoadHost(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -62,6 +61,13 @@ func TestQwen4Split_matchesWhole(t *testing.T) {
 			qwen4SplitMatchesWhole(t, host, fx.eos, fx.splits)
 		})
 	}
+}
+
+// qwen4SplitHost is the CPU load (qwen4LoadHost) the whole model and every split are built from.
+type qwen4SplitHost interface {
+	residentModel
+	EmbedResidentForTest(id int) []float32
+	Close() error
 }
 
 // qwen4SplitTrace is one run's every logit row and greedy id, in order.
@@ -78,9 +84,9 @@ type qwen4SplitRunner struct {
 	reset    func()
 }
 
-func qwen4SplitRun(t *testing.T, host *decoder.Model, eos int, r qwen4SplitRunner) qwen4SplitTrace {
+func qwen4SplitRun(t *testing.T, host qwen4SplitHost, eos int, r qwen4SplitRunner) qwen4SplitTrace {
 	t.Helper()
-	_, _, _, _, _, _, vocab := host.Dims()
+	vocab := host.Config().VocabSize
 	tok := func(i int) int {
 		if i == 40 || i == 77 || i == 78 {
 			return eos
@@ -136,7 +142,7 @@ func qwen4WeightsLeased(t *testing.T, r *cudaResident) int64 {
 	return u.ByLine[mem.LineDense] + u.ByLine[mem.LineExperts]
 }
 
-func qwen4SplitMatchesWhole(t *testing.T, host *decoder.Model, eos int, splits [][]int) {
+func qwen4SplitMatchesWhole(t *testing.T, host qwen4SplitHost, eos int, splits [][]int) {
 	nLayers := host.Config().NumLayers
 	var want qwen4SplitTrace
 	var wholeLeased int64

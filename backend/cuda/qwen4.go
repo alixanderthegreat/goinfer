@@ -462,6 +462,13 @@ func (s *buildState) uploadQwen4Layer(r *cudaResident, l int, h *hlayer, L *cuda
 	return nil
 }
 
+// uploadQwen4Final uploads the final mixer on the build that holds the LM head; an earlier split range has none (qwen4Final).
+func (s *buildState) uploadQwen4Final(r *cudaResident) {
+	if s.part.holdsHead(s.m.BackendView().Dims().Layers) {
+		r.q4.final = r.upQwen4HC(s.q4P.final)
+	}
+}
+
 // upQwen4HC uploads one hyper-connection mixer.
 func (r *cudaResident) upQwen4HC(h hostQwen4HC) qwen4HC {
 	out := qwen4HC{norm: r.up32(h.norm), down: r.up32(h.down), up: r.up32(h.up)}

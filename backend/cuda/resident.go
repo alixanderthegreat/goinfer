@@ -1242,7 +1242,7 @@ func (r *cudaResident) launchToken(emb []float32, pos, ropePos int, head bool) e
 		// row (what every other model passes) would silently read the previous token's inputs: refuse by length, here, for every entry point.
 		return fmt.Errorf("cuda: Gemma 4 E-model embedding row has %d floats, want %d (hidden %d + %d layers x PLE width %d)", len(emb), r.embLen, r.hidden, r.nLayers, r.pleP)
 	}
-	return r.launchRow(func() error { return r.uploadEmb(emb) }, pos, ropePos, head)
+	return r.launchRow(r.rowPut(emb), pos, ropePos, head)
 }
 
 // launchRow is launchToken with the token's input row written into r.x by put, queued on r.stream before the layers: an upload
@@ -1297,9 +1297,6 @@ func (r *cudaResident) launchRow(put func() error, pos, ropePos int, head bool) 
 // uploadEmb copies the token's embedding row into r.x as a copy on r.stream: stream order puts it after every launch queued before it
 // (the previous token's, which read r.x) and before every launch after it, with no device synchronization around it.
 func (r *cudaResident) uploadEmb(emb []float32) error {
-	if r.q4 != nil && r.part.lo > 0 {
-		return r.uploadStreams(emb) // a later split range takes the streams, not an embedding row
-	}
 	return gpu.UploadPageableAsync(r.stream, r.x, r.applyInkling2EmbedNorm(r.q4.takeID(emb, r.hidden)))
 }
 

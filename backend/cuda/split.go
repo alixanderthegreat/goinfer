@@ -111,6 +111,33 @@ func (r *cudaResident) forwardHiddenAt(input []float32, pos, ropePos int) ([]flo
 	return out, err
 }
 
+// rowPut is the put launchRow takes for a token's input row: the embedding row into r.x (uploadEmb), or on a Qwen4-MoE range past
+// the first, the four streams and the token id the range before handed on (uploadStreams).
+func (r *cudaResident) rowPut(row []float32) func() error {
+	if r.q4 != nil && r.part.lo > 0 {
+		return func() error { return r.uploadStreams(row) }
+	}
+	return func() error { return r.uploadEmb(row) }
+}
+
+// rangeAttnWidths is sizeAttnScratch's widest softmax layer (the attention width, the KV width and the head dim) as this build's
+// layers give it, or on a split range that holds only recurrent layers (a zero width), the model's softmax layers' widths, so the
+// shared scratch is the whole model's.
+func (s *buildState) rangeAttnWidths(maxQDim, maxKVDim, maxHd int) (int, int, int) {
+	if maxQDim > 0 || !s.part.split() {
+		return maxQDim, maxKVDim, maxHd
+	}
+	bv := s.m.BackendView()
+	for ml := range bv.Dims().Layers {
+		if x, _, ok := cudaMixerOf(s.m.Program().Layers[ml]); !ok || x != decoder.MixerAttention {
+			continue
+		}
+		hd := bv.Layer(ml).HeadDim()
+		maxQDim, maxKVDim, maxHd = max(maxQDim, s.nH*hd), max(maxKVDim, bv.Layer(ml).KVHeads()*hd), max(maxHd, hd)
+	}
+	return maxQDim, maxKVDim, maxHd
+}
+
 // splitPlan reads GOINFER_CUDA_SPLIT: the number of layers on each device, in device order, comma separated ("33,32"), or
 // "even" for an equal share over every visible device. "" or "off" is no split.
 func splitPlan(spec string, nLayers int) ([]layerPart, error) {
