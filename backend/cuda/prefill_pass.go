@@ -56,6 +56,7 @@ type prefillPass struct {
 	gOb, uOb            Buffer
 	dqB, dScB           Buffer
 	dnB                 dnPrefillBufs
+	q4                  qwen4PassBufs // a Qwen4-MoE pass's rows (allocQwen4)
 	sbB                 Buffer
 	residMN             uint32
 	dsBufs              []Buffer // DeepStack sets of this pass's image rows, one per layer that gets one
@@ -121,7 +122,7 @@ func (p *prefillPass) allocScratch() error {
 	p.aqB, p.aScB = p.ai(M*hidden/4), p.af(M*r.actScaleLen(hidden))
 	p.qBb, p.kBb, p.vBb = p.af(M*maxQDim), p.af(M*maxKvDim), p.af(M*maxKvDim)
 	p.cctxB = p.af(M * maxQDim)
-	if p.skRows = r.attnSKScratchRows(M); p.skRows > 0 {
+	if p.skRows = r.attnSKScratchRows(M); p.skRows > 0 && r.q4 == nil {
 		p.skO, p.skML = p.af(p.skRows*r.nH*256), p.af(p.skRows*r.nH*2)
 	}
 	if p.rows != nil {
@@ -131,7 +132,7 @@ func (p *prefillPass) allocScratch() error {
 		}
 	}
 	// The row-batched exact attention's scores and inverses, for a pass with a layer past attn_batched's bound.
-	if p.rows == nil {
+	if p.rows == nil && r.q4 == nil {
 		if p.psStride, p.psRows = r.prefillSplitKVPlan(M, p.startPos+M, p.psFused, p.blocks); p.psStride > 0 {
 			p.psScB, p.psInvB = p.af(p.psRows*r.nH*p.psStride), p.af(p.psRows*r.nH)
 		}
@@ -167,6 +168,9 @@ func (p *prefillPass) allocScratch() error {
 	if r.w16 {
 		p.xFB = p.af(M * hidden)
 		p.dnB.xF = p.xFB
+	}
+	if r.q4 != nil {
+		p.allocQwen4()
 	}
 	p.residMN = uint32((M*hidden + 255) / 256)
 	return nil
@@ -217,6 +221,11 @@ func (p *prefillPass) uploadInputs() error {
 		}
 	}
 
+	if r.q4 != nil {
+		if e := p.qwen4Inputs(); e != nil {
+			return e
+		}
+	}
 	// Upload the M embeddings contiguously as xB[M, hidden] (already FeatEmbedScale-scaled by the
 	// caller, exactly as Forward/ForwardNoLogits receive them).
 	if cap(r.xhostBuf) < M*hidden {
@@ -299,6 +308,8 @@ func (p *prefillPass) layer(l int) error {
 			e = p.stepMoE(l, Ly)
 		case pstepDenseFFN:
 			e = p.stepDenseFFN(l, Ly, g)
+		case pstepQwen4:
+			e = p.stepQwen4(l, Ly, g)
 		}
 		if e != nil {
 			return e
@@ -489,44 +500,11 @@ func (p *prefillPass) attnIn(Ly *cudaLayer, g *prefillLayerGeom, aw *program.Att
 
 // ordAttn is an ordinary pass's rope, KV store and attention over rows [0, M) at startPos in the bound slot's tables.
 func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPos, M, tail int) error {
-	r, blocks, mropePos, img, qBb, kBb, vBb, cctxB, psScB, psInvB, psStride, psRows, imgBlk, rposT, rposH, rposW := p.r, p.blocks, p.mropePos, p.img, p.qBb, p.kBb, p.vBb, p.cctxB, p.psScB, p.psInvB, p.psStride, p.psRows, p.imgBlk, p.rposT, p.rposH, p.rposW
-	hd, nKV, rhalf, ropeNKV, ropeN := g.hd, g.nKV, g.rhalf, g.ropeNKV, g.ropeN
-	// rope + kv-store (glue): token m at absolute position startPos+m; rotates q/k, writes K/V. Its own timer: a
-	// step times the chunk's attention inside its own attnCat span.
-	t := r.profTic()
-	ropeCfg := LaunchConfig{GridX: uint32((ropeN + 255) / 256), GridY: uint32(M), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
-	ropeArgs := []gpu.KernelArg{
-		Arg(qBb), Arg(kBb), Arg(vBb), Arg(Ly.invF), Arg(r.kvK(l)), Arg(r.kvV(l)), Arg(r.kvT(l)),
-		gpu.ArgValue(int32(r.nH)), gpu.ArgValue(int32(ropeNKV)), gpu.ArgValue(int32(hd)),
-		gpu.ArgValue(int32(startPos)), gpu.ArgValue(int32(rhalf)), gpu.ArgValue(int32(M)),
-		gpu.ArgValue(Ly.mscale),
+	r, blocks, img, qBb, cctxB, psScB, psInvB, psStride, psRows, imgBlk := p.r, p.blocks, p.img, p.qBb, p.cctxB, p.psScB, p.psInvB, p.psStride, p.psRows, p.imgBlk
+	hd, nKV := g.hd, g.nKV
+	if e := p.ropeStore(l, Ly, g, startPos, M); e != nil {
+		return e
 	}
-	var ropeErr error
-	if mropePos != nil {
-		mropeArgs := append(append([]gpu.KernelArg{}, ropeArgs...),
-			Arg(rposT), Arg(rposH), Arg(rposW), gpu.ArgValue(r.mropeSec0), gpu.ArgValue(r.mropeSec1))
-		if r.mropeTakesMode { // rope_kv_mrope_batched takes the layout mode; the pairwise twin has no such argument
-			mropeArgs = append(mropeArgs, gpu.ArgValue(r.mropeMode))
-		}
-		ropeErr = r.launch(r.bRopeKVMRoPE, ropeCfg, mropeArgs...)
-	} else {
-		// qTempRows (Ministral 3, FeatAttnTemp): this launch covers M rows at different positions, so each row's post-RoPE query
-		// scale comes from a host-built table using launchToken's own float64 expression, which keeps a batched row
-		// bit-identical to decode. Not carried into the m-RoPE branch above: rope_kv_mrope_batched has no attention temperature,
-		// and no family needs both.
-		qTemp, qe := r.attnTempRows(startPos, M)
-		if qe != nil {
-			return qe
-		}
-		ropeErr = r.launch(r.bRopeKV, ropeCfg, append(append([]gpu.KernelArg{}, ropeArgs...), qTemp)...)
-	}
-	if ropeErr == nil && !(r.kv8PlantForTest == 2 && mropePos != nil) {
-		ropeErr = r.kvStore8(l, kBb, vBb, ropeNKV, hd, startPos, M)
-	}
-	if ropeErr != nil {
-		return ropeErr
-	}
-	r.profToc(glueCat, t)
 	// causal + per-row sliding-window attention; block 128 matches the M=1 attention reduce.
 	maxNWin := startPos + M
 	if Ly.window > 0 && int(Ly.window) < maxNWin {
@@ -537,7 +515,7 @@ func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPo
 		// under-sizes the launch it covers.
 		maxNWin = launchgeom.ImgBlocksMaxNWin(maxNWin, int(Ly.window), blocks)
 	}
-	t = r.profTic()
+	t := r.profTic()
 	// L2: the fused kernel when it serves this (hd, M), else attn_batched (see useAttnFused for the selection rule). The
 	// argument list is identical for all of them, so it is built once; the launches differ only in pipeline, grid and shared
 	// memory. Each names its pipeline field directly (see useAttnFused for why a local variable will not do).
@@ -649,6 +627,50 @@ func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPo
 		return attnErr
 	}
 	r.profToc(attnCat, t)
+	return nil
+}
+
+// ropeStore is ordAttn's rope and KV store: row m at absolute position startPos+m (or its m-RoPE triple) rotates its q and k in
+// qBb/kBb and writes its K and V into layer l's cache.
+func (p *prefillPass) ropeStore(l int, Ly *cudaLayer, g *prefillLayerGeom, startPos, M int) error {
+	r, mropePos, qBb, kBb, vBb, rposT, rposH, rposW := p.r, p.mropePos, p.qBb, p.kBb, p.vBb, p.rposT, p.rposH, p.rposW
+	hd, rhalf, ropeNKV, ropeN := g.hd, g.rhalf, g.ropeNKV, g.ropeN
+	// rope + kv-store (glue): token m at absolute position startPos+m; rotates q/k, writes K/V. Its own timer: a
+	// step times the chunk's attention inside its own attnCat span.
+	t := r.profTic()
+	ropeCfg := LaunchConfig{GridX: uint32((ropeN + 255) / 256), GridY: uint32(M), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
+	ropeArgs := []gpu.KernelArg{
+		Arg(qBb), Arg(kBb), Arg(vBb), Arg(Ly.invF), Arg(r.kvK(l)), Arg(r.kvV(l)), Arg(r.kvT(l)),
+		gpu.ArgValue(int32(r.nH)), gpu.ArgValue(int32(ropeNKV)), gpu.ArgValue(int32(hd)),
+		gpu.ArgValue(int32(startPos)), gpu.ArgValue(int32(rhalf)), gpu.ArgValue(int32(M)),
+		gpu.ArgValue(Ly.mscale),
+	}
+	var ropeErr error
+	if mropePos != nil {
+		mropeArgs := append(append([]gpu.KernelArg{}, ropeArgs...),
+			Arg(rposT), Arg(rposH), Arg(rposW), gpu.ArgValue(r.mropeSec0), gpu.ArgValue(r.mropeSec1))
+		if r.mropeTakesMode { // rope_kv_mrope_batched takes the layout mode; the pairwise twin has no such argument
+			mropeArgs = append(mropeArgs, gpu.ArgValue(r.mropeMode))
+		}
+		ropeErr = r.launch(r.bRopeKVMRoPE, ropeCfg, mropeArgs...)
+	} else {
+		// qTempRows (Ministral 3, FeatAttnTemp): this launch covers M rows at different positions, so each row's post-RoPE query
+		// scale comes from a host-built table using launchToken's own float64 expression, which keeps a batched row
+		// bit-identical to decode. Not carried into the m-RoPE branch above: rope_kv_mrope_batched has no attention temperature,
+		// and no family needs both.
+		qTemp, qe := r.attnTempRows(startPos, M)
+		if qe != nil {
+			return qe
+		}
+		ropeErr = r.launch(r.bRopeKV, ropeCfg, append(append([]gpu.KernelArg{}, ropeArgs...), qTemp)...)
+	}
+	if ropeErr == nil && !(r.kv8PlantForTest == 2 && mropePos != nil) {
+		ropeErr = r.kvStore8(l, kBb, vBb, ropeNKV, hd, startPos, M)
+	}
+	if ropeErr != nil {
+		return ropeErr
+	}
+	r.profToc(glueCat, t)
 	return nil
 }
 
@@ -874,6 +896,9 @@ func (p *prefillPass) tailAllLogits() error {
 // tailLastRow ends a tailLastLogits or tailHiddenLast pass: the last row's logits, or its post-final-norm hidden state.
 func (p *prefillPass) tailLastRow() error {
 	r, M, hidden, tail, rows, xB := p.r, p.M, p.hidden, p.tail, p.rows, p.xB
+	if r.q4 != nil {
+		return p.qwen4TailLastRow()
+	}
 	p.outs = make([][]float32, M)
 	// tailLastLogits / tailHiddenLast: only the last row's output is used, so batching the head would compute M-1 rows
 	// nobody reads.

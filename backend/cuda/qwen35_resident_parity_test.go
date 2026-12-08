@@ -1367,3 +1367,244 @@ func qwen4RelayoutMicroCUDA(src, dst string) error {
 	file = append(append(file, h...), body...)
 	return os.WriteFile(filepath.Join(dst, "model.safetensors"), file, 0o644)
 }
+
+// TestQwen4Prefill_matchesSequential holds the Qwen4-MoE batched prefill (pstepQwen4) to the sequential one on the same resident:
+// ForwardNoLogits row by row, then Forward for the prompt's last row. Both tiny fixtures at int4 as configured (indexer budgets of two
+// and three blocks of four, so the sparse attention and the block selection run from the twelfth position on), prompts of 5, 40 and
+// 150 tokens with the end-of-sequence id inside (the n-gram history restarts), passes of at most 64 rows (the 150-token prompt crosses
+// three, so the indexer tail and keys, the n-gram ring, the DeltaNet state and the token history carry between passes), then 24
+// greedy tokens decoded after it.
+//
+//   - exact (GOINFER_CUDA_FAST_PREFILL=0): every row's block selection and routed experts in every layer equal the sequential path's,
+//     and the prompt's last logits, the decoded tokens' logits and the state the prefill leaves (each DeltaNet window and state, KV
+//     rows, indexer keys and tail, n-gram ring) are its bits.
+//   - fast (GOINFER_CUDA_FAST_PREFILL_FLOOR=0: the tensor-core GEMMs and attn_qsa_rows_mma at every length): the selections, the
+//     greedy tokens and the argmax of the prompt's last logits equal the sequential path's, and every logit row compared holds
+//     cosine >= qwen4FastMinCos.
+func TestQwen4Prefill_matchesSequential(t *testing.T) {
+	requireCUDADevice(t)
+	for _, fx := range []struct {
+		name  string
+		eos   int
+		micro bool
+	}{{"qwen4-moe-tiny", 2, false}, {"qwen4_moe-tiny", 255, true}} {
+		for _, arm := range []struct {
+			name  string
+			knobs decoder.Knobs
+			exact bool
+		}{
+			{"exact", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0", "GOINFER_PREFILL_CHUNK": "64"}, true},
+			{"fast", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL_FLOOR": "0", "GOINFER_PREFILL_CHUNK": "64"}, false},
+		} {
+			t.Run(fx.name+"/"+arm.name, func(t *testing.T) {
+				src := "../../decoder/testdata/" + fx.name
+				if _, err := os.Stat(src + "/model.safetensors"); err != nil {
+					t.Skipf("no qwen4_moe fixture at %s: %v", src, err)
+				}
+				dir := t.TempDir()
+				var err error
+				if fx.micro {
+					err = qwen4RelayoutMicroCUDA(src, dir)
+				} else {
+					err = os.CopyFS(dir, os.DirFS(src))
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 512, Knobs: &arm.knobs})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer m.Close()
+				r := mustResident(t, m)
+				if batched, why := r.PrefillPath(); !batched {
+					t.Fatalf("PrefillPath = sequential: %s", why)
+				}
+				for _, n := range []int{5, 40, 150} {
+					qwen4PrefillAgainstSequential(t, m, r, fx.eos, n, arm.exact)
+				}
+			})
+		}
+	}
+}
+
+const qwen4FastMinCos = 0.9999
+
+// qwen4Run is one prompt's prefill and greedy continuation: the selections every row made, the prompt's last logits, the state the
+// prefill left, and the decoded tokens with their logits.
+type qwen4Run struct {
+	sel    map[[3]int][]uint32 // (layer, position, 1 for blocks or 0 for experts) -> ids
+	last   []float32
+	state  [][]float32
+	ids    []int
+	logits [][]float32
+}
+
+func qwen4PrefillAgainstSequential(t *testing.T, m *decoder.Model, r *cudaResident, eos, n int, exact bool) {
+	t.Helper()
+	_, _, _, _, _, _, vocab := m.Dims()
+	embs := make([][]float32, n)
+	for i := range embs {
+		id := (i*131 + 7) % vocab
+		if i%37 == 20 {
+			id = eos
+		}
+		embs[i] = m.EmbedResidentForTest(id)
+	}
+	const decode = 24
+	run := func(batched bool) qwen4Run {
+		out := qwen4Run{sel: map[[3]int][]uint32{}}
+		r.q4.selTap = func(l, pos int, blocks bool, ids []uint32) {
+			if pos < n {
+				out.sel[[3]int{l, pos, boolInt(blocks)}] = slices.Clone(ids)
+			}
+		}
+		defer func() { r.q4.selTap = nil }()
+		r.Reset()
+		if batched {
+			l, err := r.PrefillLast(context.Background(), embs, 0)
+			if err != nil {
+				t.Fatalf("n=%d: batched prefill: %v", n, err)
+			}
+			out.last = slices.Clone(l)
+		} else {
+			for i := range n - 1 {
+				if err := r.ForwardNoLogits(embs[i], i); err != nil {
+					t.Fatalf("n=%d: sequential prefill[%d]: %v", n, i, err)
+				}
+			}
+			l, err := r.Forward(embs[n-1], n-1)
+			if err != nil {
+				t.Fatalf("n=%d: sequential prefill[%d]: %v", n, n-1, err)
+			}
+			out.last = slices.Clone(l)
+		}
+		out.state = qwen4StateForTest(t, r, n)
+		cur := out.last
+		for j := range decode {
+			id := argmaxF32(cur)
+			out.ids = append(out.ids, id)
+			l, err := r.Forward(m.EmbedResidentForTest(id), n+j)
+			if err != nil {
+				t.Fatalf("n=%d: decode[%d]: %v", n, j, err)
+			}
+			cur = slices.Clone(l)
+			out.logits = append(out.logits, cur)
+		}
+		return out
+	}
+	ref, got := run(false), run(true)
+	selDiff := 0
+	for k, v := range ref.sel {
+		if !slices.Equal(v, got.sel[k]) {
+			if selDiff == 0 {
+				t.Logf("n=%d: first selection that differs: layer %d position %d blocks %v: sequential %v, batched %v", n, k[0], k[1], k[2] == 1, v, got.sel[k])
+			}
+			selDiff++
+		}
+	}
+	if len(got.sel) != len(ref.sel) {
+		t.Errorf("n=%d: the batched prefill reported %d selections, the sequential one %d", n, len(got.sel), len(ref.sel))
+	}
+	worst, bits := 1.0, 0
+	for i, pair := range append([][2][]float32{{ref.last, got.last}}, func() (ps [][2][]float32) {
+		for j := range ref.logits {
+			ps = append(ps, [2][]float32{ref.logits[j], got.logits[j]})
+		}
+		return ps
+	}()...) {
+		cos, _ := cosF32(pair[0], pair[1])
+		worst = min(worst, cos)
+		for k := range pair[0] {
+			bits += boolInt(math.Float32bits(pair[0][k]) != math.Float32bits(pair[1][k]))
+		}
+		if i == 0 && argmaxF32(pair[0]) != argmaxF32(pair[1]) {
+			t.Errorf("n=%d: the prompt's last argmax: sequential %d, batched %d", n, argmaxF32(pair[0]), argmaxF32(pair[1]))
+		}
+	}
+	stateBits, stateCos := 0, 1.0
+	for i := range ref.state {
+		c, _ := cosF32(ref.state[i], got.state[i])
+		if !math.IsNaN(c) {
+			stateCos = min(stateCos, c)
+		}
+		for k := range ref.state[i] {
+			stateBits += boolInt(math.Float32bits(ref.state[i][k]) != math.Float32bits(got.state[i][k]))
+		}
+	}
+	lastCos, _ := cosF32(ref.last, got.last)
+	t.Logf("n=%d: %d selections, %d differ; the prompt's last logits cosine %.9f; logits worst cosine %.9f, %d not bit-equal; state %d values not bit-equal (worst cosine %.9f); greedy equal %v (first differs at %d)",
+		n, len(ref.sel), selDiff, lastCos, worst, bits, stateBits, stateCos, slices.Equal(ref.ids, got.ids), firstDiff(ref.ids, got.ids))
+	if selDiff > 0 {
+		t.Errorf("n=%d: %d block selections or routings differ from the sequential path's", n, selDiff)
+	}
+	if !slices.Equal(ref.ids, got.ids) {
+		t.Errorf("n=%d: greedy tokens after the batched prefill %v, after the sequential one %v", n, got.ids, ref.ids)
+	}
+	if exact && (bits > 0 || stateBits > 0) {
+		t.Errorf("n=%d: exact: %d logits and %d state values differ from the sequential path's bits", n, bits, stateBits)
+	}
+	if !exact && worst < qwen4FastMinCos {
+		t.Errorf("n=%d: fast: worst logit cosine %.9f < %g", n, worst, qwen4FastMinCos)
+	}
+}
+
+// qwen4StateForTest reads what a prefill of n rows leaves for decode: each DeltaNet layer's window and state, each QSA layer's KV rows,
+// complete indexer keys and tail, and each n-gram block's ring.
+func qwen4StateForTest(t *testing.T, r *cudaResident, n int) [][]float32 {
+	t.Helper()
+	var out [][]float32
+	err := r.do(func() error {
+		if e := r.stream.Sync(); e != nil {
+			return e
+		}
+		dl := func(b gpu.Buffer, words int) error {
+			v := make([]float32, words)
+			if e := gpu.Download(b.At(0), v); e != nil {
+				return e
+			}
+			out = append(out, v)
+			return nil
+		}
+		for l := range r.layers {
+			Ly := &r.layers[l]
+			ql := Ly.q4
+			var e error
+			switch {
+			case ql.linear:
+				if e = dl(Ly.dnWin, Ly.dnWin.Len()); e == nil {
+					e = dl(Ly.dnState, Ly.dnState.Len())
+				}
+			default:
+				// The tail's live slots only: a pass writes the unfinished block's positions, and a block it completes goes to keys.
+				if e = dl(ql.keys, n/ql.cr*ql.idxHD); e == nil {
+					if e = dl(ql.tail, ql.tailFloats); e == nil {
+						tail := out[len(out)-1]
+						live := make([]float32, 0, ql.tailFloats)
+						for pos := n / ql.cr * ql.cr; pos < n; pos++ {
+							live = append(live, tail[pos%ql.cr*ql.idxHD:(pos%ql.cr+1)*ql.idxHD]...)
+						}
+						out[len(out)-1] = live
+					}
+				}
+			}
+			if e == nil && ql.ple != nil {
+				e = dl(ql.ple.ring, ql.ple.ringFloats)
+			}
+			if e != nil {
+				return e
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for l := range r.layers {
+		if !r.layers[l].q4.linear {
+			k, v := r.readKVForTest(l, n)
+			out = append(out, k, v)
+		}
+	}
+	return out
+}

@@ -533,6 +533,12 @@ var qsaKV16PTX []byte
 //go:embed testdata/qwen4.ptx
 var qwen4PTX []byte
 
+// qwen4RowsPTX: the Qwen4-MoE batched prefill's row twins of qwen4.cu, gemv_f32_f32, moe_route and the gated shared-expert combine
+// (qwen4_rows.cu). It reads no KV cache, so it has no twin.
+//
+//go:embed testdata/qwen4_rows.ptx
+var qwen4RowsPTX []byte
+
 // nativeMoEPTX: the slot-indexed expert GEMVs over GGUF native low-bit blocks (Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS/XS/S), with f32
 // activations and the per-expert output scale; their lookup tables are a blob internal/nativetab builds from aikit (native_experts.go).
 //

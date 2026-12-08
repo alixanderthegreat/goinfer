@@ -28,7 +28,7 @@ var lintedKernels = []string{
 	"layernorm_quant.cu", "gelu_quant.cu", "mla.cu", "topk.cu", "gumbel.cu", "decode_fa.cu", "fused_qkv_rows.cu", "fused_gu_rows.cu",
 	"actgroup.cu", "tower_base.cu", "tower_attn_seg.cu", "moe_fold.cu", "moe_rows.cu", "audio_encoder.cu", "mamba.cu", "nongated_act.cu", "prefill_splitkv.cu", "kv8_store.cu",
 	"prefill_g32.cu", "gemm_q4k_tc80.cu", "inkling2.cu", "w4perm.cu", "gemv_bf16.cu", "gemv_bf16_rows.cu", "gemm_bf16_tc80.cu",
-	"attn_fused_sk.cu", "qsa.cu", "native_moe.cu", "shortconv.cu", "qwen4.cu",
+	"attn_fused_sk.cu", "qsa.cu", "native_moe.cu", "shortconv.cu", "qwen4.cu", "qwen4_rows.cu",
 }
 
 // fmaLintExempt lists embedded PTX deliberately outside the lint, with the reason. Anything else

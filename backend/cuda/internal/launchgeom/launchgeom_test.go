@@ -185,3 +185,21 @@ func TestQSA_matchesCuDefines(t *testing.T) {
 		}
 	}
 }
+
+// TestQwen4Rows_matchesCuDefines holds the Qwen4-MoE prefill constants to qwen4_rows.cu's defines.
+func TestQwen4Rows_matchesCuDefines(t *testing.T) {
+	b, err := os.ReadFile("../../qwen4_rows.cu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]int{"Q4G_THREADS": Qwen4GemmThreads, "Q4G_TN": Qwen4GemmRowsN, "Q4G_TM": Qwen4GemmRowsM,
+		"Q4R_MAX_E": Qwen4RouteMaxExperts} {
+		m := regexp.MustCompile(`(?m)^#define ` + name + ` +(\d+)\b`).FindSubmatch(b)
+		if m == nil {
+			t.Fatalf("qwen4_rows.cu has no #define %s", name)
+		}
+		if got, _ := strconv.Atoi(string(m[1])); got != want {
+			t.Errorf("qwen4_rows.cu defines %s %d; launchgeom has %d", name, got, want)
+		}
+	}
+}
