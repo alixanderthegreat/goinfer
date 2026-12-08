@@ -14,9 +14,11 @@ import (
 // snapshot's last row: the token history the n-gram hashes read, and per layer the QSA indexer's compressed keys of the complete blocks,
 // its tail of the unfinished block's raw keys, and the n-gram block's conv ring. A snapshot of a Qwen4-MoE resident carries one, and a
 // restore puts it back with the rows, so the slot continues at the snapshot's end as the sequence that wrote it would. It is ordinary
-// host memory, read only after it is taken; the garbage collector frees it with the snapshot.
+// host memory, read only after it is taken; the garbage collector frees it with the snapshot. An image turn's snapshot also carries
+// the m-RoPE triples of its blocks' first rows (blk, qwen4Resident.blkRope's), which a key compressed after the restore rotates at.
 type qwen4Snap struct {
 	ids    []int
+	blk    []int32
 	layers []qwen4SnapLayer
 }
 
@@ -43,7 +45,7 @@ func (r *cudaResident) qwen4SnapBytes(end int) int64 {
 		}
 		floats += qwen4TailFloats(ql) + qwen4RingFloats(ql)
 	}
-	return int64(floats)*4 + int64(end)*8
+	return int64(floats)*4 + int64(end)*8 + int64(3*((end+r.q4.p.cr-1)/r.q4.p.cr))*4
 }
 
 // qwen4SnapDecline refuses a snapshot to end of a Qwen4-MoE resident whose state is not the state after position end-1: its token
@@ -62,7 +64,7 @@ func (r *cudaResident) snapshotQwen4(end int) (*qwen4Snap, error) {
 	if q == nil {
 		return nil, nil
 	}
-	s := &qwen4Snap{ids: slices.Clone(q.ids[:end])}
+	s := &qwen4Snap{ids: slices.Clone(q.ids[:end]), blk: slices.Clone(q.blkHost[:3*min(q.blkN, (end+q.p.cr-1)/q.p.cr)])}
 	for l := range r.layers {
 		ql := r.layers[l].q4
 		if ql == nil {
@@ -139,6 +141,16 @@ func (r *cudaResident) restoreQwen4(s *qwen4Snap) error {
 			}
 		}
 	}
+	if len(s.blk) > len(q.blkHost) {
+		return fmt.Errorf("cuda: RestoreKV: the snapshot's %d m-RoPE block rows do not fit the resident's %d", len(s.blk)/3, len(q.blkHost)/3)
+	}
+	copy(q.blkHost, s.blk)
+	if len(s.blk) > 0 {
+		if err := gpu.Upload(q.blkRope, s.blk); err != nil {
+			return err
+		}
+	}
+	q.blkN = len(s.blk) / 3
 	q.ids = append(q.ids[:0], s.ids...)
 	return nil
 }

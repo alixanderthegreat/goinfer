@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"math"
@@ -416,7 +417,13 @@ func TestQwen4Snapshot_restoreContinuesAsCold(t *testing.T) {
 // handlers run on it end to end.
 func qwen4SnapServeCheckpoint(t *testing.T) string {
 	t.Helper()
-	const src = "../../decoder/testdata/qwen4_moe-tiny"
+	return qwen4SnapServeCheckpointOf(t, "../../decoder/testdata/qwen4_moe-tiny", false)
+}
+
+// qwen4SnapServeCheckpointOf is qwen4SnapServeCheckpoint of the micro checkpoint at src; vision also places <|vision_start|>,
+// <|vision_end|>, <|image_pad|> and <|video_pad|> at the ids the image fixture's config names (248 to 251).
+func qwen4SnapServeCheckpointOf(t *testing.T, src string, vision bool) string {
+	t.Helper()
 	if _, err := os.Stat(src + "/model.safetensors"); err != nil {
 		t.Skipf("no qwen4_moe fixture at %s: %v", src, err)
 	}
@@ -447,6 +454,15 @@ func qwen4SnapServeCheckpoint(t *testing.T) string {
 		added = append(added, map[string]any{"id": vocab[s], "content": s, "special": true})
 	}
 	vocab["hi"] = len(vocab) // one merge: a vocabulary with none loads decode-only
+	if vision {
+		for k := 0; len(vocab) < 248; k++ {
+			vocab[string(rune('A'+k%26))+string(rune('a'+k/26))] = len(vocab)
+		}
+		for _, s := range []string{"<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>"} {
+			vocab[s] = len(vocab)
+			added = append(added, map[string]any{"id": vocab[s], "content": s, "special": true})
+		}
+	}
 	tok, _ := json.Marshal(map[string]any{
 		"model":         map[string]any{"type": "BPE", "vocab": vocab, "merges": []string{"h i"}},
 		"pre_tokenizer": map[string]any{"type": "ByteLevel", "add_prefix_space": false},
@@ -483,10 +499,10 @@ type qwen4SnapServer struct {
 	close func()
 }
 
-func newQwen4SnapServer(t *testing.T, dir string) *qwen4SnapServer {
+func newQwen4SnapServer(t *testing.T, dir string, extra ...string) *qwen4SnapServer {
 	t.Helper()
-	h, closer, err := serveapp.NewHandler([]string{"-model", "tiny=" + dir, "-backend", "cuda", "-quant", "int4", "-ctx", "4096",
-		"-kv-sessions", "1", "-kv-host-bytes", "256M", "-log-requests"})
+	h, closer, err := serveapp.NewHandler(append([]string{"-model", "tiny=" + dir, "-backend", "cuda", "-quant", "int4", "-ctx", "4096",
+		"-kv-sessions", "1", "-kv-host-bytes", "256M", "-log-requests"}, extra...))
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
 	}
@@ -608,5 +624,84 @@ func TestServe_qwen4SnapshotRestoreAfterOtherConversations(t *testing.T) {
 		t.Errorf("A's second turn after the restore %q differs from a fresh server's %q", got.text, want.text)
 	case got.hostReuse == 0:
 		t.Errorf("A's second turn restored nothing from host memory: the snapshot was declined or re-prefilled cold, so the restore is untested")
+	}
+}
+
+// TestServe_qwen4ImageSnapshotRestore is TestServe_qwen4SnapshotRestoreAfterOtherConversations with image turns, on the micro image
+// checkpoint served with -vision: a conversation's next turn, after other conversations used the one slot, restores its snapshot and
+// answers byte for byte what a fresh server answers. An image conversation returning after a text one, and a text conversation
+// returning right after an image one: the slot's m-RoPE block table (the triples the QSA indexer's keys rotate at) must be the
+// returning conversation's after the restore, not the image conversation's.
+func TestServe_qwen4ImageSnapshotRestore(t *testing.T) {
+	requireCUDADevice(t)
+	dir := qwen4SnapServeCheckpointOf(t, qwen4VLSrc, true)
+	png, err := os.ReadFile(qwen4VLSrc + "/image.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var long strings.Builder
+	for i := 0; long.Len() < 2400; i++ {
+		long.WriteString([]string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"}[(i*5+i/3)%8])
+		long.WriteString([]string{" ", ", ", ". ", "\n"}[i%4])
+	}
+	user := func(s string) any { return map[string]any{"role": "user", "content": s} }
+	asst := func(s string) any { return map[string]any{"role": "assistant", "content": s} }
+	image := func(s string) any {
+		return map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)}},
+			map[string]any{"type": "text", "text": s}}}
+	}
+	server := func() *qwen4SnapServer { return newQwen4SnapServer(t, dir, "-vision", dir, "-vision-device", "cpu") }
+	imageConv := []any{image("What is this? " + long.String()), asst("Noted."), user("Describe it.")}
+	textConv := []any{user(long.String()), asst("Noted."), user("What is the first word?")}
+	var b strings.Builder
+	for b.Len() < 846 {
+		b.WriteString("Summarize this line of text for me please. ")
+	}
+	for _, tc := range []struct {
+		name          string
+		conv, between []any
+		restores      bool // an image prompt is not served from a host snapshot: its turn re-prefills, so only its bytes are checked
+	}{
+		{"image after text", imageConv, textConv, false},
+		{"text after image", textConv, imageConv, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh := server()
+			r1 := fresh.chat(t, tc.conv)
+			fresh.close()
+			if r1.err != "" || r1.completion == 0 {
+				t.Fatalf("the first turn on a fresh server: %+v", r1)
+			}
+			next := append(append([]any{}, tc.conv...), asst(r1.text), user("And then?"))
+			fresh = server()
+			want := fresh.chat(t, next)
+			fresh.close()
+			if want.err != "" || want.completion == 0 {
+				t.Fatalf("the second turn on a fresh server: %+v", want)
+			}
+
+			s := server()
+			defer s.close()
+			if got := s.chat(t, tc.conv); got.text != r1.text || got.err != "" {
+				t.Fatalf("the first turn: %+v, a fresh server's %+v", got, r1)
+			}
+			for _, m := range [][]any{{user(b.String())}, tc.between} {
+				if r := s.chat(t, m); r.err != "" || r.completion == 0 {
+					t.Fatalf("another conversation: %+v", r)
+				}
+			}
+			got := s.chat(t, next)
+			t.Logf("the second turn after other conversations: %d tokens, %d restored from host, error %q; a fresh server: %d tokens",
+				got.completion, got.hostReuse, got.err, want.completion)
+			switch {
+			case got.err != "" || got.completion == 0:
+				t.Fatalf("the second turn got no answer: %d tokens, error %q", got.completion, got.err)
+			case got.text != want.text:
+				t.Errorf("the second turn after the restore %q differs from a fresh server's %q", got.text, want.text)
+			case tc.restores && got.hostReuse == 0:
+				t.Errorf("the second turn restored nothing from host memory, so the restore is untested")
+			}
+		})
 	}
 }
