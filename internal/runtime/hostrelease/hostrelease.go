@@ -15,7 +15,6 @@ import (
 	"github.com/townsendmerino/aikit/v2/linalg"
 
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
-	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 	"github.com/townsendmerino/goinfer/internal/runtime/memprice"
 )
 
@@ -97,13 +96,10 @@ func Release(w *darch.Weights, why string) (int64, string) {
 // releaseQwen4 drops a Qwen4-MoE model's matrices the generic walk does not reach. Each expert's matrices go but the expert
 // slice keeps its length, which says the layer is a MoE layer. A PLE layer keeps its norms, convolution and n-gram table.
 func releaseQwen4(w *darch.Weights, drop func(*linalg.WeightMat)) {
-	hc := func(g *archparts.Qwen4GatedResidualWeights) {
-		drop(&g.InputMixDown)
-		drop(&g.InputMixUp)
-		drop(&g.BlockInject)
-	}
 	head := w.Arch.Qwen4Head
-	hc(&head.FinalMixer)
+	for _, m := range []*linalg.WeightMat{&head.FinalMixer.InputMixDown, &head.FinalMixer.InputMixUp, &head.FinalMixer.BlockInject} {
+		drop(m)
+	}
 	for i := range w.Layers {
 		l := &w.Layers[i]
 		for e := range l.Experts {
@@ -121,8 +117,10 @@ func releaseQwen4(w *darch.Weights, drop func(*linalg.WeightMat)) {
 			continue
 		}
 		ql := head.Layers[i]
-		hc(&ql.AttnHC)
-		hc(&ql.MLPHC)
+		for _, m := range []*linalg.WeightMat{&ql.AttnHC.InputMixDown, &ql.AttnHC.InputMixUp, &ql.AttnHC.BlockInject,
+			&ql.MLPHC.InputMixDown, &ql.MLPHC.InputMixUp, &ql.MLPHC.BlockInject} {
+			drop(m)
+		}
 		if ql.Indexer != nil {
 			drop(&ql.Indexer.IndexQKProj)
 		}

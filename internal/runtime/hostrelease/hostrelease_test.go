@@ -10,7 +10,6 @@ import (
 	"github.com/townsendmerino/aikit/v2/linalg"
 
 	"github.com/townsendmerino/goinfer/decoder"
-	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 	"github.com/townsendmerino/goinfer/internal/runtime/hostrelease"
 	"github.com/townsendmerino/goinfer/internal/runtime/memprice"
 )
@@ -154,16 +153,17 @@ func TestRelease_qwen4(t *testing.T) {
 			t.Errorf("%s is still held (%d rows, %q)", what, m.Rows(), m.Kind())
 		}
 	}
-	hc := func(what string, g *archparts.Qwen4GatedResidualWeights) {
+	hc := func(what string, down, up, inject *linalg.WeightMat, norm []float32) {
 		t.Helper()
-		held(what+" mix down", &g.InputMixDown)
-		held(what+" mix up", &g.InputMixUp)
-		held(what+" inject", &g.BlockInject)
-		if g.HCNorm == nil {
+		held(what+" mix down", down)
+		held(what+" mix up", up)
+		held(what+" inject", inject)
+		if norm == nil {
 			t.Errorf("%s: the norm went with the matrices", what)
 		}
 	}
-	hc("final mixer", &head.FinalMixer)
+	fm := &head.FinalMixer
+	hc("final mixer", &fm.InputMixDown, &fm.InputMixUp, &fm.BlockInject, fm.HCNorm)
 	for i := range w.Layers {
 		l, ql := &w.Layers[i], head.Layers[i]
 		if len(l.Experts) != nExperts[i] {
@@ -179,8 +179,8 @@ func TestRelease_qwen4(t *testing.T) {
 		held(fmt.Sprintf("layer %d shared up", i), &l.SharedExpert.Up)
 		held(fmt.Sprintf("layer %d shared down", i), &l.SharedExpert.Down)
 		held(fmt.Sprintf("layer %d shared expert gate", i), &l.SharedGate)
-		hc(fmt.Sprintf("layer %d attention mixer", i), &ql.AttnHC)
-		hc(fmt.Sprintf("layer %d MLP mixer", i), &ql.MLPHC)
+		hc(fmt.Sprintf("layer %d attention mixer", i), &ql.AttnHC.InputMixDown, &ql.AttnHC.InputMixUp, &ql.AttnHC.BlockInject, ql.AttnHC.HCNorm)
+		hc(fmt.Sprintf("layer %d MLP mixer", i), &ql.MLPHC.InputMixDown, &ql.MLPHC.InputMixUp, &ql.MLPHC.BlockInject, ql.MLPHC.HCNorm)
 		if ql.Indexer != nil {
 			held(fmt.Sprintf("layer %d indexer", i), &ql.Indexer.IndexQKProj)
 		}

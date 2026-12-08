@@ -9,12 +9,10 @@ import (
 	"testing"
 
 	"github.com/townsendmerino/aikit/v2/linalg"
-
-	"github.com/townsendmerino/goinfer/decoder"
 )
 
-// The streamed expert stack (streamStack): the device bytes are packWeightStack's, and a Qwen4-MoE build plans its routed
-// experts instead of packing them, so it holds no packed copy of a range's experts beside the model's own.
+// The streamed expert stack (streamStack): the device bytes are packWeightStack's. TestQwen4Plan_routedExpertsArePlannedNotPacked
+// (pack_stream_test.go) pins that a Qwen4-MoE build plans its routed experts instead of packing them.
 
 // stackMembers is an int4 expert stack's members: n weights of rows x k, each with its own values.
 func stackMembers(n, rows, k int) []*linalg.WeightMat {
@@ -103,37 +101,5 @@ func TestPackStream_stackDeviceBytesIdenticalToPackWeightStack(t *testing.T) {
 	}
 	if r.setupErr != nil {
 		t.Fatalf("upload error: %v", r.setupErr)
-	}
-}
-
-// A Qwen4-MoE range's plan holds its routed experts as planned stacks (their members, no packed words), whichever range of a
-// split it is.
-func TestQwen4Plan_routedExpertsArePlannedNotPacked(t *testing.T) {
-	m, err := decoder.Load("../../decoder/testdata/qwen4-moe-tiny", decoder.Options{Backend: "cpu", Quant: "int4"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
-	n := m.BackendView().Dims().Layers
-	for _, p := range []layerPart{{}, {lo: 0, hi: n / 2, dev: 0}, {lo: n / 2, hi: n, dev: 1, head: true}} {
-		s := &buildState{m: m, part: p}
-		if err := s.admit(); err != nil {
-			t.Fatalf("range %d-%d: admit: %v", p.lo, p.hi, err)
-		}
-		if err := s.planLayers(); err != nil {
-			t.Fatalf("range %d-%d: plan: %v", p.lo, p.hi, err)
-		}
-		_ = s.kq.Close()
-		if len(s.hls) == 0 {
-			t.Fatalf("range %d-%d planned no layers", p.lo, p.hi)
-		}
-		for l, h := range s.hls {
-			for name, st := range map[string]hostW{"gate/up": h.expGU, "down": h.expDown} {
-				if len(st.wpk) != 0 || len(st.ws16) != 0 || len(st.srcs) == 0 || st.nWpk == 0 {
-					t.Errorf("range %d-%d layer %d: the %s stack holds %d packed words and %d members; want none and its members",
-						p.lo, p.hi, l, name, len(st.wpk), len(st.srcs))
-				}
-			}
-		}
 	}
 }

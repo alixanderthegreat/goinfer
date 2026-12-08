@@ -354,3 +354,35 @@ func TestPlanHeldKQuant_onlyThroughPlanProj(t *testing.T) {
 		}
 	}
 }
+
+// A Qwen4-MoE range's plan holds its routed experts as planned stacks (their members, no packed words), whichever range of a
+// split it is.
+func TestQwen4Plan_routedExpertsArePlannedNotPacked(t *testing.T) {
+	m, err := decoder.Load("../../decoder/testdata/qwen4-moe-tiny", decoder.Options{Backend: "cpu", Quant: "int4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	n := m.BackendView().Dims().Layers
+	for _, p := range []layerPart{{}, {lo: 0, hi: n / 2, dev: 0}, {lo: n / 2, hi: n, dev: 1, head: true}} {
+		s := &buildState{m: m, part: p}
+		if err := s.admit(); err != nil {
+			t.Fatalf("range %d-%d: admit: %v", p.lo, p.hi, err)
+		}
+		if err := s.planLayers(); err != nil {
+			t.Fatalf("range %d-%d: plan: %v", p.lo, p.hi, err)
+		}
+		_ = s.kq.Close()
+		if len(s.hls) == 0 {
+			t.Fatalf("range %d-%d planned no layers", p.lo, p.hi)
+		}
+		for l, h := range s.hls {
+			for name, st := range map[string]hostW{"gate/up": h.expGU, "down": h.expDown} {
+				if len(st.wpk) != 0 || len(st.ws16) != 0 || len(st.srcs) == 0 || st.nWpk == 0 {
+					t.Errorf("range %d-%d layer %d: the %s stack holds %d packed words and %d members; want none and its members",
+						p.lo, p.hi, l, name, len(st.wpk), len(st.srcs))
+				}
+			}
+		}
+	}
+}
