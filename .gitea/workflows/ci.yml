@@ -101,8 +101,8 @@ jobs:
         if: steps.fetch.outputs.green != '1'
         working-directory: /tmp/src
         run: |
-          python3 -B scripts/comment_census.py tree
-          python3 -B scripts/changelog.py render > /dev/null
+          go run ./cmd/repotool comment-census tree
+          go run ./cmd/repotool changelog render > /dev/null
       - name: test (everything but decoder and sampling)
         if: steps.fetch.outputs.green != '1'
         working-directory: /tmp/src

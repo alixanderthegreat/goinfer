@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 )
@@ -143,7 +143,10 @@ func (m *Engine) GptOssMoEWith(h []float32, lw *darch.LayerWeights, p *ffnParams
 	idx, wts := gptOssRoute(s.logits, lw.RouterBias, moe.TopK)
 
 	// Touch every routed expert before evaluating it, as moeMLP does, so the pager's budget and LRU see gpt-oss's demand.
+	// Lock spans the touch and the expert reads below it: a pool-mode pager refills a slot's buffer in place (ExpertPager).
 	if m.Pager != nil {
+		m.Pager.Lock()
+		defer m.Pager.Unlock()
 		for _, e := range idx {
 			m.Pager.Touch(unsafe.Pointer(&lw.Experts[e]))
 		}

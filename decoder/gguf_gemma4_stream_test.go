@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/townsendmerino/aikit/embed"
+	"github.com/townsendmerino/aikit/v2/gguf"
 
 	"github.com/townsendmerino/goinfer/decoder/config"
 )
@@ -46,7 +46,9 @@ func tinyGemma4GGUF(v g4Variant) []byte {
 	ffns := make([]uint32, L)
 	kvHeads := make([]uint32, L)
 	for i := range L {
-		sliding[i] = i != L-1 // last layer global
+		// The last layer is global; with a shared-KV tail, so is the last owning layer, so every shared layer has an owner of
+		// its attention type (as the real E-models do; ValidateResolved refuses a shared layer without one).
+		sliding[i] = i != L-1 && (v.sharedKV == 0 || i != L-1-v.sharedKV)
 		ffns[i] = ffn
 		kvHeads[i] = kvSWA
 		if !sliding[i] {
@@ -153,7 +155,7 @@ func residentGemma4GIW(t *testing.T, path, quant string, target GIWTarget) []byt
 	if err != nil {
 		t.Fatal(err)
 	}
-	g, err := embed.OpenGGUFMmap(path)
+	g, err := gguf.OpenGGUFMmap(path)
 	if err != nil {
 		t.Fatal(err)
 	}

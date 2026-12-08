@@ -134,6 +134,7 @@ func Load(ctx context.Context, req Request) (*Result, error) {
 		logs.Warnf("%s", msg)
 	}
 	opts.EmbedInt4, opts.EmbedInt4Default = decoder.EmbedInt4For(src, opts), false // the sidecar's cache key carries the head
+	opts.NativeExperts, opts.NativeExpertsDefault = decoder.NativeExpertsFor(src, opts), false
 	ensureGIW := func() (string, error) {
 		return prequant.EnsureCachedGIW(ctx, src, opts.Quant, opts.Backend, opts.EmbedInt4)
 	}
@@ -150,13 +151,9 @@ func Load(ctx context.Context, req Request) (*Result, error) {
 		return nil, err
 	}
 	switch route {
-	case routeStreamSidecar:
+	case routeStreamSidecar, routeSidecar:
 		if loadPath, err = ensureGIW(); err != nil {
-			return nil, fmt.Errorf("stream-weights cache (%s): %w", src, err)
-		}
-	case routeSidecar:
-		if loadPath, err = ensureGIW(); err != nil {
-			return nil, fmt.Errorf("sidecar cache (%s): %w — pass -direct-load (or GOINFER_GGUF_DIRECT=1) to load this .gguf straight into the heap instead", src, err)
+			return nil, sidecarBuildError(route, src, err)
 		}
 	case routeDirSidecar:
 		if p, gerr := ensureGIW(); gerr == nil {
@@ -228,6 +225,17 @@ const (
 	routeDirSidecar                // a safetensors directory's sidecar: a failed build falls back to the direct load
 )
 
+// sidecarBuildError is Load's error when the sidecar .giw a route needs cannot be built, with the way out that works on
+// that route: -direct-load skips the default sidecar, but -stream-weights pages from the sidecar and ignores -direct-load,
+// so there the way out is to drop -stream-weights as well.
+func sidecarBuildError(route sourceRoute, src string, err error) error {
+	if route == routeStreamSidecar {
+		return fmt.Errorf("stream-weights cache (%s): %w — -stream-weights always reads weights from this sidecar, so -direct-load does not help here; "+
+			"to load the .gguf with no sidecar, drop -stream-weights and pass -direct-load (the whole model is then read into memory, so it must fit)", src, err)
+	}
+	return fmt.Errorf("sidecar cache (%s): %w — pass -direct-load (or GOINFER_GGUF_DIRECT=1) to load this .gguf straight into the heap instead", src, err)
+}
+
 // routeFor is the one place Load and Plan choose how a source is opened. A q4k .gguf takes its sidecar like any other
 // (its Q4_K tensors are the .giw's kind 8). -stream-weights is refused at a quant weight paging cannot read (mem.QuantPages),
 // where it would bound nothing. A directory's sidecar keeps its
@@ -247,6 +255,8 @@ func routeFor(src string, opts decoder.Options, directLoad bool) (sourceRoute, e
 		if gguf {
 			return routeStreamSidecar, nil
 		}
+		return routeDirect, nil
+	case opts.NativeExperts:
 		return routeDirect, nil
 	case gguf && prequant.DefaultToSidecar(directLoad):
 		return routeSidecar, nil
@@ -290,6 +300,7 @@ func Plan(req Request) (Planned, error) {
 		p.Notes = append(p.Notes, msg)
 	}
 	opts.EmbedInt4, opts.EmbedInt4Default = decoder.EmbedInt4For(src, opts), false
+	opts.NativeExperts, opts.NativeExpertsDefault = decoder.NativeExpertsFor(src, opts), false
 	p.Opts = opts
 	route, err := routeFor(src, opts, req.DirectLoad)
 	if err != nil {

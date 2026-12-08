@@ -1,21 +1,32 @@
 {
   "uses": [
     "core",
-    "loaders"
+    "loaders",
+    "quant"
   ],
   "own": [
-    "internal/runtime/families/arch_qwen4_moe.go",
-    "internal/runtime/families/qwen4_schema.go",
-    "internal/runtime/archparts/qwen4.go",
     "decoder/qwen4_test.go",
-    "scripts/qwen4/pin_micro.py"
+    "internal/runtime/archparts/qwen4.go",
+    "internal/runtime/families/arch_qwen4.go",
+    "internal/runtime/giwcodec/serialize_qwen4.go",
+    "internal/runtime/qwen4/forward.go",
+    "internal/runtime/qwen4/gated_residual.go",
+    "internal/runtime/qwen4/gdn_moe.go",
+    "internal/runtime/qwen4/ple.go",
+    "internal/runtime/qwen4/qsa.go",
+    "internal/runtime/qwen4/state.go",
+    "internal/runtime/wbuild/weights_qwen4.go"
   ],
-  "deps_hash": "sha256:d8e7bb89528be974c4b757bdc6e7a63b480a79da58f795bcc257ebc95bffb64c",
-  "status": "pending",
-  "validated_at": null,
-  "date": null,
-  "reference": null,
-  "machine": null,
-  "method": null,
-  "metrics": null
+  "deps_hash": "sha256:150ef07c86adbaee742e7f7454b5f9101b6203cdc88af59aedc38e1ad0097799",
+  "status": "experimental",
+  "validated_at": "68e430f68",
+  "date": "2026-12-07",
+  "reference": "transformers Qwen4MoeForCausalLM float32 (tiny synthetic fixture)",
+  "machine": "darwin-arm64",
+  "method": "tiny-golden",
+  "metrics": {
+    "argmax_pct": 100.0,
+    "cosine_min": 1.0,
+    "cosine_mean": 1.0
+  }
 }

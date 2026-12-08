@@ -141,7 +141,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/ci_pr_covered.py --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" || echo "pr_covered=false" >> "$GITHUB_OUTPUT"
+        run: go run ./cmd/repotool ci-pr-covered --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" || echo "pr_covered=false" >> "$GITHUB_OUTPUT"
 
   # Root module: the pure-Go runtime (decoder / tokenizer / constrain / demo).
   # Resolves the published aikit from the proxy — no workspace needed.
@@ -197,7 +197,7 @@ jobs:
       # Tracker ids in exported declarations' doc comments, held per file to testdata/comment_trackers.ratchet. A file
       # that moves takes its ids to a path the ratchet does not list, so the move fails here, on the PR.
       - name: comment census (tree)
-        run: python3 -B scripts/comment_census.py tree
+        run: go run ./cmd/repotool comment-census tree
 
       # The release parity sweep builds with `-tags realckpt`, and CI never did — so a
       # realckpt-only compile error reached main and broke the sweep before it could run a
@@ -250,8 +250,8 @@ jobs:
       # own name used to claim otherwise).
       - name: apidiff (Hard tier vs the v0.13.0 API-freeze baseline)
         run: scripts/apidiff_check.sh v0.13.0
-      - name: apidiff_check.sh's classification (the alias list's two licensed lines, and plants that stay fatal)
-        run: python3 -B scripts/test_apidiff_check.py
+      - name: repotool and CI script tests (cmd/repotool)
+        run: go test -count=1 ./cmd/repotool
 
       # The lint resolves a cross-repo citation at the version a go.mod requires today. No goinfer module
       # requires aikit/gpu since Track AX moved the device package in; cuda's own dependencies are downloaded
@@ -265,7 +265,7 @@ jobs:
       # shell has no pipefail, and a lint that could not list anything must fail this step.
       - name: populate module cache for pinned records (the aikit versions their commits required)
         run: |
-          mods=$(python3 scripts/queue_citation_lint.py --pinned-modules)
+          mods=$(go run ./cmd/repotool citation-lint --pinned-modules)
           echo "$mods"
           [ -z "$mods" ] || go mod download $mods
 
@@ -274,7 +274,7 @@ jobs:
       # code — which is the difference between the F group happening again and not. Citations whose
       # repo is not checked out here are a counted skip naming the repo, never a silent pass.
       - name: queue citation lint
-        run: python3 scripts/queue_citation_lint.py
+        run: go run ./cmd/repotool citation-lint
 
       # The book links into this repo's own source with ABSOLUTE GitHub blob URLs,
       # because docs/book/ is also published to Pages where the Jekyll build flattens
@@ -289,116 +289,10 @@ jobs:
       # Fails on a vacuous scan too — a link checker that matches nothing looks exactly
       # like one that found nothing wrong.
       - name: book link lint
-        run: python3 scripts/book_link_lint.py
+        run: go run ./cmd/repotool book-link-lint
 
-      # The night queue's runner (scripts/night.py): a job file dropped or re-added while the runner holds its pick must
-      # be skipped and logged, not crash the runner with the rest of the queue unrun. Stdlib unittest, under a second.
-      - name: night queue tests
-        run: python3 scripts/test_night.py
-
-      # The timing lock (scripts/timing_lock.py): one timed run per box, loaders shared. Its own tests, and that touched.py,
-      # gate quick and refresh_parity_hashes.sh hold it shared while they run (a timed run tried beside them is refused). About 20 s.
-      - name: timing lock tests
-        run: cd scripts && python3 test_timing_lock.py && python3 test_day_loaders.py
-
-      # bench_peer.py's sampled configs must send temperature, top_p and top_k to every arm: an omitted field takes that
-      # engine's default (for goinfer, the model's recommended value), which applies to one arm only. Stdlib, milliseconds.
-      - name: bench_peer sampling payloads
-        run: python3 -B scripts/test_bench_peer_sampling.py
-
-      # scripts/void_rule.py is the one definition of the heavy-load void (a cell starts only with available memory at least its fit
-      # need and the load at most half the cores; swap growth voids it); bench_peer.py and night.py call it. Stdlib, milliseconds.
-      - name: heavy-load void rule
-        run: python3 -B scripts/test_void_rule.py
-
-      # bench_peer.py voids a cell whose start finds the box under heavy load (load above half the cores, or available memory under
-      # the fit need), lists it and re-runs it in place, never averaging it in. Stdlib, milliseconds.
-      - name: bench_peer heavy-load void
-        run: python3 -B scripts/test_bench_peer_heavy.py
-
-      # bench_peer.py refuses a plan it cannot run before any server starts (no phase, a missing prompt, phase B's backend, no
-      # free-memory reading), and SIGTERM runs the cell's teardown before the timing lock is released. Stdlib, milliseconds.
-      - name: bench_peer plan refusals and teardown
-        run: python3 -B scripts/test_bench_peer_phases.py
-
-      # bench_peer.py's archive check covers the checkpoints the run selects: a selected one on the archive refuses, and a table entry
-      # the run does not load cannot block it. Stdlib, milliseconds.
-      - name: bench_peer archive check
-        run: python3 -B scripts/test_bench_peer_benchdisk.py
-
-      # bench_peer.py's other tests (the A B B A order, the decode-path check, the preflight, the swap void), the host-memory
-      # and power readers, the book's colour and font tokens against the site's mockups, the comment and citation rewriting
-      # tools, and the citation lint's own tests. Every line runs and the step fails if any failed, so one red does not hide
-      # the rest. scripts/test_touched.py fails on a script test that neither a workflow nor touched.LOCAL_ONLY names. The
-      # vision cell's test is the one in LOCAL_ONLY: it needs Pillow, which this runner does not have, so the day loop runs
-      # it on a machine that has Pillow and no workflow does. Stdlib; about 30 s, 25 s of it the citation lint's.
-      - name: bench_peer, host readers, book tokens, comment tools and citation lint tests
-        run: |
-          rc=0
-          python3 -B scripts/test_bench_peer_abba.py || rc=1
-          python3 -B scripts/test_bench_peer_decodepath.py || rc=1
-          python3 -B scripts/test_bench_peer_preflight.py || rc=1
-          python3 -B scripts/test_bench_peer_swap.py || rc=1
-          python3 -B scripts/test_hostmem.py || rc=1
-          python3 -B scripts/test_power.py || rc=1
-          python3 -B scripts/test_book_tokens.py || rc=1
-          python3 -B scripts/test_comment_diet.py || rc=1
-          python3 -B scripts/test_migrate_citations_to_symbols.py || rc=1
-          python3 -B scripts/test_queue_citation_lint.py || rc=1
-          exit "$rc"
-
-      # touched.py runs each source-scan test when a file it reads changes (scripts/touched_scans.py), and the table must name
-      # every test that reads Go source: a scanner missing from it is the day loop going green on a change CI then fails.
-      - name: touched.py scan selection
-        run: python3 -B scripts/test_touched.py
-      - name: task_docs.py unstub
-        run: python3 -B scripts/test_task_docs.py
-      - name: queue and task-doc readers (notes checkout or docs/)
-        run: python3 -B scripts/test_notes_readers.py
-      - name: CHANGELOG fragments (scripts/changelog.py)
-        run: python3 -B scripts/test_changelog.py && python3 -B scripts/changelog.py render > /dev/null
-
-      # The night job cuda-device-suite judges `go test -json` of the CUDA module run with a device: a failed test, a failed package and a
-      # skip that says "no device" are red, whatever go test's exit status. Fed fake streams, with a plant that treats skips as passes.
-      # Stdlib, under a second.
-      - name: cuda-device-suite verdict
-        run: python3 -B scripts/test_cuda_device_suite.py
-
-      # The same job turns its verdict into a GitHub issue (red opens one or comments on the open one, green closes it) and an 18:00 systemd timer queues it each
-      # evening unless it is already queued. Both are fed a fake gh and a fake night.py, with a plant that reads every verdict as green. Stdlib, under a second.
-      - name: cuda-device-suite issue and queue
-        run: |
-          python3 -B scripts/test_cuda_device_suite_issue.py
-          python3 -B scripts/test_cuda_device_suite_queue.py
-          python3 -B scripts/test_gate_gpu_weekly_queue.py
-          python3 -B scripts/test_device_suite_heartbeat.py
-          python3 -B scripts/test_ci_test_summary.py
-          python3 -B scripts/test_ci_skip_count.py
-          python3 -B scripts/test_ci_fail_summary.py
-          python3 -B scripts/test_metal_device_suite.py
-
-      # The Mac memory instrument (mem_darwin.py): its parsers on real macOS output, and whole cells against a fake serve and a fake
-      # machine (200 then 503, a hang, a server that never comes up, the start rule). Stdlib, about 10 s, any OS.
-      - name: Mac memory instrument
-        run: python3 -B scripts/test_mem_darwin.py
-
-      # ci_docs_only.sh's rule 2 matches a read by the file's full path, not its basename: a docs commit adding a
-      # docs/**/README.md or run.py is docs-only, while the root README.md and a docs file a test reads are code. Each case
-      # is a real commit in a scratch worktree. Stdlib, seconds.
-      - name: docs-only classifier
-        run: python3 -B scripts/test_ci_docs_only.py
-      # ci_pr_covered.py's decision (match, mismatch, failed or unfinished PR run, no PR, squash, missing artifact, API
-      # error) on fake git and API answers. Stdlib, milliseconds.
-      - name: pr_covered decision
-        run: python3 -B scripts/test_ci_pr_covered.py
-      # ci_flakes.py's parsing (go test -json, job logs) and per-failure records, on a small fixture. Stdlib, milliseconds.
-      - name: ci-flakes parsing
-        run: python3 -B scripts/test_ci_flakes.py
-
-      # The pre-push hook's range checks (scripts/pre_push_range.sh): gofmt over the pushed .go files, and product code
-      # pushed straight to main refused unless the tip is a release. Real commits in a scratch worktree. Stdlib, seconds.
-      - name: pre-push range checks
-        run: python3 -B scripts/test_pre_push.py
+      - name: CHANGELOG fragments (cmd/repotool changelog)
+        run: go run ./cmd/repotool changelog render > /dev/null
 
       # C3's zero-match guard: the `changes` gate decides "docs-only" partly by detecting which
       # docs/ files Go tests READ (scripts/ci_docs_only.sh). If that detection ever stops seeing
@@ -512,8 +406,8 @@ jobs:
       - name: test summary
         if: always() && steps.test.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test.json | head -300
             exit 1
           }
@@ -538,8 +432,8 @@ jobs:
       - name: test summary (decoder census)
         if: always() && steps.census.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test-census.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test-census.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test-census.json | head -300
             exit 1
           }
@@ -586,8 +480,8 @@ jobs:
       - name: test summary
         if: always() && steps.test.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test.json | head -300
             exit 1
           }
@@ -647,8 +541,8 @@ jobs:
       - name: test summary
         if: always() && steps.test.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test.json | head -300
             exit 1
           }
@@ -660,8 +554,8 @@ jobs:
       - name: test summary (sampling tail)
         if: always() && steps.sampling_tail.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test-tail.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test-tail.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test-tail.json | head -300
             exit 1
           }
@@ -703,8 +597,8 @@ jobs:
       - name: test summary
         if: always() && steps.test.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test.json | head -300
             exit 1
           }
@@ -729,8 +623,8 @@ jobs:
       - name: test summary (decoder census)
         if: always() && steps.census.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test-census.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test-census.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test-census.json | head -300
             exit 1
           }
@@ -765,8 +659,8 @@ jobs:
       - name: test summary
         if: always() && steps.test.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test.json | head -300
             exit 1
           }
@@ -808,8 +702,8 @@ jobs:
       - name: test summary
         if: always() && steps.test.outcome != 'skipped'
         run: |
-          python3 scripts/ci_test_summary.py test.json --top 40 || {
-            echo "::error::ci_test_summary.py failed; raw build/fail events follow"
+          go run ./cmd/repotool ci-test-summary test.json --top 40 || {
+            echo "::error::repotool ci-test-summary failed; raw build/fail events follow"
             grep -E '"Action":"(build-output|build-fail|fail)"' test.json | head -300
             exit 1
           }

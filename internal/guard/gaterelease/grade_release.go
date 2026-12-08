@@ -66,6 +66,9 @@ func relReplayLook(looks []relLookup) (look func(kind string, args ...string) (s
 	var missed []string
 	look = func(kind string, args ...string) (string, error) {
 		l, ok := ans[relLookupKey(kind, args)]
+		if !ok && kind == "run" && slices.Equal(args, append([]string{"."}, lintCommand...)) {
+			l, ok = ans[relLookupKey(kind, append([]string{"."}, lintCommandBefore...))]
+		}
 		if !ok && kind == "accepted" {
 			return "", nil // a record made before the accepted file existed holds no answer: nothing was accepted
 		}
@@ -267,7 +270,9 @@ func rowPins(e *relEnv) relRow {
 		if err != nil {
 			return owed(name, m+"/go.mod", err.Error())
 		}
-		if v := modRequire(b, "github.com/townsendmerino/aikit"); v != "" {
+		if v := modRequire(b, "github.com/townsendmerino/aikit/v2"); v != "" {
+			aikit[m] = v
+		} else if v := modRequire(b, "github.com/townsendmerino/aikit"); v != "" {
 			aikit[m] = v
 		}
 		if v := modRequire(b, "github.com/townsendmerino/aikit/gpu"); v != "" {
@@ -578,13 +583,21 @@ func rowGofmt(e *relEnv) relRow {
 	return done(name, "gofmt -l .")
 }
 
+// lintCommand is the citation lint as rowLint runs it, from the repository root. lintCommandBefore is the command a record
+// made while the lint was a Python script holds its answer under; relReplayLook answers lintCommand from it.
+var (
+	lintCommand       = []string{"go", "run", "./cmd/repotool", "citation-lint"}
+	lintCommandBefore = []string{"python3", "scripts/queue_citation_lint.py"}
+)
+
 func rowLint(e *relEnv) relRow {
 	const name = "the citation lint is green"
-	out, err := e.cmd(".", "python3", "scripts/queue_citation_lint.py")
+	rec := strings.Join(lintCommand, " ")
+	out, err := e.cmd(".", lintCommand[0], lintCommand[1:]...)
 	if err != nil {
-		return owed(name, "scripts/queue_citation_lint.py", lastLines(out, 4))
+		return owed(name, rec, lastLines(out, 4))
 	}
-	return done(name, "scripts/queue_citation_lint.py")
+	return done(name, rec)
 }
 
 // ciRun is what `gh run list` reports for one run.

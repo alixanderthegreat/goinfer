@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 // qwen_resident.go is the device-resident seam for the Qwen2.5-VL vision tower —
@@ -56,13 +56,19 @@ func (e *QwenVisionEncoder) EnableResident() error {
 // ResidentEnabled reports whether the ViT runs on a device backend.
 func (e *QwenVisionEncoder) ResidentEnabled() bool { return e.resident != nil }
 
-// Close releases a resident backend if one is attached and the checkpoint mappings the weights alias (aliasQMat); the tower's
-// forwards return an error afterward. Idempotent.
-func (e *QwenVisionEncoder) Close() {
+// DetachResident releases the resident backend, if one is attached, and keeps everything else: the forwards run on the
+// CPU from then on. The device out-of-memory fallback calls this; Close would end the tower. Idempotent.
+func (e *QwenVisionEncoder) DetachResident() {
 	if e.resident != nil {
 		e.resident.Close()
 		e.resident = nil
 	}
+}
+
+// Close releases a resident backend if one is attached and the checkpoint mappings the weights alias (aliasQMat); the tower's
+// forwards return an error afterward. Idempotent.
+func (e *QwenVisionEncoder) Close() {
+	e.DetachResident()
 	e.blocks, e.merger0w, e.merger2w = nil, linalg.WeightMat{}, linalg.WeightMat{}
 	e.maps.close()
 }
@@ -132,6 +138,9 @@ func qwenGPUMat(m linalg.WeightMat) QwenGPUMat {
 // require int8: the Qwen parity configuration loads fp32, and a backend that only
 // supports one form should check QwenGPUMat.Quantized and decline clearly.
 func (e *QwenVisionEncoder) GPUWeights() QwenGPUWeights {
+	if err := e.maps.check(); err != nil {
+		panic(err)
+	}
 	if err := e.ensureBlocks(); err != nil {
 		panic(err) // GPUWeights has no error return; a released tower whose checkpoint is gone cannot export
 	}

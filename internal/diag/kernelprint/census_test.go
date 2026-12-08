@@ -21,11 +21,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 const (
-	aikitModule = "github.com/townsendmerino/aikit"
+	aikitModule = "github.com/townsendmerino/aikit/v2"
 	censusPath  = "../../../docs/hardware-coverage.json"
 )
 
@@ -68,6 +68,7 @@ var unreachableSide = map[string]string{
 	"internal/cpufeat/kernels_amd64.go|DisableTopTier|HasAVX512VNNI || HasAVX512VNNIVL|false here":                                                   repair,
 	"linalg/weightmat_row4_arm64.go|requireRow4DotProd|!row4Usable()|false here":                                                                     row4Refusal,
 	"linalg/weightmat_row4_arm64.go|requireRow4DotProd|!row4Usable()|true here":                                                                      row4Refusal,
+	"linalg/weightmat_row4_amd64.go|(*WeightMat).RepackInt4Row4|w.q4 == nil || !row4Usable()|undecided here":                                         canonicalOnly,
 	"linalg/weightmat_splithalf_amd64.go|(*WeightMat).RepackInt4SplitHalf|w.q4 == nil || !cpufeat.HasAVX2 || cpufeat.HasAVX512VNNIVL|undecided here": canonicalOnly,
 	"linalg/attn/attn_acc64_amd64.go|qkAcc64Keys16|!cpufeat.HasAVX2 || K == 0 || K%4 != 0|undecided here":                                            "a head dim is never 0 and always a multiple of 4, so with AVX2 on the 16-key kernel always takes the call",
 	"linalg/attn/attn_acc64_amd64.go|qkAcc64Keys16|!cpufeat.HasAVX2 || K == 0 || K%4 != 0|true here":                                                 "its only caller, qkAcc64KeysSplit, returns before calling it when AVX2 is off, so under aikit_noavx2 the 16-key kernel is never entered",
@@ -76,6 +77,7 @@ var unreachableSide = map[string]string{
 	"linalg/attn/attn_acc64_amd64.go|avAcc64Blocks|!cpufeat.HasAVX2 || nKeys == 0|undecided here":                                                    "an attention row always has at least one key (a query attends to itself), so nKeys is never 0",
 	"linalg/elem/exp_contract_amd64.go|softmaxContractWithMaxImpl|!cpufeat.HasAVX2 || len(src) == 0|undecided here":                                  "internal/runtime/whisper's softmax rows are attention rows over at least one key, never empty",
 	"linalg/q4k_dot_amd64.go|dotQ4K|cpufeat.HasQ4KAVX2 && K >= qkK|undecided here":                                                                   "a Q4_K row is whole 256-element super-blocks (WrapQ4K refuses other cols), so K >= qkK always",
+	"linalg/kq_tile_amd64.go|kqTileRows|kqTileOff || !cpufeat.HasQ4KAVX2 || K < qkK || K%qkK != 0|undecided here":                                    "its callers are the Q4_K, Q5_K and Q6_K products, whose rows are whole 256-element super-blocks (their Wrap functions refuse other cols), and kqTileOff is a test switch, so with AVX2 present the early return is not taken",
 	"linalg/q56k_dot_amd64.go|dotQ5K|cpufeat.HasQ4KAVX2 && K >= qkK|undecided here":                                                                  "a Q5_K row is whole 256-element super-blocks (WrapQ5K refuses other cols), so K >= qkK always",
 	"linalg/q56k_dot_amd64.go|dotQ6K|cpufeat.HasQ4KAVX2 && K >= qkK|undecided here":                                                                  "a Q6_K row is whole 256-element super-blocks (WrapQ6K refuses other cols), so K >= qkK always",
 	"linalg/dot_i8_scaled_amd64.go|w8a8GroupedSpan|cpufeat.HasAVX2 && nG > 0 && n0 < n1|undecided here":                                              "its callers (matmulW8A8Grouped and the grouped batch) take it only for K a positive multiple of 32, so nG >= 1, and only for a non-empty column span",

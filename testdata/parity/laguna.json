@@ -11,12 +11,11 @@
     "decoder/laguna_test.go",
     "decoder/laguna_slice_test.go",
     "decoder/laguna_gguf_test.go",
-    "scripts/pin_slice_oracle.py",
     "internal/runtime/families/arch_laguna.go",
     "internal/runtime/wbuild/gguf_build_laguna.go",
     "decoder/config/config_laguna.go"
   ],
-  "deps_hash": "sha256:8d9ae32377e183bd0eb0ef1d74cd503043fc005b598d38b859483e076c319373",
+  "deps_hash": "sha256:5153a81551f223735bb6e8ad98710e491d7e882e2a6a962cad467bb568467e9c",
   "status": "validated",
   "validated_at": "f635f0566",
   "date": "2026-12-05",

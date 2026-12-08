@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/encoder"
+	"github.com/townsendmerino/aikit/v2/encoder"
+	"github.com/townsendmerino/aikit/v2/tokenizer"
 	"github.com/townsendmerino/goinfer/chat"
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/internal/clef"
@@ -120,6 +120,22 @@ func loadDecoder(ctx context.Context, spec modelSpec, cfg config) (*loadedModel,
 	// prices it, and the attach streams its matrices from the file, so the host never holds the drafter beside the target's
 	// load. Opened once and reused at the attach call site, so pricing and the actual attach see the same weights.
 	var drafter *decoder.DFlashDrafter
+	// loaded is set just before the one successful return. Until then every native this function opened is closed on
+	// the way out: an admin or web load that fails a post-load check would otherwise keep the weights, the mapping and
+	// the device memory with no owner (purego installs no finalizers).
+	var model *decoder.Model
+	loaded := false
+	defer func() {
+		if loaded {
+			return
+		}
+		if model != nil {
+			_ = model.Close()
+		}
+		if drafter != nil {
+			_ = drafter.Close()
+		}
+	}()
 	if cfg.drafter != "" {
 		var derr error
 		if drafter, derr = decoder.OpenDFlashDrafter(cfg.drafter); derr != nil {
@@ -146,7 +162,8 @@ func loadDecoder(ctx context.Context, spec modelSpec, cfg config) (*loadedModel,
 		return nil, err
 	}
 	spec.path, opts = res.Source, res.Opts
-	tk, model := res.Tokenizer, res.Model
+	tk := res.Tokenizer
+	model = res.Model
 	t0 := time.Now().Add(-res.LoadTime) // the banner's "in X": the model load plus the setup below, as before
 	mcfg := model.Config()
 	name := spec.name
@@ -250,6 +267,7 @@ func loadDecoder(ctx context.Context, spec modelSpec, cfg config) (*loadedModel,
 			return nil, err
 		}
 	}
+	loaded = true
 	return lm, nil
 }
 
@@ -351,7 +369,7 @@ func (s *server) loadEncoder(cfg config) error {
 	if err != nil {
 		return fmt.Errorf("load embedding model: %w", err)
 	}
-	tok, err := embed.LoadTokenizer(filepath.Join(cfg.embedPath, "tokenizer.json"))
+	tok, err := tokenizer.LoadTokenizer(filepath.Join(cfg.embedPath, "tokenizer.json"))
 	if err != nil {
 		return fmt.Errorf("load embedding tokenizer: %w", err)
 	}
@@ -375,11 +393,12 @@ func (s *server) loadEncoder(cfg config) error {
 	return nil
 }
 
-// sessionSubdir gives a model its own --session-dir folder so warm-KV snapshots
-// from different models don't collide (the dir name is a short hash of the
-// fingerprint; the snapshot's own identity guard still rejects a mismatch).
-func sessionSubdir(base, fp string) string {
-	h := sha256.Sum256([]byte(fp))
+// sessionSubdir is a registry entry's own --session-dir folder: a short hash of the model fingerprint and the served
+// name. Two entries of one file and quant under different names hold different sessions, and each LRU clears and
+// numbers its files (session-NN, cold-NNNNNN) as if it owned the folder, so they cannot share one. The snapshot's own
+// identity guard still rejects KV from another model.
+func sessionSubdir(base, fp, name string) string {
+	h := sha256.Sum256([]byte(fp + "\x00" + name))
 	return filepath.Join(base, hex.EncodeToString(h[:8]))
 }
 

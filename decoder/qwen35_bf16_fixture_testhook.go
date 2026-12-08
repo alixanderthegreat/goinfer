@@ -11,7 +11,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 // WriteQwen35BF16TinyGGUFForTest writes a synthetic dense Qwen3.5 GGUF (llama.cpp arch "qwen35") to path, for the tests of a

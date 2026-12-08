@@ -3,8 +3,8 @@ package arch
 import (
 	"unsafe"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/gguf"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 )
 
@@ -16,18 +16,18 @@ import (
 // A tensor of 110 bytes per 256 weights is recorded as "iq3s" without a location: Q3_K blocks have the same size, and only the
 // file's header tells them apart. LocateIQ3S, run once the load has the file's path, keeps the ones the header calls IQ3_S
 // and drops the rest.
-func (w *Weights) NoteKQuant(g *embed.GGUFFile, name string, wm linalg.WeightMat, in int, rowSrc func(r int) int) {
+func (w *Weights) NoteKQuant(g *gguf.GGUFFile, name string, wm linalg.WeightMat, in int, rowSrc func(r int) int) {
 	w.noteKQuant(g, name, wm, in, rowSrc, [3]int{})
 }
 
 // NoteKQuantTiled is NoteKQuant for a Q4_K tensor whose int8 copy un-tiled its columns by V head (a Qwen3.5 DeltaNet out_proj,
 // tile = {numKHeads, numVPerK, headDim}): it records the file's Q4_K blocks with the tiling, so a lane that uploads them feeds
 // the weight its input in the file's column order (KQuantSrc.ColTile). A tensor stored as anything else is not recorded.
-func (w *Weights) NoteKQuantTiled(g *embed.GGUFFile, name string, wm linalg.WeightMat, in int, rowSrc func(r int) int, tile [3]int) {
+func (w *Weights) NoteKQuantTiled(g *gguf.GGUFFile, name string, wm linalg.WeightMat, in int, rowSrc func(r int) int, tile [3]int) {
 	w.noteKQuant(g, name, wm, in, rowSrc, tile)
 }
 
-func (w *Weights) noteKQuant(g *embed.GGUFFile, name string, wm linalg.WeightMat, in int, rowSrc func(r int) int, tile [3]int) {
+func (w *Weights) noteKQuant(g *gguf.GGUFFile, name string, wm linalg.WeightMat, in int, rowSrc func(r int) int, tile [3]int) {
 	q8, sc, _, ok := wm.Int8()
 	if !ok || len(q8) == 0 || wm.Cols() != in {
 		return

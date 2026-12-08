@@ -24,11 +24,6 @@ func (a *Architecture) RunnerShapeDeclineSSM(ssmResident bool) string {
 		// TestGemma4DenseScaled_residentParity. Dense and MoE both fall through to the common checks below; softcap and the
 		// E-model's PLE (FeatGemma4EModel) are per-backend feature gates. The parallel dense‖MoE FFN runs on cuda's own path,
 		// routed around the generic MoE checks via HasGemma4MoE.
-	case a.Qwen4 != nil:
-		// qwen4_moe carries Qwen35 params for its DeltaNet layers, so it is caught before that case: Qwen Sparse Attention, the
-		// multi-stream hyper-connection residual and the n-gram embedding are in no runner, and a table-driven backend would
-		// otherwise admit it from its DeltaNet, attention and MoE operations alone.
-		return archparts.RunnerShapeOwnForward
 	case a.Qwen35 != nil:
 		// Gated-DeltaNet hybrids (qwen3_5, qwen3_5_moe, qwen3_next) fall through, same discipline as gemma4/gpt-oss: the
 		// recurrence and the fused output gate are a BACKEND capability (FeatDeltaNet), so a backend without them declines at
@@ -37,13 +32,8 @@ func (a *Architecture) RunnerShapeDeclineSSM(ssmResident bool) string {
 	case a.Llama4 != nil:
 		return archparts.RunnerShapeOwnForward
 	case a.LFM2 != nil:
-		// LFM2/LFM2.5: its short-convolution layers (opShortConv) are not bridged. Declining HERE and not only via FeatShortConv is
-		// deliberate: decodeRunnerEligible is an ARCH-SHAPE predicate, and 22 of 30 layers run a gated short
-		// convolution with a rolling window that no uniform-layer runner can express, a property of the family
-		// rather than of any backend's kernels. It also keeps the capability matrix honest: its GPU-resident
-		// column is generated from this predicate, and without this case LFM2 would fall through to
-		// ropeResidentCompatible and read "yes".
-		return archparts.RunnerShapeOwnForward
+		// LFM2/LFM3 fall through to the per-backend gates: table-driven backends admit opShortConv via their support
+		// table (program.Metal, program.CUDA), while feature-set backends decline via FeatShortConv.
 	case a.Inkling2 != nil:
 		// Inkling 2 falls through to the per-backend gates: table-driven backends admit opInkling2 via their support
 		// table (program.Metal, program.CUDA), while feature-set backends decline via FeatInkling2.

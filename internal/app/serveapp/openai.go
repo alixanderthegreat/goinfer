@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/encoder"
+	"github.com/townsendmerino/aikit/v2/encoder"
+	"github.com/townsendmerino/aikit/v2/tokenizer"
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/internal/app/serveapp/jobs"
 	"github.com/townsendmerino/goinfer/internal/app/serveapp/stores"
@@ -35,7 +35,7 @@ type modelRegistry struct {
 	pulls    pullState
 	loads    pullState
 	liveness map[io.Closer]*modelLiveness
-	draining map[string]struct{}
+	draining map[string]int // served name -> drains still running for it (an unload, a reload and a second unload overlap)
 }
 
 // embedService groups the /v1/embeddings encoder, close gate, tokenizer, and
@@ -43,7 +43,7 @@ type modelRegistry struct {
 type embedService struct {
 	embed       encoder.Encoder
 	embedGate   embedGate
-	embedTok    *embed.Tokenizer
+	embedTok    *tokenizer.Tokenizer
 	embedID     string
 	embedDim    int
 	embedMRLMin int

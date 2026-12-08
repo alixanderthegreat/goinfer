@@ -823,6 +823,12 @@ func probeNVRTC() map[string][2]string {
 	if err := os.WriteFile(src, []byte("extern \"C\" __global__ void p(float* o){ o[0]=1.f; }\n"), 0o644); err != nil {
 		return out
 	}
+	nvrtcBin := filepath.Join(probe, "nvrtc-compile")
+	buildCmd := exec.Command("go", "build", "-o", nvrtcBin, "./cmd/nvrtc-compile")
+	buildCmd.Dir = filepath.Join("backend", "cuda")
+	if err := buildCmd.Run(); err != nil {
+		return out
+	}
 	dst := filepath.Join(probe, "p.ptx")
 	arch := env("ARCH", "compute_75")
 	for _, c := range cands {
@@ -836,7 +842,7 @@ func probeNVRTC() map[string][2]string {
 		if _, err := os.Stat(filepath.Join(lib, "libnvrtc.so.12")); err != nil {
 			continue
 		}
-		cmd := exec.Command("python3", "nvrtc_compile.py", src, dst, arch, inc)
+		cmd := exec.Command(nvrtcBin, src, dst, arch, inc)
 		cmd.Dir = filepath.Join("backend", "cuda")
 		cmd.Env = append(os.Environ(),
 			"LD_LIBRARY_PATH="+lib, "NVRTC_SO="+filepath.Join(lib, "libnvrtc.so.12"))
@@ -1277,9 +1283,9 @@ func (g *gpuGate) repoGroup(src gpuInputs) error {
 // readRepo runs the citation lint and derives CI's step list, and reads whether this host is Darwin.
 func readRepo() repoInput {
 	var in repoInput
-	out, err := exec.Command("python3", "scripts/queue_citation_lint.py").CombinedOutput()
+	out, err := exec.Command("go", "run", "./cmd/repotool", "citation-lint").CombinedOutput()
 	in.LintOK, in.LintOut = err == nil, string(out)
-	rows, err := exec.Command("python3", "scripts/ci_checks.py").Output()
+	rows, err := exec.Command("go", "run", "./cmd/repotool", "ci-checks").Output()
 	in.RowsOK, in.Rows = err == nil, string(rows)
 	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
 		in.RowsErr = strings.ReplaceAll(strings.TrimSpace(string(ee.Stderr)), "\n", " ")

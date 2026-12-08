@@ -5,19 +5,18 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/decoder/config"
 	"github.com/townsendmerino/goinfer/decoder/quant"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
-	"github.com/townsendmerino/goinfer/internal/runtime/families"
 )
 
 // loadEmbedTable loads a [rows, cols] logit table (the token embedding or an untied head) at the embedding precision mode:
 // whole and then quantized for the resident build, a row at a time when streaming (a 256k x 4096 table is 4.2 GB as f32,
 // the largest single allocation of a transcode). Both give the same bytes.
-func loadEmbedTable(st *embed.SafetensorsFile, name string, rows, cols int, mode QuantMode, needCanonical bool, sink *StreamWriter, h *Hooks) (linalg.WeightMat, error) {
+func loadEmbedTable(st *safetensors.SafetensorsFile, name string, rows, cols int, mode QuantMode, needCanonical bool, sink *StreamWriter, h *Hooks) (linalg.WeightMat, error) {
 	if sink == nil {
 		m, err := LoadMat(st, name, rows, cols)
 		if err != nil {
@@ -98,11 +97,14 @@ func finishLayers(w *darch.Weights, arch *darch.Architecture, loadLayer func(i i
 // writes and frees one layer at a time, and loads the embedding (and an untied head) a row at a time, so peak memory is
 // about the globals plus one layer rather than the whole model. The dedicated builders stream their layers the same way
 // (their embedding still loads whole); a family whose builder does not stream returns errDirNoStream.
-func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture, s *archparts.TensorSchema, st *embed.SafetensorsFile, quant QuantMode, embedInt4, needCanonical, skipRow4 bool, lora LoRAMerger, sink *StreamWriter, id string, abort <-chan struct{}, h Hooks) (*darch.Weights, error) {
-	if err := refuseBuild(arch, st, sink); err != nil {
-		return nil, err
-	}
+func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture, s *archparts.TensorSchema, st *safetensors.SafetensorsFile, quant QuantMode, embedInt4, needCanonical, skipRow4 bool, lora LoRAMerger, sink *StreamWriter, id string, abort <-chan struct{}, h Hooks) (*darch.Weights, error) {
 	skipRow4 = skipRow4 || !RepackForDecode(sink) // every builder below takes it from here
+	if sink != nil {
+		switch {
+		case arch.Name == "gpt2", arch.Name == "internlm2", arch.GPTOSS != nil:
+			return nil, ErrDirNoStream{Family: arch.Name}
+		}
+	}
 	if arch.Name == "gpt2" {
 		if lora != nil {
 			return nil, fmt.Errorf("decoder: LoRA merge unsupported for the gpt2 (Conv1D/fused-QKV) layout")
@@ -149,12 +151,13 @@ func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture,
 		return buildLlama4Weights(cfg, arch, st, quant, embedInt4, needCanonical, skipRow4, sink, id, abort, &h) // per-layer dense/MoE + transposed fused experts
 	}
 	if arch.GPTOSS != nil {
-		// gpt-oss safetensors: MXFP4 experts as paired U8 *_blocks/*_scales tensors with
-		// an INTERLEAVED gate_up, per-expert biases, and per-head attention sinks. The
-		// GGUF path reads the same family through a different layout entirely (llama.cpp's
-		// converter separates gate/up and re-packs the nibbles), so it gets its own loader
-		// rather than a shared one with branches.
+		// gpt-oss safetensors: MXFP4 paired U8 blocks/scales, interleaved gate_up, per-head sinks.
+		// GGUF reads a different layout, so it keeps its own loader rather than branching here
+		// (llama.cpp's converter separates gate/up and re-packs the nibbles).
 		return buildGptOssWeights(cfg, arch, st, quant, embedInt4, needCanonical, skipRow4, &h)
+	}
+	if arch.Qwen4 != nil {
+		return buildQwen4Weights(cfg, arch, st, quant, embedInt4, needCanonical, skipRow4, sink, &h)
 	}
 	// LoRA merge-at-load validation is deferred until tn is defined (below) so it validates the same prefixed names merge
 	// looks up.
@@ -319,7 +322,7 @@ func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture,
 	if w.Embed, err = embedTable(mp(s.Embed), cfg.VocabSize); err != nil {
 		return nil, err
 	}
-	if w.FinalNorm, err = st.TensorF32(mp(s.FinalNorm), hd); err != nil {
+	if err := loadModelNorms(st, mp, s, hd, w, arch); err != nil {
 		return nil, err
 	}
 	// LM head: a separate tensor when the family or checkpoint is untied, else the tied embedding serves as the head.
@@ -328,9 +331,8 @@ func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture,
 	// bare it is never found and the embedding silently becomes the head.
 	arch.TiedLMHead = true
 	if s.LMHead != "" {
-		if head, herr := embedTable(topPrefix+s.LMHead, cfg.VocabSize); herr == nil {
-			w.LMHead = head
-			arch.TiedLMHead = false
+		if err := loadLMHead(st, topPrefix+s.LMHead, w, arch, func(n string) (linalg.WeightMat, error) { return embedTable(n, cfg.VocabSize) }); err != nil {
+			return nil, err
 		}
 	}
 
@@ -348,14 +350,31 @@ func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture,
 }
 
 // LoadMat loads + shape-validates a [rows, cols] matrix (via the aikit
-// embed.SafetensorsFile.TensorF32 typed read — F32/BF16/F16 dispatch + shape
+// safetensors.SafetensorsFile.TensorF32 typed read — F32/BF16/F16 dispatch + shape
 // check) and wraps it as a (f32) linalg.WeightMat ready for matmul/quantization.
-func LoadMat(st *embed.SafetensorsFile, name string, rows, cols int) (linalg.WeightMat, error) {
+func LoadMat(st *safetensors.SafetensorsFile, name string, rows, cols int) (linalg.WeightMat, error) {
 	data, _, err := reconstructSafetensorsMat2D(st, nil, name, rows, cols)
 	if err != nil {
 		return linalg.WeightMat{}, err
 	}
 	return linalg.WrapF32(data, rows, cols), nil
+}
+
+// loadLMHead sets the LM head: the tensor name, read through load, when the checkpoint holds one (any tensor under the
+// head's module: name, or a quantized form beside it), else the tied embedding (arch.TiedLMHead). A head that is present
+// but cannot be read is an error: tying it would generate from the wrong logits.
+func loadLMHead(st *safetensors.SafetensorsFile, name string, w *darch.Weights, arch *darch.Architecture, load func(name string) (linalg.WeightMat, error)) error {
+	arch.TiedLMHead = true
+	module := strings.TrimSuffix(name, "weight")
+	if !slices.ContainsFunc(st.Names(), func(n string) bool { return n == name || strings.HasPrefix(n, module) }) {
+		return nil
+	}
+	head, err := load(name)
+	if err != nil {
+		return fmt.Errorf("decoder: %s is present but cannot be read (an untied head is never replaced by the embedding): %w", name, err)
+	}
+	w.LMHead, arch.TiedLMHead = head, false
+	return nil
 }
 
 // TensorName returns the HF safetensors key for a per-layer tensor, kept in one place so a schema change touches one
@@ -378,35 +397,16 @@ func mergeLoRAMat(lora LoRAMerger, name string, data []float32, fresh bool, out,
 	return data, nil
 }
 
-// refuseBuild is why BuildWeightsFromSafetensorsTo builds nothing for arch, nil when it builds: a qwen4_moe checkpoint (see
-// declineQwen4), or a streamed build (sink set) of a family whose builder does not stream.
-func refuseBuild(arch *darch.Architecture, st *embed.SafetensorsFile, sink *StreamWriter) error {
-	switch {
-	case arch.Qwen4 != nil:
-		return declineQwen4(arch, st)
-	case sink != nil && (arch.Name == "gpt2" || arch.Name == "internlm2" || arch.GPTOSS != nil):
-		return ErrDirNoStream{Family: arch.Name}
-	}
-	return nil
-}
-
-// declineQwen4 is a qwen4_moe safetensors load: it holds the checkpoint's tensors to families.CheckQwen4Tensors, then
-// refuses with an error wrapping families.ErrNotImplemented, since no forward implements the family yet. A checkpoint that
-// fails the schema says so instead, so a bad download is told apart from a good one this build cannot run.
-func declineQwen4(arch *darch.Architecture, st *embed.SafetensorsFile) error {
-	index := make(map[string][]int)
-	for _, n := range st.Names() {
-		t, err := st.Tensor(n)
-		if err != nil {
-			return fmt.Errorf("decoder(qwen4_moe): %s: %w", n, err)
-		}
-		index[n] = t.Shape
-	}
-	n, err := families.CheckQwen4Tensors(arch, index)
-	if err != nil {
+// loadModelNorms loads the model-level final norm and optional post-scale embedding norm.
+func loadModelNorms(st *safetensors.SafetensorsFile, mp func(string) string, s *archparts.TensorSchema, hd int, w *darch.Weights, arch *darch.Architecture) error {
+	var err error
+	if w.FinalNorm, err = st.TensorF32(mp(s.FinalNorm), hd); err != nil {
 		return err
 	}
-	return fmt.Errorf("decoder(qwen4_moe): the config and its %d tensors check out, but the forward pass is %w: Qwen Sparse "+
-		"Attention, the %d-stream hyper-connection residual and the n-gram embedding have no CPU or GPU path",
-		n, families.ErrNotImplemented, arch.Qwen4.HCCount)
+	if s.EmbedNorm != "" {
+		if arch.EmbedNorm, err = st.TensorF32(mp(s.EmbedNorm), hd); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 	"github.com/townsendmerino/goinfer/internal/runtime/giwcodec"
 )
@@ -78,6 +78,7 @@ type Hooks struct {
 	DisableStreamTables    bool
 	StreamTableBlockBytes  int
 	DisableRow4Repack      bool
+	EnableAMD64Row4        bool
 	GGUFRowFilter          func(name string, row []float32)
 	SplitHalfRepackEnabled bool
 	SplitHalfRepacked      *atomic.Int64
@@ -106,6 +107,18 @@ func (h *Hooks) streamTableBlockBytes() int {
 		return h.StreamTableBlockBytes
 	}
 	return 32 << 20
+}
+
+func (h Hooks) WithAMD64Row4(on bool) Hooks { h.EnableAMD64Row4 = on; return h }
+
+func (h *Hooks) row4Allowed() bool {
+	if h != nil && h.DisableRow4Repack {
+		return false
+	}
+	if runtime.GOARCH == "amd64" {
+		return h != nil && h.EnableAMD64Row4
+	}
+	return true
 }
 
 func (h *Hooks) streamTablesOn() bool {

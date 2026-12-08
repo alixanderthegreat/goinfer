@@ -12,8 +12,8 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 	"github.com/townsendmerino/goinfer/internal/runtime/giwcodec"
 	"github.com/townsendmerino/goinfer/internal/runtime/normact"
 	"github.com/townsendmerino/goinfer/internal/runtime/rope"
@@ -53,8 +53,8 @@ type DFlash struct {
 	d2t        []int32          // draft index → target id OFFSET
 	draftVocab int
 
-	st *embed.SafetensorsFile // retained: the WeightMats alias its mmap; nil on a streamed drafter once loaded
-	sf *stFile                // a streamed drafter's row readers' file (OpenDFlashDrafter); nil otherwise
+	st *safetensors.SafetensorsFile // retained: the WeightMats alias its mmap; nil on a streamed drafter once loaded
+	sf *stFile                      // a streamed drafter's row readers' file (OpenDFlashDrafter); nil otherwise
 }
 
 // HasOwnHead reports whether this drafter emits ids from its own reduced vocabulary
@@ -228,7 +228,7 @@ var stRowBufs sync.Pool
 // stRows is a row reader over tensor name [rows, cols] (F32, BF16 or F16), checked against st's view of the same file. Each read
 // is one ReadAt of the block's bytes, at any byte offset, decoded into dst: neither the matrix nor its f32 widening is held, and
 // the values are the bits LoadDFlashDrafter's matrices hold, widened.
-func stRows(st *embed.SafetensorsFile, sf *stFile, name string, rows, cols int) (DrafterRows, error) {
+func stRows(st *safetensors.SafetensorsFile, sf *stFile, name string, rows, cols int) (DrafterRows, error) {
 	t, err := st.Tensor(name)
 	if err != nil {
 		return DrafterRows{}, err
@@ -399,7 +399,7 @@ func loadDFlashDrafter(dir string, streamed bool) (*DFlash, error) {
 		return nil, err
 	}
 
-	st, err := embed.OpenSafetensorsMmap(filepath.Join(dir, "model.safetensors"))
+	st, err := safetensors.OpenSafetensorsMmap(filepath.Join(dir, "model.safetensors"))
 	if err != nil {
 		return nil, fmt.Errorf("dflash: open safetensors: %w", err)
 	}
@@ -474,14 +474,16 @@ func loadDFlashDrafter(dir string, streamed bool) (*DFlash, error) {
 	// each other: a mismatched d2t maps argmaxes into the wrong ids, which is invisible in output (drafting is lossless)
 	// and shows up only as acceptance collapsing.
 	if c.DraftVocabSize > 0 {
+		// vocab_size bounds every d2t mapping below and sizes the drafter's own embedding; without it neither check can run.
+		if c.VocabSize <= 0 {
+			return nil, fmt.Errorf("dflash: draft_vocab_size=%d but no vocab_size to bound its d2t mapping", c.DraftVocabSize)
+		}
 		d.draftVocab = c.DraftVocabSize
 		if err := mat(&d.lmHead, "lm_head.weight", c.DraftVocabSize, h); err != nil {
 			return nil, err
 		}
-		if c.VocabSize > 0 {
-			if err := mat(&d.embed, "embed_tokens.weight", c.VocabSize, h); err != nil {
-				return nil, err
-			}
+		if err := mat(&d.embed, "embed_tokens.weight", c.VocabSize, h); err != nil {
+			return nil, err
 		}
 		t, terr := st.Tensor("d2t")
 		if terr != nil {
@@ -500,11 +502,9 @@ func loadDFlashDrafter(dir string, streamed bool) (*DFlash, error) {
 		}
 		// Every mapped id must land inside the TARGET vocab; an out-of-range one would
 		// index the target's embedding out of bounds at verify time.
-		if c.VocabSize > 0 {
-			for i, off := range d.d2t {
-				if tid := i + int(off); tid < 0 || tid >= c.VocabSize {
-					return nil, fmt.Errorf("dflash: d2t[%d] maps to target id %d, outside vocab %d", i, tid, c.VocabSize)
-				}
+		for i, off := range d.d2t {
+			if tid := i + int(off); tid < 0 || tid >= c.VocabSize {
+				return nil, fmt.Errorf("dflash: d2t[%d] maps to target id %d, outside vocab %d", i, tid, c.VocabSize)
 			}
 		}
 	}
@@ -588,9 +588,6 @@ func readDFlashConfig(dir string) (dflashConfig, float64, error) {
 			return c, 0, fmt.Errorf("dflash: parse transformer_layer_config: %w", err)
 		}
 	}
-	if c.HeadDim == 0 {
-		c.HeadDim = c.HiddenSize / c.NumAttentionHeads
-	}
 	if c.BlockSize == 0 {
 		c.BlockSize = c.DFlash.BlockSize
 	}
@@ -610,6 +607,9 @@ func readDFlashConfig(dir string) (dflashConfig, float64, error) {
 		return c, 0, fmt.Errorf("dflash: no taps — need dflash_config.target_layer_ids or aux_hidden_state_layer_ids")
 	case c.RopeTheta <= 0 && len(c.RopeParameters) == 0:
 		return c, 0, fmt.Errorf("dflash: no rope_theta and no rope_parameters")
+	}
+	if c.HeadDim == 0 { // defaulted only once the switch has refused a head count of zero
+		c.HeadDim = c.HiddenSize / c.NumAttentionHeads
 	}
 
 	theta := c.RopeTheta
@@ -917,12 +917,12 @@ type STFileForTest = stFile
 func OpenSTFileForTest(path string) (*STFileForTest, error) { return openSTFile(path) }
 
 // STRowsForTest constructs a DrafterRows reader for tests.
-func STRowsForTest(st *embed.SafetensorsFile, sf *STFileForTest, name string, rows, cols int) (DrafterRows, error) {
+func STRowsForTest(st *safetensors.SafetensorsFile, sf *STFileForTest, name string, rows, cols int) (DrafterRows, error) {
 	return stRows(st, sf, name, rows, cols)
 }
 
 // STHandle returns the underlying safetensors file handle (for release/alignment tests).
-func STHandle(d *DFlash) *embed.SafetensorsFile { return d.st }
+func STHandle(d *DFlash) *safetensors.SafetensorsFile { return d.st }
 
 // STFileTensorOffset returns the byte offset of tensor name's payload in sf (for alignment tests).
 func STFileTensorOffset(sf *STFileForTest, name string) int64 { return sf.base + sf.at[name][0] }

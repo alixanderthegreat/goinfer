@@ -7,12 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/gguf"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem/probe"
 
 	"github.com/townsendmerino/goinfer/decoder/fit"
@@ -66,7 +67,7 @@ type fitCheck struct {
 	availBytes  int64  // CURRENTLY AVAILABLE memory at check time, 0 when unknown
 
 	// srcFileBytes is the on-disk size of a plain (non-streamed) .gguf SOURCE file, priced as an additional transient term beside
-	// weightBytes+kvBytes: the mapping (embed.OpenGGUFMmap) stays open for the whole build and the per-row dequantizer touches essentially
+	// weightBytes+kvBytes: the mapping (gguf.OpenGGUFMmap) stays open for the whole build and the per-row dequantizer touches essentially
 	// every page, so for most of the load the whole source file is resident at the same time as the resident weight set built from it. That is
 	// source and destination coexisting, not double-buffering: nothing releases the source pages as each tensor is consumed (that would need
 	// per-tensor madvise inside aikit/embed).
@@ -136,7 +137,8 @@ func (f *fitCheck) fits() bool { return f.check().Fits() }
 func (f *fitCheck) ratio() float64 { return f.check().Ratio() }
 
 // check is f as internal/mem's resident guard reads it: the priced terms, the machine's available memory and the policy.
-// The int4-against-int8 comparison a refusal's last line reads is measured only for a load not already at int4.
+// The int4-against-int8 comparison a refusal's last line reads is measured only for a load not already at int4. A device-KV
+// load gets no KV curve: its host need does not depend on the context, so the guard refuses it rather than pin a context.
 func (f *fitCheck) check() mem.HostCheck {
 	l := mem.HostLoad{Name: f.name, Quant: f.quant, WeightBytes: f.weightBytes, KVBytes: f.kvBytes, SourceBytes: f.srcFileBytes,
 		CUDABuildBytes: f.cudaBuildBytes, ExpertBytes: f.expertBytes, PackBytes: f.packBytes, DeviceKV: f.deviceKV, SnapshotBytes: f.snapshotBytes,
@@ -146,9 +148,22 @@ func (f *fitCheck) check() mem.HostCheck {
 	}
 	if f.cfg != nil {
 		l.MaxCtx = f.cfg.MaxPositions
-		l.KV = f.kvAt
+		if !f.deviceKV {
+			l.KV = f.kvAt
+		}
 	}
 	return mem.NewHostCheck(l, mem.HostMachine(f.availBytes), mem.DefaultPolicy())
+}
+
+// atCtx is f priced at ctx positions instead of effCtx: what the guard prices for a load it pins to ctx. A device-KV load's host KV
+// stays 0 at every context.
+func (f *fitCheck) atCtx(ctx int) *fitCheck {
+	at := *f
+	at.effCtx = ctx
+	if !f.deviceKV {
+		at.kvBytes = f.kvAt(ctx)
+	}
+	return &at
 }
 
 // kvAt is the KV f prices at ctx positions, the one function its own figure and every re-pricing at another context read.
@@ -247,6 +262,7 @@ func guardGIWFit(cfg *Config, opts Options) (pinnedCtx int, err error) {
 type giwFit struct {
 	known               bool
 	avail, budget, need int64 // need is KV + scratch + pinnedExperts at ctx
+	kv                  int64 // the host KV at ctx: 0 when it is device memory or the guard could not price
 	pinnedExperts       int64 // the page-locked host copy of the routed experts a C' expert cache builds (0 when none); the same at every ctx
 	ctx                 int   // the context priced: the pin, the model's window, or the capped one
 	pinned              bool
@@ -279,8 +295,12 @@ func decideGIWFitAt(cfg *Config, opts Options, read func() int64) giwFit {
 		PinnedExperts: giwPinnedExpertBytes(cfg, opts), SnapshotBytes: snapshotStoreBytes(cfg, opts),
 		KV: func(ctx int) int64 { return p.bytes(cfg, ctx) }},
 		mem.HostMachine(avail), mem.DefaultPolicy())
-	return giwFit{known: r.Known, avail: r.Avail, budget: r.Budget, need: r.Need, pinnedExperts: r.PinnedExperts, ctx: r.Ctx,
+	d = giwFit{known: r.Known, avail: r.Avail, budget: r.Budget, need: r.Need, pinnedExperts: r.PinnedExperts, ctx: r.Ctx,
 		pinned: r.Pinned, pinCtx: r.PinCtx, err: r.Err, note: r.Note}
+	if d.known && !p.deviceKV {
+		d.kv = p.bytes(cfg, d.ctx)
+	}
+	return d
 }
 
 // snapshotStoreBytes is the prefix-snapshot store's budget the host guards price: Options.KVHostBytes for a load whose backend goes resident (the
@@ -390,13 +410,16 @@ func estimateGGUFWeightBytes(path string, q quantMode) int64 {
 // estimateGGUFWeightBreakdown is estimateGGUFWeightBytes plus the share of it that is routed-expert
 // weight (GGUF names carry "_exps"; the small per-expert bias tables are left out).
 func estimateGGUFWeightBreakdown(path string, q quantMode) (total, experts int64) {
-	return estimateGGUFWeightBreakdownWith(path, q, false, nil)
+	total, experts, _ = estimateGGUFWeightBreakdownWith(path, q, false, false, nil)
+	return total, experts
 }
 
-func estimateGGUFWeightBreakdownWith(path string, q quantMode, q4kAsInt4 bool, seams *loadSeams) (total, experts int64) {
+// estimateGGUFWeightBreakdownWith: under native (Options.NativeExperts) an expert tensor kept as stored is priced at its stored
+// bytes, and native is that share of experts; a CUDA expert cache fills its slots from the mapping and pins no copy of it.
+func estimateGGUFWeightBreakdownWith(path string, q quantMode, q4kAsInt4, nativeExp bool, seams *loadSeams) (total, experts, native int64) {
 	g, err := OpenGGUFMmap(path)
 	if err != nil {
-		return 0, 0 // unknown ⇒ proceed
+		return 0, 0, 0 // unknown ⇒ proceed
 	}
 	defer g.Close()
 	// q4k prices each tensor at what its load keeps: a dense projection stored as Q4_K at its own super-blocks
@@ -409,7 +432,11 @@ func estimateGGUFWeightBreakdownWith(path string, q quantMode, q4kAsInt4 bool, s
 	}
 	r.Matrix = quantBytesPerElem(price)
 	ggufArch, _ := g.Str("general.architecture")
-	return fit.GGUFWeightBytes(g.Names(), g.Dims, ggufArch, r)
+	if k := wbuild.NativeExpertPricer(g, ggufArch, &native); nativeExp && k != nil {
+		r.Kept = k
+	}
+	total, experts = fit.GGUFWeightBytes(g.Names(), g.Dims, ggufArch, r)
+	return total, experts, native
 }
 
 // fitRates are the per-element prices of q's load under seams (nil in production), measured through the loader's quantizer.
@@ -429,7 +456,7 @@ var q4kDenseProj = regexp.MustCompile(`^blk\.\d+\.(attn_q|attn_k|attn_v|attn_qkv
 
 // q4kKeptBytes is a dense projection's resident bytes under q4k when the GGUF stores it as Q4_K: its super-blocks, copied as
 // they are. ok is false for any other tensor. Q4KRaw only slices the mapping, so no tensor data is read.
-func q4kKeptBytes(g *embed.GGUFFile, name string, dims []int) (float64, bool) {
+func q4kKeptBytes(g *gguf.GGUFFile, name string, dims []int) (float64, bool) {
 	if len(dims) != 2 || dims[0]%256 != 0 || !q4kDenseProj.MatchString(name) {
 		return 0, false
 	}
@@ -530,8 +557,10 @@ func fitCheckForAt(path, quantName string, quant quantMode, opts Options, read f
 	f.kvI8 = opts.KVQuant == "i8"
 	if strings.HasSuffix(path, ".gguf") {
 		f.isGGUF = true
-		var expertBytes int64
-		f.weightBytes, expertBytes = estimateGGUFWeightBreakdownWith(path, quant, false, opts.seams)
+		opts.NativeExperts, opts.NativeExpertsDefault = NativeExpertsFor(path, opts), false
+		var expertBytes, native int64
+		f.weightBytes, expertBytes, native = estimateGGUFWeightBreakdownWith(path, quant, false, opts.NativeExperts, opts.seams)
+		expertBytes -= native // the cache pins a copy of the re-packed experts only
 		if peak := buildDemandFor(nil, opts, f.weightBytes, expertBytes, true).HostBuildPeak; peak > 0 {
 			f.expertBytes = expertBytes
 			f.cudaBuildBytes = peak
@@ -641,8 +670,8 @@ func (p kvPrice) bytes(cfg *Config, ctx int) int64 {
 //     model's window. Pricing it at Options.KVPrecision over the whole window would refuse or pin down a load that fits.
 //   - A load that will be CUDA-resident holds its KV on the device (deviceKV), which the host guards do not price.
 //   - Every other load allocates KV per request, up to the window, and that ceiling is what a long request reaches. A CPU load, and a
-//     Metal or CUDA load that backend does not take (not compiled, streamed, or outside its gate), hold it in the CPU cache at the
-//     precision ResolveKV("cpu") delivers (Options.KVQuant's, where the family allows it).
+//     Metal or CUDA load that backend does not take (not compiled, streamed, or outside its gate), and a WebGPU load in a binary
+//     without WebGPU, hold it in the CPU cache at the precision ResolveKV("cpu") delivers (Options.KVQuant's, where the family allows it).
 //
 // A Metal resident that then declines for memory falls back to the CPU, whose per-request KV this no longer prices at load. The weights
 // term is unchanged by that fallback, and serve's -require-backend refuses rather than fall back.
@@ -678,9 +707,9 @@ func kvPricingFor(cfg *Config, opts Options) (p kvPrice, ok bool) {
 	}
 	p.deviceKV = d.KVOnDevice
 	switch opts.Backend {
-	case "", "cpu", "metal", "cuda":
-		if p.deviceKV {
-			break
+	case "", "cpu", "metal", "cuda", "webgpu":
+		if p.deviceKV || opts.Backend == "webgpu" && slices.Contains(CompiledBackends(), "webgpu") {
+			break // a linked WebGPU keeps its own pricing
 		}
 		// No resident runner holds this KV, so the CPU cache does, at KVQuant's precision where the family allows it (ResolveKV).
 		p.kvF16 = false
@@ -724,7 +753,7 @@ var loadCalls atomic.Int64
 // ggufInFlightSourceBytes is what a direct build of g holds of its source at once: the build's layer workers convert one
 // tensor each and release it before the next (wbuild's release), so at most workers of the largest tensors. A tensor whose
 // stored size is unknown makes it unbounded (math.MaxInt64), which leaves the whole file priced.
-func ggufInFlightSourceBytes(g *embed.GGUFFile, workers int) int64 {
+func ggufInFlightSourceBytes(g *gguf.GGUFFile, workers int) int64 {
 	var largest int64
 	for _, name := range g.Names() {
 		n, ok := g.TensorBytes(name)

@@ -11,10 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
-	"github.com/townsendmerino/goinfer/internal/runtime/families"
 	"github.com/townsendmerino/goinfer/internal/runtime/wbuild"
 )
 
@@ -59,7 +58,7 @@ func loadWeights(dir string, o weightLoadOpts) (*darch.Weights, error) {
 	// infer it from an error string (a guard that fires after the allocation still looks correct that way).
 	weightAllocs.Add(1)
 	if strings.HasSuffix(dir, ".gguf") {
-		return loadGGUFWeights(dir, quant, embedInt4, needCanonical, skipRow4, abort, o.seams, o.loadMTP, o.q4kOut) // quantized llama.cpp checkpoint; LoRA guarded in Load
+		return loadGGUFWeights(dir, quant, embedInt4, needCanonical, skipRow4, o.nativeExperts, o.amd64Row4, abort, o.seams, o.loadMTP, o.q4kOut) // quantized llama.cpp checkpoint; LoRA guarded in Load
 	}
 	if quant == quantInt4Mix {
 		return nil, fmt.Errorf("decoder: int4mix is GGUF-only (got safetensors %s)", dir)
@@ -116,7 +115,7 @@ func loadWeights(dir string, o weightLoadOpts) (*darch.Weights, error) {
 // drop the f32 after quantizing while quantNone keeps it (see streamExperts), and encoding that
 // interaction here would put a second, subtler rule in a second place. A false "risky" costs the
 // old behaviour; a false "safe" is a use-after-free.
-func mmapAliasRisk(st *embed.SafetensorsFile) string {
+func mmapAliasRisk(st *safetensors.SafetensorsFile) string {
 	for _, n := range st.Names() {
 		t, err := st.Tensor(n)
 		if err != nil {
@@ -160,16 +159,16 @@ const shardIndexFile = "model.safetensors.index.json"
 
 // openCheckpointMmap mmaps the checkpoint weights: the multi-shard set named by model.safetensors.index.json when
 // present, else the single model.safetensors. Either way the returned file resolves Tensor() uniformly.
-func openCheckpointMmap(dir string) (*embed.SafetensorsFile, error) {
+func openCheckpointMmap(dir string) (*safetensors.SafetensorsFile, error) {
 	indexPath := filepath.Join(dir, shardIndexFile)
 	if _, err := os.Stat(indexPath); err == nil {
-		st, err := embed.OpenSafetensorsShardedMmap(indexPath)
+		st, err := safetensors.OpenSafetensorsShardedMmap(indexPath)
 		if err != nil {
 			return nil, fmt.Errorf("decoder: open sharded safetensors: %w", err)
 		}
 		return st, nil
 	}
-	st, err := embed.OpenSafetensorsMmap(filepath.Join(dir, "model.safetensors"))
+	st, err := safetensors.OpenSafetensorsMmap(filepath.Join(dir, "model.safetensors"))
 	if err != nil {
 		return nil, fmt.Errorf("decoder: open safetensors: %w", err)
 	}
@@ -208,16 +207,16 @@ func loadWeightsFromFS(fsys fs.FS, dir string, quant quantMode) (*darch.Weights,
 
 // openCheckpointFromFS is the fs.FS counterpart of openCheckpointMmap (heap):
 // sharded when an index.json is present, else the single file.
-func openCheckpointFromFS(fsys fs.FS, dir string) (*embed.SafetensorsFile, error) {
+func openCheckpointFromFS(fsys fs.FS, dir string) (*safetensors.SafetensorsFile, error) {
 	indexPath := path.Join(dir, shardIndexFile)
 	if _, err := fs.Stat(fsys, indexPath); err == nil {
-		st, err := embed.OpenSafetensorsShardedFromFS(fsys, indexPath)
+		st, err := safetensors.OpenSafetensorsShardedFromFS(fsys, indexPath)
 		if err != nil {
 			return nil, fmt.Errorf("decoder: open sharded safetensors: %w", err)
 		}
 		return st, nil
 	}
-	st, err := embed.OpenSafetensorsFromFS(fsys, path.Join(dir, "model.safetensors"))
+	st, err := safetensors.OpenSafetensorsFromFS(fsys, path.Join(dir, "model.safetensors"))
 	if err != nil {
 		return nil, fmt.Errorf("decoder: open safetensors: %w", err)
 	}
@@ -227,28 +226,26 @@ func openCheckpointFromFS(fsys fs.FS, dir string) (*embed.SafetensorsFile, error
 // buildWeightsFromSafetensors fills a *Weights from an already-opened SafetensorsFile, shape-validating every tensor
 // against Cfg through the family's tensor schema. The heap (fs.FS) and mmap paths share it so the tensor-name and shape
 // contract is one edit, not two.
-func buildWeightsFromSafetensors(cfg *Config, arch *darch.Architecture, s *archparts.TensorSchema, st *embed.SafetensorsFile, o weightLoadOpts) (*darch.Weights, error) {
+func buildWeightsFromSafetensors(cfg *Config, arch *darch.Architecture, s *archparts.TensorSchema, st *safetensors.SafetensorsFile, o weightLoadOpts) (*darch.Weights, error) {
 	var lm wbuild.LoRAMerger
 	if o.lora != nil {
 		lm = o.lora
 	}
-	w, err := wbuild.BuildWeightsFromSafetensorsTo(cfg, arch, s, st, o.quant, o.embedInt4, o.needCanonical, o.skipRow4, lm, nil, "", o.abort, wbuildHooks(o.seams))
-	if errors.Is(err, families.ErrNotImplemented) {
-		return nil, errorOfKind(ErrUnsupportedModel, "%s", err) // a registered family with no forward yet (qwen4_moe)
-	}
-	return w, err
+	return wbuild.BuildWeightsFromSafetensorsTo(cfg, arch, s, st, o.quant, o.embedInt4, o.needCanonical, o.skipRow4, lm, nil, "", o.abort, wbuildHooks(o.seams).WithAMD64Row4(o.amd64Row4))
 }
 
 // weightLoadOpts is how loadWeights and buildWeightsFromSafetensors build a checkpoint's weights: the quantization,
 // whether the embedding goes int4, whether the canonical int4 layout is kept beside a repacked one (needCanonical) or
 // the row4 fallback skipped (skipRow4), the LoRA adapter to merge, and the load's abort channel.
 type weightLoadOpts struct {
-	quant                                       quantMode
-	embedInt4, needCanonical, skipRow4, loadMTP bool // loadMTP: keep a GGUF's NextN/MTP draft head (GOINFER_MTP)
-	q4kOut                                      bool // record a q4k load's DeltaNet out_proj Q4_K blocks (GOINFER_CUDA_Q4K_NATIVE_SSM_OUT)
-	lora                                        *loraAdapter
-	abort                                       <-chan struct{}
-	seams                                       *loadSeams
+	quant                                         quantMode
+	embedInt4, needCanonical, skipRow4, amd64Row4 bool
+	nativeExperts                                 bool // Options.NativeExperts
+	loadMTP                                       bool // keep a GGUF's NextN/MTP draft head (GOINFER_MTP)
+	q4kOut                                        bool // record a q4k load's DeltaNet out_proj Q4_K blocks (GOINFER_CUDA_Q4K_NATIVE_SSM_OUT)
+	lora                                          *loraAdapter
+	abort                                         <-chan struct{}
+	seams                                         *loadSeams
 }
 
 var (

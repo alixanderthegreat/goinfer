@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 )
@@ -26,7 +26,7 @@ func (b *ggufBuild) loadQwen35(q *archparts.Qwen35Params) (*darch.Weights, error
 		if e != nil {
 			return linalg.WeightMat{}, e
 		}
-		return b.wrapQ(f, out, in), nil
+		return b.wrapQ(name, f, out, in), nil
 	}
 	// loadQ35Into loads the block whose tensors are prefixed p into l: a Gated DeltaNet block when linear, else a gated
 	// full-attention one, with the family's FFN either way.
@@ -159,9 +159,10 @@ func (b *ggufBuild) f32Mat(name string, out, in int) ([]float32, error) {
 	return data, nil
 }
 
-// wrapQ quantizes an f32 [out, in] projection under Options.Quant, through the skip-aware layer wrapper.
-func (b *ggufBuild) wrapQ(f []float32, out, in int) linalg.WeightMat {
-	return b.h.QuantizeLayerWM(linalg.WrapF32(f, out, in), b.quant, b.needCanonical, b.skipRow4)
+// wrapQ quantizes the f32 [out, in] projection name under Options.Quant, through the skip-aware layer wrapper. The
+// precision is resolved per tensor (MatmulQuant), so int4mix gives the attention projections int8, as the fit guard prices them.
+func (b *ggufBuild) wrapQ(name string, f []float32, out, in int) linalg.WeightMat {
+	return b.h.QuantizeLayerWM(linalg.WrapF32(f, out, in), MatmulQuant(b.quant, name), b.needCanonical, b.skipRow4)
 }
 
 // loadQwen35Delta loads the Gated DeltaNet mixer of the block whose tensors are prefixed p, un-tiling the GGUF's V heads.
@@ -203,13 +204,13 @@ func (b *ggufBuild) loadQwen35Delta(q *archparts.Qwen35Params, p string) (*archp
 		}
 		vOff := 2 * keyDim * hidden
 		copy(qkv[vOff:], UntileVHeads(qkv[vOff:], 1, numK, vpk, hvd, hidden))
-		d.InProjQKV = b.wrapQ(qkv, convDim, hidden)
+		d.InProjQKV = b.wrapQ(p+"attn_qkv.weight", qkv, convDim, hidden)
 		// in_proj_z (attn_gate): all rows tiled.
 		z, err := b.f32Mat(p+"attn_gate.weight", valueDim, hidden)
 		if err != nil {
 			return nil, err
 		}
-		d.InProjZ = b.wrapQ(UntileVHeads(z, 1, numK, vpk, hvd, hidden), valueDim, hidden)
+		d.InProjZ = b.wrapQ(p+"attn_gate.weight", UntileVHeads(z, 1, numK, vpk, hvd, hidden), valueDim, hidden)
 	}
 	// in_proj_a / in_proj_b (ssm_alpha/ssm_beta): one row per value head (hd=1).
 	a, err := b.f32Mat(p+"ssm_alpha.weight", numV, hidden)
@@ -252,7 +253,7 @@ func (b *ggufBuild) loadQwen35Delta(q *archparts.Qwen35Params, p string) (*archp
 	if err != nil {
 		return nil, err
 	}
-	d.OutProj = b.wrapQ(UntileVHeads(op, hidden, numK, vpk, hvd, 1), hidden, valueDim)
+	d.OutProj = b.wrapQ(p+"ssm_out.weight", UntileVHeads(op, hidden, numK, vpk, hvd, 1), hidden, valueDim)
 	if b.quant == QuantQ4K && b.sink == nil && b.h.Q4KTiledOut {
 		// The file's Q4_K blocks for a GPU lane that feeds them a tiled input (GOINFER_CUDA_Q4K_NATIVE_SSM_OUT): the int8 copy
 		// above stays the CPU's.

@@ -111,17 +111,26 @@ func (r *cudaResident) segA(Ly *cudaLayer, l int) error {
 			if err := r.doG(Ly.k, r.aq, r.aSc, kb, r.kB, 0); err != nil {
 				return err
 			}
-			if Ly.kEqV {
-				// K=V: vB is the RAW (pre-norm) k projection, which v_norm consumes below. A copy of kB is bit-identical to
-				// projecting k a second time, and is a launch like every other op here, so it records into the CUDA graph and is
-				// ordered on this stream between the projection and qk_norm (which rewrites kB in place).
-				if err := r.copyF32(r.kB, r.vB, Ly.kvDim); err != nil {
-					return err
-				}
-			} else {
+			if !Ly.kEqV {
 				if err := r.doG(Ly.v, r.aq, r.aSc, vb, r.vB, 0); err != nil {
 					return err
 				}
+			}
+		}
+	}
+	if Ly.walk.Attn.OutGate {
+		if r.floatAct {
+			if e := r.gemvF(Ly.attnGate, r.xF, nullBias, r.dnAGate, 0); e != nil {
+				return e
+			}
+		} else {
+			if r.fuseQKV || r.fuseG32 {
+				if e := r.emitInputNorm(Ly.walk.Attn.InputForm, r.x, Ly.preNorm, r.aq, r.aSc); e != nil {
+					return e
+				}
+			}
+			if e := r.doG(Ly.attnGate, r.aq, r.aSc, nullBias, r.dnAGate, 0); e != nil {
+				return e
 			}
 		}
 	}
@@ -145,8 +154,17 @@ func (r *cudaResident) segA(Ly *cudaLayer, l int) error {
 		if e := r.applyLora(LA.k, r.aq, r.aSc, r.hidden, r.kB); e != nil {
 			return e
 		}
-		if e := r.applyLora(LA.v, r.aq, r.aSc, r.hidden, r.vB); e != nil {
-			return e
+		if !Ly.kEqV {
+			if e := r.applyLora(LA.v, r.aq, r.aSc, r.hidden, r.vB); e != nil {
+				return e
+			}
+		}
+	}
+	if !Ly.kvShared && Ly.kEqV {
+		// K=V: vB is the RAW (pre-norm) k projection (including any k_proj LoRA delta), which v_norm consumes below.
+		// A copy of kB is bit-identical to projecting k a second time, and is ordered on this stream before qk_norm.
+		if err := r.copyF32(r.kB, r.vB, Ly.kvDim); err != nil {
+			return err
 		}
 	}
 	if Ly.walk.Attn.QKNorm { // per-head (or, for QKNormWhole, whole-vector) Q/K RMSNorm before RoPE
@@ -281,8 +299,13 @@ func (r *cudaResident) segAMLA(Ly *cudaLayer, l, pos, ropePos int) error {
 // the router readback — the whole dense MLP for a dense layer (no readback gap, segC is nil), or the
 // MoE pre-readback half (moeMLPPre / gemma4MoeMLPPre) for a routed layer.
 func (r *cudaResident) segB(Ly *cudaLayer, l int, x Buffer) error {
-	if Ly.walk.Attn.Gated { // ctx *= sigmoid(gate), before o_proj (matches the CPU qwen35Attention)
-		if err := r.launch(r.dnAttnGate, g1cfg(Ly.qDim, 256),
+	if Ly.walk.Attn.Gated || Ly.walk.Attn.OutGate { // ctx *= sigmoid(gate), before o_proj (qwen35Attention / Olmicro / LFM3)
+		if Ly.walk.Attn.OutGate && Ly.attnGate.N == r.nH {
+			if err := r.launch(r.dnAttnGateHead, g1cfg(Ly.qDim, 256),
+				Arg(r.cctx), Arg(r.dnAGate), gpu.ArgValue(int32(Ly.qDim)), gpu.ArgValue(int32(Ly.hd))); err != nil {
+				return err
+			}
+		} else if err := r.launch(r.dnAttnGate, g1cfg(Ly.qDim, 256),
 			Arg(r.cctx), Arg(r.dnAGate), gpu.ArgValue(int32(Ly.qDim))); err != nil {
 			return err
 		}

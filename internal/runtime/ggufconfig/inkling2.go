@@ -3,7 +3,7 @@ package ggufconfig
 import (
 	"fmt"
 
-	"github.com/townsendmerino/aikit/embed"
+	"github.com/townsendmerino/aikit/v2/gguf"
 
 	"github.com/townsendmerino/goinfer/decoder/config"
 )
@@ -11,7 +11,7 @@ import (
 // ggufInkling2Config builds an Inkling 2 Config from llama.cpp's inkling2.* / inkling2_loop.* metadata (conversion/inkling2.py).
 // The vocabulary is the unpadded one (vocab_size_unpadded, the tokenizer's size); the stored embedding and head keep
 // vocab_size rows, of which the loader reads the first VocabSize.
-func ggufInkling2Config(g *embed.GGUFFile, arch string) (*Config, error) {
+func ggufInkling2Config(g *gguf.GGUFFile, arch string) (*Config, error) {
 	u := ggufUintReader(g, arch+".")
 	gf := ggufFloatReader(g, arch+".")
 	numLayers := u("block_count")
@@ -64,6 +64,13 @@ func ggufInkling2Config(g *embed.GGUFFile, arch string) (*Config, error) {
 		if b, ok := g.Metadata[arch+".loop.varying"].(bool); ok && b {
 			return nil, fmt.Errorf("decoder(gguf-%s): a varying loop is not supported", arch)
 		}
+		// The forward allocates per layer visit, and a loop's visits are numLayers + (passes-1)·core: bound them by the layer
+		// ceiling as block_count is bounded. The core's own placement is archparts.Inkling2Params.Validate's to check.
+		if core := ink.LoopEnd - ink.LoopStart; ink.LoopPasses > 1 && core > 0 &&
+			(ink.LoopPasses > MaxLayers || core > MaxLayers || numLayers+(ink.LoopPasses-1)*core > MaxLayers) {
+			return nil, fmt.Errorf("decoder(gguf-%s): loop.count %d over a %d-layer core makes more than %d layer visits",
+				arch, ink.LoopPasses, core, MaxLayers)
+		}
 	}
 	cfg := &Config{
 		ModelType:              arch,
@@ -86,5 +93,6 @@ func ggufInkling2Config(g *embed.GGUFFile, arch string) (*Config, error) {
 		FinalLogitSoftcap:      gf("final_logit_softcapping"),
 		Inkling2:               ink,
 	}
+	ggufEOS(g, cfg)
 	return cfg, nil
 }

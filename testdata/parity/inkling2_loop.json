@@ -14,10 +14,9 @@
     "internal/runtime/wbuild/gguf_build_inkling2.go",
     "internal/runtime/cpuengine/inkling2_host.go",
     "decoder/inkling2_test.go",
-    "scripts/inkling2/pin_tiny.py",
     "scripts/inkling2/convert_tiny.py"
   ],
-  "deps_hash": "sha256:31c4a294ca00873f51264d2b7212cc8fae9c1703ea820d2c48365c6104146959",
+  "deps_hash": "sha256:a122e143c6ed1e91e2aea2c8c5b74a4e9d9d8e7f4cc27e3095750fa3bf5daccf",
   "status": "experimental",
   "validated_at": "3d272d8c",
   "date": "2026-11-26",

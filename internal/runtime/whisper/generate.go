@@ -171,7 +171,12 @@ type attempt struct {
 }
 
 // avgLogprob is _retrieve_avg_logprobs: the sum over the generated tokens (the stop token counted) over their number.
-func (a attempt) avgLogprob() float64 { return a.sumLogprob / float64(len(a.ids)) }
+func (a attempt) avgLogprob() float64 {
+	if len(a.ids) == 0 {
+		return math.Inf(-1)
+	}
+	return a.sumLogprob / float64(len(a.ids))
+}
 
 // topK is the generation config's default top-k, which a sampling generate applies after the temperature.
 const topK = 50
@@ -244,25 +249,19 @@ func (d *Decoder) generate(ctx context.Context, enc []float32, g GenConfig, prom
 	return out, nil
 }
 
-// sampleRescale is transformers' TopKLogitsWarper on the processed scores l (the TemperatureLogitsWarper before it only divides every score, so the ranking is the same): the entries outside the top-k
-// become -inf, the rest keep their processed value. _retrieve_avg_logprobs multiplies the generation's scores back by the temperature before its log-softmax, so the log-probabilities it reads are those of
+// sampleRescale is transformers' TopKLogitsWarper on the processed scores l (the TemperatureLogitsWarper before it only divides every score, so the ranking is the same): the entries below the k-th
+// largest become -inf, the rest keep their processed value, so every entry tied with the k-th is kept, as HF's `scores < topk[..., -1]` keeps it. _retrieve_avg_logprobs multiplies the generation's scores back by the temperature before its log-softmax, so the log-probabilities it reads are those of
 // the processed scores restricted to the top-k set, which is what l holds afterwards; the draw is from softmax(l / temperature).
 func sampleRescale(l []float32, temperature float64) {
 	if len(l) <= topK {
 		return
 	}
-	idx := make([]int, len(l))
-	for i := range idx {
-		idx[i] = i
-	}
-	slices.SortStableFunc(idx, func(a, b int) int { return cmp.Compare(l[b], l[a]) })
-	kept := make(map[int]bool, topK)
-	for _, i := range idx[:topK] {
-		kept[i] = true
-	}
+	sorted := slices.Clone(l)
+	slices.SortFunc(sorted, func(a, b float32) int { return cmp.Compare(b, a) })
+	kth := sorted[topK-1]
 	neg := float32(math.Inf(-1))
-	for i := range l {
-		if !kept[i] {
+	for i, v := range l {
+		if v < kth {
 			l[i] = neg
 		}
 	}
@@ -286,11 +285,18 @@ func sampleFrom(l []float32, temperature float64, rng *rand.Rand) int {
 	}
 	u := rng.Float64() * z
 	var c float64
+	last := -1
 	for i, pi := range p {
+		if pi > 0 {
+			last = i
+		}
 		c += pi
 		if u < c {
 			return i
 		}
+	}
+	if last >= 0 {
+		return last
 	}
 	return len(l) - 1
 }

@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	"github.com/townsendmerino/goinfer/internal/vision/imgproc"
 )
 
@@ -185,7 +185,7 @@ func (e *Siglip2NaFlexEncoder) forward(patches []float32, grid [2]int, stage fun
 	c := e.Cfg
 	hidden, cpp := c.HiddenSize, c.NumChannels*c.PatchSize*c.PatchSize
 	n := grid[0] * grid[1]
-	if n <= 0 || len(patches) != n*cpp {
+	if grid[0] <= 0 || grid[1] <= 0 || len(patches) != n*cpp {
 		return nil, fmt.Errorf("vision: siglip2 tile %v with %d patch values, want %d", grid, len(patches), n*cpp)
 	}
 	h := make([]float32, n*hidden)

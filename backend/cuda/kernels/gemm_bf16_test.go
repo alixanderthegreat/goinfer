@@ -11,7 +11,7 @@ import (
 	"time"
 
 	gc "github.com/eitamring/gocudrv/cuda"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 // The batched prefill's W16A32 projections. gemv_bf16f32_rows / gemv_f32f32_rows must give, row for row, the decode GEMV's bits

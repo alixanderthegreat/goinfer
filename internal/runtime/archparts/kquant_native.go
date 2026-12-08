@@ -5,7 +5,7 @@ import (
 	"io"
 	"sync"
 
-	"github.com/townsendmerino/aikit/mmap"
+	"github.com/townsendmerino/aikit/v2/mmap"
 )
 
 // KQuantSrc is the GGUF tensor an int8 matmul of a q4k load was re-quantized from: kind "q5k", "q6k" or "iq3s", and the source

@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	"github.com/townsendmerino/goinfer/internal/diag/sb2census"
 	"github.com/townsendmerino/goinfer/internal/runtime/memprice"
 	"github.com/townsendmerino/goinfer/internal/runtime/program"
@@ -119,6 +119,26 @@ func (m *Model) metalDecodeScratchByFamily(slots int) int64 {
 		if eps, oEps := m.metalDeltaNetEpsByFamily(); oEps != 0 && oEps != eps {
 			u32s++
 		}
+	}
+	if q, qOK := m.BackendView().Qwen35(); !qOK || !q.AttnGate {
+		for _, ops := range m.Program().Layers {
+			found := false
+			for _, o := range ops {
+				if o.Kind == program.OpOutGate {
+					f32 += int64(nHhd)
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+	}
+	if sc := w.Arch.LFM2; sc != nil && sc.ConvDim > 0 {
+		f32 += int64(3*sc.ConvDim + sc.ConvDim + 1)
+		bytes += int64(sc.ConvDim)
+		u32s += 2
 	}
 	if np, ok := m.BackendView().Nemotron(); ok && np.NormGroups > 0 {
 		nh, hd, ds, ng := np.NHeads, np.HeadDim, np.DState, np.NGroups // the Mamba-2 mixer
