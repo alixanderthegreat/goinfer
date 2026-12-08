@@ -9,6 +9,7 @@ import (
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/launchgeom"
+	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 	"github.com/townsendmerino/goinfer/internal/runtime/moecache"
 )
 
@@ -162,6 +163,7 @@ type qwen4PassBufs struct {
 	pairRow, pairDst, expIDs               Buffer // the grouped expert launches' pair rows, output rows and expert ids
 	tmpGU, tq, tsc, tscr                   Buffer // one expert's gate||up rows and their quantized activation
 	shGU, shQ, shSc, shScr, shDown, shGl   Buffer // the shared expert's rows
+	hcW                                    Buffer // the fast class: an int4 mix matrix widened for the f32 GEMMs (qwen4MatF32)
 
 	attn     qwen4AttnMode // the QSA attention's kernel and tiling (qwen4AttnModeFor)
 	sgemm    bool          // the wide f32 GEMMs take q4_sgemm_f32 (the fast class's GEMM lever, useGemmMMA's conditions)
@@ -277,6 +279,7 @@ type qwen4Alloc struct {
 type qwen4ScratchPlan struct {
 	p      *qwen4Params
 	hasPLE bool
+	hcInt4 bool // a mixer matrix is held as int4 (qwen4HCInt4), so a pass widens it into hcW
 }
 
 // qwen4ScratchPlan is this build's qwen4ScratchPlan, or nil on another model.
@@ -285,8 +288,14 @@ func (s *buildState) qwen4ScratchPlan() *qwen4ScratchPlan {
 		return nil
 	}
 	pl := &qwen4ScratchPlan{p: s.q4P}
+	hd := s.w.Arch.Qwen4Head
+	int4 := func(g *archparts.Qwen4GatedResidualWeights) bool {
+		return qwen4HCInt4(&g.InputMixDown) || qwen4HCInt4(&g.InputMixUp)
+	}
 	for l := range s.nLayers {
-		pl.hasPLE = pl.hasPLE || s.w.Arch.Qwen4Head.Layers[s.ml(l)].PLE != nil
+		ql := hd.Layers[s.ml(l)]
+		pl.hasPLE = pl.hasPLE || ql.PLE != nil
+		pl.hcInt4 = pl.hcInt4 || int4(&ql.AttnHC) || int4(&ql.MLPHC)
 	}
 	return pl
 }
@@ -308,6 +317,9 @@ func (r *cudaResident) qwen4Scratch(b *qwen4PassBufs, M, startPos int, splits fu
 	f(&b.inj, M*pp.hc)
 	f(&b.mixed, M*H)
 	f(&b.sub, M*H)
+	if r.q4Plan.hcInt4 && b.attn != qwen4AttnExact {
+		f(&b.hcW, pp.lowrank*hcH)
+	}
 	if r.q4Plan.hasPLE {
 		f(&b.pleEmb, M*pp.pleEmbed)
 		f(&b.pleKey, M*hcH)
@@ -559,6 +571,25 @@ func (p *prefillPass) qwen4Gemm(w, a Buffer, N, K, M int, dst Buffer) error {
 		Arg(w), Arg(a), i32(N), i32(K), i32(M), Arg(dst))
 }
 
+// qwen4MixGemm is qwen4Gemm for a hyper-connection mix matrix over the pass's rows. An f32 one goes to qwen4Gemm. An int4 one, in the
+// exact class, goes to gemv_w4f32_rows, each row decode's gemv_w4f32 (qwen4MatGemv) bit for bit; in the fast class it is widened into
+// b.hcW (q4_dequant_w4) for qwen4Gemm. The launches run in order, so the up mix's widening lands after the down mix's GEMM read b.hcW.
+func (p *prefillPass) qwen4MixGemm(m qwen4Mat, a Buffer, N, K int, dst Buffer) error {
+	r, M := p.r, p.M
+	if !m.int4() {
+		return p.qwen4Gemm(m.f, a, N, K, M, dst)
+	}
+	if p.q4.attn == qwen4AttnExact {
+		return r.launch(r.q4.pW4F32Rows, LaunchConfig{GridX: uint32((N + 7) / 8), GridY: uint32(M), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+			Arg(m.q.W), Arg(a), Arg(m.q.ws16), i32(N), i32(K/8), i32(K/32), i32(M), Arg(dst))
+	}
+	w, e := r.qwen4MatF32(m, p.q4.hcW)
+	if e != nil {
+		return e
+	}
+	return p.qwen4Gemm(w, a, N, K, M, dst)
+}
+
 // qwen4NormRows is q4_group_norm over M rows of groups groups of H values: dst = src's groups normed by w (dst may be src).
 func (r *cudaResident) qwen4NormRows(src, w, dst Buffer, groups, M int) error {
 	return r.launch(r.q4.rows.groupNorm, LaunchConfig{GridX: uint32(groups), GridY: uint32(M), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 8},
@@ -582,13 +613,13 @@ func (p *prefillPass) qwen4MixRows(hc *qwen4HC, pend qwen4Pend, dst Buffer) erro
 	if e := p.qwen4PreRows(pend, hc); e != nil {
 		return e
 	}
-	if e := p.qwen4Gemm(hc.down, b.norm, pp.lowrank, hcH, M, b.down); e != nil {
+	if e := p.qwen4MixGemm(hc.down, b.norm, pp.lowrank, hcH, b.down); e != nil {
 		return e
 	}
 	if e := r.launch(q.pDownAct, g1cfg(M*pp.lowrank, 256), Arg(b.down), i32(M*pp.lowrank), gpu.ArgValue(invHC)); e != nil {
 		return e
 	}
-	if e := p.qwen4Gemm(hc.up, b.down, hcH, pp.lowrank, M, b.up); e != nil {
+	if e := p.qwen4MixGemm(hc.up, b.down, hcH, pp.lowrank, b.up); e != nil {
 		return e
 	}
 	return r.launch(q.rows.mix, LaunchConfig{GridX: uint32((H + 255) / 256), GridY: uint32(M), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},

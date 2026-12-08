@@ -20,7 +20,9 @@ import (
 // optional n-gram block, the attention hyper-connection, a Gated DeltaNet or a QSA attention, the MLP hyper-connection and the
 // sparse MoE. The DeltaNet, the gated attention's projections, norms and rotation, and the routed experts run on the kernels the
 // Qwen3.5 hybrids use; QSA's indexer and attention on qsa.cu's; the hyper-connections and the n-gram block on qwen4.cu's. The
-// small matrices of the hyper-connections, the indexer and the n-gram block are held as f32 and multiplied by gemv_f32_f32. The
+// small matrices of the indexer, the n-gram block and the hyper-connections' inject are held as f32 and multiplied by gemv_f32_f32; a
+// hyper-connection's down and up mixes are held as the load holds them when that is int4 (qwen4HCInt4) and multiplied by gemv_w4f32,
+// else as f32 too. The
 // layer's mixer kind (cudaMixerOf) is DeltaNet on a linear layer and attention on a QSA one, so the recurrent state, the KV pools and
 // the layer geometry are the ones those kinds take.
 
@@ -38,11 +40,26 @@ type qwen4Params struct {
 	final                 hostQwen4HC
 }
 
-// hostQwen4HC is one hyper-connection mixer's planned weights, the matrices widened to f32: the per-stream norm [hc*H], the
-// low-rank down [lowrank, hc*H] and up [hc*H, lowrank] mixes, and the per-stream inject [hc, hc*H] (empty on the final mixer).
+// hostQwen4HC is one hyper-connection mixer's planned weights: the per-stream norm [hc*H], the low-rank down [lowrank, hc*H] and up
+// [hc*H, lowrank] mixes, and the per-stream inject [hc, hc*H] (empty on the final mixer), always f32: four rows, read faster by
+// gemv_f32_f32's block a row than by a warp a row, and a fraction of the bytes.
 type hostQwen4HC struct {
-	norm, down, up, inject []float32
+	norm, inject []float32
+	down, up     hostQwen4Mat
 }
+
+// hostQwen4Mat is one planned hyper-connection matrix: the load's int4 weight as upW takes it (q, when qwen4HCInt4), or its floats.
+type hostQwen4Mat struct {
+	q    hostW
+	f    []float32
+	int4 bool
+}
+
+// qwen4HCInt4 reports whether a hyper-connection mix matrix is held on the device as the load's int4 (a quantized load: its K a whole
+// number of the 32-wide groups upW's layout takes), an eighth of the f32 matrix's bytes, multiplied by gemv_w4f32 (a warp a row).
+// Widened to f32 and read by gemv_f32_f32 instead (a block a row), the two mixes took ~70 us a mixer on a 16 GiB sm_120 card at
+// Qwen4-35B-A3B's shapes, ~5.7 ms of a decoded token over its 81 mixers; int4 by gemv_w4f32 takes ~12 us (goinfer #134).
+func qwen4HCInt4(w *linalg.WeightMat) bool { return w.Kind() == "int4" && w.Cols()%32 == 0 }
 
 // hostQwen4Layer is one layer's planned Qwen4-MoE weights beside the DeltaNet, attention and MoE ones on hlayer: its two
 // hyper-connection mixers, the indexer (a QSA layer), the n-gram block's matrices and tables (its layer), and the shared expert's
@@ -65,9 +82,19 @@ type hostQwen4PLE struct {
 
 // qwen4HC is a hyper-connection mixer's device weights.
 type qwen4HC struct {
-	norm, down, up, inject Buffer
-	hasInject              bool
+	norm, inject Buffer
+	down, up     qwen4Mat
+	hasInject    bool
 }
+
+// qwen4Mat is one hyper-connection mix matrix on the device: int4 in upW's layout (q, kind "int4"; gemv_w4f32, gemv_w4f32_rows and
+// q4_dequant_w4 read it) or f32 (f).
+type qwen4Mat struct {
+	q cudaWQ
+	f Buffer
+}
+
+func (m qwen4Mat) int4() bool { return m.q.kind == "int4" }
 
 // qwen4Layer is one layer's device state beside cudaLayer's DeltaNet, attention and MoE buffers.
 type qwen4Layer struct {
@@ -98,6 +125,7 @@ type qwen4Resident struct {
 	p *qwen4Params
 
 	pRep, pGroupNorm, pDownAct, pMix, pInject, pGNormSig, pPLEGate, pPLEConv      Pipeline
+	pDequantW4, pW4F32, pW4F32Rows                                                Pipeline
 	pIdxQuery, pIdxCompress, pIdxTail, pIdxScores, pTopK, pUnion, pAttn, pCombine Pipeline
 
 	final qwen4HC
@@ -218,8 +246,8 @@ func qwen4F32(w *linalg.WeightMat) []float32 {
 	return out
 }
 
-// qwen4Mat is w widened to f32 after checking its shape.
-func qwen4Mat(name string, w *linalg.WeightMat, rows, cols int) ([]float32, error) {
+// qwen4MatF32 is w widened to f32 after checking its shape.
+func qwen4MatF32(name string, w *linalg.WeightMat, rows, cols int) ([]float32, error) {
 	if w.Rows() != rows || w.Cols() != cols {
 		return nil, fmt.Errorf("%s is %dx%d, want %dx%d", name, w.Rows(), w.Cols(), rows, cols)
 	}
@@ -234,17 +262,33 @@ func qwen4HCOf(g *archparts.Qwen4GatedResidualWeights, hc, lowrank, H int, injec
 		return out, fmt.Errorf("hc norm has %d values, want %d", len(g.HCNorm), hc*H)
 	}
 	out.norm = g.HCNorm
-	if out.down, err = qwen4Mat("input mix down", &g.InputMixDown, lowrank, hc*H); err != nil {
+	if out.down, err = qwen4HCMatOf("input mix down", &g.InputMixDown, lowrank, hc*H); err != nil {
 		return out, err
 	}
-	if out.up, err = qwen4Mat("input mix up", &g.InputMixUp, hc*H, lowrank); err != nil {
+	if out.up, err = qwen4HCMatOf("input mix up", &g.InputMixUp, hc*H, lowrank); err != nil {
 		return out, err
 	}
 	if !inject {
 		return out, nil
 	}
-	out.inject, err = qwen4Mat("block inject", &g.BlockInject, hc, hc*H)
+	out.inject, err = qwen4MatF32("block inject", &g.BlockInject, hc, hc*H)
 	return out, err
+}
+
+// qwen4HCMatOf plans one hyper-connection mix matrix after checking its shape: int4 as the load holds it (qwen4HCInt4), else widened.
+func qwen4HCMatOf(name string, w *linalg.WeightMat, rows, cols int) (hostQwen4Mat, error) {
+	if !qwen4HCInt4(w) {
+		f, err := qwen4MatF32(name, w, rows, cols)
+		return hostQwen4Mat{f: f}, err
+	}
+	if w.Rows() != rows || w.Cols() != cols {
+		return hostQwen4Mat{}, fmt.Errorf("%s is %dx%d, want %dx%d", name, w.Rows(), w.Cols(), rows, cols)
+	}
+	h, err := planWeight(w)
+	if err != nil {
+		return hostQwen4Mat{}, fmt.Errorf("%s: %w", name, err)
+	}
+	return hostQwen4Mat{q: h, int4: true}, nil
 }
 
 // qwen4Narrow is a weight the int4 GEMVs cannot read (a K that is not a multiple of 32) widened to f32, so planning quantizes it to
@@ -300,7 +344,7 @@ func (s *buildState) planQwen4Layer(l int, hl *hlayer, sharedStack func(ws ...*l
 		}
 		hl.qNorm, hl.kNorm, hl.qGate = qN, kN, true
 		hl.invFreq = bv.Layer(ml).RopeInvFreq()
-		if hq.idxQK, err = qwen4Mat("index_qk_proj", &ix.IndexQKProj, (p.idxNH+1)*p.idxHD, H); err != nil {
+		if hq.idxQK, err = qwen4MatF32("index_qk_proj", &ix.IndexQKProj, (p.idxNH+1)*p.idxHD, H); err != nil {
 			return decline(fmt.Errorf("layer %d: %w", l, err))
 		}
 		hq.idxQN, hq.idxKN = ix.QLayerNorm, ix.KLayerNorm
@@ -313,8 +357,8 @@ func (s *buildState) planQwen4Layer(l int, hl *hlayer, sharedStack func(ws ...*l
 	}
 	if pw := ql.PLE; pw != nil {
 		hp := &hostQwen4PLE{normKey: pw.NormKey, normQuery: pw.NormQuery, normConv: pw.NormConv, conv: pw.Conv1D}
-		if hp.key, err = qwen4Mat("ple key_proj", &pw.KeyProj, p.hc*H, p.pleEmbed); err == nil {
-			hp.val, err = qwen4Mat("ple value_proj", &pw.ValueProj, H, p.pleEmbed)
+		if hp.key, err = qwen4MatF32("ple key_proj", &pw.KeyProj, p.hc*H, p.pleEmbed); err == nil {
+			hp.val, err = qwen4MatF32("ple value_proj", &pw.ValueProj, H, p.pleEmbed)
 		}
 		if err == nil && (len(hp.normKey) != p.hc*H || len(hp.normQuery) != p.hc*H || len(hp.normConv) != p.hc*H || len(hp.conv) != p.hc*H*p.pleK) {
 			err = fmt.Errorf("ple norms %d/%d/%d and conv %d", len(hp.normKey), len(hp.normQuery), len(hp.normConv), len(hp.conv))
@@ -343,7 +387,7 @@ func (s *buildState) planQwen4Layer(l int, hl *hlayer, sharedStack func(ws ...*l
 func (s *buildState) planQwen4MoE(l int, hl *hlayer, hq *hostQwen4Layer, lw *darch.LayerWeights, sharedStack func(ws ...*linalg.WeightMat) (hostW, error), sharedOne func(w *linalg.WeightMat) (hostW, error)) error {
 	H, nE, moeInter, sharedInter := s.H, s.nE, s.moeInter, s.sharedInter
 	var err error
-	if hl.router, err = qwen4Mat("router", &lw.Router, nE, H); err != nil {
+	if hl.router, err = qwen4MatF32("router", &lw.Router, nE, H); err != nil {
 		return decline(fmt.Errorf("layer %d: %w", l, err))
 	}
 	hl.routerBs = make([]float32, nE)
@@ -378,7 +422,7 @@ func (s *buildState) planQwen4MoE(l int, hl *hlayer, hq *hostQwen4Layer, lw *dar
 	if err != nil {
 		return decline(fmt.Errorf("layer %d shared expert: %w", l, err))
 	}
-	if hq.shGate, err = qwen4Mat("shared expert gate", &lw.SharedGate, 1, H); err != nil {
+	if hq.shGate, err = qwen4MatF32("shared expert gate", &lw.SharedGate, 1, H); err != nil {
 		return decline(fmt.Errorf("layer %d: %w", l, err))
 	}
 	hl.hasShared = true
@@ -398,6 +442,10 @@ func (r *cudaResident) loadQwen4Kernels(p *qwen4Params) error {
 	if err != nil {
 		return fmt.Errorf("cuda: JIT qsa.ptx: %w", err)
 	}
+	wmod, err := r.dev.CompileLibrary(gemvW4F32PTX)
+	if err != nil {
+		return fmt.Errorf("cuda: JIT gemv_w4f32.ptx for qwen4: %w", err)
+	}
 	for _, f := range []struct {
 		dst  *Pipeline
 		mod  Library
@@ -405,7 +453,8 @@ func (r *cudaResident) loadQwen4Kernels(p *qwen4Params) error {
 	}{
 		{&q.pRep, mod, "q4_rep"}, {&q.pGroupNorm, mod, "q4_group_norm"}, {&q.pDownAct, mod, "q4_hc_down_act"}, {&q.pMix, mod, "q4_hc_mix"},
 		{&q.pInject, mod, "q4_hc_inject"}, {&q.pGNormSig, mod, "q4_gnorm_sig"}, {&q.pPLEGate, mod, "q4_ple_gate"},
-		{&q.pPLEConv, mod, "q4_ple_conv"},
+		{&q.pPLEConv, mod, "q4_ple_conv"}, {&q.pDequantW4, mod, "q4_dequant_w4"},
+		{&q.pW4F32, wmod, "gemv_w4f32"}, {&q.pW4F32Rows, wmod, "gemv_w4f32_rows"},
 		{&q.pIdxQuery, qmod, "qsa_idx_query"}, {&q.pIdxCompress, qmod, "qsa_idx_compress"}, {&q.pIdxTail, qmod, "qsa_idx_tail"},
 		{&q.pIdxScores, qmod, "qsa_idx_scores"}, {&q.pTopK, qmod, "qsa_topk"}, {&q.pUnion, qmod, "qsa_union"},
 		{&q.pAttn, qmod, "attn_qsa_rows"}, {&q.pCombine, qmod, "attn_qsa_combine"},
@@ -486,11 +535,19 @@ func (s *buildState) uploadQwen4Final(r *cudaResident) {
 
 // upQwen4HC uploads one hyper-connection mixer.
 func (r *cudaResident) upQwen4HC(h hostQwen4HC) qwen4HC {
-	out := qwen4HC{norm: r.up32(h.norm), down: r.up32(h.down), up: r.up32(h.up)}
+	out := qwen4HC{norm: r.up32(h.norm), down: r.upQwen4Mat(h.down), up: r.upQwen4Mat(h.up)}
 	if len(h.inject) > 0 {
 		out.inject, out.hasInject = r.up32(h.inject), true
 	}
 	return out
+}
+
+// upQwen4Mat uploads one hyper-connection mix matrix as it was planned.
+func (r *cudaResident) upQwen4Mat(h hostQwen4Mat) qwen4Mat {
+	if h.int4 {
+		return qwen4Mat{q: r.upW(h.q)}
+	}
+	return qwen4Mat{f: r.up32(h.f)}
 }
 
 // allocQwen4Scratch allocates the hyper-connection state, the per-token scratch and every QSA layer's compressed-key cache, sized to
@@ -754,13 +811,13 @@ func (r *cudaResident) qwen4Mix(hc *qwen4HC, dst Buffer) error {
 		Arg(q.hyper), Arg(hc.norm), Arg(q.norm), gpu.ArgValue(int32(H)), gpu.ArgValue(p.eps)); e != nil {
 		return e
 	}
-	if e := r.qwen4Gemv(hc.down, q.norm, p.lowrank, hcH, q.down); e != nil {
+	if e := r.qwen4MatGemv(hc.down, q.norm, p.lowrank, hcH, q.down); e != nil {
 		return e
 	}
 	if e := r.launch(q.pDownAct, g1cfg(p.lowrank, 256), Arg(q.down), gpu.ArgValue(int32(p.lowrank)), gpu.ArgValue(invHC)); e != nil {
 		return e
 	}
-	if e := r.qwen4Gemv(hc.up, q.down, hcH, p.lowrank, q.up); e != nil {
+	if e := r.qwen4MatGemv(hc.up, q.down, hcH, p.lowrank, q.up); e != nil {
 		return e
 	}
 	if e := r.launch(q.pMix, g1cfg(H, 256), Arg(q.up), Arg(q.norm), Arg(dst), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(p.hc)), gpu.ArgValue(invHC)); e != nil {
@@ -770,6 +827,31 @@ func (r *cudaResident) qwen4Mix(hc *qwen4HC, dst Buffer) error {
 		return nil
 	}
 	return r.qwen4Gemv(hc.inject, q.norm, p.hc, hcH, q.inj)
+}
+
+// qwen4MatGemv is dst[N] = m[N,K]·a[K] for a hyper-connection mix matrix: gemv_f32_f32 (qwen4Gemv) over an f32 one, gemv_w4f32 over an
+// int4 one (gemvF's launch, no bias; the exact prefill class's gemv_w4f32_rows sums each row as it does).
+func (r *cudaResident) qwen4MatGemv(m qwen4Mat, a Buffer, N, K int, dst Buffer) error {
+	if !m.int4() {
+		return r.qwen4Gemv(m.f, a, N, K, dst)
+	}
+	return r.launch(r.q4.pW4F32, LaunchConfig{GridX: uint32((N + 7) / 8), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+		Arg(m.q.W), Arg(a), Arg(m.q.ws16), ArgNull(), gpu.ArgValue(int32(N)), gpu.ArgValue(int32(K/8)), gpu.ArgValue(int32(K/32)), Arg(dst),
+		gpu.ArgValue(int32(0)))
+}
+
+// qwen4MatF32 is an f32 view of a hyper-connection mix matrix for the fast prefill class's GEMMs: an f32 one as it is, an int4 one
+// widened into dst (q4_dequant_w4, N*K floats) first.
+func (r *cudaResident) qwen4MatF32(m qwen4Mat, dst Buffer) (Buffer, error) {
+	if !m.int4() {
+		return m.f, nil
+	}
+	n := m.q.N * m.q.K
+	if dst == (Buffer{}) {
+		return Buffer{}, fmt.Errorf("cuda qwen4: an int4 hyper-connection matrix and no scratch to widen it into")
+	}
+	return dst, r.launch(r.q4.pDequantW4, g1cfg(n, 256), Arg(m.q.W), Arg(m.q.ws16), gpu.ArgValue(int32(m.q.N)), gpu.ArgValue(int32(m.q.K)),
+		Arg(dst))
 }
 
 // qwen4Inject adds the sublayer's output q.sub into every stream, scaled by that stream's inject gate.

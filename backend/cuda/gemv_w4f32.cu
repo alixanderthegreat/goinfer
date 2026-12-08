@@ -123,4 +123,16 @@ __global__ void glu_f32(const float* __restrict__ g, const float* __restrict__ u
     dst[k] = __fmul_rn(a, u[uOff + k]);
 }
 
+// gemv_w4f32_rows: gemv_w4f32 over M activation rows of Kwords*8 floats, no bias: dst[m*N + n] = sum_k dequant(W[n,k]) * a[m*K + k],
+// each value gemv_w4f32's for its row, bit for bit (the same warp walk, and its +0 for a null bias). Grid (ceil(N/8), M), 256 threads.
+__global__ void gemv_w4f32_rows(const unsigned int* __restrict__ W, const float* __restrict__ a, const __half* __restrict__ gs, int N,
+                                int Kwords, int Kgroups, int M, float* __restrict__ dst) {
+    int n = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
+    int lane = threadIdx.x & 31;
+    int m = blockIdx.y;
+    if (n >= N || m >= M) return;
+    float facc = w4f32_row(W + (long)n * Kwords, gs + (long)n * Kgroups, a + (long)m * Kwords * 8, Kwords, lane);
+    if (lane == 0) dst[(long)m * N + n] = __fadd_rn(facc, 0.f);
+}
+
 } // extern "C"
