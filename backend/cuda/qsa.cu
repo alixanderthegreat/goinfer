@@ -7,6 +7,7 @@
 //                       position, written to the compressed key cache. Rows before startPos come from the tail slots.
 //   - qsa_idx_tail:     the raw key rows of the block still filling, kept in its slots for the next call.
 //   - qsa_idx_scores:   score[row][b] = Σ_h relu(q_h·k_b) · scale over the row's complete blocks, row tiles × block tiles.
+//   - qsa_idx_scores_wide: the same scores, bit for bit, in wider tiles with float4 shared reads, for a prefill chunk.
 //   - qsa_topk:         each row's selection as a bitmap over blocks: the top K complete blocks (an exact radix select, equal
 //                       scores taking the lower block first), every complete block at or under the budget, and the row's own
 //                       unfinished block, which is outside the budget. A row that completes a block makes it an ordinary
@@ -15,6 +16,8 @@
 //   - attn_qsa_rows:    the attention of one KV head's query heads for a tile of rows over the tile's union, one row taking only
 //                       its own blocks and keys at or before its position; GQA-aware (each staged K/V row serves every query head
 //                       of its group), split over the union's keys on grid z.
+//   - attn_qsa_rows_mma: attn_qsa_rows on tensor cores, for a prefill chunk: the same union, row masks and output, the scores
+//                       transposed (16 keys x the tile's 8 query vectors) so a warp multiplies only its own tile's keys.
 //   - attn_qsa_combine: the splits' partials folded into the context, when grid z was more than 1.
 //
 // The indexer's norms and rotation work in double and its dots multiply and add unfused in the reference's order, so its scores
@@ -32,8 +35,13 @@
 #define QSA_SC_ROWS 32
 #define QSA_SC_BLKS 64
 #define QSA_SC_K 32
+#define QSA_SCW_ROWS 64  // qsa_idx_scores_wide's tile: rows (4 a thread) x blocks (8 a thread), QSA_SCW_K dims staged a step
+#define QSA_SCW_BLKS 128
+#define QSA_SCW_K 16
 #define QSA_NEG_INF __int_as_float(0xff800000) // NVRTC has no host <math.h>, so no INFINITY
 #define QSA_MAX_IDX 1024 // the most indexer threads one row's query or one block's key takes (heads*dim, dim)
+#define QSA_MMA_WARPS 4  // warps of attn_qsa_rows_mma, each one tile of 8 (row, query head) pairs
+#define QSA_MMA_KEYS 16  // keys a warp of attn_qsa_rows_mma takes a step: the m16 of its score tile
 
 extern "C" {
 
@@ -171,6 +179,79 @@ __global__ void __launch_bounds__(QSA_THREADS) qsa_idx_scores(const float* __res
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             const int blk = b0 + tx + 16 * j;
+            if (blk < nb) scores[(long)row * ldS + blk] = __fmul_rn(acc[i][j], scale);
+        }
+    }
+}
+
+// qsa_idx_scores_wide: qsa_idx_scores over QSA_SCW_ROWS x QSA_SCW_BLKS tiles, grid (block tiles, row tiles), QSA_THREADS threads.
+// Thread (ty, tx) holds rows ty*4.. +3 and blocks tx*4.. +3 and 64+tx*4.. +3; each dot still multiplies and adds unfused in dim order
+// and the heads' relu terms are summed in head order, so every score equals qsa_idx_scores'. A warp whose rows are all past M skips
+// the arithmetic.
+__global__ void __launch_bounds__(QSA_THREADS) qsa_idx_scores_wide(const float* __restrict__ qo, const float* __restrict__ keys, int heads,
+                                                                   int dim, int block, int startPos, int M, float scale, int ldS,
+                                                                   float* __restrict__ scores) {
+    __shared__ __align__(16) float sQ[QSA_SCW_K][QSA_SCW_ROWS + 4];
+    __shared__ __align__(16) float sK[QSA_SCW_K][QSA_SCW_BLKS + 4];
+    const int b0 = blockIdx.x * QSA_SCW_BLKS, r0 = blockIdx.y * QSA_SCW_ROWS;
+    const int rLast = min(r0 + QSA_SCW_ROWS, M) - 1;
+    const int nBlk = (startPos + rLast + 1) / block;
+    if (b0 >= nBlk) return;
+    const int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;
+    const int warpRow0 = r0 + 8 * (threadIdx.x >> 5);
+    const bool busy = warpRow0 < M;
+    float acc[4][8];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 8; j++) acc[i][j] = 0.0f;
+    for (int h = 0; h < heads; h++) {
+        float dot[4][8];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) dot[i][j] = 0.0f;
+        for (int k0 = 0; k0 < dim; k0 += QSA_SCW_K) {
+            const int kw = min(QSA_SCW_K, dim - k0);
+            for (int e = threadIdx.x; e < QSA_SCW_ROWS * QSA_SCW_K; e += QSA_THREADS) {
+                const int rr = e / QSA_SCW_K, c = e % QSA_SCW_K;
+                const int row = r0 + rr;
+                sQ[c][rr] = (row < M && c < kw) ? qo[((long)row * heads + h) * dim + k0 + c] : 0.0f;
+            }
+            for (int e = threadIdx.x; e < QSA_SCW_BLKS * QSA_SCW_K; e += QSA_THREADS) {
+                const int bb = e / QSA_SCW_K, c = e % QSA_SCW_K;
+                const int blk = b0 + bb;
+                sK[c][bb] = (blk < nBlk && c < kw) ? keys[(long)blk * dim + k0 + c] : 0.0f;
+            }
+            __syncthreads();
+            if (busy) {
+                for (int c = 0; c < kw; c++) {
+                    const float4 qv = *reinterpret_cast<const float4*>(&sQ[c][4 * ty]);
+                    const float4 ka = *reinterpret_cast<const float4*>(&sK[c][4 * tx]);
+                    const float4 kb = *reinterpret_cast<const float4*>(&sK[c][64 + 4 * tx]);
+                    const float qa[4] = {qv.x, qv.y, qv.z, qv.w};
+                    const float kk[8] = {ka.x, ka.y, ka.z, ka.w, kb.x, kb.y, kb.z, kb.w};
+#pragma unroll
+                    for (int i = 0; i < 4; i++)
+#pragma unroll
+                        for (int j = 0; j < 8; j++) dot[i][j] = __fadd_rn(dot[i][j], __fmul_rn(qa[i], kk[j]));
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) acc[i][j] = __fadd_rn(acc[i][j], fmaxf(dot[i][j], 0.0f));
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int row = r0 + 4 * ty + i;
+        if (row >= M) continue;
+        const int nb = (startPos + row + 1) / block;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int blk = b0 + (j < 4 ? 4 * tx + j : 60 + 4 * tx + j);
             if (blk < nb) scores[(long)row * ldS + blk] = __fmul_rn(acc[i][j], scale);
         }
     }
@@ -475,3 +556,278 @@ __global__ void attn_qsa_combine(const float* __restrict__ part, int nSplit, int
 }
 
 } // extern "C"
+
+
+// qsa_mma is D += A·B for one m16n8k8 f16 tile with f32 accumulators (the fragment layouts of attn_fused_sk.cu's mma_m16n8k8_f32).
+__device__ __forceinline__ void qsa_mma(float (&d)[4], unsigned a0, unsigned a1, unsigned b0) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(b0));
+}
+
+// qsa_trans8 transposes the warp's 8x8 f16 matrix held one half2 a lane (row lane/4, columns 2*(lane%4) and +1): lane L receives
+// column L/4's entries at rows 2*(L%4) and +1, from the two lanes holding those rows.
+__device__ __forceinline__ unsigned qsa_trans8(unsigned x, int lane) {
+    const int r = lane >> 2, c = lane & 3;
+    const unsigned a = __shfl_sync(0xffffffffu, x, 8 * c + (r >> 1)), b = __shfl_sync(0xffffffffu, x, 8 * c + 4 + (r >> 1));
+    return __byte_perm(a, b, (r & 1) ? 0x7632u : 0x5410u);
+}
+
+__device__ __forceinline__ unsigned qsa_h2(float a, float b) {
+    __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<unsigned*>(&h);
+}
+
+// qsa_ld_h is N consecutive elements from p (N a multiple of 2, p aligned to N elements when vec) as N/2 half2 words: one or two
+// vector loads when vec, else element by element (the same values).
+template <int N>
+__device__ __forceinline__ void qsa_ld_h(const KV_T* __restrict__ p, bool vec, unsigned (&h)[N / 2]) {
+#ifdef KV_F16
+    if (vec && N % 8 == 0) {
+#pragma unroll
+        for (int i = 0; i < N / 8; i++) {
+            const uint4 u = reinterpret_cast<const uint4*>(p)[i];
+            h[4 * i] = u.x;
+            h[4 * i + 1] = u.y;
+            h[4 * i + 2] = u.z;
+            h[4 * i + 3] = u.w;
+        }
+        return;
+    }
+    if (vec && N == 4) {
+        const uint2 u = *reinterpret_cast<const uint2*>(p);
+        h[0] = u.x;
+        h[N / 2 - 1] = u.y;
+        return;
+    }
+#else
+    if (vec && N % 4 == 0) {
+#pragma unroll
+        for (int i = 0; i < N / 4; i++) {
+            const float4 f = reinterpret_cast<const float4*>(p)[i];
+            h[2 * i] = qsa_h2(f.x, f.y);
+            h[2 * i + 1] = qsa_h2(f.z, f.w);
+        }
+        return;
+    }
+#endif
+#pragma unroll
+    for (int i = 0; i < N / 2; i++) {
+        __half2 v = __halves2half2(KV_LDH(p + 2 * i), KV_LDH(p + 2 * i + 1));
+        h[i] = *reinterpret_cast<unsigned*>(&v);
+    }
+}
+
+// attn_qsa_mma_impl is attn_qsa_rows on tensor cores at head dim HD. Each warp is one tile of R = 8/G rows: its 8 query vectors n (tile
+// row n/G, head kvh*G + n%G) are the n8 of every mma, and the tile's union is walked 16 keys at a time:
+//
+//   S^T (16 keys x 8) = K · Q^T, over HD/8 k8 steps. The head dims are permuted (the same for K and Q, so the dot is unchanged): step c
+//   takes dims 32*(c/4) + 8*(lane%4) + 2*(c%4) and +1, so a lane loads 8 contiguous dims of each key row it holds.
+//   Each (key, vector) is masked as attn_qsa_rows masks it, then an online softmax per vector (a lane holds vectors 2*(lane%4), +1).
+//   O^T (HD x 8) += V^T · P^T: P (f16) is transposed in registers into the B operand; output dim d = r*(HD/16) + t is row r of m16 tile
+//   t, so a lane loads HD/16 contiguous dims of each value row it holds.
+//
+// K and V are read from the cache straight into fragments (no shared memory, no barrier: a warp past the last tile returns).
+template <int HD>
+__device__ __forceinline__ void attn_qsa_mma_impl(const float* __restrict__ q, const KV_T* __restrict__ kc, const KV_T* __restrict__ vc,
+                                                  const int* __restrict__ kvt, const int* __restrict__ ent,
+                                                  const unsigned* __restrict__ emask, const int* __restrict__ ecount, int entCap, int nH,
+                                                  int nKV, int startPos, int M, int R, int block, float scale, float* __restrict__ ctx,
+                                                  float* __restrict__ part) {
+    constexpr int KC = HD / 8, OT = HD / 16, JB = HD / 32;
+    const unsigned full = 0xffffffffu;
+    const int lane = threadIdx.x & 31, q4 = lane & 3, r8 = lane >> 2;
+    const int kvh = blockIdx.x, tile = blockIdx.y * QSA_MMA_WARPS + (threadIdx.x >> 5), split = blockIdx.z, nSplit = gridDim.z;
+    const int G = nH / nKV, row0 = tile * R;
+    if (row0 >= M) return;
+    const int kvDim = nKV * HD;
+    const bool vec = ((reinterpret_cast<unsigned long long>(kc) | reinterpret_cast<unsigned long long>(vc)) & 15) == 0;
+
+    // Q^T, the B operand of every score step: this lane's column is vector r8.
+    unsigned qf[KC];
+    {
+        const int row = row0 + r8 / G;
+        const float* qp = q + ((long)row * nH + kvh * G + r8 % G) * HD + 8 * q4;
+#pragma unroll
+        for (int j = 0; j < JB; j++) {
+            float4 a = make_float4(0.f, 0.f, 0.f, 0.f), b = a;
+            if (row < M) {
+                a = *reinterpret_cast<const float4*>(&qp[32 * j]);
+                b = *reinterpret_cast<const float4*>(&qp[32 * j + 4]);
+            }
+            qf[4 * j] = qsa_h2(a.x, a.y);
+            qf[4 * j + 1] = qsa_h2(a.z, a.w);
+            qf[4 * j + 2] = qsa_h2(b.x, b.y);
+            qf[4 * j + 3] = qsa_h2(b.z, b.w);
+        }
+    }
+    // This lane's two C columns (vectors 2*q4 and +1): their tile rows and the last position each may attend.
+    const int cr0 = (2 * q4) / G, cr1 = (2 * q4 + 1) / G;
+    const int lim0 = startPos + row0 + cr0, lim1 = startPos + row0 + cr1;
+    float mRun0 = -1e30f, mRun1 = -1e30f, lRun0 = 0.f, lRun1 = 0.f;
+    float acc[OT][4];
+#pragma unroll
+    for (int t = 0; t < OT; t++) {
+        acc[t][0] = 0.f;
+        acc[t][1] = 0.f;
+        acc[t][2] = 0.f;
+        acc[t][3] = 0.f;
+    }
+
+    const int* te = ent + (long)tile * entCap;
+    const unsigned* tm = emask + (long)tile * entCap;
+    const int nKeys = ecount[tile] * block;
+    const int per = ((nKeys + nSplit - 1) / nSplit + QSA_MMA_KEYS - 1) / QSA_MMA_KEYS * QSA_MMA_KEYS;
+    const int lo = min(split * per, nKeys), hi = min(lo + per, nKeys);
+    for (int s0 = lo; s0 < hi; s0 += QSA_MMA_KEYS) {
+        // Lane L describes key s0 + L%16: its cache row offset, position and row mask (a key past hi: none, offset 0, never attended).
+        long ro = 0;
+        int pos = 0x7fffffff;
+        unsigned msk = 0u;
+        {
+            const int k = s0 + (lane & 15);
+            if (k < hi) {
+                const int blk = k / block;
+                const int p = te[blk] * block + (k - blk * block);
+                pos = p;
+                msk = tm[blk];
+                const long r = KV_ROW(kvt, p) * kvDim + kvh * HD;
+                ro = r;
+            }
+        }
+        // ---- S^T = K · Q^T: rows (keys) r8 and r8+8 ----
+        float sa[4] = {0.f, 0.f, 0.f, 0.f}, sb[4] = {0.f, 0.f, 0.f, 0.f};
+        {
+            const long kr0 = __shfl_sync(full, ro, r8), kr1 = __shfl_sync(full, ro, r8 + 8);
+            const KV_T* kp0 = kc + kr0 + 8 * q4;
+            const KV_T* kp1 = kc + kr1 + 8 * q4;
+            unsigned k0[JB * 4], k1[JB * 4];
+#pragma unroll
+            for (int j = 0; j < JB; j++) {
+                unsigned h0[4], h1[4];
+                qsa_ld_h<8>(&kp0[32 * j], vec, h0);
+                qsa_ld_h<8>(&kp1[32 * j], vec, h1);
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    k0[4 * j + i] = h0[i];
+                    k1[4 * j + i] = h1[i];
+                }
+            }
+            // two accumulator chains, the even and the odd k8 steps, summed after
+#pragma unroll
+            for (int c = 0; c < KC; c += 2) {
+                qsa_mma(sa, k0[c], k1[c], qf[c]);
+                qsa_mma(sb, k0[c + 1], k1[c + 1], qf[c + 1]);
+            }
+        }
+        // ---- mask + online softmax per vector; C: c0,c1 = key r8 at vectors 2*q4, +1; c2,c3 = key r8+8 ----
+        const int pA = __shfl_sync(full, pos, r8), pB = __shfl_sync(full, pos, r8 + 8);
+        const unsigned mA = __shfl_sync(full, msk, r8), mB = __shfl_sync(full, msk, r8 + 8);
+        const float x0 = (((mA >> cr0) & 1u) && pA <= lim0) ? __fmul_rn(__fadd_rn(sa[0], sb[0]), scale) : -1e30f;
+        const float x1 = (((mA >> cr1) & 1u) && pA <= lim1) ? __fmul_rn(__fadd_rn(sa[1], sb[1]), scale) : -1e30f;
+        const float x2 = (((mB >> cr0) & 1u) && pB <= lim0) ? __fmul_rn(__fadd_rn(sa[2], sb[2]), scale) : -1e30f;
+        const float x3 = (((mB >> cr1) & 1u) && pB <= lim1) ? __fmul_rn(__fadd_rn(sa[3], sb[3]), scale) : -1e30f;
+        float t0 = fmaxf(x0, x2), t1 = fmaxf(x1, x3);
+#pragma unroll
+        for (int off = 4; off <= 16; off <<= 1) {
+            t0 = fmaxf(t0, __shfl_xor_sync(full, t0, off));
+            t1 = fmaxf(t1, __shfl_xor_sync(full, t1, off));
+        }
+        const float mNew0 = fmaxf(mRun0, t0), mNew1 = fmaxf(mRun1, t1);
+        const float alpha0 = __expf(mRun0 - mNew0), alpha1 = __expf(mRun1 - mNew1);
+        // A vector with no valid key yet keeps its max at the sentinel; exp() of its masked scores would be 1, so it takes none.
+        const bool live0 = mNew0 > -1e29f, live1 = mNew1 > -1e29f;
+        const float p0 = live0 ? __expf(x0 - mNew0) : 0.f, p2 = live0 ? __expf(x2 - mNew0) : 0.f;
+        const float p1 = live1 ? __expf(x1 - mNew1) : 0.f, p3 = live1 ? __expf(x3 - mNew1) : 0.f;
+        float u0 = __fadd_rn(p0, p2), u1 = __fadd_rn(p1, p3);
+#pragma unroll
+        for (int off = 4; off <= 16; off <<= 1) {
+            u0 = __fadd_rn(u0, __shfl_xor_sync(full, u0, off));
+            u1 = __fadd_rn(u1, __shfl_xor_sync(full, u1, off));
+        }
+        lRun0 = __fmaf_rn(alpha0, lRun0, u0);
+        lRun1 = __fmaf_rn(alpha1, lRun1, u1);
+        mRun0 = mNew0;
+        mRun1 = mNew1;
+#pragma unroll
+        for (int t = 0; t < OT; t++) {
+            acc[t][0] = __fmul_rn(acc[t][0], alpha0);
+            acc[t][1] = __fmul_rn(acc[t][1], alpha1);
+            acc[t][2] = __fmul_rn(acc[t][2], alpha0);
+            acc[t][3] = __fmul_rn(acc[t][3], alpha1);
+        }
+        // P^T as B: keys 0..7 and 8..15, each 8x8 block transposed so a lane holds keys 2*q4, +1 of vector r8.
+        const unsigned pb0 = qsa_trans8(qsa_h2(p0, p1), lane), pb1 = qsa_trans8(qsa_h2(p2, p3), lane);
+        // ---- O^T += V^T · P^T: value rows 2*q4, +1 (step 0) and 8+2*q4, +1 (step 1); output rows r8 and r8+8 of each tile ----
+#pragma unroll
+        for (int st = 0; st < 2; st++) {
+            const long va = __shfl_sync(full, ro, 8 * st + 2 * q4), vb = __shfl_sync(full, ro, 8 * st + 2 * q4 + 1);
+            unsigned a0[OT / 2], a1[OT / 2], b0[OT / 2], b1[OT / 2];
+            const KV_T* vpa = vc + va + r8 * OT;
+            const KV_T* vpb = vc + vb + r8 * OT;
+            qsa_ld_h<OT>(vpa, vec, a0);
+            qsa_ld_h<OT>(&vpa[8 * OT], vec, a1);
+            qsa_ld_h<OT>(vpb, vec, b0);
+            qsa_ld_h<OT>(&vpb[8 * OT], vec, b1);
+            const unsigned pb = st == 0 ? pb0 : pb1;
+#pragma unroll
+            for (int t = 0; t < OT; t++) {
+                // half t%2 of word t/2, from the two keys: (key 2*q4, key 2*q4+1) at output rows r8 and r8+8
+                const unsigned sel = (t & 1) ? 0x7632u : 0x5410u;
+                qsa_mma(acc[t], __byte_perm(a0[t / 2], b0[t / 2], sel), __byte_perm(a1[t / 2], b1[t / 2], sel), pb);
+            }
+        }
+    }
+
+    // ---- one split: normalise into ctx; several: this split's unnormalised sum, max and denominator, attn_qsa_rows' part layout ----
+#pragma unroll
+    for (int e = 0; e < 2; e++) {
+        const int n = 2 * q4 + e, row = row0 + n / G;
+        if (row >= M) continue;
+        const long qh = (long)row * nH + kvh * G + n % G;
+        const float mR = e == 0 ? mRun0 : mRun1, lR = e == 0 ? lRun0 : lRun1;
+        if (nSplit == 1) {
+            const float inv = lR > 0.f ? __fdiv_rn(1.0f, lR) : 0.f;
+            float* o = ctx + qh * HD;
+#pragma unroll
+            for (int t = 0; t < OT; t++) {
+                o[r8 * OT + t] = __fmul_rn(acc[t][e], inv);
+                o[(r8 + 8) * OT + t] = __fmul_rn(acc[t][2 + e], inv);
+            }
+            continue;
+        }
+        float* pp = part + (qh * nSplit + split) * (HD + 2);
+#pragma unroll
+        for (int t = 0; t < OT; t++) {
+            pp[r8 * OT + t] = acc[t][e];
+            pp[(r8 + 8) * OT + t] = acc[t][2 + e];
+        }
+        if (r8 == 0) {
+            pp[HD] = mR > -1e29f ? mR : QSA_NEG_INF;
+            pp[HD + 1] = lR;
+        }
+    }
+}
+
+// attn_qsa_rows_mma: grid (nKV, ceil(tiles/QSA_MMA_WARPS), splits), 32*QSA_MMA_WARPS threads, no shared memory. The arguments and
+// outputs are attn_qsa_rows', with the union built for R = 8/G rows a tile (G = nH/nKV divides 8); hd is 32, 64, 128 or 256.
+extern "C" __global__ void __launch_bounds__(QSA_MMA_WARPS * 32)
+    attn_qsa_rows_mma(const float* __restrict__ q, const KV_T* __restrict__ kc, const KV_T* __restrict__ vc, const int* __restrict__ kvt,
+                      const int* __restrict__ ent, const unsigned* __restrict__ emask, const int* __restrict__ ecount, int entCap, int nH,
+                      int nKV, int hd, int startPos, int M, int R, int block, float scale, float* __restrict__ ctx,
+                      float* __restrict__ part) {
+    switch (hd) {
+    case 32:
+        attn_qsa_mma_impl<32>(q, kc, vc, kvt, ent, emask, ecount, entCap, nH, nKV, startPos, M, R, block, scale, ctx, part);
+        break;
+    case 64:
+        attn_qsa_mma_impl<64>(q, kc, vc, kvt, ent, emask, ecount, entCap, nH, nKV, startPos, M, R, block, scale, ctx, part);
+        break;
+    case 128:
+        attn_qsa_mma_impl<128>(q, kc, vc, kvt, ent, emask, ecount, entCap, nH, nKV, startPos, M, R, block, scale, ctx, part);
+        break;
+    case 256:
+        attn_qsa_mma_impl<256>(q, kc, vc, kvt, ent, emask, ecount, entCap, nH, nKV, startPos, M, R, block, scale, ctx, part);
+        break;
+    }
+}

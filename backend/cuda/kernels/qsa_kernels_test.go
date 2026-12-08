@@ -277,6 +277,7 @@ func newQSALayer(r *adRig, g qsaGeom, f16 bool, qn, kn []float32, keys, vals []f
 // attention's context ([M][nH*hd]).
 type qsaOut struct {
 	qo, scores, ctx []float32
+	ctxMMA          []float32 // attn_qsa_rows_mma's context over the same selections; nil when the geometry has no mma path
 	sel             []uint32
 	ldS, W          int
 }
@@ -286,6 +287,14 @@ type qsaCallBufs struct {
 	qk, qo, scores, q, ctx, part *gc.Buffer[float32]
 	sel, emask                   *gc.Buffer[uint32]
 	ent, ecount                  *gc.Buffer[int32]
+	mma                          *qsaMMABufs
+}
+
+// qsaMMABufs are the mma path's own union (its tiles are taller) and outputs.
+type qsaMMABufs struct {
+	ctx, part   *gc.Buffer[float32]
+	emask       *gc.Buffer[uint32]
+	ent, ecount *gc.Buffer[int32]
 }
 
 // qsaPlan is one call's shapes, as the resident will derive them.
@@ -294,7 +303,10 @@ type qsaPlan struct {
 	nBlk, ldS, W, R, tiles, entCap int
 	splits, bFirst, bEnd, tailRow0 int
 	kBudget                        int
+	scoreKernel                    string
 	scoreGridX, scoreGridY         int
+	mma                            bool // the geometry has an attn_qsa_rows_mma instance
+	mR, mTiles, mEntCap, mSplits   int  // its tile rows, tiles, union capacity and key splits
 }
 
 func (l *qsaLayer) plan(startPos, M int) qsaPlan {
@@ -309,15 +321,31 @@ func (l *qsaLayer) plan(startPos, M int) qsaPlan {
 	p.splits = launchgeom.QSASplits(p.tiles, g.nKV, p.entCap*g.block, l.sms)
 	p.bFirst, p.bEnd = startPos/g.block, (startPos+M)/g.block
 	p.tailRow0 = max(p.bEnd*g.block-startPos, 0)
-	p.scoreGridX = (p.nBlk + launchgeom.QSAScoreBlocks - 1) / launchgeom.QSAScoreBlocks
-	p.scoreGridY = (M + launchgeom.QSAScoreRows - 1) / launchgeom.QSAScoreRows
+	p.scoreKernel, p.scoreGridX, p.scoreGridY = "qsa_idx_scores", (p.nBlk+launchgeom.QSAScoreBlocks-1)/launchgeom.QSAScoreBlocks,
+		(M+launchgeom.QSAScoreRows-1)/launchgeom.QSAScoreRows
+	if M >= launchgeom.QSAScoreWideMinRows {
+		p.scoreKernel, p.scoreGridX, p.scoreGridY = "qsa_idx_scores_wide", (p.nBlk+launchgeom.QSAScoreWideBlocks-1)/launchgeom.QSAScoreWideBlocks,
+			(M+launchgeom.QSAScoreWideRows-1)/launchgeom.QSAScoreWideRows
+	}
+	if mR, ok := launchgeom.QSAMMATileRows(g.nH / g.nKV); ok && launchgeom.QSAMMAHeadDim(g.hd) {
+		p.mma, p.mR = true, mR
+		p.mTiles = (M + mR - 1) / mR
+		p.mEntCap = launchgeom.QSAEntCap(min(mR, M), p.kBudget, p.nBlk)
+		p.mSplits = launchgeom.QSASplits(p.mTiles, g.nKV, p.mEntCap*g.block, l.sms)
+	}
 	return p
 }
 
 func (l *qsaLayer) alloc(p qsaPlan) *qsaCallBufs {
 	g, r := l.g, l.r
+	var mb *qsaMMABufs
+	if p.mma {
+		mb = &qsaMMABufs{ctx: r.zeros(p.M * g.nH * g.hd), part: r.zeros(max(p.mSplits, 2) * p.M * g.nH * (g.hd + 2)),
+			emask: qsaU32(r, make([]uint32, p.mTiles*p.mEntCap)), ent: r.i32(make([]int32, p.mTiles*p.mEntCap)), ecount: r.i32(make([]int32, p.mTiles))}
+	}
 	return &qsaCallBufs{
-		qk: r.zeros(p.M * g.ldqk()), qo: r.zeros(p.M * g.heads * g.dim), scores: r.zeros(p.M * p.ldS),
+		mma: mb,
+		qk:  r.zeros(p.M * g.ldqk()), qo: r.zeros(p.M * g.heads * g.dim), scores: r.zeros(p.M * p.ldS),
 		q: r.zeros(p.M * g.nH * g.hd), ctx: r.zeros(p.M * g.nH * g.hd), part: r.zeros(max(p.splits, 2) * p.M * g.nH * (g.hd + 2)),
 		sel: qsaU32(r, make([]uint32, p.M*p.W)), emask: qsaU32(r, make([]uint32, p.tiles*p.entCap)),
 		ent: r.i32(make([]int32, p.tiles*p.entCap)), ecount: r.i32(make([]int32, p.tiles)),
@@ -344,7 +372,7 @@ func (l *qsaLayer) launchIndexer(p qsaPlan, b *qsaCallBufs, launch func(string, 
 			ad(p.startPos), ad(p.tailRow0), gc.Arg(l.tail))
 	}
 	if p.nBlk > 0 {
-		launch("qsa_idx_scores", adCfg(p.scoreGridX, p.scoreGridY, 1, launchgeom.QSAThreads, 0), gc.Arg(b.qo), gc.Arg(l.keys), ad(g.heads),
+		launch(p.scoreKernel, adCfg(p.scoreGridX, p.scoreGridY, 1, launchgeom.QSAThreads, 0), gc.Arg(b.qo), gc.Arg(l.keys), ad(g.heads),
 			ad(g.dim), ad(g.block), ad(p.startPos), ad(p.M), gc.ArgValue(l.idxInv), ad(p.ldS), gc.Arg(b.scores))
 	}
 	launch("qsa_topk", adCfg(p.M, 1, 1, launchgeom.QSAThreads, 0), gc.Arg(b.scores), ad(p.ldS), ad(p.startPos), ad(g.block), ad(p.kBudget),
@@ -365,6 +393,20 @@ func (l *qsaLayer) launchAttention(p qsaPlan, b *qsaCallBufs, launch func(string
 	}
 }
 
+// launchAttentionMMA runs the union at the mma path's tile height and attn_qsa_rows_mma (and the combine when split) for one call.
+func (l *qsaLayer) launchAttentionMMA(p qsaPlan, b *qsaCallBufs, launch func(string, gc.LaunchConfig, ...gc.KernelArg)) {
+	g, m := l.g, b.mma
+	ad := func(v int) gc.KernelArg { return adI(v) }
+	launch("qsa_union", adCfg(p.mTiles, 1, 1, launchgeom.QSAThreads, 0), gc.Arg(b.sel), ad(p.W), ad(p.M), ad(p.mR), ad(p.mEntCap),
+		gc.Arg(m.ent), gc.Arg(m.emask), gc.Arg(m.ecount))
+	launch("attn_qsa_rows_mma", adCfg(g.nKV, launchgeom.QSAMMABlocks(p.mTiles), p.mSplits, launchgeom.QSAMMAThreads, 0), gc.Arg(b.q), l.kc,
+		l.vc, l.kvt, gc.Arg(m.ent), gc.Arg(m.emask), gc.Arg(m.ecount), ad(p.mEntCap), ad(g.nH), ad(g.nKV), ad(g.hd), ad(p.startPos), ad(p.M),
+		ad(p.mR), ad(g.block), gc.ArgValue(l.scale), gc.Arg(m.ctx), gc.Arg(m.part))
+	if p.mSplits > 1 {
+		launch("attn_qsa_combine", adCfg(g.nH, p.M, 1, g.hd, 0), gc.Arg(m.part), ad(p.mSplits), ad(g.nH), ad(g.hd), gc.Arg(m.ctx))
+	}
+}
+
 // call runs one call over rows [startPos, startPos+M): qk ([M][heads+1][dim]) and q ([M][nH][hd]).
 func (l *qsaLayer) call(startPos, M int, qk, q []float32) qsaOut {
 	r := l.r
@@ -375,8 +417,13 @@ func (l *qsaLayer) call(startPos, M int, qk, q []float32) qsaOut {
 	launch := func(k string, cfg gc.LaunchConfig, args ...gc.KernelArg) { r.launch(l.m, k, cfg, args...) }
 	l.launchIndexer(p, b, launch)
 	l.launchAttention(p, b, launch)
-	return qsaOut{qo: r.read(b.qo, M*l.g.heads*l.g.dim), scores: r.read(b.scores, M*p.ldS), ctx: r.read(b.ctx, M*l.g.nH*l.g.hd),
+	out := qsaOut{qo: r.read(b.qo, M*l.g.heads*l.g.dim), scores: r.read(b.scores, M*p.ldS), ctx: r.read(b.ctx, M*l.g.nH*l.g.hd),
 		sel: qsaReadU32(r, b.sel, M*p.W), ldS: p.ldS, W: p.W}
+	if p.mma {
+		l.launchAttentionMMA(p, b, launch)
+		out.ctxMMA = r.read(b.mma.ctx, M*l.g.nH*l.g.hd)
+	}
+	return out
 }
 
 // qsaDecodeSel turns row bitmap words for the query at pos into its chosen complete blocks and whether its unfinished block is
@@ -427,6 +474,7 @@ func qsaParity(t *testing.T, g qsaGeom, f16 bool, chunks []int, every int, seed 
 	var st qsaRefState
 	var exactQ, exactS, nS, nAttn int
 	var worstQ, worstS, worstCtx float64
+	mm := newQSAMMAGate(vals, g.hd)
 	start := 0
 	for ci, M := range chunks {
 		got := l.call(start, M, qkAll[start*g.ldqk():(start+M)*g.ldqk()], qAll[start*g.nH*g.hd:(start+M)*g.nH*g.hd])
@@ -457,11 +505,17 @@ func qsaParity(t *testing.T, g qsaGeom, f16 bool, chunks []int, every int, seed 
 			if onGPU := qsaRefTop(gs, g.budget/g.block); !slices.Equal(blocks, onGPU) {
 				t.Fatalf("%s pos %d: the kernel's top-k of its own scores is %v, the reference's top-k of them %v", g.name, pos, blocks, onGPU)
 			}
+			rowCtx := got.ctx[i*g.nH*g.hd : (i+1)*g.nH*g.hd]
+			if got.ctxMMA != nil {
+				mm.row(fmt.Sprintf("chunk %d pos %d", ci, pos), rowCtx, got.ctxMMA[i*g.nH*g.hd:(i+1)*g.nH*g.hd])
+			}
 			if M == 1 || i == 0 || i == M-1 || pos%every == 0 {
 				want := qsaRefAttend(g, qAll[pos*g.nH*g.hd:(pos+1)*g.nH*g.hd], keys, vals, sel.positions(g.block, pos), float64(l.scale))
-				gotCtx := got.ctx[i*g.nH*g.hd : (i+1)*g.nH*g.hd]
 				for j, v := range want {
-					worstCtx = max(worstCtx, math.Abs(float64(gotCtx[j]-v)))
+					worstCtx = max(worstCtx, math.Abs(float64(rowCtx[j]-v)))
+				}
+				if got.ctxMMA != nil {
+					mm.ref(want, got.ctxMMA[i*g.nH*g.hd:(i+1)*g.nH*g.hd])
 				}
 				nAttn++
 			}
@@ -475,6 +529,87 @@ func qsaParity(t *testing.T, g qsaGeom, f16 bool, chunks []int, every int, seed 
 	}
 	if worstCtx > 2e-5 {
 		t.Errorf("attention: worst |Δ| %.3g over values in [-1, 1], want at most 2e-5", worstCtx)
+	}
+	mm.check(t, g.name, f16)
+}
+
+// The mma path is held to attn_qsa_rows as attn_fused is held to attn_batched (backend/cuda/attn_fused_test.go, "TOLERANCE"): per
+// (row, head), never pooled, the worst |Δ| relative to max |V| at most qsaMMAMaxDeltaVsV, and the cosine at least qsaMMAMinCosine on
+// every row whose context is conditioned enough to carry a direction (rms ctx ≥ qsaMMACondFloor · rms V). The bars are attn_fused's.
+const (
+	qsaMMAMaxDeltaVsV = 1e-3
+	qsaMMAMinCosine   = 0.9999
+	qsaMMACondFloor   = 0.01
+)
+
+// qsaMMAGate accumulates the mma path's distance from attn_qsa_rows over every row of a run, and from the float64 reference on the
+// rows that reference checks (reported, not gated: the mma path rounds q and P to f16, which the reference does not).
+type qsaMMAGate struct {
+	hd                   int
+	vmax, vrms           float64
+	rows, eligible       int
+	worstDelta, worstCos float64
+	worstAt, worstCosAt  string
+	worstRef             float64
+	refRows              int
+}
+
+func newQSAMMAGate(vals []float32, hd int) *qsaMMAGate {
+	m := &qsaMMAGate{hd: hd, worstCos: 1}
+	var sq float64
+	for _, v := range vals {
+		m.vmax = max(m.vmax, math.Abs(float64(v)))
+		sq += float64(v) * float64(v)
+	}
+	m.vrms = math.Sqrt(sq / float64(max(len(vals), 1)))
+	return m
+}
+
+// row compares one query row's context (every head) from attn_qsa_rows (want) and attn_qsa_rows_mma (got).
+func (m *qsaMMAGate) row(at string, want, got []float32) {
+	for h := range len(want) / m.hd {
+		var dot, na, nb, diff float64
+		for d := h * m.hd; d < (h+1)*m.hd; d++ {
+			a, b := float64(want[d]), float64(got[d])
+			dot, na, nb = dot+a*b, na+a*a, nb+b*b
+			diff = max(diff, math.Abs(a-b))
+		}
+		m.rows++
+		if rel := diff / m.vmax; rel > m.worstDelta {
+			m.worstDelta, m.worstAt = rel, fmt.Sprintf("%s head %d", at, h)
+		}
+		if na == 0 || nb == 0 || math.Sqrt(na/float64(m.hd))/m.vrms < qsaMMACondFloor {
+			continue
+		}
+		m.eligible++
+		if c := dot / math.Sqrt(na*nb); c < m.worstCos {
+			m.worstCos, m.worstCosAt = c, fmt.Sprintf("%s head %d", at, h)
+		}
+	}
+}
+
+func (m *qsaMMAGate) ref(want, got []float32) {
+	for j, v := range want {
+		m.worstRef = max(m.worstRef, math.Abs(float64(got[j]-v)))
+	}
+	m.refRows++
+}
+
+func (m *qsaMMAGate) check(t *testing.T, name string, f16 bool) {
+	t.Helper()
+	if m.rows == 0 {
+		return
+	}
+	t.Logf("%s f16=%v mma vs attn_qsa_rows: %d (row, head) pairs, worst |Δ|/max|V| %.3e (%s), worst cosine %.8f (%s) on %d conditioned; vs the float64 reference on %d rows, worst |Δ| %.3g",
+		name, f16, m.rows, m.worstDelta, m.worstAt, m.worstCos, m.worstCosAt, m.eligible, m.refRows, m.worstRef)
+	if m.worstDelta > qsaMMAMaxDeltaVsV {
+		t.Errorf("attn_qsa_rows_mma: worst |Δ| %.3e of max|V| at %s, bar %.0e", m.worstDelta, m.worstAt, qsaMMAMaxDeltaVsV)
+	}
+	if m.worstCos < qsaMMAMinCosine {
+		t.Errorf("attn_qsa_rows_mma: worst conditioned cosine %.8f at %s, bar %.4f", m.worstCos, m.worstCosAt, qsaMMAMinCosine)
+	}
+	if m.eligible == 0 {
+		t.Errorf("attn_qsa_rows_mma: no conditioned row, so the cosine bar tested nothing")
 	}
 }
 
@@ -599,13 +734,17 @@ func TestQSAKernels_microGoldenSelection(t *testing.T) {
 }
 
 // TestQSAKernels_timing times one layer's QSA at the released model's shapes on an f16 cache: a decode step and a 512-row prefill
-// chunk ending at each context length, every kernel launched back to back and the stream synchronised once per repetition.
-// Opt-in (-qsa.timing): it needs ~0.5 GB of device memory at 40k.
+// chunk ending at each context length, with the indexer's queries drawn independently per row ("random": neighbouring rows' selections
+// barely overlap, the union's worst case) or around one shared query ("correlated": they mostly agree). Each stage (the indexer, the
+// attention through attn_qsa_rows, the attention through attn_qsa_rows_mma, each with its union) is launched back to back and the stream
+// synchronised once per repetition; each kernel is also timed alone. Last, the mma path's attention summed over the 512-row chunks of a
+// 10,240-token prompt. Opt-in (-qsa.timing): it needs ~0.5 GB of device memory at 40k.
 func TestQSAKernels_timing(t *testing.T) {
 	if !*qsaTiming {
 		t.Skip("-qsa.timing not set")
 	}
 	g := qsaRealish
+	const reps, warm = 25, 5
 	for _, ctxLen := range []int{2048, 10240, 40960} {
 		r, _ := newAdRig(t)
 		rng := rand.New(rand.NewPCG(uint64(ctxLen), 7))
@@ -613,55 +752,134 @@ func TestQSAKernels_timing(t *testing.T) {
 		keys, vals := qsaRand(rng, ctxLen*kvDim, 1), qsaRand(rng, ctxLen*kvDim, 1)
 		l := newQSALayer(r, g, true, qsaRand(rng, g.dim, 0.5), qsaRand(rng, g.dim, 0.5), keys, vals, ctxLen, rng)
 		adUpload(r, l.keys, qsaRand(rng, (ctxLen/g.block+1)*g.dim, 1))
-		for _, M := range []int{1, 512} {
-			p := l.plan(ctxLen-M, M)
-			b := l.alloc(p)
-			adUpload(r, b.qk, qsaRand(rng, M*g.ldqk(), 1))
-			adUpload(r, b.q, qsaRand(rng, M*g.nH*g.hd, 1))
-			times := map[string]time.Duration{}
-			var order []string
-			for rep := range 25 {
-				run := func(k string, cfg gc.LaunchConfig, args ...gc.KernelArg) {
-					t0 := time.Now()
-					r.launch(l.m, k, cfg, args...)
-					if rep >= 5 {
-						if _, ok := times[k]; !ok {
-							order = append(order, k)
-						}
-						times[k] += time.Since(t0)
+		for _, mode := range []string{"random", "correlated"} {
+			for _, M := range []int{1, 512} {
+				if M == 1 && mode == "correlated" {
+					continue
+				}
+				p := l.plan(ctxLen-M, M)
+				b := l.alloc(p)
+				qk := qsaRand(rng, M*g.ldqk(), 1)
+				if mode == "correlated" {
+					base := qsaRand(rng, g.ldqk(), 1)
+					for i := range qk {
+						qk[i] = qsaMix(base[i%g.ldqk()], qk[i])
 					}
 				}
+				adUpload(r, b.qk, qk)
+				adUpload(r, b.q, qsaRand(rng, M*g.nH*g.hd, 1))
 				// the indexer would overwrite the tail slots and keys it reads; rows past ctxLen-M are rewritten identically.
-				l.launchIndexer(p, b, run)
-				l.launchAttention(p, b, run)
-			}
-			line := ""
-			for _, k := range order {
-				line += fmt.Sprintf(" %s %.1fµs", k, float64((times[k]/20).Nanoseconds())/1e3)
-			}
-			// The same launches back to back on the stream, synchronised once per repetition.
-			queue := func(k string, cfg gc.LaunchConfig, args ...gc.KernelArg) {
-				if err := r.fn(l.m, k).LaunchOn(r.bg, r.st, cfg, args...); err != nil {
-					t.Fatalf("%s: %v", k, err)
+				stages := []struct {
+					name string
+					run  func(func(string, gc.LaunchConfig, ...gc.KernelArg))
+				}{
+					{"indexer", func(f func(string, gc.LaunchConfig, ...gc.KernelArg)) { l.launchIndexer(p, b, f) }},
+					{"attn f32", func(f func(string, gc.LaunchConfig, ...gc.KernelArg)) { l.launchAttention(p, b, f) }},
 				}
-			}
-			var pipe time.Duration
-			for rep := range 25 {
-				t0 := time.Now()
-				l.launchIndexer(p, b, queue)
-				l.launchAttention(p, b, queue)
-				if err := r.st.Synchronize(r.bg); err != nil {
-					t.Fatal(err)
+				if p.mma && M > 1 {
+					stages = append(stages, struct {
+						name string
+						run  func(func(string, gc.LaunchConfig, ...gc.KernelArg))
+					}{"attn mma", func(f func(string, gc.LaunchConfig, ...gc.KernelArg)) { l.launchAttentionMMA(p, b, f) }})
 				}
-				if rep >= 5 {
-					pipe += time.Since(t0)
+				times := map[string]time.Duration{}
+				var order []string
+				for rep := range reps {
+					for _, st := range stages {
+						st.run(func(k string, cfg gc.LaunchConfig, args ...gc.KernelArg) {
+							t0 := time.Now()
+							r.launch(l.m, k, cfg, args...)
+							if rep >= warm {
+								key := st.name + ": " + k
+								if _, ok := times[key]; !ok {
+									order = append(order, key)
+								}
+								times[key] += time.Since(t0)
+							}
+						})
+					}
 				}
+				line := ""
+				for _, k := range order {
+					line += fmt.Sprintf("; %s %.1fµs", k, float64((times[k]/(reps-warm)).Nanoseconds())/1e3)
+				}
+				queued := ""
+				for _, st := range stages {
+					queued += fmt.Sprintf(" %s %.1fµs", st.name, float64(l.queued(st.run, reps, warm).Nanoseconds())/1e3)
+				}
+				var nUnion, nUnionM int
+				for _, c := range qsaReadI32(r, b.ecount, p.tiles) {
+					nUnion += int(c)
+				}
+				if p.mma && M > 1 {
+					for _, c := range qsaReadI32(r, b.mma.ecount, p.mTiles) {
+						nUnionM += int(c)
+					}
+				}
+				t.Logf("ctx %d, %d row(s), %s selections: queued per stage:%s (union blocks a tile: %.0f at %d rows, %.0f at %d rows; splits %d, %d); each launch synchronised%s",
+					ctxLen, M, mode, queued, float64(nUnion)/float64(p.tiles), p.R, float64(nUnionM)/float64(max(p.mTiles, 1)), p.mR, p.splits,
+					p.mSplits, line)
 			}
-			t.Logf("ctx %d, %d row(s): %.1fµs per layer call queued back to back (splits %d, union cap %d); each launch synchronised:%s",
-				ctxLen, M, float64((pipe/20).Nanoseconds())/1e3, p.splits, p.entCap, line)
 		}
 		r.release()
 	}
+	// A 10,240-token prompt in 512-row chunks: the mma path's union and attention summed over its 20 chunks, random selections.
+	const prompt, chunk = 10240, 512
+	r, _ := newAdRig(t)
+	defer r.release()
+	rng := rand.New(rand.NewPCG(prompt, 9))
+	kvDim := g.nKV * g.hd
+	l := newQSALayer(r, g, true, qsaRand(rng, g.dim, 0.5), qsaRand(rng, g.dim, 0.5), qsaRand(rng, prompt*kvDim, 1), qsaRand(rng, prompt*kvDim, 1),
+		prompt, rng)
+	var sumF32, sumMMA time.Duration
+	for start := 0; start < prompt; start += chunk {
+		p := l.plan(start, chunk)
+		b := l.alloc(p)
+		adUpload(r, b.qk, qsaRand(rng, chunk*g.ldqk(), 1))
+		adUpload(r, b.q, qsaRand(rng, chunk*g.nH*g.hd, 1))
+		launch := func(k string, cfg gc.LaunchConfig, args ...gc.KernelArg) { r.launch(l.m, k, cfg, args...) }
+		l.launchIndexer(p, b, launch) // each chunk's selection, in prompt order
+		sumF32 += l.queued(func(f func(string, gc.LaunchConfig, ...gc.KernelArg)) { l.launchAttention(p, b, f) }, 8, 2)
+		sumMMA += l.queued(func(f func(string, gc.LaunchConfig, ...gc.KernelArg)) { l.launchAttentionMMA(p, b, f) }, 8, 2)
+	}
+	t.Logf("prompt %d in %d-row chunks, random selections: attention (union + kernel) summed over the chunks, one layer: attn_qsa_rows %.2f ms, attn_qsa_rows_mma %.2f ms",
+		prompt, chunk, float64(sumF32.Microseconds())/1e3, float64(sumMMA.Microseconds())/1e3)
+}
+
+// qsaMix is a row of a correlated draw: mostly the shared base, a little of the row's own noise.
+func qsaMix(base, own float32) float32 { return base + 0.1*own }
+
+// queued is the median time of run's launches queued back to back on the stream and synchronised once, over the repetitions after
+// the first warm: the median, because the device may be shared.
+func (l *qsaLayer) queued(run func(func(string, gc.LaunchConfig, ...gc.KernelArg)), reps, warm int) time.Duration {
+	r := l.r
+	queue := func(k string, cfg gc.LaunchConfig, args ...gc.KernelArg) {
+		if err := r.fn(l.m, k).LaunchOn(r.bg, r.st, cfg, args...); err != nil {
+			r.t.Fatalf("%s: %v", k, err)
+		}
+	}
+	var ts []time.Duration
+	for rep := range reps {
+		t0 := time.Now()
+		run(queue)
+		if err := r.st.Synchronize(r.bg); err != nil {
+			r.t.Fatal(err)
+		}
+		if rep >= warm {
+			ts = append(ts, time.Since(t0))
+		}
+	}
+	slices.Sort(ts)
+	return ts[len(ts)/2]
+}
+
+func qsaReadI32(r *adRig, b *gc.Buffer[int32], n int) []int32 {
+	r.t.Helper()
+	out := make([]int32, n)
+	if err := gc.CopyDtoH(r.bg, out, b); err != nil {
+		r.t.Fatalf("D2H: %v", err)
+	}
+	return out
 }
 
 // qsaHostUnion is qsa_union on the host: for each tile of R rows of sel (each row's chosen blocks, ascending, its unfinished
@@ -686,19 +904,36 @@ func qsaHostUnion(sel [][]int, R, entCap int) (ent []int32, mask []uint32, count
 
 // adCasesQSA: attn_qsa_rows (qsa.cu) at three head geometries, for decode and prefill rows below and past a 512-block budget,
 // unsplit and at the splits launchgeom.QSASplits gives a 40-multiprocessor device; attn_qsa_combine folds the splits inside the
-// case. Each row's selection is fixed by a seeded draw, its unfinished block included.
+// case. Each row's selection is fixed by a seeded draw, its unfinished block included. attn_qsa_rows_mma is driven at the prefill
+// shapes the same way, over the union at its own tile height.
 func adCasesQSA() []adCase {
+	return append(adCasesQSAKernel("attn_qsa_rows", 1), adCasesQSAKernel("attn_qsa_rows_mma", 2)...)
+}
+
+// adCasesQSAKernel drives one of the two sparse-attention kernels on rows of at least minRows.
+func adCasesQSAKernel(kernel string, minRows int) []adCase {
 	const block, budget = 4, 512
 	var cs []adCase
 	for kvi, m := range adQSA {
 		for _, g := range []struct{ hd, nH, nKV int }{{64, 4, 2}, {128, 8, 2}, {256, 16, 2}} {
 			for _, sm := range [][2]int{{0, 1}, {130, 1}, {2100, 1}, {0, 17}, {2030, 24}} {
 				f16, startPos, M := kvi == 1, sm[0], sm[1]
-				R := launchgeom.QSATileRows(g.nH / g.nKV)
+				if M < minRows {
+					continue
+				}
+				R, threads, shmem := launchgeom.QSATileRows(g.nH/g.nKV), launchgeom.QSAThreads, int(launchgeom.QSAAttnShmem(g.hd))
+				if kernel == "attn_qsa_rows_mma" {
+					R, _ = launchgeom.QSAMMATileRows(g.nH / g.nKV)
+					threads, shmem = launchgeom.QSAMMAThreads, 0
+				}
 				tiles, nBlk := (M+R-1)/R, (startPos+M)/block
+				gridY := tiles
+				if kernel == "attn_qsa_rows_mma" {
+					gridY = launchgeom.QSAMMABlocks(tiles)
+				}
 				entCap := launchgeom.QSAEntCap(min(R, M), budget, nBlk)
 				for _, splits := range slices.Compact([]int{1, launchgeom.QSASplits(tiles, g.nKV, entCap*block, 40)}) {
-					cs = append(cs, adCase{"attn_qsa_rows", fmt.Sprintf("attn_qsa_rows/%s/hd%d/s%d_m%d/split%d", adKVNames[kvi], g.hd, startPos, M, splits),
+					cs = append(cs, adCase{kernel, fmt.Sprintf("%s/%s/hd%d/s%d_m%d/split%d", kernel, adKVNames[kvi], g.hd, startPos, M, splits),
 						func(r *adRig) [][]float32 {
 							rng := rand.New(rand.NewPCG(uint64(startPos), uint64(M)))
 							sel := make([][]int, M)
@@ -720,7 +955,7 @@ func adCasesQSA() []adCase {
 							q := r.f32(adRand(M*g.nH*g.hd, 111, 1))
 							kc, vc := r.kv(adRand(keys*kvDim, 112, 1), f16), r.kv(adRand(keys*kvDim, 113, 1), f16)
 							ctx, part := r.zeros(M*g.nH*g.hd), r.zeros(max(splits, 2)*M*g.nH*(g.hd+2))
-							r.launch(m, "attn_qsa_rows", adCfg(g.nKV, tiles, splits, launchgeom.QSAThreads, int(launchgeom.QSAAttnShmem(g.hd))), gc.Arg(q), kc, vc,
+							r.launch(m, kernel, adCfg(g.nKV, gridY, splits, threads, shmem), gc.Arg(q), kc, vc,
 								r.kvt(keys), gc.Arg(r.i32(ent)), gc.Arg(qsaU32(r, mask)), gc.Arg(r.i32(count)), adI(entCap), adI(g.nH), adI(g.nKV), adI(g.hd),
 								adI(startPos), adI(M), adI(R), adI(block), gc.ArgValue(adScale(g.hd)), gc.Arg(ctx), gc.Arg(part))
 							if splits > 1 {

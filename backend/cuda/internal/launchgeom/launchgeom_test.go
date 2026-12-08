@@ -175,6 +175,10 @@ func TestQSA_matchesCuDefines(t *testing.T) {
 		{"QSA_SC_ROWS / QSAScoreRows", def("QSA_SC_ROWS"), QSAScoreRows},
 		{"QSA_SC_BLKS / QSAScoreBlocks", def("QSA_SC_BLKS"), QSAScoreBlocks},
 		{"QSA_MAX_IDX / QSAMaxIndexThreads", def("QSA_MAX_IDX"), QSAMaxIndexThreads},
+		{"QSA_SCW_ROWS / QSAScoreWideRows", def("QSA_SCW_ROWS"), QSAScoreWideRows},
+		{"QSA_SCW_BLKS / QSAScoreWideBlocks", def("QSA_SCW_BLKS"), QSAScoreWideBlocks},
+		{"QSA_MMA_WARPS / QSAMMAWarps", def("QSA_MMA_WARPS"), QSAMMAWarps},
+		{"QSA_MMA_KEYS / QSAMMAKeys", def("QSA_MMA_KEYS"), QSAMMAKeys},
 	} {
 		if c.cu != c.field {
 			t.Errorf("%s: qsa.cu %d, launchgeom %d", c.what, c.cu, c.field)
