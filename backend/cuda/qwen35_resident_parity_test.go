@@ -22,6 +22,7 @@ import (
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/decoder/mtp"
 	"github.com/townsendmerino/goinfer/internal/runtime/cpuengine"
+	"github.com/townsendmerino/goinfer/internal/testgate"
 )
 
 // Whole-model parity for the Gated-DeltaNet hybrid ON CUDA: the resident runner vs the
@@ -1382,7 +1383,7 @@ func qwen4RelayoutMicroCUDA(src, dst string) error {
 //   - fast (GOINFER_CUDA_FAST_PREFILL_FLOOR=0: the tensor-core GEMMs, q4_sgemm_f32, the tensor-core experts and the f32 tiled
 //     attention at every length): the selections, the greedy tokens and the argmax of the prompt's last logits equal the sequential
 //     path's, and every logit row compared holds cosine >= qwen4FastMinCos.
-//   - mma (fast with GOINFER_CUDA_QWEN4_ATTN_MMA=1, attn_qsa_rows_mma's f16 operands): the prompt's last argmax equal, its logits at
+//   - mma (fast with SetQwen4AttnMMAForTest, attn_qsa_rows_mma's f16 operands): the prompt's last argmax equal, its logits at
 //     cosine >= qwen4MMAMinCos, and at least qwen4MMAMinSel of the selections equal; a flipped near-tie can move the greedy tokens
 //     after it on a random-weight fixture, so they are reported, not held.
 func TestQwen4Prefill_matchesSequential(t *testing.T) {
@@ -1398,7 +1399,7 @@ func TestQwen4Prefill_matchesSequential(t *testing.T) {
 		}{
 			{"exact", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0", "GOINFER_PREFILL_CHUNK": "64"}},
 			{"fast", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL_FLOOR": "0", "GOINFER_PREFILL_CHUNK": "64"}},
-			{"mma", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL_FLOOR": "0", "GOINFER_PREFILL_CHUNK": "64", "GOINFER_CUDA_QWEN4_ATTN_MMA": "1"}},
+			{"mma", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL_FLOOR": "0", "GOINFER_PREFILL_CHUNK": "64"}},
 		} {
 			t.Run(fx.name+"/"+arm.name, func(t *testing.T) {
 				src := "../../decoder/testdata/" + fx.name
@@ -1421,6 +1422,7 @@ func TestQwen4Prefill_matchesSequential(t *testing.T) {
 				}
 				defer m.Close()
 				r := mustResident(t, m)
+				r.SetQwen4AttnMMAForTest(arm.name == "mma")
 				if batched, why := r.PrefillPath(); !batched {
 					t.Fatalf("PrefillPath = sequential: %s", why)
 				}
@@ -1460,6 +1462,9 @@ func qwen4PrefillAgainstSequential(t *testing.T, m *decoder.Model, r *cudaReside
 		embs[i] = m.EmbedResidentForTest(id)
 	}
 	const decode = 24
+	var passBytes, passMost int64 // the scratch the batched pass so far allocated, and the most one pass did
+	testgate.SetForTest(t, &prefillScratchSeenForTest, func(b int64) { passBytes += b + allocRoundSlack(b) })
+	testgate.SetForTest(t, &prefillPassDoneForTest, func() { passMost, passBytes = max(passMost, passBytes), 0 })
 	run := func(batched bool) qwen4Run {
 		out := qwen4Run{sel: map[[3]int][]uint32{}}
 		r.q4.selTap = func(l, pos int, blocks bool, ids []uint32) {
@@ -1471,15 +1476,12 @@ func qwen4PrefillAgainstSequential(t *testing.T, m *decoder.Model, r *cudaReside
 		r.Reset()
 		if batched {
 			// Every pass's scratch is within what PrefillScratchBytes prices a pass of its width at, which sets the pass width.
-			var seen, worst int64
-			prefillScratchSeenForTest = func(b int64) { seen += b + allocRoundSlack(b) }
-			prefillPassDoneForTest = func() { worst, seen = max(worst, seen), 0 }
+			passBytes, passMost = 0, 0
 			defer func() {
-				prefillScratchSeenForTest, prefillPassDoneForTest = nil, nil
-				worst = max(worst, seen)
+				passMost = max(passMost, passBytes)
 				w := min(n, r.prefillPassRows())
-				if price := r.PrefillScratchBytes(w) + r.PrefillSpanScratchBytes(w, n); worst > price {
-					t.Errorf("n=%d: a pass allocated %d B of scratch, PrefillScratchBytes prices %d B", n, worst, price)
+				if price := r.PrefillScratchBytes(w) + r.PrefillSpanScratchBytes(w, n); passMost > price {
+					t.Errorf("n=%d: a pass allocated %d B of scratch, PrefillScratchBytes prices %d B", n, passMost, price)
 				}
 			}()
 			l, err := r.PrefillLast(context.Background(), embs, 0)
@@ -1642,7 +1644,7 @@ func qwen4StateForTest(t *testing.T, r *cudaResident, n int) [][]float32 {
 // in GOINFER_QWEN4_SPEED_LENS (default 2048,10240,40960), the sequential prefill (ForwardNoLogits row by row, up to
 // GOINFER_QWEN4_SPEED_SEQ_MAX rows, default 2048, timed on that prefix) and the batched prefill in three arms: exact (decode's
 // kernels), the fast GEMMs with the exact attention, and fast (the GEMMs and the f32 tiled attention). It reports tokens per
-// second; it asserts only that each arm ran batched. A fourth arm is fast with GOINFER_CUDA_QWEN4_ATTN_MMA=1.
+// second; it asserts only that each arm ran batched. A fourth arm is fast with attn_qsa_rows_mma (SetQwen4AttnMMAForTest).
 func TestQwen4Prefill_speed(t *testing.T) {
 	path := os.Getenv("GOINFER_QWEN4_SPEED_MODEL")
 	if path == "" {
@@ -1696,12 +1698,12 @@ func TestQwen4Prefill_speed(t *testing.T) {
 		for _, arm := range []struct {
 			name       string
 			attn, gemm bool
-			mma        string
-		}{{"exact", false, false, "0"}, {"gemm", false, true, "0"}, {"fast", true, true, "0"}, {"fast+mma", true, true, "1"}} {
+			mma        bool
+		}{{"exact", false, false, false}, {"gemm", false, true, false}, {"fast", true, true, false}, {"fast+mma", true, true, true}} {
 			if err := r.SetFastPrefillForTest(arm.attn, arm.gemm); err != nil {
 				t.Fatal(err)
 			}
-			restore := decoder.SetKnobForTest(m, "GOINFER_CUDA_QWEN4_ATTN_MMA", arm.mma)
+			r.SetQwen4AttnMMAForTest(arm.mma)
 			r.Reset()
 			t0 := time.Now()
 			if _, err := r.PrefillLast(ctx, embs[:n], 0); err != nil {
@@ -1722,7 +1724,6 @@ func TestQwen4Prefill_speed(t *testing.T) {
 					n, arm.name, time.Since(t0).Round(time.Millisecond), pf.gemv.Round(time.Millisecond), pf.rec.Round(time.Millisecond),
 					pf.attn.Round(time.Millisecond), pf.glue.Round(time.Millisecond), pf.moe.Round(time.Millisecond))
 			}
-			restore()
 		}
 		t.Log(line)
 	}

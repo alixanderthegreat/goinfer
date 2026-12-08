@@ -633,7 +633,7 @@ func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPo
 // ropeStore is ordAttn's rope and KV store: row m at absolute position startPos+m (or its m-RoPE triple) rotates its q and k in
 // qBb/kBb and writes its K and V into layer l's cache.
 func (p *prefillPass) ropeStore(l int, Ly *cudaLayer, g *prefillLayerGeom, startPos, M int) error {
-	r, mropePos, qBb, kBb, vBb, rposT, rposH, rposW := p.r, p.mropePos, p.qBb, p.kBb, p.vBb, p.rposT, p.rposH, p.rposW
+	r, mropePos, qBb, kBb, vBb := p.r, p.mropePos, p.qBb, p.kBb, p.vBb
 	hd, rhalf, ropeNKV, ropeN := g.hd, g.rhalf, g.ropeNKV, g.ropeN
 	// rope + kv-store (glue): token m at absolute position startPos+m; rotates q/k, writes K/V. Its own timer: a
 	// step times the chunk's attention inside its own attnCat span.
@@ -648,7 +648,7 @@ func (p *prefillPass) ropeStore(l int, Ly *cudaLayer, g *prefillLayerGeom, start
 	var ropeErr error
 	if mropePos != nil {
 		mropeArgs := append(append([]gpu.KernelArg{}, ropeArgs...),
-			Arg(rposT), Arg(rposH), Arg(rposW), gpu.ArgValue(r.mropeSec0), gpu.ArgValue(r.mropeSec1))
+			Arg(p.rposT), Arg(p.rposH), Arg(p.rposW), gpu.ArgValue(r.mropeSec0), gpu.ArgValue(r.mropeSec1))
 		if r.mropeTakesMode { // rope_kv_mrope_batched takes the layout mode; the pairwise twin has no such argument
 			mropeArgs = append(mropeArgs, gpu.ArgValue(r.mropeMode))
 		}

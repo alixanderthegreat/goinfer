@@ -1,6 +1,6 @@
 # Methods copying preambleFields or more receiver fields into locals (TestQualityScan_receiverUnpackingRatchet):
 # `<file>:<method> <fields> -- <reason>`, each held at its count so it can only shrink.
-backend/cuda/prefill_pass.go:prefillPass.ordAttn 16 -- an unpacking preamble before the ratchet; read the fields directly when next changed
+backend/cuda/prefill_pass.go:prefillPass.ordAttn 10 -- an unpacking preamble before the ratchet; read the fields directly when next changed
 backend/cuda/prefill_pass.go:prefillPass.stepAttn 17 -- an unpacking preamble before the ratchet; read the fields directly when next changed
 backend/cuda/prefill_pass.go:prefillPass.stepDenseFFN 16 -- an unpacking preamble before the ratchet; read the fields directly when next changed
 backend/cuda/resident_build.go:buildState.allocDecodeScratch 10 -- an unpacking preamble before the ratchet; read the fields directly when next changed

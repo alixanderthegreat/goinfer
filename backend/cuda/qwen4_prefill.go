@@ -169,14 +169,14 @@ const (
 )
 
 // qwen4AttnModeFor is this pass's attention: exact in the exact class (forceExactKernels, below the fast-prefill floor, or the fused
-// attention lever off); else tiled, f32, whose rows keep their block selections; or with GOINFER_CUDA_QWEN4_ATTN_MMA=1, mma where
-// every QSA layer's head dim and query group has an instance (f16 operands: faster at long prompts, and a near-tied selection can
-// flip).
+// attention lever off); else tiled, f32, whose rows keep their block selections; or when attnMMA is set (SetQwen4AttnMMAForTest),
+// mma where every QSA layer's head dim and query group has an instance (f16 operands: faster at long prompts, and a near-tied
+// selection can flip).
 func (r *cudaResident) qwen4AttnModeFor() qwen4AttnMode {
 	if r.forceExactKernels || !r.fastAttn || !r.aboveFastPrefillFloor() {
 		return qwen4AttnExact
 	}
-	if r.q4.rows.attnMMA == (Pipeline{}) || r.knobValue("GOINFER_CUDA_QWEN4_ATTN_MMA") != "1" {
+	if r.q4.rows.attnMMA == (Pipeline{}) || !r.q4.attnMMA {
 		return qwen4AttnTiled
 	}
 	for l := range r.layers {

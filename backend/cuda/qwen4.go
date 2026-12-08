@@ -116,6 +116,8 @@ type qwen4Resident struct {
 
 	rows   *qwen4RowKernels // the batched prefill's pipelines (qwen4_prefill.go); nil when they did not load
 	selTap qwen4SelTap      // a test's view of every block selection and routing (qwen4TapBlocks); nil in production
+	// attnMMA gives the fast-class prefill attn_qsa_rows_mma (qwen4AttnModeFor); off unless a test sets it (SetQwen4AttnMMAForTest).
+	attnMMA bool
 }
 
 // buildQwen4Params resolves a Qwen4-MoE model's geometry, or nil for any other model, and declines what this path does not run.

@@ -55,3 +55,12 @@ func (r *cudaResident) FastPrefillActiveForTest(hd, M int) (attn, gemm bool) {
 	_, a := r.useAttnFused(hd, M)
 	return a, r.useGemmMMA("int4", 1536, M) && r.bGemmMMA != (Pipeline{})
 }
+
+// SetQwen4AttnMMAForTest gives a Qwen4-MoE resident's fast-class prefill the tensor-core sparse attention, attn_qsa_rows_mma, in
+// place of the f32 attn_qsa_rows over shared tiles (qwen4AttnModeFor). Its f16 operands are faster at long prompts and can flip a
+// near-tied block selection the f32 path keeps; TestQwen4Prefill_matchesSequential's mma arm holds it to its own bars.
+func (r *cudaResident) SetQwen4AttnMMAForTest(on bool) {
+	if r.q4 != nil {
+		r.q4.attnMMA = on
+	}
+}
