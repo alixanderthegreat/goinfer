@@ -1,4 +1,5 @@
-// moe_rows.cu — grouped, exact expert GEMVs for the expert-major MoE prefill (cuda/moe_expert_major.go).
+// moe_rows.cu — grouped, exact expert GEMVs for the expert-major MoE prefill (cuda/moe_expert_major.go), and for a decode token's
+// routed experts in one launch per stage (gemv_w4a8_moe_slots, gemv_w4a8_moe_wacc_slots; Qwen4-MoE's qwen4MoE).
 //
 // The expert-major path runs every (row, rank) pair routed to an expert as its own three launches: the gate||up GEMV,
 // glu_quant, the down GEMV. The kernels here take all of one expert's pairs in one launch each, so a prefill chunk issues
@@ -141,6 +142,72 @@ __global__ void glu_quant_rows(const float* __restrict__ gu, int gStride, int gO
         for (int b = 0; b < 4; b++) { int v = __float2int_rn(dscratch[4 * j + b] * inv); v = max(-127, min(127, v)); packed |= (v & 0xff) << (8 * b); }
         qr[j] = packed;
     }
+}
+
+// mr_w4a8_row is one warp's gemv_w4a8_moe sum for the weight row (wr, sr) against the int8 activation a (2*Kwords ints), in moe.ptx's
+// float sequence (this file's header), the shuffle tree included; the sum is in lane 0.
+__device__ __forceinline__ float mr_w4a8_row(const unsigned int* __restrict__ wr, const __half* __restrict__ sr, const int* __restrict__ a,
+                                             int Kwords, int lane) {
+    float facc = 0.f;
+    int base = 0;
+    for (; base + 64 <= Kwords; base += 64) {
+        int wi = base + lane, wj = wi + 32;
+        unsigned int w0 = wr[wi], w1 = wr[wj];
+        int q0 = 0, q1 = 0;
+        q0 = __dp4a((int)__vsub4(w0 & 0x0F0F0F0Fu, 0x08080808u), a[2 * wi], q0);
+        q0 = __dp4a((int)__vsub4((w0 >> 4) & 0x0F0F0F0Fu, 0x08080808u), a[2 * wi + 1], q0);
+        q1 = __dp4a((int)__vsub4(w1 & 0x0F0F0F0Fu, 0x08080808u), a[2 * wj], q1);
+        q1 = __dp4a((int)__vsub4((w1 >> 4) & 0x0F0F0F0Fu, 0x08080808u), a[2 * wj + 1], q1);
+        facc = __fadd_rn(facc, __fmaf_rn(__half2float(sr[wi >> 2]), (float)q0, __fmul_rn(__half2float(sr[wj >> 2]), (float)q1)));
+    }
+    for (; base < Kwords; base += 32) {
+        int wi = base + lane;
+        if (wi < Kwords) { // ragged tail: Kwords need NOT be a multiple of 32
+            unsigned int word = wr[wi];
+            int q = 0;
+            q = __dp4a((int)__vsub4(word & 0x0F0F0F0Fu, 0x08080808u), a[2 * wi], q);
+            q = __dp4a((int)__vsub4((word >> 4) & 0x0F0F0F0Fu, 0x08080808u), a[2 * wi + 1], q);
+            facc = __fmaf_rn((float)q, __half2float(sr[wi >> 2]), facc);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) facc = __fadd_rn(facc, __shfl_down_sync(0xffffffffu, facc, off));
+    return facc;
+}
+
+// gemv_w4a8_moe_slots: gemv_w4a8_moe (moe.cu) for every routing slot in one launch, all on the one activation a (scale *aScalePtr):
+//   dst[slot*N + row] = (sum over K of dequant(W[idx[slot]*rowsPerExpert + row, k]) * a[k]) * aScale
+// grid (ceil(N/8), slots), 256 threads. Each value is gemv_w4a8_moe's for that slot, bit for bit.
+__global__ void gemv_w4a8_moe_slots(const unsigned int* __restrict__ W, const int* __restrict__ a, const __half* __restrict__ gs,
+                                    const float* __restrict__ aScalePtr, const unsigned int* __restrict__ idx, int rowsPerExpert, int N,
+                                    int Kwords, int Kgroups, float* __restrict__ dst) {
+    int row = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
+    if (row >= N) return;
+    int lane = threadIdx.x & 31, slot = blockIdx.y;
+    long wrow = (long)idx[slot] * rowsPerExpert + row;
+    float f = mr_w4a8_row(W + wrow * Kwords, gs + wrow * Kgroups, a, Kwords, lane);
+    if (lane == 0) dst[(long)slot * N + row] = __fmul_rn(f, *aScalePtr);
+}
+
+// gemv_w4a8_moe_wacc_slots: gemv_w4a8_moe_wacc (moe.cu) for slots 0..nSlots-1 in one launch, slot s reading its own activation row
+// a + s*2*Kwords and scale aScale[s], into dst from zero:
+//   dst[row] = fold over s in order of acc = fma(result_s * aScale[s], wgt[s], acc), acc starting at 0
+// which is what nSlots gemv_w4a8_moe_wacc launches in slot order store over a zeroed dst (their epilogue is mul then fma). One warp
+// per output row walks the slots; grid ceil(N/8), 256 threads.
+__global__ void gemv_w4a8_moe_wacc_slots(const unsigned int* __restrict__ W, const int* __restrict__ a, const __half* __restrict__ gs,
+                                         const float* __restrict__ aScale, const unsigned int* __restrict__ idx,
+                                         const float* __restrict__ wgt, int nSlots, int rowsPerExpert, int N, int Kwords, int Kgroups,
+                                         float* __restrict__ dst) {
+    int row = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
+    if (row >= N) return;
+    int lane = threadIdx.x & 31;
+    float acc = 0.f;
+    for (int s = 0; s < nSlots; s++) {
+        long wrow = (long)idx[s] * rowsPerExpert + row;
+        float f = mr_w4a8_row(W + wrow * Kwords, gs + wrow * Kgroups, a + (long)s * 2 * Kwords, Kwords, lane);
+        acc = __fmaf_rn(__fmul_rn(aScale[s], f), wgt[s], acc);
+    }
+    if (lane == 0) dst[row] = acc;
 }
 
 } // extern "C"
