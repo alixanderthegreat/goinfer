@@ -3,12 +3,14 @@ package hostrelease_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/townsendmerino/aikit/v2/linalg"
 
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 	"github.com/townsendmerino/goinfer/internal/runtime/hostrelease"
 	"github.com/townsendmerino/goinfer/internal/runtime/memprice"
 )
@@ -108,6 +110,98 @@ func TestRefusal_keepsExperts(t *testing.T) {
 	}
 	if n, why := hostrelease.Release(m.Weights(), "test"); n != 0 || why != r {
 		t.Fatalf("Release dropped %d bytes (refusal %q), want 0 and %q", n, why, r)
+	}
+}
+
+// TestRelease_qwen4 releases a Qwen4-MoE model by hand on the CPU: the routed and shared experts, the router, every
+// hyper-connection, indexer and n-gram projection go; each layer keeps its expert count, the PLE layer keeps its norms and
+// n-gram table, the embedding and head stay, and a generation ends in ErrReleased.
+func TestRelease_qwen4(t *testing.T) {
+	m := load(t, "../../../decoder/testdata/qwen4-moe-tiny")
+	w := m.Weights()
+	head := w.Arch.Qwen4Head
+	if head == nil {
+		t.Fatal("the fixture loaded without its Qwen4 weights")
+	}
+	nExperts, pleLayers, indexers := make([]int, len(w.Layers)), 0, 0
+	for i := range w.Layers {
+		nExperts[i] = len(w.Layers[i].Experts)
+		if nExperts[i] == 0 || w.Layers[i].SharedExpert.Gate.Rows() == 0 {
+			t.Fatalf("layer %d has %d experts and a %d-row shared expert; the test wants both", i, nExperts[i], w.Layers[i].SharedExpert.Gate.Rows())
+		}
+		if ql := head.Layers[i]; ql.PLE != nil {
+			pleLayers++
+		}
+		if head.Layers[i].Indexer != nil {
+			indexers++
+		}
+	}
+	if pleLayers == 0 || indexers == 0 {
+		t.Fatalf("the fixture has %d PLE and %d indexed layers; the test wants both", pleLayers, indexers)
+	}
+	embed, lm := w.Embed.Rows(), w.LMHead.Rows()
+
+	if r := hostrelease.Refusal(w); r != "" {
+		t.Fatalf("refused: %s", r)
+	}
+	dropped, refusal := hostrelease.Release(w, "test")
+	if refusal != "" || dropped <= 0 {
+		t.Fatalf("Release dropped %d bytes, refusal %q", dropped, refusal)
+	}
+	held := func(what string, m *linalg.WeightMat) {
+		t.Helper()
+		if m.Rows() != 0 || m.Kind() != linalg.KindNone {
+			t.Errorf("%s is still held (%d rows, %q)", what, m.Rows(), m.Kind())
+		}
+	}
+	hc := func(what string, g *archparts.Qwen4GatedResidualWeights) {
+		t.Helper()
+		held(what+" mix down", &g.InputMixDown)
+		held(what+" mix up", &g.InputMixUp)
+		held(what+" inject", &g.BlockInject)
+		if g.HCNorm == nil {
+			t.Errorf("%s: the norm went with the matrices", what)
+		}
+	}
+	hc("final mixer", &head.FinalMixer)
+	for i := range w.Layers {
+		l, ql := &w.Layers[i], head.Layers[i]
+		if len(l.Experts) != nExperts[i] {
+			t.Errorf("layer %d: %d experts after the release, %d before", i, len(l.Experts), nExperts[i])
+		}
+		for e := range l.Experts {
+			held(fmt.Sprintf("layer %d expert %d gate", i, e), &l.Experts[e].Gate)
+			held(fmt.Sprintf("layer %d expert %d up", i, e), &l.Experts[e].Up)
+			held(fmt.Sprintf("layer %d expert %d down", i, e), &l.Experts[e].Down)
+		}
+		held(fmt.Sprintf("layer %d router", i), &l.Router)
+		held(fmt.Sprintf("layer %d shared gate", i), &l.SharedExpert.Gate)
+		held(fmt.Sprintf("layer %d shared up", i), &l.SharedExpert.Up)
+		held(fmt.Sprintf("layer %d shared down", i), &l.SharedExpert.Down)
+		held(fmt.Sprintf("layer %d shared expert gate", i), &l.SharedGate)
+		hc(fmt.Sprintf("layer %d attention mixer", i), &ql.AttnHC)
+		hc(fmt.Sprintf("layer %d MLP mixer", i), &ql.MLPHC)
+		if ql.Indexer != nil {
+			held(fmt.Sprintf("layer %d indexer", i), &ql.Indexer.IndexQKProj)
+		}
+		if p := ql.PLE; p != nil {
+			held(fmt.Sprintf("layer %d PLE key", i), &p.KeyProj)
+			held(fmt.Sprintf("layer %d PLE value", i), &p.ValueProj)
+			if p.NormKey == nil || p.Conv1D == nil || len(p.NgramTable) == 0 && len(p.DiskShards) == 0 {
+				t.Errorf("layer %d: the PLE norms, convolution or n-gram table went with the projections", i)
+			}
+		}
+	}
+	if w.Embed.Rows() != embed || w.LMHead.Rows() != lm {
+		t.Errorf("embedding %d -> %d rows, head %d -> %d: both should stay", embed, w.Embed.Rows(), lm, w.LMHead.Rows())
+	}
+
+	ch, g := m.Generate(context.Background(), []int{1, 2, 3}, 4, decoder.SamplingParams{})
+	for range ch {
+		t.Error("a token came out of a released model's CPU forward")
+	}
+	if err := g.Err(); !errors.Is(err, hostrelease.ErrReleased) {
+		t.Fatalf("generation error %v, want ErrReleased", err)
 	}
 }
 

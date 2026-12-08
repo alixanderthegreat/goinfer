@@ -251,7 +251,7 @@ func qwen4Narrow(w *linalg.WeightMat) *linalg.WeightMat {
 
 // planQwen4Layer plans layer l of a Qwen4-MoE model: the DeltaNet's or the gated attention's projections and tables, the routed
 // and shared experts, and the layer's own hyper-connection, indexer and n-gram weights.
-func (s *buildState) planQwen4Layer(l int, hl *hlayer, sharedStack func(ws ...*linalg.WeightMat) (hostW, error), sharedOne func(w *linalg.WeightMat) (hostW, error), planExperts bool) error {
+func (s *buildState) planQwen4Layer(l int, hl *hlayer, sharedStack func(ws ...*linalg.WeightMat) (hostW, error), sharedOne func(w *linalg.WeightMat) (hostW, error)) error {
 	m, w, p := s.m, s.w, s.q4P
 	bv := m.BackendView()
 	H, nE := s.H, s.nE
@@ -319,7 +319,7 @@ func (s *buildState) planQwen4Layer(l int, hl *hlayer, sharedStack func(ws ...*l
 		}
 		hq.ple = hp
 	}
-	if err := s.planQwen4MoE(l, hl, hq, lw, sharedStack, sharedOne, planExperts); err != nil {
+	if err := s.planQwen4MoE(l, hl, hq, lw, sharedStack, sharedOne); err != nil {
 		return err
 	}
 	if len(lw.Experts) != nE {
@@ -330,8 +330,9 @@ func (s *buildState) planQwen4Layer(l int, hl *hlayer, sharedStack func(ws ...*l
 }
 
 // planQwen4MoE plans layer l's router (f32), routed experts (int4, a narrow down projection as planInk2NarrowWeight admits it)
-// and sigmoid-gated shared expert.
-func (s *buildState) planQwen4MoE(l int, hl *hlayer, hq *hostQwen4Layer, lw *darch.LayerWeights, sharedStack func(ws ...*linalg.WeightMat) (hostW, error), sharedOne func(w *linalg.WeightMat) (hostW, error), planExperts bool) error {
+// and sigmoid-gated shared expert. The routed stacks are planned, never packed here: the upload streams them (streamStack, or the
+// expert cache's pinned copy), so the build holds no packed copy of a range's experts beside the model's own.
+func (s *buildState) planQwen4MoE(l int, hl *hlayer, hq *hostQwen4Layer, lw *darch.LayerWeights, sharedStack func(ws ...*linalg.WeightMat) (hostW, error), sharedOne func(w *linalg.WeightMat) (hostW, error)) error {
 	H, nE, moeInter, sharedInter := s.H, s.nE, s.moeInter, s.sharedInter
 	var err error
 	if hl.router, err = qwen4Mat("router", &lw.Router, nE, H); err != nil {
@@ -345,8 +346,8 @@ func (s *buildState) planQwen4MoE(l int, hl *hlayer, hq *hostQwen4Layer, lw *dar
 		gu = append(gu, &ex.Gate, &ex.Up)
 		dn = append(dn, &ex.Down)
 	}
-	if hl.expGU, err = planInk2ExpertStack(gu, planExperts, nE); err == nil {
-		hl.expDown, err = planInk2ExpertStack(dn, planExperts, nE)
+	if hl.expGU, err = planInk2ExpertStack(gu, true, nE); err == nil {
+		hl.expDown, err = planInk2ExpertStack(dn, true, nE)
 	}
 	if err != nil {
 		return decline(fmt.Errorf("layer %d experts: %w", l, err))

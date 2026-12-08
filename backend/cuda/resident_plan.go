@@ -69,7 +69,7 @@ func (s *buildState) planLayer(l int, hls []hlayer, loadAbort <-chan struct{}, e
 		return nil
 	}
 	if s.q4P != nil {
-		if e := s.planQwen4Layer(l, &hl, sharedStack, sharedOne, planExperts); e != nil {
+		if e := s.planQwen4Layer(l, &hl, sharedStack, sharedOne); e != nil {
 			return e
 		}
 		hls[l] = hl
