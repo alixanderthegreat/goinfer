@@ -28,8 +28,9 @@ import (
 // Rows are read and written through the slot's tables (kvpool.go).
 //
 //   - A recurrent model's snapshot also holds every recurrent layer's conv ring and state as they stand after row end-1 (Gated-DeltaNet's
-//     dnWin and dnState, Mamba-2's mbWin and mbSSM), so it restores to exactly end. It is taken between two
-//     calls of a prefill (ResidentPrefillSubsystem, or the decoder's cut of a per-token one), when the state belongs to that position.
+//     dnWin and dnState, Mamba-2's mbWin and mbSSM), and a Qwen4-MoE resident's own per-sequence state (qwen4Snap), so it restores to
+//     exactly end. It is taken between two calls of a prefill (ResidentPrefillSubsystem, or the decoder's cut of a per-token one), when
+//     the state belongs to that position.
 //
 // The host buffer is one allocation of ordinary (pageable) memory per snapshot (allocHostRows), made when the snapshot is taken and returned
 // when it is released: nothing is held while no snapshot is. It is not page-locked: locking costs about 0.5 ms a MiB (a 275 MiB snapshot paid
@@ -46,6 +47,7 @@ type cudaKVSnapshot struct {
 	lo       int // the first row a windowed layer holds, 0 with none
 	segs     []*snapSeg
 	rec      []snapRecurrent           // a recurrent model's per-layer state, offsets in recHost; empty otherwise
+	q4       *qwen4Snap                // a Qwen4-MoE resident's own per-sequence state; nil on any other model
 	recHost  atomic.Pointer[[]float32] // nil once released
 	recFree  func()
 	released atomic.Bool
@@ -196,7 +198,7 @@ func (r *cudaResident) KVSnapshotBytes(end int) int64 {
 	}
 	_, words := r.snapshotLayout(end, lo)
 	_, words = r.snapshotRecurrentLayout(words)
-	return int64(words) * 4
+	return int64(words)*4 + r.qwen4SnapBytes(end)
 }
 
 // KVSnapshotRollback implements decoder.ResidentKVSubsystem.
@@ -222,6 +224,9 @@ func (r *cudaResident) SnapshotKV(slot, end int) (resident.KVSnapshot, error) {
 	err := r.do(func() error {
 		if r.kvFloor[slot] > 0 {
 			return &residency.KVCopyDecline{Reason: fmt.Sprintf("slot %d's upload holds rows only for prefixes of at least %d", slot, r.kvFloor[slot])}
+		}
+		if d := r.qwen4SnapDecline(end); d != nil {
+			return d
 		}
 		var e error
 		s, e = r.snapshotKV(slot, end)
@@ -277,6 +282,13 @@ func (r *cudaResident) snapshotKV(slot, end int) (*cudaKVSnapshot, error) {
 			}
 		}
 	}
+	q4, err := r.snapshotQwen4(end)
+	if err != nil {
+		s.Release()
+		return nil, err
+	}
+	s.q4 = q4
+	s.bytes += r.qwen4SnapBytes(end)
 	r.kvSnapHeld(slot, s.segs, end)
 	return s, nil
 }
@@ -471,6 +483,9 @@ func (r *cudaResident) restoreKVRows(s *cudaKVSnapshot, slot, from, end int) (ma
 		if err := gpu.Upload(pair.state, buf[d.stOff:d.stOff+d.stW]); err != nil {
 			return true, err
 		}
+	}
+	if err := r.restoreQwen4(s.q4); err != nil {
+		return true, err
 	}
 	if r.kvWin {
 		r.kvBases[slot] = lo
