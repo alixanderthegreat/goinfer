@@ -8018,3 +8018,29 @@ anything, so the effect under test cannot appear and the run would manufacture a
 confound has already produced one wrong profile in this tree (the mellum2 prefill split, which
 contained no MoE frames at all).
 ```
+
+## Qwen4-MoE split prefill
+
+What `qwen4Prefetch`, `qwen4GatherRows` and `qwen4PipelinePassRows` rest on. Measured 2026-12-08 on an Intel i9-9900K host (16
+threads, a PCIe NVMe SSD) with two RTX 5060 Ti 16 GB cards, NVIDIA driver 620.73.04.
+
+**The n-gram rows.** A released Qwen4-35B-A3B checkpoint's n-gram table is 41 GB of BF16 rows mapped from the file, and a token reads
+16 of them (2 n-gram sizes x 8 hash heads), each on its own page. Random 256-byte row reads from the checkpoint's shards on a cold page
+cache (a Python probe over 4,000 to 20,000 random rows a shard):
+
+| read | per row |
+|------|---------|
+| touch through the mapping, one thread (with or without MADV_RANDOM) | ~150 us |
+| `pread`, 16 threads | ~15 us |
+| MADV_WILLNEED on the row's page, one thread, then touch | ~3.4 us to issue, ~1 us to touch |
+
+At ~150 us a row a cold token costs ~2.4 ms on the thread that gathers it, which is most of a 2k-token prompt's prefill on the
+20/20 split before this change. The prefill now asks for the prompt's rows with MADV_WILLNEED ahead of the passes
+(`qwen4PrefetchAhead` positions at most) and a pass gathers on `qwen4GatherWorkers` goroutines; the values are the table's either way.
+
+**The pass cost.** A pipelined split cuts the prompt at `pipelineChunk`, which weighs a pass's fixed cost against its rows. On one
+card, a synthetic one-layer model at the released shapes (a QSA layer, 256 experts of width 512, hidden 2048, int4, fast class),
+2,048 rows in passes of 64, 128 and 256 rows took 0.192 s, 0.127 s and 0.087 s, each repeated in reverse order within 2%: a pass
+costs ~4.5 ms over ~24 us a row, mostly the routed experts' weights read once a layer and the host round trip that groups the
+rows by expert. Over a 20-layer range that is about 100 to 180 rows' worth a pass, where `pipelinePassRows` (5) was fitted on a dense
+27B; `qwen4PipelinePassRows` is 128.

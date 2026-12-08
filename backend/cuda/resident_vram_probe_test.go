@@ -1400,7 +1400,7 @@ func TestSplitResident_pipelinedMatchesWhole(t *testing.T) {
 		wl, wn := run(whole, n)
 		sl, sn := run(split, n)
 		piped := split.pipelinedPrefills.Load() - before
-		c := pipelineChunk(n, 128, 2)
+		c := pipelineChunk(n, 128, 2, pipelinePassRows)
 		if want := int64(0); n > c {
 			want = 1
 			if piped != want {

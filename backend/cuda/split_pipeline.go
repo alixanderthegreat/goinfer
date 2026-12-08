@@ -46,16 +46,32 @@ func (s *splitResident) pipelineWidth() int {
 // 450 ms in chunks of 32 and 468 ms in chunks of 16, about (chunks + 1) * (5 + rows a chunk) row-times.
 const pipelinePassRows = 5
 
-// pipelineChunk is the chunk a pipelined prefill of n rows through np ranges cuts at, at most the pass width w. Through np ranges k
-// chunks of c rows take about (k + np - 1) passes of a + c row-times (a = pipelinePassRows): the ranges fill and drain once, and a
-// short prompt in one pass leaves every range but one idle. That is least at c = sqrt(a * n / (np - 1)), taken on a 16-row grid
-// (attnFusedMinRows), or the 64-row one a pass start keeps (prefillAlignRows) once it is that wide. A row's result does not depend on
-// where its pass starts on the exact kernels a pipelined split takes, so the chunking does not show.
-func pipelineChunk(n, w, np int) int {
+// qwen4PipelinePassRows is pipelinePassRows for a range of Qwen4-MoE layers: each layer's pass streams every routed expert's weights
+// once and syncs the host for the expert grouping, whatever its rows, so a pass costs about a hundred rows' worth more than its rows
+// on the released shapes (docs/code-notes/cuda.md, "Qwen4-MoE split prefill").
+const qwen4PipelinePassRows = 128
+
+// pipelinePassCost is the per-pass cost pipelineChunk weighs for this split: qwen4PipelinePassRows when a range holds Qwen4-MoE
+// layers (and passRowsDense is off), else pipelinePassRows.
+func (s *splitResident) pipelinePassCost() int {
+	for _, p := range s.parts {
+		if p.q4 != nil && !s.passRowsDense {
+			return qwen4PipelinePassRows
+		}
+	}
+	return pipelinePassRows
+}
+
+// pipelineChunk is the chunk a pipelined prefill of n rows through np ranges cuts at, at most the pass width w, for a pass that costs
+// a rows on top of its own (pipelinePassCost). Through np ranges k chunks of c rows take about (k + np - 1) passes of a + c row-times:
+// the ranges fill and drain once, and a short prompt in one pass leaves every range but one idle. That is least at
+// c = sqrt(a * n / (np - 1)), taken on a 16-row grid (attnFusedMinRows), or the 64-row one a pass start keeps (prefillAlignRows) once
+// it is that wide. A row's result does not depend on where its pass starts on the exact kernels, so on them the chunking does not show.
+func pipelineChunk(n, w, np, a int) int {
 	if np < 2 {
 		return w
 	}
-	c := int(math.Sqrt(float64(pipelinePassRows*n) / float64(np-1)))
+	c := int(math.Sqrt(float64(a*n) / float64(np-1)))
 	grid := attnFusedMinRows
 	if c >= prefillAlignRows {
 		grid = prefillAlignRows

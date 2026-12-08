@@ -724,3 +724,25 @@ func qwen4SplitPrefillRun(t *testing.T, host *decoder.Model, eos int, prefill fu
 	}
 	return tr
 }
+
+// TestPipelinePassCost_qwen4 holds a Qwen4-MoE split's pipelined prefill to its own pass cost: a pass streams every routed expert's
+// weights once a layer, so the chunks are hundreds of rows where a dense model's pass cost cuts them at about a hundred.
+func TestPipelinePassCost_qwen4(t *testing.T) {
+	q4 := &splitResident{parts: []*cudaResident{{q4: &qwen4Resident{}}, {q4: &qwen4Resident{}}}}
+	dense := &splitResident{parts: []*cudaResident{{}, {}}}
+	for _, tc := range []struct {
+		name     string
+		s        *splitResident
+		n, chunk int
+	}{
+		{"qwen4 2k", q4, 2060, 512}, {"qwen4 10k", q4, 10073, 1152}, {"qwen4 30k", q4, 31553, 1984}, {"dense 2k", dense, 2060, 128},
+	} {
+		if got := pipelineChunk(tc.n, 2048, len(tc.s.parts), tc.s.pipelinePassCost()); got != tc.chunk {
+			t.Errorf("%s: a %d-row prompt is cut in chunks of %d rows, want %d", tc.name, tc.n, got, tc.chunk)
+		}
+	}
+	q4.passRowsDense = true
+	if got := pipelineChunk(2060, 2048, 2, q4.pipelinePassCost()); got != 128 {
+		t.Errorf("with passRowsDense, a Qwen4-MoE split cuts 2060 rows in chunks of %d, want the dense model's 128", got)
+	}
+}

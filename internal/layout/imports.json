@@ -1925,6 +1925,7 @@
       "internal/diag/towerid",
       "internal/fidelity",
       "internal/guard/memgate",
+      "internal/runtime/archparts",
       "internal/runtime/cpuengine",
       "internal/runtime/giw",
       "internal/runtime/hostrelease",
