@@ -12,8 +12,17 @@ import (
 	"github.com/townsendmerino/goinfer/internal/app/serveapp/stores"
 )
 
-// ToolsConstrainedFromStart reports whether tool constraints will govern output from token 1 (requiring thinking-off prompt rendering).
-func ToolsConstrainedFromStart(forced *chat.Tool, namedForce bool, union string, tools []chat.Tool, unionEnabled bool) bool {
+// ToolsConstrainedFromStart reports whether a tool-call grammar governs the reply from token 1, which needs a thinking-off
+// prompt: a forced tool, or `required` with the union on, on a template whose call form is constrainable
+// (Template.ToolCallWrapper). On any other template a must-call turn is post-checked, not constrained, so it keeps its
+// thinking.
+func ToolsConstrainedFromStart(tm *chat.Template, forced *chat.Tool, namedForce bool, union string, tools []chat.Tool, unionEnabled bool) bool {
+	if tm == nil {
+		return false
+	}
+	if _, _, _, _, ok := tm.ToolCallWrapper(); !ok {
+		return false
+	}
 	if forced != nil {
 		return true
 	}
@@ -155,8 +164,11 @@ func OpenAIUnionMode(toolChoice json.RawMessage) string {
 	return ""
 }
 
-// ForcedTool returns the single tool forced by toolChoice (or the lone declared tool prior to a tool result).
-func ForcedTool(toolChoice json.RawMessage, tools []chat.Tool, afterToolResult bool) *chat.Tool {
+// ForcedTool returns the single tool forced by toolChoice: a named function, or the lone declared tool under `required`.
+// Under `auto` (or no tool_choice) the lone tool is forced too, a convenience for the model's first call, except after a
+// tool result (the model must be free to answer) and on a turn that may think (turnMayThink, Template.ThinkingPossible):
+// a call constrained from token 1 would cost that turn its reasoning, so it gets `auto`'s lazy union instead.
+func ForcedTool(toolChoice json.RawMessage, tools []chat.Tool, afterToolResult, turnMayThink bool) *chat.Tool {
 	switch ToolChoiceMode(toolChoice) {
 	case "none":
 		return nil
@@ -177,10 +189,13 @@ func ForcedTool(toolChoice json.RawMessage, tools []chat.Tool, afterToolResult b
 		}
 		return nil
 	}
-	if len(tools) == 1 && !(afterToolResult && ToolChoiceMode(toolChoice) == "auto") {
-		return &tools[0]
+	if len(tools) != 1 {
+		return nil
 	}
-	return nil
+	if ToolChoiceMode(toolChoice) == "auto" && (afterToolResult || turnMayThink) {
+		return nil
+	}
+	return &tools[0]
 }
 
 // EndsWithToolResult reports whether the last turn in turns is a tool result or mid-loop continuation.

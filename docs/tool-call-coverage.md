@@ -26,6 +26,9 @@ A ChatML model under `-tool-format template` takes its own XML form and is parse
 model's `/v1/models` entry says how a forced call is enforced on it (`forced_tool_call`: `grammar`, `post-check` or `off`;
 `docs/server.md`).
 Under `auto` the constraint is off on a server running speculative decoding, which keeps its drafter.
+A turn is rendered with thinking off only when a grammar governs its first token: a named or `required` / `any` choice on a
+"constrained from token 1" row, or one tool under `auto` on a turn that does not think. A must-call turn on a "parsed only" row,
+and a lone tool under `auto` on a turn that may think, keep their thinking.
 
 ## Census, 2026-09-24
 

@@ -142,7 +142,7 @@ func registerFlags(fs *flag.FlagSet) *chatFlags {
 	c.spec = fs.String("spec", "", "speculative decoding without a second model: \"\" (off) | ngram — lossless n-gram (prompt-lookup) drafting with adaptive depth, as goinfer-serve's --spec. Wins on copy-heavy turns (code edits, quoting the conversation back); output is identical to plain decode (greedy bit-exact, sampled in-distribution). Falls back to plain decode per turn when it cannot apply (e.g. with --schema). Not combinable with --draft")
 	c.specK = fs.Int("spec-k", 4, "speculative decoding: draft tokens proposed per verify pass (with --draft)")
 	c.thinking = fs.String("thinking", "template", "thinking mode for a model whose chat template has a recognised thinking control (Qwen3, Qwen3.5, Gemma 4): template (what the model's own template renders — the default), asis (the prompt as goinfer rendered it before thinking was modelled), on, or off. /think changes it mid-session")
-	c.effort = fs.String("reasoning-effort", "", "gpt-oss only: how hard the model reasons — low | medium | high (default: the template's own, medium). Lower is faster and spends fewer tokens before the answer. Ignored by every other model. /effort changes it mid-session; a --batch line's own reasoning_effort overrides it")
+	c.effort = fs.String("reasoning-effort", "", "how hard the model reasons — low | medium | high | xhigh (default: the template's own), for gpt-oss (xhigh is its high), Qwen4 and Inkling 2. Lower is faster and spends fewer tokens before the answer. Ignored by every other model. /effort changes it mid-session; a --batch line's own reasoning_effort overrides it")
 	c.showThinking = fs.Bool("show-thinking", true, "print the model's reasoning, dimmed, before its answer (false: show only a \"thinking…\" marker). The reasoning is never kept in the conversation history either way")
 	c.batch = fs.String("batch", "", "run a batch file instead of chatting: an OpenAI-style JSONL of chat requests (the same file goinfer-serve's POST /v1/batches reads), one reply each, written to -o. No server; resumable — rerun the same command after an interruption and finished lines are skipped. A line that states no sampling settings gets the API's defaults (temperature 1, 512 tokens, random seed), not this binary's interactive ones, unless you pass the flag")
 	c.out = fs.String("o", "", "with --batch: the output file. Finished lines are appended as they land and already-finished custom_ids are skipped on a rerun; lines that failed go to a sibling <name>.errors.jsonl")
@@ -449,7 +449,7 @@ func configureSession(s *session, cf *chatFlags, img *imageInput, opts decoder.O
 	if *cf.effort != "" {
 		e, ok := chat.NormalizeReasoningEffort(*cf.effort)
 		if !ok {
-			fmt.Fprintf(os.Stderr, "error: --reasoning-effort %q: want low, medium or high\n", *cf.effort)
+			fmt.Fprintf(os.Stderr, "error: --reasoning-effort %q: want low, medium, high or xhigh\n", *cf.effort)
 			os.Exit(2)
 		}
 		s.effort = e
@@ -934,12 +934,12 @@ func (s *session) command(line string) bool {
 		fmt.Printf("(thinking: %s)\n", s.think)
 	case "/effort":
 		if arg == "" {
-			fmt.Printf("(reasoning effort: %s — /effort low|medium|high; gpt-oss only)\n", effortLabel(s.effort))
+			fmt.Printf("(reasoning effort: %s — /effort low|medium|high|xhigh)\n", effortLabel(s.effort))
 			break
 		}
 		e, ok := chat.NormalizeReasoningEffort(arg)
 		if !ok {
-			fmt.Printf("(bad effort %q — want low, medium or high)\n", arg)
+			fmt.Printf("(bad effort %q — want low, medium, high or xhigh)\n", arg)
 			break
 		}
 		s.effort = e

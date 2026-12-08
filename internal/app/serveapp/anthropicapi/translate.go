@@ -376,9 +376,9 @@ func UnionMode(mode string) string {
 	return ""
 }
 
-// ToolsConstrainedFromStart reports whether an Anthropic tool_choice constrains output from token 1.
-func ToolsConstrainedFromStart(mode, name string, tools []chat.Tool, unionEnabled bool) bool {
-	return wirecore.ToolsConstrainedFromStart(ForcedTool(mode, name, tools), mode == "tool", UnionMode(mode), tools, unionEnabled)
+// ToolsConstrainedFromStart reports whether an Anthropic tool_choice constrains output from token 1 on tm.
+func ToolsConstrainedFromStart(tm *chat.Template, mode, name string, tools []chat.Tool, unionEnabled bool) bool {
+	return wirecore.ToolsConstrainedFromStart(tm, ForcedTool(mode, name, tools), mode == "tool", UnionMode(mode), tools, unionEnabled)
 }
 
 // ThinkingBlock formats an Anthropic thinking content block.

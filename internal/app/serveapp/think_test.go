@@ -356,22 +356,28 @@ func TestConstrainedTemplate(t *testing.T) {
 func TestToolsConstrainedFromStart(t *testing.T) {
 	tools := []chat.Tool{{Name: "a"}, {Name: "b"}}
 	one := tools[:1]
+	hermes := chat.ChatML()
 	cases := []struct {
 		name   string
+		tm     *chat.Template
 		forced *chat.Tool
 		named  bool
 		union  string
 		tools  []chat.Tool
 		want   bool
 	}{
-		{"forced function", &tools[0], true, "", tools, true},
-		{"lone tool", &one[0], false, "auto", one, true},
-		{"required union", nil, false, "required", tools, true},
-		{"auto union is lazy, reasoning before the opener is legal", nil, false, "auto", tools, false},
-		{"named tool that matched nothing", nil, true, "", tools, false},
+		{"forced function", hermes, &tools[0], true, "", tools, true},
+		{"lone tool", hermes, &one[0], false, "auto", one, true},
+		{"required union", hermes, nil, false, "required", tools, true},
+		{"auto union is lazy, reasoning before the opener is legal", hermes, nil, false, "auto", tools, false},
+		{"named tool that matched nothing", hermes, nil, true, "", tools, false},
+		// A template with no constrainable call form is post-checked or parsed only: nothing governs token 1.
+		{"Qwen4, forced tool", chat.Qwen4(), &one[0], false, "required", one, false},
+		{"Qwen4, required union", chat.Qwen4(), nil, false, "required", tools, false},
+		{"no template", nil, &one[0], false, "required", one, false},
 	}
 	for _, tc := range cases {
-		if got := toolsConstrainedFromStart(tc.forced, tc.named, tc.union, tc.tools); got != tc.want {
+		if got := toolsConstrainedFromStart(tc.tm, tc.forced, tc.named, tc.union, tc.tools); got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
 	}

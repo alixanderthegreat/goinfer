@@ -45,14 +45,16 @@ func (t *Template) qwen4Effort() string {
 	return "high"
 }
 
-// qwen4EffortFor maps an OpenAI reasoning effort (NormalizeReasoningEffort's low, medium or high) to Qwen4's levels, which
-// have no "medium": it is the template's default, "high".
+// qwen4EffortFor maps an OpenAI reasoning effort (NormalizeReasoningEffort's) to Qwen4's levels, which have no "medium":
+// it is the template's default, "high".
 func qwen4EffortFor(effort string) (string, bool) {
 	switch e, _ := NormalizeReasoningEffort(effort); e {
 	case "low":
 		return "low", true
 	case "medium", "high":
 		return "high", true
+	case "xhigh":
+		return "xhigh", true
 	}
 	return "", false
 }

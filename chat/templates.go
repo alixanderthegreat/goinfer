@@ -178,20 +178,22 @@ func harmonyTemplate(effort string) *Template {
 	return t
 }
 
-// NormalizeReasoningEffort reports whether s is a reasoning effort gpt-oss's template understands — low, medium or high, any case —
-// and returns it in the template's spelling. Nothing else is an effort here: "none" is the off switch of the families that have
-// one (it acts through WithThinking, not through this), and an unrecognised value is ignored by callers, never an error.
+// NormalizeReasoningEffort reports whether s is a reasoning effort a family's template takes — low, medium, high or xhigh, any
+// case — and returns it lower-cased. Each family maps it to its own levels (Template.WithReasoningEffort). Nothing else is an
+// effort here: "none" is the off switch of the families that have one (it acts through WithThinking, not through this), and an
+// unrecognised value is ignored by callers, never an error.
 func NormalizeReasoningEffort(s string) (string, bool) {
 	switch e := strings.ToLower(strings.TrimSpace(s)); e {
-	case "low", "medium", "high":
+	case "low", "medium", "high", "xhigh":
 		return e, true
 	}
 	return "", false
 }
 
-// WithReasoningEffort returns a copy of a Harmony (gpt-oss) template that writes effort on its `Reasoning:` line; Inkling 2 and
-// Qwen4 map it to their own levels. For every other template, or an effort that is not low/medium/high, it returns t unchanged,
-// which is what keeps a client that sends a bare reasoning_effort to every endpoint (dsh does) from changing any other model's prompt.
+// WithReasoningEffort returns a copy of a Harmony (gpt-oss) template that writes effort on its `Reasoning:` line, xhigh as its
+// highest level, high; Inkling 2 and Qwen4 map it to their own levels, xhigh included. For every other template, or a value
+// NormalizeReasoningEffort does not take, it returns t unchanged, which is what keeps a client that sends a bare
+// reasoning_effort to every endpoint (dsh does) from changing any other model's prompt.
 func (t *Template) WithReasoningEffort(effort string) *Template {
 	if t != nil && t.name == "inkling2" {
 		if lv, ok := inklingEfforts[strings.ToLower(strings.TrimSpace(effort))]; ok {
@@ -208,6 +210,9 @@ func (t *Template) WithReasoningEffort(effort string) *Template {
 	e, ok := NormalizeReasoningEffort(effort)
 	if t == nil || t.name != "harmony" || !ok {
 		return t
+	}
+	if e == "xhigh" {
+		e = "high"
 	}
 	c := harmonyTemplate(e)
 	c.think = t.think

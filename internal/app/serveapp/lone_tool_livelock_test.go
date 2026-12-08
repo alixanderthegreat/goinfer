@@ -14,7 +14,8 @@ import (
 // the tool again instead of answering — the agent-livelock shape").
 //
 // The rule: the lone-tool convenience is for the model's FIRST call. It is lifted when the conversation
-// already ends in a tool result and tool_choice is auto (or absent). An explicit "required", a named function,
+// already ends in a tool result and tool_choice is auto (or absent), and it is not applied to a turn that may think
+// (a call forced from token 1 would cost that turn its reasoning). An explicit "required", a named function,
 // and "none" mean what they always meant.
 
 func TestForcedTool_loneToolConvenienceEndsAtTheToolResult(t *testing.T) {
@@ -31,20 +32,26 @@ func TestForcedTool_loneToolConvenienceEndsAtTheToolResult(t *testing.T) {
 		toolChoice  string
 		tools       []chat.Tool
 		afterResult bool
+		mayThink    bool
 		want        string // "" = not forced
 	}{
-		{"auto, one tool, first turn: the convenience stays", `"auto"`, lone, false, "get_weather"},
-		{"absent tool_choice, one tool, first turn: the convenience stays", ``, lone, false, "get_weather"},
-		{"auto, one tool, AFTER a tool result: the model is free to answer", `"auto"`, lone, true, ""},
-		{"absent tool_choice, one tool, AFTER a tool result: free to answer", ``, lone, true, ""},
-		{"required, one tool, after a tool result: the client asked for a call", `"required"`, lone, true, "get_weather"},
-		{"a named function, after a tool result: the client asked for it", `{"type":"function","function":{"name":"get_weather"}}`, lone, true, "get_weather"},
-		{"none is never forced", `"none"`, lone, false, ""},
-		{"auto, two tools: never forced either way", `"auto"`, two, false, ""},
-		{"auto, two tools, after a result: never forced", `"auto"`, two, true, ""},
+		{"auto, one tool, first turn: the convenience stays", `"auto"`, lone, false, false, "get_weather"},
+		{"absent tool_choice, one tool, first turn: the convenience stays", ``, lone, false, false, "get_weather"},
+		{"auto, one tool, AFTER a tool result: the model is free to answer", `"auto"`, lone, true, false, ""},
+		{"absent tool_choice, one tool, AFTER a tool result: free to answer", ``, lone, true, false, ""},
+		{"required, one tool, after a tool result: the client asked for a call", `"required"`, lone, true, false, "get_weather"},
+		{"a named function, after a tool result: the client asked for it", `{"type":"function","function":{"name":"get_weather"}}`, lone, true, false, "get_weather"},
+		{"none is never forced", `"none"`, lone, false, false, ""},
+		{"auto, two tools: never forced either way", `"auto"`, two, false, false, ""},
+		{"auto, two tools, after a result: never forced", `"auto"`, two, true, false, ""},
+		// A turn that may think keeps its reasoning: under auto the lone tool is not forced (auto's lazy union instead).
+		{"auto, one tool, first turn, the turn may think: not forced", `"auto"`, lone, false, true, ""},
+		{"absent tool_choice, one tool, the turn may think: not forced", ``, lone, false, true, ""},
+		{"required, one tool, the turn may think: the client asked for a call", `"required"`, lone, false, true, "get_weather"},
+		{"a named function, the turn may think: the client asked for it", `{"type":"function","function":{"name":"get_weather"}}`, lone, false, true, "get_weather"},
 	}
 	for _, c := range cases {
-		got := forcedTool(choice(c.toolChoice), c.tools, c.afterResult)
+		got := forcedTool(choice(c.toolChoice), c.tools, c.afterResult, c.mayThink)
 		name := ""
 		if got != nil {
 			name = got.Name

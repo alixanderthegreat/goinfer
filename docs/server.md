@@ -506,6 +506,9 @@ supply, with any number of tools:
 - a NAMED tool (`{"type":"tool","name":…}`, OpenAI's `{"type":"function",…}`) is constrained to that tool from the first token, and
   naming a function that is not in `tools` is a 400;
 - `required` / `any` is constrained from the first token to a call to ONE of the supplied tools, with that tool's argument schema;
+- with ONE tool and `auto` (or no `tool_choice`), the first call is forced to that tool from the first token, as a convenience,
+  on a turn that does not think. After the tool's result the model is free to answer. On a turn that may think, a call forced
+  from token 1 would cost the turn its reasoning, so the lone tool is treated as `auto` (below);
 - `auto` is constrained the same way from the moment the model writes its call opener, so it can still answer in prose — and a turn
   that answers in prose decodes exactly as it would with no constraint (same speed, byte-identical output). llama3 has no opener:
   under `auto` its call is constrained when the reply BEGINS as one (`{"name": "`, optionally after `<|python_tag|>`); a call that
@@ -513,9 +516,10 @@ supply, with any number of tools:
   until the call's opener and then takes the constrained path a non-speculating server takes (plain constrained decoding, which on
   a GPU-resident server does not speculate) for the rest of the turn: a prose answer keeps its drafter and comes back unchanged.
 
-**On a family with no JSON call form** (Gemma 4, gpt-oss, a ChatML model under `-tool-format template`), a call is parsed, not
+**On a family with no JSON call form** (Gemma 4, gpt-oss, Qwen4, a ChatML model under `-tool-format template`), a call is parsed, not
 constrained. A named tool is a 400. `required` / `any` runs unconstrained and is checked once the reply is parsed: a reply with no
-call is an error (a 500, or an error event on a stream), never prose, and no prose streams before the check.
+call is an error (a 500, or an error event on a stream), never prose, and no prose streams before the check. Nothing constrains the
+first token there, so such a turn keeps its thinking, whatever `tool_choice` and however many tools.
 
 **How each model enforces a forced call** is in its `/v1/models` entry (and `/health`) as `forced_tool_call`:
 - `grammar`: chatml, mellum2, mistral and llama3, as above;
@@ -1095,8 +1099,10 @@ to ignore.**
   `docs/kv-precision-matrix.md` has the figures.
 - **Constrained requests render thinking-off.** A `response_format` of `json_object`/`json_schema` (or Anthropic's
   `output_config.format`), and a tool call the
-  server forces from the first token (a named or lone tool, or `required`), are grammar-constrained from token 1; a prompt
-  that ends inside an open `<think>` would contradict the grammar, so those requests are rendered with thinking off.
+  server forces from the first token (a named tool or `required` / `any`, on a family with a JSON call form, or the lone-tool
+  convenience on a turn that does not think), are grammar-constrained from token 1; a prompt that ends inside an open
+  `<think>` would contradict the grammar, so those requests are rendered with thinking off. A tool request that is not
+  constrained from token 1 keeps its thinking.
 - **Stop strings are matched against the answer only.** A `stop` (OpenAI) or `stop_sequences` (Anthropic) string is a request
   about what the model says to you, so it is checked against the answer, not the thinking: a stop string that appears in the
   model's reasoning no longer ends the reply there with no answer — the reasoning stays whole and the answer is written. A
@@ -1131,10 +1137,12 @@ to ignore.**
   addressed to a function (`to=functions.…`) is a tool call (below), shown in neither stream.
   gpt-oss always reasons: its prompt has no off form, so `-thinking off` / `enable_thinking: false` cannot stop it and the
   reasoning still arrives in `reasoning_content` (the load log says so). What it does take is an effort:
-  **`reasoning_effort: "low" | "medium" | "high"`** (chat completions, and `reasoning.effort` on `/v1/responses`, jobs and batches)
-  is written on the template's own `Reasoning:` line — medium when the request says nothing — and a lower effort spends fewer tokens
-  before the answer. It acts for gpt-oss only: on every other model `reasoning_effort` still means just `"none"`, so a client that
-  sends a bare `"high"` to every endpoint (dsh does) changes no other prompt; an unrecognised value is ignored, never a 400.
+  **`reasoning_effort: "low" | "medium" | "high" | "xhigh"`** (chat completions, and `reasoning.effort` on `/v1/responses`, jobs and
+  batches) is written on the template's own `Reasoning:` line — medium when the request says nothing, and `xhigh` as its highest
+  level, `high` — and a lower effort spends fewer tokens before the answer. Qwen4 and Inkling 2 take it too, on their own levels:
+  Qwen4 writes `low`, `high` (for medium and high) or `xhigh`, Inkling 2 its numeric level (`xhigh` is 0.99). On every other model
+  `reasoning_effort` still means just `"none"`, so a client that sends a bare `"high"` or `"xhigh"` to every endpoint (dsh does)
+  changes no other prompt; an unrecognised value is ignored, never a 400.
   `goinfer-chat` has `--reasoning-effort` and `/effort`, and a `--batch` line's own `reasoning_effort` overrides the flag. **The reasoning budget applies to it** (`-reasoning-budget`,
   `thinking_token_budget`, on by default): once the analysis has used its share, serve forces `<|end|><|start|>assistant<|channel|>
   final<|message|>` — the whole sequence, not one token, or the model could open another channel and still never answer — so a

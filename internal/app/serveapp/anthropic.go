@@ -33,8 +33,8 @@ var (
 	anthropicUsage        = anthropicapi.Usage
 )
 
-func anthropicToolsConstrainedFromStart(mode, name string, tools []chat.Tool) bool {
-	return anthropicapi.ToolsConstrainedFromStart(mode, name, tools, toolUnionEnabled)
+func anthropicToolsConstrainedFromStart(tm *chat.Template, mode, name string, tools []chat.Tool) bool {
+	return anthropicapi.ToolsConstrainedFromStart(tm, mode, name, tools, toolUnionEnabled)
 }
 
 func redactedCarrierBlock(mint *carriedMint) map[string]any {
@@ -128,7 +128,7 @@ func (s *server) serveMessagesWith(w http.ResponseWriter, r *http.Request, req a
 			return
 		}
 		tools = anthropicTools(req.Tools)
-		if anthropicToolsConstrainedFromStart(mode, name, tools) {
+		if anthropicToolsConstrainedFromStart(tm, mode, name, tools) {
 			tm = lm.constrainedTemplate(ts)
 		}
 	}
@@ -264,7 +264,7 @@ func (s *server) serveCountTokensWith(w http.ResponseWriter, req anthropicReq, l
 	}
 	if mode, name := anthropicToolMode(req.ToolChoice); len(req.Tools) > 0 && mode != "none" && lm.tmpl != nil && lm.tmpl.SupportsTools() {
 		tools = anthropicTools(req.Tools)
-		if anthropicToolsConstrainedFromStart(mode, name, tools) {
+		if anthropicToolsConstrainedFromStart(tm, mode, name, tools) {
 			tm = lm.constrainedTemplate(ts)
 		}
 	}

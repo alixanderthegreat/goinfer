@@ -136,9 +136,7 @@ func kv0RenderIDs(s *server, lm *loadedModel, route string, body []byte, useIDs 
 			for i, t := range req.Tools {
 				tools[i] = chat.Tool{Name: t.Function.Name, Description: t.Function.Description, Parameters: t.Function.Parameters}
 			}
-			if toolsConstrainedFromStart(forcedTool(req.ToolChoice, tools, endsWithToolResult(turns)), toolChoiceMode(req.ToolChoice) == "function", openAIUnionMode(req.ToolChoice), tools) {
-				tm = lm.constrainedTemplate(ts)
-			}
+			tm, _ = lm.openAIToolTurn(ts, req.ToolChoice, tools, turns)
 			ids, err := lm.tk.EncodeSegments(tm.RenderToolsSegments(system, turns, tools), false)
 			return ids, idsOutcome{}, err
 		}
@@ -180,9 +178,7 @@ func kv0RenderIDs(s *server, lm *loadedModel, route string, body []byte, useIDs 
 			for i, t := range req.Tools {
 				tools[i] = chat.Tool{Name: t.Function.Name, Description: t.Function.Description, Parameters: t.Function.Parameters}
 			}
-			if toolsConstrainedFromStart(forcedTool(req.ToolChoice, tools, endsWithToolResult(turns)), toolChoiceMode(req.ToolChoice) == "function", openAIUnionMode(req.ToolChoice), tools) {
-				tm = lm.constrainedTemplate(ts)
-			}
+			tm, _ = lm.openAIToolTurn(ts, req.ToolChoice, tools, turns)
 			return lm.encodePrompt(tm, system, turns, tools, ck)
 		}
 		return lm.encodePrompt(tm, system, turns, nil, ck)
@@ -207,7 +203,7 @@ func kv0RenderIDs(s *server, lm *loadedModel, route string, body []byte, useIDs 
 		var tools []chat.Tool
 		if mode, name := anthropicToolMode(req.ToolChoice); len(req.Tools) > 0 && mode != "none" {
 			tools = anthropicTools(req.Tools)
-			if anthropicToolsConstrainedFromStart(mode, name, tools) {
+			if anthropicToolsConstrainedFromStart(tm, mode, name, tools) {
 				tm = lm.constrainedTemplate(ts)
 			}
 		}

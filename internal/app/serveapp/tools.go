@@ -1,6 +1,7 @@
 package serveapp
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -53,10 +54,7 @@ func (s *server) serveChatToolsWith(w http.ResponseWriter, r *http.Request, req 
 		writeErr(w, http.StatusBadRequest, terr.Error())
 		return
 	}
-	tm := lm.templateFor(ts)
-	if toolsConstrainedFromStart(forcedTool(req.ToolChoice, tools, endsWithToolResult(turns)), toolChoiceMode(req.ToolChoice) == "function", openAIUnionMode(req.ToolChoice), tools) {
-		tm = lm.constrainedTemplate(ts)
-	}
+	tm, tc := lm.openAIToolTurn(ts, req.ToolChoice, tools, turns)
 	ids, err := codec.EncodePrompt(lm.tk, tm, system, turns, tools)
 	if err != nil {
 		writeServerErr(w, "encode: "+err.Error())
@@ -67,9 +65,7 @@ func (s *server) serveChatToolsWith(w http.ResponseWriter, r *http.Request, req 
 		writePrepareErr(w, err)
 		return
 	}
-	forced := forcedTool(req.ToolChoice, tools, endsWithToolResult(turns))
-	namedForce := toolChoiceMode(req.ToolChoice) == "function"
-	if cerr := constrainForcedTool(lm, &gr, forced, namedForce, openAIUnionMode(req.ToolChoice), tools); cerr != nil {
+	if cerr := constrainForcedTool(lm, &gr, tc.forced, tc.named, tc.union, tools); cerr != nil {
 		writeErr(w, http.StatusBadRequest, cerr.Error())
 		return
 	}
@@ -183,8 +179,31 @@ func (s *server) serveChatToolsWith(w http.ResponseWriter, r *http.Request, req 
 	}))
 }
 
-func toolsConstrainedFromStart(forced *chat.Tool, namedForce bool, union string, tools []chat.Tool) bool {
-	return wirecore.ToolsConstrainedFromStart(forced, namedForce, union, tools, toolUnionEnabled)
+func toolsConstrainedFromStart(tm *chat.Template, forced *chat.Tool, namedForce bool, union string, tools []chat.Tool) bool {
+	return wirecore.ToolsConstrainedFromStart(tm, forced, namedForce, union, tools, toolUnionEnabled)
+}
+
+// openAIToolChoice is what an OpenAI tool_choice decides for one turn: the tool forced from token 1 (wirecore.ForcedTool),
+// whether the choice named it, and the union mode (wirecore.OpenAIUnionMode).
+type openAIToolChoice struct {
+	forced *chat.Tool
+	named  bool
+	union  string
+}
+
+// openAIToolTurn resolves toolChoice for a turn with thinking settings ts and returns the template to render it with:
+// templateFor(ts), or its thinking-off form when a tool grammar governs the reply from token 1 (toolsConstrainedFromStart).
+func (lm *loadedModel) openAIToolTurn(ts thinkSettings, toolChoice json.RawMessage, tools []chat.Tool, turns []chat.Turn) (*chat.Template, openAIToolChoice) {
+	tm := lm.templateFor(ts)
+	tc := openAIToolChoice{
+		forced: forcedTool(toolChoice, tools, endsWithToolResult(turns), tm.ThinkingPossible()),
+		named:  toolChoiceMode(toolChoice) == "function",
+		union:  openAIUnionMode(toolChoice),
+	}
+	if toolsConstrainedFromStart(tm, tc.forced, tc.named, tc.union, tools) {
+		tm = lm.constrainedTemplate(ts)
+	}
+	return tm, tc
 }
 
 func constrainForcedTool(lm *loadedModel, gr *genRequest, forced *chat.Tool, namedForce bool, union string, tools []chat.Tool) error {

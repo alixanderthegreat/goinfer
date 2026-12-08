@@ -196,7 +196,7 @@ func TestHarmonyBudget_inTheDecodeLoop(t *testing.T) {
 // nested reasoning.effort — reach the same resolution.
 func TestResolveThink_reasoningEffort(t *testing.T) {
 	srv := &server{}
-	for in, want := range map[string]string{"low": "low", "HIGH": "high", " medium": "medium", "none": "", "minimal": "", "bogus": "", "": ""} {
+	for in, want := range map[string]string{"low": "low", "HIGH": "high", " medium": "medium", "xhigh": "xhigh", "XHigh ": "xhigh", "none": "", "minimal": "", "bogus": "", "": ""} {
 		ts, err := srv.resolveThink(thinkRequest{ReasoningEffort: in})
 		if err != nil || ts.Effort != want {
 			t.Errorf("reasoning_effort %q: effort=%q err=%v, want %q", in, ts.Effort, err, want)
@@ -239,10 +239,24 @@ func TestTemplateFor_reasoningEffort(t *testing.T) {
 	if got := oss.templateFor(thinkSettings{Effort: "high", Explicit: true, Mode: chat.ThinkOff}).Render("", turns); !strings.Contains(got, "Reasoning: high\n\n") {
 		t.Errorf("effort lost when the request also chose a thinking mode:\n%s", got)
 	}
+	if got := oss.templateFor(thinkSettings{Effort: "xhigh"}).Render("", turns); !strings.Contains(got, "Reasoning: high\n\n") {
+		t.Errorf("gpt-oss prompt with effort xhigh: want its highest level, high:\n%s", got)
+	}
+	// Inkling 2 and Qwen4 take xhigh on their own levels.
+	ink := &loadedModel{modelIdentity: modelIdentity{tmpl: chat.Inkling2()}}
+	if got := ink.templateFor(thinkSettings{Effort: "xhigh"}).Render("", turns); !strings.Contains(got, "Thinking effort level: 0.99") {
+		t.Errorf("Inkling 2 prompt with effort xhigh:\n%s", got)
+	}
+	q4 := &loadedModel{modelIdentity: modelIdentity{tmpl: chat.Qwen4()}}
+	if got := q4.templateFor(thinkSettings{Effort: "xhigh"}).Render("", turns); !strings.Contains(got, "Reasoning effort is set to xhigh.") {
+		t.Errorf("Qwen4 prompt with effort xhigh:\n%s", got)
+	}
 	for _, tm := range []*chat.Template{chat.ChatML(), chat.Llama3()} {
 		other := &loadedModel{modelIdentity: modelIdentity{tmpl: tm}}
-		if a, b := other.templateFor(thinkSettings{Effort: "high"}).Render("", turns), tm.Render("", turns); a != b {
-			t.Errorf("%s: a reasoning_effort moved a non-gpt-oss prompt:\n%s\nvs\n%s", tm.Name(), a, b)
+		for _, e := range []string{"high", "xhigh"} {
+			if a, b := other.templateFor(thinkSettings{Effort: e}).Render("", turns), tm.Render("", turns); a != b {
+				t.Errorf("%s: reasoning_effort %s moved a non-gpt-oss prompt:\n%s\nvs\n%s", tm.Name(), e, a, b)
+			}
 		}
 	}
 	if got := (&loadedModel{}).templateFor(thinkSettings{Effort: "high"}); got != nil {

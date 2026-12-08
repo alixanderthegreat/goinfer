@@ -186,10 +186,13 @@ func TestQwen4_effortAndModes(t *testing.T) {
 		return eff
 	}
 	tm := Qwen4()
-	for effort, want := range map[string]string{"": "high", "low": "low", "medium": "high", "high": "high", "bogus": "high"} {
+	for effort, want := range map[string]string{"": "high", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "XHIGH": "xhigh", "bogus": "high"} {
 		if got := line(tm.WithReasoningEffort(effort)); got != want {
 			t.Errorf("effort %q: prompt says %q, want %q", effort, got, want)
 		}
+	}
+	if got := line(tm.WithReasoningEffort("xhigh").WithThinking(ThinkOff)); got != "off" {
+		t.Errorf("thinking off over effort xhigh: %q", got)
 	}
 	if got := line(tm.WithReasoningEffort("low").WithThinking(ThinkOff)); got != "off" {
 		t.Errorf("thinking off over effort low: %q", got)
