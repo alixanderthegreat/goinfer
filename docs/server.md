@@ -67,9 +67,10 @@ finished, and loads any complete one; `goinfer-chat cache` prints the same list.
 Each load of a `.gguf` (and of a safetensors directory, by default) writes a `.giw` sidecar beside the model, named with
 the format version (`<model>.<quant>.<target>.v<N>.giw`). A build that reads a newer format writes a new one and never
 opens the old, which stays on disk. `goinfer-chat cache prune-sidecars` lists those older versions under the pull cache
-and the space they hold; `-apply` deletes them with their `.verified` markers, and `-dir <dir>` looks under another
-models directory instead. It never touches this build's version or a newer one, a legacy name without a version (an older
-build still reads it), or a transcode in progress. A sidecar hard-linked to a name that stays is listed as freeing nothing.
+and the space they hold; `-apply` deletes them with their companion files (`.verified`, `.lora.json`, `.wscales`, a
+moved-aside `.replaced-*` copy), and those companions too where their old sidecar is already gone; `-dir <dir>` looks
+under another models directory instead. It never touches this build's version or a newer one, a legacy name without a
+version (an older build still reads it), a transcode in progress, or the companion files of any of them. A sidecar hard-linked to a name that stays is listed as freeing nothing.
 A symlinked `-dir` or cache root is followed. A root that is not a directory, or cannot be read, is an error, not an empty
 list; a directory under it that cannot be read is named, and the run exits 1 because the listing is incomplete. Hard-linked
 stale names count their file once in the total. Run `-apply` while no
@@ -282,7 +283,13 @@ expensive — prequant `.giw` maps weights zero-copy for a cheap zoo. With
 model unroutable immediately and frees its device memory once in-flight requests
 finish, returning `200` if that completes within `--unload-drain-wait` (default 5s)
 and `202` otherwise. `--max-queue N` (default 8) bounds each model's queue: a full queue
-returns 429 + Retry-After (no continuous batching).
+returns 429 + Retry-After (no continuous batching). A batch line that finds the queue full waits for space instead.
+Waiting batch lines of one model take freed places oldest first; an interactive request that finds a free place still takes
+it ahead of them. No line waits past its batch's completion window, counted from the batch's creation: OpenAI's
+`completion_window` where it parses as a duration (`"24h"`), otherwise 24 hours, the limit Anthropic documents for a
+message batch. A line still waiting then ends expired: on `/v1/batches` it goes to the error file with code
+`batch_expired` and the batch ends `"expired"`; on `/v1/messages/batches` its result is `{"type": "expired"}` and
+`request_counts.expired` counts it. A line already admitted runs to its end.
 
 **Admin: would this load fit?** `POST /admin/models/fit` takes the load's body (`path`, and `quant` / `lora` when the load
 would name them) and answers what `POST /admin/models/load` would do with it, without loading anything. It resolves the
@@ -315,7 +322,23 @@ loads, so a sidecar that is current by header and does not load is priced here a
 `docs/tasks/parked/task-concurrency-2026-09.md`, 2026-09-26; default 4 by owner decision, and `1` restores strict
 serialization). Each generation runs on its own session KV, so each
 conversation's output is byte-identical to serving it alone, and admission stays FIFO. N is capped by `--kv-sessions`
-(each running generation holds a session). A weight-streaming or vision model always runs one.
+(each running generation holds a session). A vision model always runs one.
+
+**Concurrent generations on a weight-streaming model.** A `--stream-weights` model runs `--max-concurrent` generations
+too, through the dense layer pager and the expert pager in either `--moe-pager` mode, and every reply stays
+byte-identical to serving it alone. The layer pager and `mmap` mode only hint residency on the read-only `.giw` mapping,
+so a page one generation releases faults back with the same bytes for another; `pool` mode holds its lock across each
+generation's expert FFN, so its gain is the rest of the forward running side by side.
+- The cost is memory over `--weight-cache`. A layer or expert one generation releases while another reads it faults back
+  outside the pager's count and stays mapped until it is paged in and released again, so with several generations the
+  layer pager and `mmap` mode can map up to the whole model. `pool` mode's owned buffers stay at the budget whatever N
+  is.
+- Those are clean, file-backed pages of the `.giw`, never more than the file, the most the same `.giw` maps when it is
+  loaded without `--stream-weights`. Neither the load's memory check nor the per-request check counts a `.giw`'s weight
+  pages, streamed or not: they are never swapped, and the kernel can drop them under memory pressure without writing
+  anything. Each generation's KV is one of the `--kv-sessions` sessions the server keeps anyway, and the per-request
+  check already splits its margin among the generations running at once.
+- To hold a streamed model's resident weights to `--weight-cache`, run it with `--max-concurrent 1`.
 
 **`--cpu-batch auto|on|off` (default `auto`) batches those generations' decode tokens** (MC3c step 2, 2026-09-27).
 Concurrent CPU generations of one model join their decode tokens into one batched forward, which reads each weight once
@@ -441,8 +464,11 @@ accepted in the Responses shape (`{"type":"function","name":…,"parameters":…
 (`{"type":"function","function":{…}}`). Tool types this server cannot run (`custom` freeform-grammar tools such as
 Codex's apply_patch, `web_search`, `tool_search`, `namespace`) are left out of the prompt and named in the
 `X-Goinfer-Tools-Dropped` response header; `/v1/chat/completions` does the same. `store` +
-`previous_response_id` continue a conversation from an in-memory ring — by
-construction a prompt-prefix extension, so it rides the warm-KV cache below.
+`previous_response_id` continue a conversation from an in-memory ring. As in OpenAI's API, `instructions` apply
+to the request that sends them: a continuation is prompted with its own `instructions`, never the earlier response's,
+and with none when it sends none. A continuation that sends the same `instructions` as the turn before it is a
+prompt-prefix extension, so it rides the warm-KV cache below; one whose `instructions` differ or are left out differs
+from its first token, and reuses nothing.
 A request with no `max_output_tokens` may write up to a quarter of the context window, at least 1,024 tokens and at
 most 8,192: the output limit `connect` gives an agent. Codex sends no cap of its own. The other routes default to 512.
 
@@ -999,7 +1025,9 @@ to ignore.**
   `include: ["reasoning.encrypted_content"]`, as Codex does; without that, or when the client drops reasoning items, a
   reply's ids do not ride back. Streamed, the reasoning item closes when the answer starts, so a streamed answer's item
   carries the ids up to the end of the reasoning block only; a call is emitted after the turn ends, so the item before it
-  carries the whole turn.
+  carries the whole turn. A streamed reply with no reasoning and no call gets no carrier-only item: its message opens at the
+  first token, before the turn's ids are complete, and the carrier only ever comes first, so that turn re-tokenizes from its
+  text when echoed.
   When the turn is echoed back, its ids are used **only** if the blob verifies (this server's key id and MAC, this model,
   this namespace) and the ids decode exactly to the turn's text as the template renders it, special tokens on the
   template's special tokens, or differ from it only in formatting the template writes itself: newlines next to the
@@ -1288,6 +1316,11 @@ with margins on an RTX 2070 SUPER over Vulkan of cosine 0.99988 and relative L2 
 on that one adapter.** A Metal-backed adapter was measured too, on the same M1 Pro through wgpu's Metal backend, with the same figures to the digits shown, all four checkpoints at both quants. AMD, Intel and DirectX 12 adapters are held to them unmeasured, so a healthy one near the bar could be declined to the CPU path (the WARN line and `/health` say so, and
 `-no-selftest` skips it). A **software adapter** (lavapipe, llvmpipe, SwiftShader) is not probed at all and is reported as skipped with that reason, since its limits and math are not a GPU's. `check --hardware`
 also prints the WebGPU adapter's name, vendor, graphics API, adapter type, limits and whether the integer dot-product builtin compiles; WebGPU does not expose VRAM or the driver version, and the report says so.
+
+**A q4k load is probed with its own fixture**, a tiny synthetic Q4_K llama GGUF built into the binary (about 0.65 MB),
+against the same bars; a disagreement drops that model's resident like any other quant's. Where any probe compares
+nothing (no fixture can go resident on that backend at that quant), one `WARN: self-test:` line at load says the
+kernels are unverified.
 
 `goinfer-serve check --hardware` and `goinfer-chat check --hardware` print the block a hardware bug report needs and exit, with no server involved: the build, OS and kernel, the CPU model and thread count, which CPU kernel tiers the
 CPU supports against which are in use (and any a build tag forced off), host memory, the backends linked into the binary with each one's device facts (the CUDA build prints the device name, compute capability and whether

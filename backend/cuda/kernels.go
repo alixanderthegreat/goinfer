@@ -65,6 +65,11 @@ var prefillSplitKVPTX []byte
 //go:embed testdata/deltanet.ptx
 var deltaNetPTX []byte
 
+// shortConvPTX: LFM2/LFM3 gated short-convolution step + head-wise sigmoid attention output gate (shortconv.cu).
+//
+//go:embed testdata/shortconv.ptx
+var shortConvPTX []byte
+
 // gptOssActPTX: glu_quant_gptoss, gpt-oss's clamped interleaved-SwiGLU expert epilogue (per-expert biases, an asymmetric
 // clamp, an alpha-scaled sigmoid gate and a +1 on the linear branch). Everything after the activation (max-reduce,
 // symmetric int8 quant, packed store) is glu_quant's unchanged, so the down-projection GEMV consumes an identical
@@ -521,6 +526,12 @@ var qsaPTX []byte
 
 //go:embed testdata/qsa_kv16.ptx
 var qsaKV16PTX []byte
+
+// nativeMoEPTX: the slot-indexed expert GEMVs over GGUF native low-bit blocks (Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS/XS/S), with f32
+// activations and the per-expert output scale; their lookup tables are a blob internal/nativetab builds from aikit (native_experts.go).
+//
+//go:embed testdata/native_moe.ptx
+var nativeMoEPTX []byte
 
 // kvPTX is the module a KV-touching pipeline loads: the f16 twin when the resident's cache is f16, else the f32 module. A module with no
 // int8 twin is nil on an int8 cache, so it fails to load rather than reading int8 bytes as floats: an optional module (the tensor-core

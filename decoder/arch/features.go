@@ -37,6 +37,7 @@ const (
 	FeatLogitScale        ResidentFeature = "logit-scale"         // logits_scaling divisor (Granite)
 	FeatMoE               ResidentFeature = "moe"                 // sparse mixture-of-experts FFN
 	FeatMoEGatedShared    ResidentFeature = "moe-gated-shared"    // sigmoid-GATED always-on shared expert (Qwen2-MoE); ungated (GLM/DeepSeek) needs only FeatMoE
+	FeatMoEGroupMax       ResidentFeature = "moe-group-max"       // group-limited routing that scores a group by its best expert (DeepSeek-V2 group_limited_greedy); V3's top-2 sum needs only FeatMoE
 	FeatMLA               ResidentFeature = "mla"                 // latent-KV attention (DeepSeek, Kimi)
 	FeatSSM               ResidentFeature = "ssm"                 // Mamba-2 mixer (Granite-4.0-H, Nemotron-H)
 	// FeatDeltaNet bundles the two departures of the Gated-DeltaNet hybrids, which always co-occur: the recurrent delta rule replacing softmax
@@ -105,9 +106,8 @@ const (
 	// FeatInkling2 covers an Inkling 2 decoder visit (opInkling2): attention-residual depth mixes, cross-pass message
 	// controllers on a looped core, relative-bias attention with per-token sinks, causal short convolutions, and SITU MoE.
 	FeatInkling2 ResidentFeature = "inkling2"
-	// FeatQwen4 covers what qwen4_moe adds to the Qwen3.5 hybrid: Qwen Sparse Attention (an indexer choosing key blocks per
-	// query), the multi-stream hyper-connection residual in place of the pre-norms, and the hashed n-gram embedding. No
-	// backend implements it, so every resident path declines a qwen4_moe descriptor rather than run it as Qwen3.5.
+	// FeatQwen4 covers a Qwen4-MoE layer (opQwen4): 4-stream gated residual hyper-connections,
+	// QSA block-sparse attention indexer, and PLE n-gram embedding. CPU-only for now.
 	FeatQwen4 ResidentFeature = "qwen4"
 )
 
@@ -191,6 +191,7 @@ func (a *Architecture) ResidentFeatures() []ResidentFeature {
 	// A sigmoid-gated always-on shared expert (Qwen2-MoE: out += sigmoid(SharedGate·h)·shared(h)) is a distinct kernel from the ungated add
 	// (GLM/DeepSeek: out += shared(h)), which needs only FeatMoE.
 	add(a.MoE != nil && a.MoE.SharedIntermediateDim > 0 && !a.MoE.SharedUngated, FeatMoEGatedShared)
+	add(a.MoE != nil && a.MoE.NGroup > 1 && a.MoE.GroupMaxScore, FeatMoEGroupMax)
 	add(a.MLA != nil, FeatMLA)
 	add(a.Granite != nil || a.Nemotron != nil, FeatSSM)
 	add(a.Qwen35 != nil, FeatDeltaNet)
@@ -251,14 +252,13 @@ func (a *Architecture) ropeUniform() bool {
 }
 
 // FeaturesOutsideProgram is the features a needs that its program does not express, so a table cannot admit them: the
-// per-layer query-head count, a shape; the gated activation of Gemma 4's MoE block, whose operation carries none; and qwen4_moe's
-// sparse attention, hyper-connection residual and n-gram embedding (FeatQwen4), which its program, built as Qwen3.5's, leaves out.
-// No table backend implements them. FeatGatedGELU, the tanh form every Gemma 4 checkpoint uses, is implemented by the block.
+// per-layer query-head count, a shape, and the gated activation of Gemma 4's MoE block, whose operation carries none. No table
+// backend implements them. FeatGatedGELU, the tanh form every Gemma 4 checkpoint uses, is implemented by the block.
 func (a *Architecture) FeaturesOutsideProgram() []ResidentFeature {
 	var out []ResidentFeature
 	for _, f := range a.ResidentFeatures() {
 		switch {
-		case f == FeatPerLayerQueryHeads, f == FeatQwen4:
+		case f == FeatPerLayerQueryHeads:
 		case (f == FeatGatedGELUErf || f == FeatGatedActUnknown) && a.Gemma4 != nil && a.MoE != nil:
 		default:
 			continue

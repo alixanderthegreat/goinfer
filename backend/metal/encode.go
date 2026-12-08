@@ -177,7 +177,7 @@ func (r *resident) q4kBlockPipes(kind string) ([3]Pipeline, int, bool) {
 // set).
 func (r *resident) q4kGemv(e *Encoder, segs []q4kSeg, resid bool, bias, ax, out, uK Buffer) {
 	for _, sg := range segs {
-		o := out.At(sg.off * 4)
+		o := out.Add(sg.off * 4)
 		nw := (sg.rows + r.w8F32R - 1) / r.w8F32R * 32
 		if p, R, ok := r.q4kBlockPipes(sg.kind); ok {
 			n := (sg.rows + R - 1) / R * 32
@@ -185,7 +185,7 @@ func (r *resident) q4kGemv(e *Encoder, segs []q4kSeg, resid bool, bias, ax, out,
 			case resid:
 				e.Dispatch(p[1], n, 256, sg.w, ax, o, uK, sg.uN)
 			case bias != (Buffer{}):
-				e.Dispatch(p[2], n, 256, sg.w, ax, o, uK, sg.uN, bias.At(sg.off*4))
+				e.Dispatch(p[2], n, 256, sg.w, ax, o, uK, sg.uN, bias.Add(sg.off*4))
 			default:
 				e.Dispatch(p[0], n, 256, sg.w, ax, o, uK, sg.uN)
 			}
@@ -195,7 +195,7 @@ func (r *resident) q4kGemv(e *Encoder, segs []q4kSeg, resid bool, bias, ax, out,
 		case resid:
 			e.Dispatch(r.pW8F32Resid, nw, 256, sg.w, sg.s, ax, o, uK, sg.uN)
 		case bias != (Buffer{}):
-			e.Dispatch(r.pW8F32Bias, nw, 256, sg.w, sg.s, ax, o, uK, sg.uN, bias.At(sg.off*4))
+			e.Dispatch(r.pW8F32Bias, nw, 256, sg.w, sg.s, ax, o, uK, sg.uN, bias.Add(sg.off*4))
 		default:
 			e.Dispatch(r.pW8F32, nw, 256, sg.w, sg.s, ax, o, uK, sg.uN)
 		}
@@ -290,7 +290,7 @@ func (r *resident) canUseF16Lane(l int) bool {
 		return false
 	}
 	L := &r.layers[l]
-	return L.moe == nil && L.g4moe == nil && !L.recurrent() && !L.qGate
+	return L.moe == nil && L.g4moe == nil && !L.recurrent() && !L.qGate && L.gRows == 0
 }
 
 // attnFACoreCount is the GPU core count attention_fa's split count targets (kvHead x S >= 2x the core count): 14, the
@@ -550,6 +550,8 @@ func (r *resident) encodeAttentionResidualWith(e *Encoder, l int, x Buffer, uPos
 	r.attnCore(e, &a)
 	if a.L.qGate {
 		r.attnOutGate(e, &a)
+	} else if a.L.gRows > 0 {
+		r.attnOutGateProj(e, &a)
 	}
 	out := attnOutFused
 	switch {

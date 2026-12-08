@@ -28,15 +28,17 @@ type Config struct {
 	RoPEGlobalBase  float64 `json:"rope_theta"`           // 1000000
 	// Granite-4.0-H: "rope" (HF default) or "nope" (what the released checkpoints ship), which means the attention layers get no
 	// positional encoding at all.
-	PositionEmbeddingType string  `json:"position_embedding_type"`
-	SlidingWindow         int     `json:"sliding_window"`         // 512 (270M)
-	SlidingWindowPattern  int     `json:"sliding_window_pattern"` // 6 → 5 local : 1 global
-	QueryPreAttnScalar    float64 `json:"query_pre_attn_scalar"`  // 256 (270M)
-	UseQKNorm             bool    `json:"use_qk_norm"`            // true in Gemma 3
-	HiddenActivation      string  `json:"hidden_activation"`      // Gemma: "gelu_pytorch_tanh"
-	HiddenAct             string  `json:"hidden_act"`             // Llama/Qwen: "silu" (different JSON key)
-	AttentionBias         bool    `json:"attention_bias"`         // Qwen2/GPT-2 add q/k/v/o bias; Llama-3/Qwen3 don't
-	UseSlidingWindow      bool    `json:"use_sliding_window"`     // Qwen2: gate for sliding-window attention (usually false)
+	PositionEmbeddingType       string  `json:"position_embedding_type"`
+	SlidingWindow               int     `json:"sliding_window"`                   // 512 (270M)
+	SlidingWindowPattern        int     `json:"sliding_window_pattern"`           // 6 → 5 local : 1 global
+	QueryPreAttnScalar          float64 `json:"query_pre_attn_scalar"`            // 256 (270M)
+	HiddenActivation            string  `json:"hidden_activation"`                // Gemma: "gelu_pytorch_tanh"
+	HiddenAct                   string  `json:"hidden_act"`                       // Llama/Qwen: "silu" (different JSON key)
+	UseQKNorm                   bool    `json:"use_qk_norm"`                      // true in Gemma 3
+	AttentionBias               bool    `json:"attention_bias"`                   // Qwen2/GPT-2 add q/k/v/o bias; Llama-3/Qwen3 don't
+	UseSlidingWindow            bool    `json:"use_sliding_window"`               // Qwen2: gate for sliding-window attention (usually false)
+	EnableMoeBlock              bool    `json:"enable_moe_block"`                 // Gemma 4 26B-A4B MoE gate
+	MoeApplyRouterWeightOnInput bool    `json:"moe_apply_router_weight_on_input"` // Laguna: apply router weight on input
 
 	// Mixture-of-experts. NormTopKProb is a *bool so an absent field can default
 	// to true (HF's MixtralConfig default). Mixtral names the expert count
@@ -50,8 +52,7 @@ type Config struct {
 	// Gemma 4 26B-A4B MoE (model_type gemma4, text_config.enable_moe_block=true). It spells the per-token expert count
 	// top_k_experts (not num_experts_per_tok) and gates the whole parallel dense+MoE FFN sub-block on enable_moe_block; the dense
 	// E2B/E4B/12B variants leave both zero/false.
-	EnableMoeBlock bool `json:"enable_moe_block"`
-	TopKExperts    int  `json:"top_k_experts"`
+	TopKExperts int `json:"top_k_experts"`
 	// SharedExpertIntermediateSize is the always-on shared expert's FFN width
 	// (Qwen-MoE/Qwen2-MoE). 0/absent ⇒ no shared expert.
 	SharedExpertIntermediateSize int `json:"shared_expert_intermediate_size"`
@@ -78,11 +79,10 @@ type Config struct {
 	//
 	// NumAttentionHeadsPerLayer is layer i's query head count (absent where uniform). MlpOnlyLayers lists the plain dense-MLP
 	// layers, contiguous from the top in every released config, so it maps onto FirstKDense.
-	MoeRoutedScalingFactor      float64         `json:"moe_routed_scaling_factor"`
-	MoeApplyRouterWeightOnInput bool            `json:"moe_apply_router_weight_on_input"`
-	Gating                      json.RawMessage `json:"gating,omitempty"`
-	NumAttentionHeadsPerLayer   []int           `json:"num_attention_heads_per_layer"`
-	MlpOnlyLayers               []int           `json:"mlp_only_layers"`
+	MoeRoutedScalingFactor    float64         `json:"moe_routed_scaling_factor"`
+	Gating                    json.RawMessage `json:"gating,omitempty"`
+	NumAttentionHeadsPerLayer []int           `json:"num_attention_heads_per_layer"`
+	MlpOnlyLayers             []int           `json:"mlp_only_layers"`
 	// MlpLayerTypes is the per-layer FFN kind ("dense" | "sparse"). It is the
 	// RELIABLE spelling: all three released configs carry it, whereas
 	// mlp_only_layers is absent from XS.2. Preferred over MlpOnlyLayers.
@@ -213,9 +213,14 @@ type Config struct {
 	LinearValueHeadDim  int `json:"linear_value_head_dim"`
 	LinearNumKeyHeads   int `json:"linear_num_key_heads"`
 	LinearNumValueHeads int `json:"linear_num_value_heads"`
-	// LinearAllowNegEigval (Olmo Hybrid only): widens the write-gate beta from sigmoid's [0,1) to [0,2) (beta * 2.0), extending
-	// the delta-rule's eigenvalue range to include negative. Absent (false) for every other DeltaNet family.
+	// LinearAllowNegEigval (Olmo Hybrid / Olmicro): widens the write-gate beta from sigmoid's [0,1) to [0,2) (beta * 2.0),
+	// extending the delta-rule's eigenvalue range to include negative. Absent (false) for every other DeltaNet family.
 	LinearAllowNegEigval bool `json:"linear_allow_neg_eigval"`
+	// Olmicro (model_type "olmicro"): per-head QK-norm, elementwise sigmoid attention gate, and post-scale embedding RMSNorm.
+	UseAttentionGate bool    `json:"use_attention_gate,omitempty"`
+	UseHeadQKNorm    bool    `json:"use_head_qk_norm,omitempty"`
+	EmbedScale       float64 `json:"embed_scale,omitempty"`
+	EmbeddingNormEps float64 `json:"embedding_norm_eps,omitempty"`
 	// FullAttentionInterval (Qwen3-Next only; qwen3_5_moe states the per-layer pattern in LayerTypes): the released config has no
 	// layer_types, so the pattern is computed: layer i (0-indexed) is full_attention when (i+1)%FullAttentionInterval==0, else
 	// linear_attention. NormalizeQwen3NextLayerTypes turns this into the LayerTypes list every other consumer reads, so it is the
@@ -340,6 +345,7 @@ type Config struct {
 	BlockFFNDimMultiplier *float64 `json:"block_ffn_dim_multiplier"`
 	BlockMultipleOf       int      `json:"block_multiple_of"`
 	ConvBias              bool     `json:"conv_bias"`
+	UseSandwichNorm       bool     `json:"use_sandwich_norm,omitempty"`
 	ConvDim               int      `json:"conv_dim"`
 	NormEps               float64  `json:"norm_eps"`
 
@@ -352,6 +358,11 @@ type Config struct {
 	// not a config.json key; the name only carries it through a .giw.
 	Sampling *RecommendedSampling `json:"goinfer_recommended_sampling,omitempty"`
 
+	// GenerationConfigSHA256 is the hex SHA-256 of the generation_config.json the EOS set was resolved against, "" when
+	// there was none. It is not a config.json key; the name only carries it through a .giw, whose sidecar is stale once
+	// the file beside its source no longer has this stamp.
+	GenerationConfigSHA256 string `json:"goinfer_generation_config_sha256,omitempty"`
+
 	// Gemma 2 fields that MUST be absent/zero in a Gemma 3 checkpoint.
 	// ValidateAssumptions rejects a checkpoint that still sets them so we
 	// fail loudly rather than silently skip soft-capping.
@@ -361,9 +372,9 @@ type Config struct {
 	// Inkling2 carries the Inkling 2 geometry (model_type inkling2 / inkling2_loop) that has no flat config.json field here;
 	// the GGUF reader fills it. Serialized under its own key so a .giw keeps it.
 	Inkling2 *Inkling2Config `json:"goinfer_inkling2,omitempty"`
-
-	// Qwen4Fields is qwen4_moe's hyper-connection, n-gram, indexer and MTP fields, flat in config.json like the rest.
-	Qwen4Fields
+	// Qwen4 carries Qwen4-MoE geometry (model_type qwen4_moe / qwen4_moe_text) parsed from config.json/text_config;
+	// serialized under its own key so a .giw keeps it.
+	Qwen4 *Qwen4Config `json:"goinfer_qwen4,omitempty"`
 }
 
 // IsGlobalLayer reports whether layer i is a global (full) attention layer
@@ -449,12 +460,37 @@ func (c *Config) RotaryDim() int {
 	return 0
 }
 
+// topNullsDropped is top, a config.json object, without the keys whose value is null there and set (non-null) in nested.
+// top is returned as it came when it has no such key or either side is not an object.
+func topNullsDropped(top, nested json.RawMessage) json.RawMessage {
+	var t, n map[string]json.RawMessage
+	if json.Unmarshal(top, &t) != nil || json.Unmarshal(nested, &n) != nil {
+		return top
+	}
+	isNull := func(v json.RawMessage) bool { return string(bytes.TrimSpace(v)) == "null" }
+	dropped := false
+	for k, v := range t {
+		if nv, ok := n[k]; ok && isNull(v) && !isNull(nv) {
+			delete(t, k)
+			dropped = true
+		}
+	}
+	if !dropped {
+		return top
+	}
+	out, err := json.Marshal(t)
+	if err != nil {
+		return top
+	}
+	return out
+}
+
 // EOSIDs returns the configured end-of-sequence token ids, handling both the
 // scalar (eos_token_id: 1) and list (eos_token_id: [1, 106]) JSON shapes HF
 // emits. Empty when the field is absent.
 func (c *Config) EOSIDs() []int {
-	// A JSON null means "no id here" (transformers writes eos_token_id: null when generation_config.json carries it).
-	// Unmarshalled into an int it would read as 0, and id 0 would end generation.
+	// A JSON null means "no id here" (transformers writes eos_token_id: null when generation_config.json carries it),
+	// as a whole value or as a list element. Unmarshalled into an int it would read as 0, and id 0 would end generation.
 	if len(c.EOSTokenID) == 0 || string(bytes.TrimSpace(c.EOSTokenID)) == "null" {
 		return nil
 	}
@@ -462,11 +498,17 @@ func (c *Config) EOSIDs() []int {
 	if err := json.Unmarshal(c.EOSTokenID, &one); err == nil {
 		return []int{one}
 	}
-	var many []int
-	if err := json.Unmarshal(c.EOSTokenID, &many); err == nil {
-		return many
+	var many []*int
+	if err := json.Unmarshal(c.EOSTokenID, &many); err != nil {
+		return nil
 	}
-	return nil
+	ids := make([]int, 0, len(many))
+	for _, id := range many {
+		if id != nil {
+			ids = append(ids, *id)
+		}
+	}
+	return ids
 }
 
 // ResolveEOSIDs returns the ids that end generation: config.json's eos_token_id, plus any extra ids from
@@ -520,7 +562,9 @@ func Load(fsys fs.FS, name string) (*Config, error) {
 	}
 	// Composite/VL checkpoints nest the text decoder's dims under "text_config". Flatten it: decode text_config into c first so
 	// its dims populate the otherwise-zero fields, then re-apply the top-level keys so anything authoritative there (model_type,
-	// tied-head signals) wins. json.Unmarshal only writes keys that are present, so a flat config.json is unaffected.
+	// tied-head signals) wins. json.Unmarshal only writes keys that are present, so a flat config.json is unaffected. A top-level
+	// null is not re-applied over a key the nested config sets (topNullsDropped): decoded, it would clear that slice, pointer or
+	// RawMessage value.
 	var nest struct {
 		TextConfig json.RawMessage `json:"text_config"`
 		// Qwen3-ASR's original layout wraps everything in thinker_config (as Qwen3-Omni's does): the text decoder's dims are one level deeper.
@@ -532,12 +576,34 @@ func Load(fsys fs.FS, name string) (*Config, error) {
 		nest.TextConfig = nest.Thinker.TextConfig
 	}
 	if len(nest.TextConfig) > 0 {
+		var tcHeader struct {
+			ModelType string `json:"model_type"`
+		}
+		_ = json.Unmarshal(nest.TextConfig, &tcHeader)
 		if err := json.Unmarshal(nest.TextConfig, &c); err != nil {
 			return nil, fmt.Errorf("decoder: parse %s text_config: %w", name, err)
 		}
-		if err := json.Unmarshal(b, &c); err != nil {
+		if err := json.Unmarshal(topNullsDropped(b, nest.TextConfig), &c); err != nil {
 			return nil, fmt.Errorf("decoder: parse %s: %w", name, err)
 		}
+		// Mistral Small 4 ships under outer model_type "mistral3" with text_config.model_type "mistral4"
+		// (MLA + routed MoE). Preserve the inner model_type so Resolve declines it rather than routing it
+		// into dense Ministral 3.
+		if c.ModelType == "mistral3" && tcHeader.ModelType != "" && tcHeader.ModelType != "ministral3" && tcHeader.ModelType != "mistral" && tcHeader.ModelType != "mistral3" {
+			c.ModelType = tcHeader.ModelType
+		}
+	}
+	if c.ModelType == "qwen4_moe" || c.ModelType == "qwen4_moe_text" {
+		src := b
+		if len(nest.TextConfig) > 0 {
+			src = nest.TextConfig
+		}
+		q4 := &Qwen4Config{}
+		if err := json.Unmarshal(src, q4); err != nil {
+			return nil, fmt.Errorf("decoder: parse %s qwen4 fields: %w", name, err)
+		}
+		q4.applyDefaults(c.HiddenDim)
+		c.Qwen4 = q4
 	}
 	c.Sampling = samplingFromGenerationConfig(fsys, path.Join(path.Dir(name), "generation_config.json"))
 	return &c, nil

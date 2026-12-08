@@ -13,7 +13,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/fitdecide"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/launchgeom"
@@ -116,8 +116,13 @@ type cudaWQ struct {
 	// perExpertS are the per-expert strides (uint32 words / uint16 scales) for the H2D fill.
 	srcW, srcS             *gpu.MappedHostBuffer
 	perExpertW, perExpertS int
-	// giw, set instead of srcW/srcS, is the stack read from the model's .giw mapping (fillFromGIW).
+	// giw, set instead of srcW/srcS, is the stack read from the model's .giw mapping (fillFromGIW), or a native stack's GGUF
+	// mapping (upNativeExperts), whose members carry no scales.
 	giw *giwStack
+	// native marks a stack of GGUF native blocks (kind is the linalg kind): W holds the file's bytes, outScale the per-expert
+	// output scale by expert id, and perExpertS is 0 (native_experts.go).
+	native   bool
+	outScale Buffer
 }
 
 // giwStack is a C' expert stack's members in the model's .giw mapping: member i's canonical nibbles w[i] and f16 scales s[i]. Expert
@@ -218,7 +223,9 @@ type cudaLayer struct {
 	// dnState is [nv*hv*hk], stored TRANSPOSED relative to the CPU's [hk,hv] so each thread owns a contiguous row;
 	// dnWin is the causal-conv ring, [(K-1)*convDim]. Both COMPOUND, so both are re-zeroed per generation (Reset),
 	// unlike a KV cache, which the next sequence simply overwrites.
-	dnQKV, dnZ, dnOut, dnB, dnA  cudaWQ  // the five DeltaNet projections
+	dnQKV, dnZ, dnOut, dnB, dnA  cudaWQ // the five DeltaNet projections
+	attnGate                     cudaWQ // separate attention output gate projection (OpOutGate: Olmicro / LFM3)
+	sconv                        *cudaShortConv
 	dnConvW, dnDtBias, dnNegExpA Buffer  // conv taps, dt bias, precomputed -exp(A_log)
 	dnNormW                      Buffer  // [hv] gated-RMSNorm weight, shared across heads
 	dnBetaScale                  float32 // the write gate's scale: 2 where the layer's NegEigval widens it to [0, 2), else 1
@@ -330,8 +337,10 @@ type cudaResident struct {
 	floatActState
 	mlaState
 	dnetState
+	shortConvState
 	mambaState
 	ink *inkling2Resident
+	nat *nativeKernelSet // native_moe.ptx, loaded with the first native expert stack
 	ckptState
 	loraBind
 	graphState
@@ -521,6 +530,9 @@ func (r *cudaResident) upW(h hostW) cudaWQ {
 // ( NewMappedHostBuffer's doc).
 func (r *cudaResident) upExperts(h hostW) cudaWQ {
 	defer r.onLine(mem.LineExperts)()
+	if h.native {
+		return r.upNativeExperts(h)
+	}
 	if r.cacheExperts && h.kind == "int4" {
 		return r.cacheWQ(h)
 	}
@@ -797,7 +809,7 @@ func (r *cudaResident) VerifyPath() (bool, string) {
 // *Model decodes from the previous one's state. The state buffers are allocated zeroed, so the FIRST generation is
 // correct either way, which is exactly what makes the omission invisible to a single-sequence test.
 func (r *cudaResident) Reset() {
-	if r.dnet == nil && r.mamba == nil && r.ink == nil {
+	if r.dnet == nil && r.sconv == nil && r.mamba == nil && r.ink == nil {
 		return
 	}
 	// Reset satisfies the cross-backend ResidentForward interface and returns nothing, so a failed re-zero cannot be
@@ -816,6 +828,9 @@ func (r *cudaResident) resetState() error {
 		r.ckptCopies[k].slot = -1
 	}
 	if e := r.resetMambaState(); e != nil {
+		return e
+	}
+	if e := r.resetShortConvState(); e != nil {
 		return e
 	}
 	if e := r.resetInkling2State(); e != nil {
@@ -1355,6 +1370,10 @@ type hostW struct {
 
 	// A planned expert stack (planWeightStack) names its member weights here, in row order, with src nil: only cacheWQ consumes it.
 	srcs []*linalg.WeightMat
+	// native marks a planned stack of GGUF native blocks (planNativeStack): nWpk counts the file's bytes in words, and outScale is the
+	// per-expert output scale table upNativeExperts uploads.
+	native   bool
+	outScale []float32
 }
 
 // packWeight quantizes/repacks a projection into the resident device layout, or errors

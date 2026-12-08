@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/townsendmerino/aikit/embed"
+	"github.com/townsendmerino/aikit/v2/gguf"
 )
 
 // f32GGUF is a GGUF v3 holding only F32 tensors, no metadata: enough to exercise the scale lookup.
@@ -14,7 +14,7 @@ func f32GGUF(t *testing.T, tensors []struct {
 	name string
 	dims []uint64
 	data []float32
-}) *embed.GGUFFile {
+}) *gguf.GGUFFile {
 	t.Helper()
 	var hdr, data bytes.Buffer
 	le := binary.LittleEndian
@@ -39,7 +39,7 @@ func f32GGUF(t *testing.T, tensors []struct {
 	for hdr.Len()%32 != 0 {
 		hdr.WriteByte(0)
 	}
-	g, err := embed.OpenGGUFBytes(append(hdr.Bytes(), data.Bytes()...))
+	g, err := gguf.OpenGGUFBytes(append(hdr.Bytes(), data.Bytes()...))
 	if err != nil {
 		t.Fatal(err)
 	}

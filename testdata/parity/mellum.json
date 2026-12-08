@@ -7,14 +7,13 @@
   ],
   "own": [
     "decoder/mellum_slice_test.go",
-    "scripts/pin_slice_oracle.py",
     "internal/runtime/families/arch_mellum.go",
     "decoder/config/config_mellum.go"
   ],
   "programs": [
     "testdata/mellum21-config"
   ],
-  "deps_hash": "sha256:c466dc8be4cfe898ee840d6010fb1c270072087dcc23c575da036d99c89e7f41",
+  "deps_hash": "sha256:0702b200e7ed8012d2ec5ef28bba92611ea7fc01dbcdfc9a62eca0d1653e319c",
   "status": "validated",
   "validated_at": "7b50947a",
   "date": "2026-10-05",

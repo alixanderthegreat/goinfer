@@ -4,7 +4,7 @@ import (
 	"runtime"
 	"sync"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 // int4Group is Int4FromInt8's group size: the f16 scale every 32 columns that the int4 GEMV reads.

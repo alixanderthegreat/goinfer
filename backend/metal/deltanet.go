@@ -9,7 +9,7 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 // Gated-DeltaNet mixer (Qwen3.5/3.6-MoE, Qwen3-Next, Qwen3.8) — the resident-runner wiring on top
@@ -314,6 +314,12 @@ func (r *resident) encodeDeltaNetCoreOn(e *Encoder, L *residLayer, x, win, state
 	// input row; the shared-memory size and the trailing uniform are the INPUT width (dp.valueDim),
 	// matching how encodeAttention's o-proj call sizes both against qDim (its own input width).
 	e.Dispatch(r.pQv, 256, 256, r.dnGated, r.dnGq, r.dnGSc, r.uDnValueDim)
+	if r.sandwich {
+		e.DispatchTG(r.pSA, r.H*32, 256, dp.valueDim*2, D.outW, D.outS, r.dnGq, r.dnGSc, r.oO, r.uDnValueDim)
+		e.Dispatch(r.pRmsF32, tgReduceNorm, tgReduceNorm, r.oO, L.postAttnNorm, r.uH, r.uEps, r.uAddOne)
+		e.Dispatch(r.pRes, r.H, 256, x, r.oO)
+		return
+	}
 	e.DispatchTG(r.pSAResid, r.H*32, 256, dp.valueDim*2, D.outW, D.outS, r.dnGq, r.dnGSc, x, r.uDnValueDim)
 }
 

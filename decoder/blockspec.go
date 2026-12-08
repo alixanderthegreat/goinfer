@@ -204,7 +204,6 @@ func (s *BlockSpec) seedAnchor(ctx context.Context, embs [][]float32, pos int) (
 
 func (s *BlockSpec) generate(ctx context.Context, prompt []int, opt BlockSpecOptions, emit func([]int) bool) (out []int, rounds int, err error) {
 	m, host, rd := s.m, s.host, s.rd
-	defer m.enterExactAttention()()
 	width := s.verifyWidth(opt)
 	if width < 2 {
 		return nil, 0, fmt.Errorf("decoder: block-spec verify width %d is too narrow", width)
@@ -221,9 +220,6 @@ func (s *BlockSpec) generate(ctx context.Context, prompt []int, opt BlockSpecOpt
 	if m.hasRecurrentState() && fold == nil {
 		return nil, 0, fmt.Errorf("decoder: block-spec verify width %d on a recurrent model needs the resident's fold path (RecurrentSpecAvailable)", width)
 	}
-	if fold != nil {
-		defer fold.DropFold()
-	}
 	var reuseFrom int
 	var cuts []specdecode.Cut
 	if m.resident != nil {
@@ -233,6 +229,10 @@ func (s *BlockSpec) generate(ctx context.Context, prompt []int, opt BlockSpecOpt
 		defer atomic.StoreInt32(&m.resBusy, 0)
 		reuseFrom, cuts = m.resHost().AcquireSpec(prompt, opt.scope, m.resDrafterSynced == s, s.held, s.rd)
 		s.reused = reuseFrom
+	}
+	defer m.enterExactAttention()() // after the claim: a call refused as busy leaves the holder's scope and fold alone
+	if fold != nil {
+		defer fold.DropFold()
 	}
 	if err := host.SetBatchedCapture(s.taps); err != nil {
 		return nil, 0, err

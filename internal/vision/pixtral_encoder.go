@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 	"github.com/townsendmerino/goinfer/internal/vision/imgproc"
 )
 
@@ -186,7 +186,7 @@ func LoadPixtralVisionEncoder(dir string, quant bool) (*PixtralVisionEncoder, er
 
 // pixtralTensorPrefix is where the tower sits: "vision_tower." in a Mistral3ForConditionalGeneration save (and the tiny
 // fixture), "model.vision_tower." in a save that nests the whole model.
-func pixtralTensorPrefix(st *embed.SafetensorsFile) string {
+func pixtralTensorPrefix(st *safetensors.SafetensorsFile) string {
 	for _, pfx := range []string{"vision_tower.", "model.vision_tower."} {
 		if _, err := st.Tensor(pfx + "patch_conv.weight"); err == nil {
 			return pfx
@@ -245,7 +245,7 @@ func (e *PixtralVisionEncoder) rotaryCosSin(grids [][2]int, nPatches int) (cos, 
 // PixtralPatchify turns one image, channels-first [channels, h, w] (h and w multiples of patch), into its patches
 // row-major over the (h/patch, w/patch) grid, each patch [channels, patch, patch] flattened as patch_conv's weight is.
 func PixtralPatchify(img []float32, channels, h, w, patch int) ([]float32, [2]int, error) {
-	if h%patch != 0 || w%patch != 0 || len(img) != channels*h*w {
+	if patch <= 0 || channels <= 0 || h <= 0 || w <= 0 || h%patch != 0 || w%patch != 0 || len(img) != channels*h*w {
 		return nil, [2]int{}, fmt.Errorf("pixtral: image %dx%dx%d (len %d) is not patchable by %d", channels, h, w, len(img), patch)
 	}
 	return imgproc.PatchesChannelsFirst(img, channels, h, w, patch), [2]int{h / patch, w / patch}, nil

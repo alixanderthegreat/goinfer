@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 // TestInt4FromInt8_matchesWholeQuantize holds the row-by-row, many-worker quantization to quantizing the int8 table's f32 rows in

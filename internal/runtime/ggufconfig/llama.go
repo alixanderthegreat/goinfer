@@ -1,14 +1,11 @@
 package ggufconfig
 
 import (
-	"github.com/townsendmerino/aikit/embed"
+	"github.com/townsendmerino/aikit/v2/gguf"
 )
 
-func ggufLlamaConfig(g *embed.GGUFFile) (*Config, error) {
-	u := func(k string) int {
-		v, _ := g.Uint(k)
-		return int(v)
-	}
+func ggufLlamaConfig(g *gguf.GGUFFile) (*Config, error) {
+	u := ggufUintReader(g, "")
 	cfg := &Config{
 		ModelType:       "llama",
 		MaxPositions:    u("llama.context_length"),

@@ -4,7 +4,7 @@ import (
 	"slices"
 	"unsafe"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
@@ -87,8 +87,27 @@ func DenseVectorBytes(w *darch.Weights) int64 {
 		return 0
 	}
 	n := F32SliceBytes(w.FinalNorm, w.FinalNormBias, w.PerLayerProjNorm)
-	if w.Arch != nil && w.Arch.Inkling2Head != nil {
-		n += F32SliceBytes(w.Arch.Inkling2Head.EmbedNorm, w.Arch.Inkling2Head.OutputResQuery)
+	if w.Arch != nil {
+		n += F32SliceBytes(w.Arch.EmbedNorm)
+		if w.Arch.Inkling2Head != nil {
+			n += F32SliceBytes(w.Arch.Inkling2Head.EmbedNorm, w.Arch.Inkling2Head.OutputResQuery)
+		}
+	}
+	if w.Arch != nil && w.Arch.Qwen4Head != nil {
+		qh := w.Arch.Qwen4Head
+		n += F32SliceBytes(qh.FinalMixer.HCNorm)
+		for _, ql := range qh.Layers {
+			if ql == nil {
+				continue
+			}
+			n += F32SliceBytes(ql.AttnHC.HCNorm, ql.MLPHC.HCNorm)
+			if ql.Indexer != nil {
+				n += F32SliceBytes(ql.Indexer.QLayerNorm, ql.Indexer.KLayerNorm)
+			}
+			if ql.PLE != nil {
+				n += F32SliceBytes(ql.PLE.NormKey, ql.PLE.NormQuery, ql.PLE.NormConv, ql.PLE.Conv1D, ql.PLE.NgramTable)
+			}
+		}
 	}
 	for i := range w.Layers {
 		if w.Arch != nil && w.Arch.WeightLayerOf(i) != i {
@@ -182,6 +201,29 @@ func WeightBytesSplit(w *darch.Weights, in func([]byte) bool) (dense, mmapDense 
 	count(&w.PosEmbed)
 	count(&w.PerLayerTokenEmbed)
 	count(&w.PerLayerModelProj)
+	if w.Arch != nil && w.Arch.Qwen4Head != nil {
+		qh := w.Arch.Qwen4Head
+		count(&qh.FinalMixer.InputMixDown)
+		count(&qh.FinalMixer.InputMixUp)
+		for _, ql := range qh.Layers {
+			if ql == nil {
+				continue
+			}
+			for _, m := range []*linalg.WeightMat{
+				&ql.AttnHC.InputMixDown, &ql.AttnHC.InputMixUp, &ql.AttnHC.BlockInject,
+				&ql.MLPHC.InputMixDown, &ql.MLPHC.InputMixUp, &ql.MLPHC.BlockInject,
+			} {
+				count(m)
+			}
+			if ql.Indexer != nil {
+				count(&ql.Indexer.IndexQKProj)
+			}
+			if ql.PLE != nil {
+				count(&ql.PLE.KeyProj)
+				count(&ql.PLE.ValueProj)
+			}
+		}
+	}
 	dense += DenseVectorBytes(w)
 	var fullExpertBytes, mmapExpertBytes []int64
 	var expertCounts []int

@@ -23,7 +23,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	"github.com/townsendmerino/goinfer/internal/runtime/giwcodec"
 )
 
@@ -95,6 +95,7 @@ var censusList = []string{
 	// olmo_hybrid-tiny: mixed NormPlacement per layer kind on top of the DeltaNet state qwen35-tiny already round-trips;
 	// listed per the census's own default.
 	"../testdata/olmo_hybrid-tiny",
+	"testdata/olmicro-tiny",
 	// bailing_hybrid-tiny: a third hybrid-cache shape (KDA's per-head conv-window triple + matrix state, alongside MLA's
 	// latent cache on the same family's other layers); listed per the census's own default.
 	"../testdata/bailing_hybrid-tiny",
@@ -112,6 +113,12 @@ var censusList = []string{
 	// inkling2-loop-tiny: Inkling2Head, Inkling2LayerWeights (clips, rel bias, convs, depth-mix queries, loop controllers),
 	// and physical-layer deduplication across loop visits.
 	"testdata/inkling2-loop-tiny/inkling2-loop-tiny.gguf",
+	// qwen4-moe-tiny: Qwen4Head (4-stream gated residual hyper-connections, QSA indexer, PLE n-gram embedding).
+	"testdata/qwen4-moe-tiny",
+	// aion-instruct-tiny: pre-norm GQA with per-head QK-norm, irregular sliding/full layer_types, per-layer-type YaRN RoPE.
+	"testdata/aion-instruct-tiny",
+	// lfm3-tiny: tri-hybrid conv + sliding/full GQA, head-wise sigmoid gate, zero-tail partial RoPE, sandwich norms.
+	"testdata/lfm3-tiny",
 }
 
 // censusExcluded names a committed model fixture the census deliberately does NOT round-trip, with the reason. Every
@@ -140,7 +147,7 @@ var censusExcluded = map[string]string{
 	"qwen35vl-tiny":          "a Qwen3_5ForConditionalGeneration fixture (P8a): a 4-layer qwen3_5_text decoder (3 linear_attention + 1 full_attention, hidden 64) plus a `visual.*` vision tower. The decoder half has exactly the per-layer field set qwen3_5-tiny already covers (Gated DeltaNet + gated attention), and the tower is an encoder — no LayerWeights to census, same as siglip-tiny and gemma4-vision-tiny. Its job is the P8a image-seam and tower tests, not this census.",
 	"gemma2-hd-tiny":         "gemma2-tiny with query_pre_attn_scalar == head_dim, the rule a GGUF can express (its .gguf copy is on the list); the same per-layer fields as gemma2-tiny, which is on the list.",
 	"qwen3_5-tiny-normw":     "qwen3_5-tiny with a random final-norm weight and every other tensor identical (a frozen fixture, D2). The final norm is MODEL-level state, which this per-layer census does not reflect over; its per-layer fields are exactly qwen3_5-tiny's, which is on the list.",
-	"qwen4_moe-tiny":         "the qwen4_moe reference checkpoint: its load checks the tensors and then declines (no forward implements the family yet), so there are no LayerWeights to census or .giw to round-trip.",
+	"qwen4_moe-tiny":         "the qwen4_moe micro checkpoint, saved in a layout the loader does not read (decoder qwen4MicroLayoutGap); qwen4-moe-tiny, on the list, has the family's fields.",
 	"qwen3moe-tiny-k3":       "same qwen3_moe field set qwen3moe-tiny already covers — it differs only in num_experts_per_tok (3 vs 2), needed because float addition of exactly 2 terms is exactly commutative, so a k=2 fixture cannot catch an accumulation-order regression. Its job is cuda/moe_expert_major_test.go's bit-identity gate, not this census.",
 
 	// The Linux box's nine local drops (549 MB to 17 GB), recorded as decisions rather than re-reported every run. Two

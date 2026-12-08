@@ -1,7 +1,7 @@
 package ggufconfig
 
 import (
-	"github.com/townsendmerino/aikit/embed"
+	"github.com/townsendmerino/aikit/v2/gguf"
 )
 
 // ggufNemotronConfig builds a Nemotron-H Config from the nemotron_h.* (or, for Nemotron 3 Nano's MoE variant,
@@ -11,13 +11,10 @@ import (
 // rope.* keys are vestigial). ModelType is normalized to "nemotron_h" either way: llama.cpp's GGUF arch string differs
 // from HF's model_type (which stays "nemotron_h" for both the dense and MoE checkpoints), and goinfer's registry
 // dispatches on the latter.
-func ggufNemotronConfig(g *embed.GGUFFile) (*Config, error) {
+func ggufNemotronConfig(g *gguf.GGUFFile) (*Config, error) {
 	archStr, _ := g.Str("general.architecture") // "nemotron_h" or "nemotron_h_moe"
 	isMoE := archStr == "nemotron_h_moe"
-	u := func(k string) int {
-		v, _ := g.Uint(archStr + "." + k)
-		return int(v)
-	}
+	u := ggufUintReader(g, archStr+".")
 	gf := func(k string) float64 {
 		if v, ok := g.Float(archStr + "." + k); ok {
 			return v

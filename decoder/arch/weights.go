@@ -1,8 +1,9 @@
 package arch
 
 import (
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/gguf"
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 )
 
@@ -144,8 +145,8 @@ type Weights struct {
 	PerLayerModelProj  linalg.WeightMat // [NumLayers*HiddenSizePerLayerInput, HiddenDim] (per_layer_model_proj)
 	PerLayerProjNorm   []float32        // [HiddenSizePerLayerInput] (per_layer_proj_norm)
 
-	ST      *embed.SafetensorsFile // retained so alias-backed slices stay valid
-	Backing []byte                 // serialized-weights blob aliased by q8/q4 arrays (LoadSerializedWeights); keeps it reachable
+	ST      *safetensors.SafetensorsFile // retained so alias-backed slices stay valid
+	Backing []byte                       // serialized-weights blob aliased by q8/q4 arrays (LoadSerializedWeights); keeps it reachable
 
 	Schema *archparts.TensorSchema // resolved tensor-name schema (safetensors loads); used by compute-time LoRA to map projections → adapter deltas. nil for GGUF/serialized loads.
 
@@ -154,7 +155,11 @@ type Weights struct {
 	// build has run (Model.releaseKQuantFile). All are empty for any other load. KQuantReader serves them.
 	KQuant     map[*int8]archparts.KQuantSrc
 	GGUFPath   string
-	KQuantFile *embed.GGUFFile
+	KQuantFile *gguf.GGUFFile
+
+	// GGUF is the load's mapping when weights alias it (Options.NativeExperts's native-kind experts), held until Model.Close;
+	// nil for any other load.
+	GGUF *gguf.GGUFFile
 
 	// MTP is the checkpoint's multi-token-prediction (NextN) draft head, loaded only when the load asks for it (GOINFER_MTP)
 	// and the checkpoint carries one; nil otherwise. The main forward never reads it.

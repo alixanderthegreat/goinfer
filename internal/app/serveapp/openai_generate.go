@@ -97,6 +97,7 @@ type modelConcurrency struct {
 	turns      admission
 	sessMu     sync.Mutex
 	queue      chan struct{}
+	batchWait  batchLineQueue // batch lines waiting for a place in queue, oldest first
 	concurrent int
 }
 
@@ -184,7 +185,7 @@ var (
 
 // setConcurrency decides how many generations of this model run at once and sizes the admission and queue to match:
 // -max-concurrent, but 1 unless the model is safe to run concurrently on the CPU (decoder.Model.CPUConcurrentSafe:
-// not GPU-resident, not weight-streaming) and has no vision tower, and never more than -kv-sessions keeps, since each
+// not GPU-resident) and has no vision tower, and never more than -kv-sessions keeps, since each
 // running generation holds a session and the LRU must always have an idle one or room. The queue holds the running
 // generations plus -max-queue waiting ones.
 func (lm *loadedModel) setConcurrency(cfg config) (line string) {
@@ -250,6 +251,16 @@ func (lm *loadedModel) visionCapable() bool {
 // (main.go) runs once, at the front of the chain, before admission, and nothing has registered this generation in the
 // generations registry yet (that happens inside drive/driveVL).
 func (lm *loadedModel) tryEnter(ctx context.Context, rec admissionRecord, haltState func() *haltInfo) (ok bool, haltReason string) {
+	rec.clock.Queue()
+	if !scheduler.TryClaim(lm.queue) {
+		return false, ""
+	}
+	return lm.admitClaimed(ctx, rec, haltState)
+}
+
+// admitClaimed is tryEnter for a caller that already holds a place in lm.queue (scheduler.TryClaim); a refusal gives the
+// place back and wakes the longest-waiting batch line.
+func (lm *loadedModel) admitClaimed(ctx context.Context, rec admissionRecord, haltState func() *haltInfo) (ok bool, haltReason string) {
 	var halted func() (string, bool)
 	if haltState != nil {
 		halted = func() (string, bool) {
@@ -259,10 +270,11 @@ func (lm *loadedModel) tryEnter(ctx context.Context, rec admissionRecord, haltSt
 			return "", false
 		}
 	}
-	rec.clock.Queue()
-	ok, haltReason = scheduler.Admit(ctx, &lm.turns.Admission, lm.queue, scheduler.Record{PromptIDs: rec.promptIDs, ID: rec.id}, halted)
+	ok, haltReason = scheduler.AdmitClaimed(ctx, &lm.turns.Admission, lm.queue, scheduler.Record{PromptIDs: rec.promptIDs, ID: rec.id}, halted)
 	if ok {
 		rec.clock.Admit()
+	} else {
+		lm.batchWait.wake()
 	}
 	return ok, haltReason
 }
@@ -298,9 +310,12 @@ func (lm *loadedModel) queueFullMsg() string {
 	return fmt.Sprintf("model %q queue full; retry", lm.name)
 }
 
-// exit releases the turn, then the queue slot (the reverse of enter's acquisition). Turns are interchangeable, so
-// release needs no per-caller identity. drive itself checks the session back in.
-func (lm *loadedModel) exit() { scheduler.Exit(&lm.turns.Admission, lm.queue) }
+// exit releases the turn, then the queue slot (the reverse of enter's acquisition), and wakes the longest-waiting batch
+// line. Turns are interchangeable, so release needs no per-caller identity. drive itself checks the session back in.
+func (lm *loadedModel) exit() {
+	scheduler.Exit(&lm.turns.Admission, lm.queue)
+	lm.batchWait.wake()
+}
 
 // contextWindow is the context cap prepare enforces for one request: the model's MaxPositions, lowered to the
 // resident KV cap when the request runs the stateless resident path (residentPath). One function serves both the
@@ -413,7 +428,10 @@ func (lm *loadedModel) prepare(sm sampling, promptIDs []int, residentPath bool) 
 			return genRequest{}, fmt.Errorf("max_tokens %d exceeds the server ceiling of %d", *maxTok, maxOutputTokensCeiling)
 		}
 	}
-	stops := parseStop(sm.Stop)
+	stops, err := parseStop(sm.Stop)
+	if err != nil {
+		return genRequest{}, err
+	}
 	if len(stops) > maxStopSequences {
 		return genRequest{}, fmt.Errorf("stop accepts at most %d sequences (got %d)", maxStopSequences, len(stops))
 	}

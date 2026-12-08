@@ -7,7 +7,7 @@ import (
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 	"math"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 )
 
 // The Mamba-2 mixer (Nemotron-H) on the resident runner, on top of mamba_kernels_msl.go's conv → SSM → gated-norm chain:
@@ -209,6 +209,7 @@ func orZeros(v []float32, n int) []float32 {
 // resetRecurrent zeroes every recurrent mixer's state (DeltaNet, Mamba-2 and Inkling 2), as a fresh sequence needs.
 func (r *resident) resetRecurrent() {
 	r.resetDeltaNet()
+	r.resetShortConv()
 	r.resetMamba()
 	r.resetInkling2()
 }
@@ -216,7 +217,11 @@ func (r *resident) resetRecurrent() {
 // resetRecurrentSlot zeroes KV slot s's recurrent state, DeltaNet's, Mamba-2's and Inkling 2's: the slot's own, or the layers' one pair on
 // a one-slot build. The executor must be stopped first.
 func (r *resident) resetRecurrentSlot(s int) {
+	if r.ckptSlot == s {
+		r.ckptSlot = -1
+	}
 	r.resetDeltaNetSlot(s)
+	r.resetShortConv()
 	r.resetInkling2()
 	if r.mamba == nil || mambaResetSkipForTest {
 		return

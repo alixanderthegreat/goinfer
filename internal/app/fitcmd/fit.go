@@ -28,12 +28,16 @@ import (
 	"github.com/townsendmerino/goinfer/internal/config"
 	"github.com/townsendmerino/goinfer/internal/runtime/modelload"
 	"github.com/townsendmerino/goinfer/internal/runtime/prequant"
+	"github.com/townsendmerino/goinfer/pull"
 )
 
 const fitUsage = `%[1]s fit <path> — show how this checkpoint would be placed on this machine, per backend
 
   fit <file.gguf|dir>            report at the default quant/context
-  fit hf:owner/repo[:quant]      the same, for a reference serve --model accepts (demo:<name> too)
+  fit <name>                     the same, for a model name pull and models take (gemma-4-26b-a4b),
+  fit hf:owner/repo:<quant>      a reference serve --model accepts, or demo:<tier>: each resolves to
+                                 the copy pull left in the cache. fit never downloads: a model that
+                                 is not on disk yet is refused with the pull command that fetches it
   fit <file.gguf|dir> -ctx 32768 report at a specific context (refused if it doesn't fit, not
                                   silently shrunk — pass a smaller -ctx to see what DOES fit)
   fit <file.gguf|dir> -quant int8int8
@@ -80,11 +84,22 @@ func Run(args []string) int {
 	if err := fs.Parse(rest); err != nil {
 		return 2
 	}
+	if path == "" && fs.NArg() > 0 {
+		path = fs.Arg(0)
+	}
 	if path == "" {
 		fmt.Fprintf(os.Stderr, "%s: fit needs a checkpoint path\n\n", self())
 		fs.Usage()
 		return 2
 	}
+	// A short name or an hf:/demo: reference resolves to the copy pull left in the cache, and one not downloaded yet is
+	// refused, naming the pull command: a dry run that fetched gigabytes first would not be one. A plain path is untouched.
+	resolved, rerr := pull.Local(context.Background(), path)
+	if rerr != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", self(), strings.Replace(rerr.Error(), "`pull ", "`"+self()+" pull ", 1))
+		return 1
+	}
+	path = resolved
 	if *profile != "" {
 		opts := decoder.Options{Quant: *quant, Backend: *backend, MoECacheExperts: *moeCache, StreamWeights: *stream, ResidentWindowedKV: true}
 		fs.Visit(func(f *flag.Flag) {
@@ -100,14 +115,6 @@ func Run(args []string) int {
 		}
 		return runProfile(os.Stdout, path, *profile, opts, *asJSON)
 	}
-	// An hf:/demo: reference resolves exactly as serve's and chat's --model does (internal/modelload):
-	// fetched, or found in the cache, before anything is measured. A plain path is untouched.
-	resolved, rerr := modelload.Resolve(context.Background(), path)
-	if rerr != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", self(), rerr)
-		return 1
-	}
-	path = resolved
 	// An explicit -ctx pins it (declines rather than auto-shrinks); the default is NOT pinned.
 	ctxPinned := false
 	fs.Visit(func(f *flag.Flag) {
@@ -284,7 +291,7 @@ func sameSource(a, b fitSource) bool {
 func fitLoadOptions(src fitSource, residentCtx int) decoder.Options {
 	return decoder.Options{Quant: src.quant, ActQuantGroup: src.group, Backend: src.loadBackend, SidecarFor: src.sidecarFor, DirectLoad: true,
 		ResidentContext: residentCtx, ResidentKVSlots: decoder.MetalDefaultKVSlots, ResidentKVSlotsDefault: true, ResidentWindowedKV: true,
-		MoECacheExpertsDefault: true}
+		MoECacheExpertsDefault: true, NativeExperts: true, NativeExpertsDefault: true}
 }
 
 // planFor is the plan `fit` prints for one backend. On Metal it is decoder.Model.MetalLoadPlan's, the load a serve without
@@ -324,13 +331,15 @@ func planFor(m *decoder.Model, backend string, free int64, req fit.PlanRequest) 
 // PlacementExpertCached, so a large MoE checkpoint does not attempt an all-resident upload and OOM during -measure).
 func selfMeasureOptions(backend string, src fitSource, plan fit.Plan, kvF16, kvI8 bool) decoder.Options {
 	opts := decoder.Options{
-		Backend:            backend,
-		Quant:              src.quant,
-		ActQuantGroup:      src.group,
-		DirectLoad:         true,
-		ResidentWindowedKV: true,
-		ResidentContext:    plan.Ctx,
-		MoECacheExperts:    plan.Placement == fit.PlacementExpertCached,
+		Backend:              backend,
+		Quant:                src.quant,
+		ActQuantGroup:        src.group,
+		DirectLoad:           true,
+		ResidentWindowedKV:   true,
+		ResidentContext:      plan.Ctx,
+		MoECacheExperts:      plan.Placement == fit.PlacementExpertCached,
+		NativeExperts:        true,
+		NativeExpertsDefault: true,
 	}
 	if kvF16 {
 		opts.KVPrecision = "f16"

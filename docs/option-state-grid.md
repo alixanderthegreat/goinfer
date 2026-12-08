@@ -40,6 +40,7 @@ Regenerate: `go test ./decoder -run OptionStateGrid -update`. Design record and 
 | `MoECacheSlots` | n/a | n/a | n/a | tested: `TestMoECacheExperts_bitExactMetal` | tested: `TestMoECacheExperts_bitExactMetal` | tested: `TestMoECacheExperts_specAndSessionMetal` | tested: `TestMoECacheExperts_specAndSessionMetal` |
 | `MoEExpertsUnpinned` | n/a | n/a | n/a | tested: `TestMoEExpertsUnpinned_identityAndPricing` | tested: `TestMoEExpertsUnpinned_identityAndPricing` | tested: `TestMoEExpertsUnpinned_identityAndPricing` | n/a |
 | `MoEPager` | tested: `TestOptionPath_moePaging` | tested: `TestOptionPath_moePaging` | declined at `cpuBatchModelEligible` (`TestOptionPath_moePagingDeclinesCPUBatch`) | n/a | n/a | tested: `TestOptionPath_moePaging` | n/a |
+| `NativeExperts` | tested: `TestNativeExperts_tinyInkling2` | n/a | n/a | tested: `TestInkling2_metalNativeExperts`; CUDA true tested: `TestInkling2_cudaNativeExperts` | tested: `TestInkling2_metalNativeExperts`; CUDA true tested: `TestInkling2_cudaNativeExperts` | n/a | n/a |
 | `Quant` | tested: `TestDecodeParityInt4` | tested: `TestOptionPath_cpuBatchedPrefill` | tested: `TestOptionPath_cpuBatchedDecode` | tested: `TestOptionPathMetal_quant` | tested: `TestOptionPathMetal_quant` | declined at `SpecDecodeConflict` (`TestSpecDecodeConflict_refusesStagedWebGPUInt4`) | tested: `TestOptionPath_sessionSnapshot` |
 | `ResidentContext` | n/a | n/a | n/a | tested: `TestOptionPathMetal_neutralOptions` | tested: `TestOptionPathMetal_neutralOptions` | tested: `TestOptionPathMetal_neutralOptions` | tested: `TestOptionPathMetal_neutralOptions` |
 | `ResidentGemma4Step` | n/a | n/a | n/a | tested: `TestOptionPathMetal_gemma4Step` | n/a | n/a | n/a |
@@ -87,6 +88,8 @@ Regenerate: `go test ./decoder -run OptionStateGrid -update`. Design record and 
 - `MoEExpertsUnpinned`: it changes only where expert slots upload from; a session's prefix, KV and snapshot hold no expert bytes
 - `MoEPager`: the CPU expert pager's backing mode
 - `MoEPager`: pages weights, not the session's cache
+- `NativeExperts`: Inkling 2, the one family whose loader builds native experts, does not take this path (TestNativeExperts_tinyInkling2 asserts it)
+- `NativeExperts`: a weight format; the session's cache does not depend on it
 - `ResidentContext`: "Ignored off the residency path"
 - `ResidentGemma4Step`: admits a Gemma 4 dense model to the Metal resident's multi-sequence step; the CPU's batched decode is its own
 - `ResidentGemma4Step`: a Gemma 4 model's logits are softcapped, so no prompt runs on the step (stepPrefill); its prefill is unchanged
@@ -122,6 +125,7 @@ Regenerate: `go test ./decoder -run OptionStateGrid -update`. Design record and 
 - `LoRA`: merged into the base weights at load ("merged into the base at load"), so every path runs the merged weights; compute-time adapters are Session state, in the cache-state grid
 - `LoadAbort`: checked between layers during a GGUF weight build, a .giw load and a backend's resident build; nil afterwards in effect
 - `MoECacheExpertsDefault`: tells the Metal build at load that MoECacheExperts is the caller's default, so a routed MoE that does not fit resident takes the expert cache; the paths run whatever was built
+- `NativeExpertsDefault`: resolved into NativeExperts at the top of Load (NativeExpertsFor) and cleared, so no path reads it
 - `RequireBackend`: turns a backend's decline at load into Load's error; a loaded model runs whatever was built
 - `ResidentGemma4StepDefault`: tells the backend at load that ResidentGemma4Step is the caller's default, not a choice
 - `ResidentKVSlotsDefault`: tells the backend at load that ResidentKVSlots is the caller's default, not a chosen count
@@ -148,6 +152,7 @@ Every `KVCache` field belongs to one of these kinds, or is declared geometry, a 
 | Mamba-2 state | inexact → cold | cleared | refused | inexact → cold | refused | kept | inexact → cold | cleared | exact | exact |
 | KDA state | inexact → cold | cleared | refused | inexact → cold | refused | kept | inexact → cold | cleared | exact | exact |
 | Inkling 2 conv windows | inexact → cold | cleared | refused | inexact → cold | refused | kept | inexact → cold | cleared | exact | exact |
+| Qwen4 state | inexact → cold | cleared | refused | inexact → cold | refused | kept | inexact → cold | cleared | exact | exact |
 | image blocks | inexact → cold | cleared | refused | inexact → cold | transient | exact | cold on mismatch | cleared | kept | cold on mismatch |
 | m-RoPE positions | inexact → cold | cleared | refused | inexact → cold | transient | caller-bound | caller-bound | cleared | kept | cold on mismatch |
 | deepstack rows | transient | transient | transient | transient | transient | transient | transient | transient | transient | transient |
@@ -229,6 +234,16 @@ Every `KVCache` field belongs to one of these kinds, or is declared geometry, a 
 - Inkling 2 conv windows × evict: the resident re-zeroes it at position 0 of the prefill that follows; the sequence's checkpoint record goes with it
 - Inkling 2 conv windows × checkpoint save: the resident copies every recurrent layer's state and conv window at c, the end of the prompt (RecurrentCheckpointBytes); one that cannot copy every recurrent kind the model has keeps none
 - Inkling 2 conv windows × checkpoint restore: copied back whole at c, conv window included; the prefill continues from c
+- Qwen4 state × partial rewind: mutated in place per token; no per-position history to rewind to
+- Qwen4 state × full reset: resetRecurrent (audit C-01, C-03)
+- Qwen4 state × snapshot: the snapshot format does not carry recurrent state
+- Qwen4 state × session prefix reuse: follows the rewind; rewindForReuse goes cold
+- Qwen4 state × speculative rollback: specRollbackSafe refuses every model with recurrent state on a loop that rolls back with TruncateTo; BlockSpec on a resident whose fold path serves every recurrent layer (RecurrentSpecAvailable, SP2: Gated DeltaNet on CUDA) verifies without writing it and folds the committed rows in
+- Qwen4 state × publish: the state is not in any block: it stays live in the resident, which is why such a model has one slot (residentSlotCount)
+- Qwen4 state × share: a strict extension of the whole sequence continues from where the state stopped; a request that matches it only through its checkpoint restarts from there (lcCkptRestore); on a resident whose prefix snapshots carry the state (KVSnapshotterAvailable.KVSnapshotRecurrent: CUDA, Gated-DeltaNet and Mamba-2), a prompt that repeats a snapshot's exact prefix restores it and continues (B35, kvsnap.go); anything else is cold
+- Qwen4 state × evict: the resident re-zeroes it at position 0 of the prefill that follows; the sequence's checkpoint record goes with it
+- Qwen4 state × checkpoint save: the resident copies every recurrent layer's state and conv window at c, the end of the prompt (RecurrentCheckpointBytes); one that cannot copy every recurrent kind the model has keeps none
+- Qwen4 state × checkpoint restore: copied back whole at c, conv window included; the prefill continues from c
 - image blocks × partial rewind: the blocks are position ranges with no per-position rewind; a rewind below one would let new text attend bidirectionally
 - image blocks × full reset: resetMultimodal (audit M-25)
 - image blocks × snapshot: the snapshot format does not carry image blocks

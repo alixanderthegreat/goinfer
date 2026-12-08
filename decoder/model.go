@@ -2,7 +2,6 @@ package decoder
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,15 +16,16 @@ import (
 
 	"github.com/townsendmerino/goinfer/internal/cost"
 	"github.com/townsendmerino/goinfer/internal/runtime/cpuengine"
+	"github.com/townsendmerino/goinfer/internal/runtime/giwcodec"
 	"github.com/townsendmerino/goinfer/internal/runtime/kvmgr"
 	"github.com/townsendmerino/goinfer/internal/runtime/kvsnap"
 	"github.com/townsendmerino/goinfer/internal/runtime/logs"
 	"github.com/townsendmerino/goinfer/internal/runtime/loraload"
+	"github.com/townsendmerino/goinfer/internal/runtime/normact"
 	"github.com/townsendmerino/goinfer/internal/runtime/residency"
 	"github.com/townsendmerino/goinfer/internal/runtime/wbuild"
 
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
-	"github.com/townsendmerino/goinfer/decoder/config"
 )
 
 // decodeTiming env-gates per-component decode timing (GOINFER_DECODE_TIMING=1) so
@@ -126,7 +126,7 @@ type Model struct {
 
 	// adapters holds compute-time LoRA adapters loaded against this base, behind a pointer so *Model stays value-copyable: the
 	// kvi8 test seam does `mm := *m`, and a sync.Mutex field would make `go vet` reject the copy (resBusy is a raw int32 for the
-	// same reason). nil until the first LoadAdapter. The mutex inside guards concurrent LoadAdapter vs UseAdapter/HasAdapter.
+	// same reason). Allocated with the Model (modelFromOptions) and never reassigned; its mutex guards LoadAdapter/UseAdapter.
 	adapters *adapterRegistry
 	seams    modelSeams // planted-defect test seams; zero in production
 }
@@ -459,9 +459,9 @@ func modelFromOptions(w *darch.Weights, be Backend, opts Options) *Model {
 		}
 	}
 	return &Model{planSlackOf: &planSlackMemo{}, fitOf: &fitMemo{}, w: w, be: be, eosIDs: w.Cfg.EOSIDs(), kvF16Decline: kvDecline, prog: buildProgram(w.Arch, w.HasExperts), opts: opts,
-		kvF16: kvF16, kvPrecI8: opts.KVPrecision == "i8", kvI8: opts.KVQuant == "i8", kvH: opts.KVQuant == "f16",
+		kvF16: kvF16, kvPrecI8: opts.KVPrecision == "i8", kvI8: opts.KVQuant == "i8", kvH: func() bool { p, _ := ResolveKV("cpu", w.Arch, opts); return p == kvPrecF16 }(),
 		resCtxReq: opts.ResidentContext, resCtxPinned: opts.ResidentContext > 0, // Load overrides after its fit guard
-		kvSnaps: kvsnap.NewStore(opts.KVHostBytes), extraBytes: opts.ExtraResidentBytes + recurrentSpecReserve(w.Arch, opts.Drafter)}
+		kvSnaps: kvsnap.NewStore(opts.KVHostBytes), adapters: newAdapterRegistry(), extraBytes: opts.ExtraResidentBytes + recurrentSpecReserve(w.Arch, opts.Drafter)}
 }
 
 // Load loads a model from dir, which is a checkpoint directory (config.json and its safetensors shards), a.
@@ -498,6 +498,10 @@ func Load(dir string, opts Options) (*Model, error) {
 	}
 
 	// A prequant bundle (.giw) aliases its weights straight out of the file (loadGIW).
+	if err := resolveNativeExperts(dir, &opts); err != nil {
+		closeBackend(be)
+		return nil, err
+	}
 	if strings.HasSuffix(dir, ".giw") {
 		return loadGIW(dir, opts, be, beErr, ctxFromCaller)
 	}
@@ -543,7 +547,7 @@ func Load(dir string, opts Options) (*Model, error) {
 		opts.ResidentContext = pinnedCtx
 	}
 
-	w, err := loadWeights(dir, weightLoadOpts{quant: quant, embedInt4: opts.EmbedInt4, needCanonical: wantsCanonicalInt4(opts.Backend, be), skipRow4: !wbuild.WantsRow4Fallback(opts.layoutBackend()), lora: lora, abort: opts.LoadAbort, loadMTP: loadKnob(opts, knobMTP) != "", q4kOut: loadKnob(opts, knobQ4KNativeSSMOut) == "1", seams: opts.seams})
+	w, err := loadWeights(dir, weightLoadOpts{quant: quant, embedInt4: opts.EmbedInt4, nativeExperts: opts.NativeExperts, needCanonical: wantsCanonicalInt4(opts.Backend, be), skipRow4: !wbuild.WantsRow4Fallback(opts.layoutBackend()), amd64Row4: opts.Knobs.values()["GOINFER_AMD64_ROW4"] == "1", lora: lora, abort: opts.LoadAbort, loadMTP: loadKnob(opts, knobMTP) != "", q4kOut: loadKnob(opts, knobQ4KNativeSSMOut) == "1", seams: opts.seams})
 	if err != nil {
 		closeBackend(be)
 		return nil, err
@@ -598,11 +602,7 @@ func resolveLoadEOS(dir string, w *darch.Weights) []int {
 	if strings.HasSuffix(dir, ".gguf") {
 		eosDir = filepath.Dir(dir)
 	}
-	resolved := config.ResolveEOSIDs(eosDir, &w.Cfg)
-	if raw, err := json.Marshal(resolved); err == nil {
-		w.Cfg.EOSTokenID = raw
-	}
-	return resolved
+	return giwcodec.FoldGenerationConfig(eosDir, &w.Cfg)
 }
 
 // parseQuant maps Options.Quant to the internal quantMode.
@@ -694,6 +694,10 @@ func (m *Model) Close() error {
 		m.resident = nil
 	}
 	m.releaseKQuantFile()
+	if m.w != nil && m.w.GGUF != nil { // the native experts' mapping: unmapped only here, after every reader has ended
+		_ = m.w.GGUF.Close()
+		m.w.GGUF = nil
+	}
 	var err error
 	if m.be != nil {
 		err = m.be.Close()
@@ -743,16 +747,7 @@ func (m *Model) NewCache(capHint int) *KVCache {
 // the projected vision features) and drive runLayersFromEmbed per position.
 func (m *Model) embedToken(id int, dst []float32) {
 	m.w.Embed.Row(id, dst)
-	if emb := m.program().Embed; emb.Scale != 0 && emb.Scale != 1 {
-		scale := float32(emb.Scale)
-		for i := range dst {
-			dst[i] *= scale
-		}
-	}
-	// NOTE: GPT-2 learned positional embedding is position-dependent, so it is
-	// applied in runLayers (which knows cache.Pos()), not here. embedToken is the
-	// position-independent token embedding; the interleaver adds pos if a future
-	// learned-pos family goes multimodal (none today do).
+	m.w.Arch.ApplyEmbedScaleNorm(dst, normact.RMS)
 }
 
 // Generate streams generated token ids over the returned channel until EOS, a stop id, maxTokens, or ctx cancellation. prompt
@@ -774,7 +769,7 @@ func (m *Model) Generate(ctx context.Context, prompt []int, maxTokens int, sp Sa
 	g := &Generation{}
 	// The host KV cache is not allocated here: generateInto calls newCache only when it reaches the CPU path (never resident, or
 	// lost the resBusy race), so a resident-and-won call never pays for host KV capacity it never touches.
-	newCache := func() *KVCache { return m.NewCache(len(prompt) + maxTokens) }
+	newCache := func() *KVCache { return m.NewCache(kvReserveRows(len(prompt), maxTokens, m.kvRowCeiling())) }
 	m.runGen(ctx, out, g, nil, func(ctx context.Context) {
 		m.generateInto(ctx, out, g, nil, newCache, prompt, 0, maxTokens, sp, nil)
 	})
@@ -847,8 +842,7 @@ type genRun struct {
 
 func (m *Model) generateInto(ctx context.Context, out chan<- int, g *Generation, cache *KVCache, newCache func() *KVCache, prompt []int, prefillFrom, maxTokens int, sp SamplingParams, commit func(int)) {
 	r := &genRun{m: m, ctx: ctx, out: out, g: g, cache: cache, newCache: newCache, prompt: prompt, prefillFrom: prefillFrom, maxTokens: maxTokens, sp: sp, commit: commit}
-	if len(r.prompt) == 0 {
-		r.g.err = fmt.Errorf("decoder.Generate: empty prompt")
+	if r.g.err = m.checkPromptIDs("decoder.Generate", r.prompt, nil); r.g.err != nil {
 		return
 	}
 	r.sampler = NewSampler(r.sp)

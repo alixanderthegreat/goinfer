@@ -3,7 +3,7 @@ package memprice
 import (
 	"strings"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/kvmgr"
@@ -228,6 +228,9 @@ var MetalRowTerms = map[string]func(p *program.Program, d MetalDecodeRows, slots
 	},
 	"mb-gated": func(_ *program.Program, d MetalDecodeRows, _ int) (int64, int64, int64) {
 		return 1, int64(d.Widest["mb-gated"]), 13
+	},
+	"sc-y": func(_ *program.Program, d MetalDecodeRows, _ int) (int64, int64, int64) {
+		return 1, int64(d.Widest["sc-y"]), 2
 	},
 	"mla-q": func(_ *program.Program, d MetalDecodeRows, _ int) (int64, int64, int64) {
 		qLoRA := d.Widest["mla-qa"]

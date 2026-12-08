@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
@@ -133,7 +133,7 @@ func (L *cudaLayer) isMLA() bool      { return L.mixer == decoder.MixerMLA }
 
 // noKV reports whether the layer holds no attention K/V: the recurrent mixers and a feed-forward-only block.
 func (L *cudaLayer) noKV() bool {
-	return L.isDeltaNet() || L.mixer == decoder.MixerMamba || L.mixer == decoder.MixerNone
+	return L.isDeltaNet() || L.mixer == decoder.MixerShortConv || L.mixer == decoder.MixerMamba || L.mixer == decoder.MixerNone
 }
 
 // loadMambaKernels compiles mamba.ptx and nongated_act.ptx and binds the pipelines, and allocates the mixer's per-token scratch. needNonGated is true when

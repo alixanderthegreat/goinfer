@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/aikit/v2/safetensors"
 	"github.com/townsendmerino/goinfer/internal/runtime/giwcodec"
 	"github.com/townsendmerino/goinfer/internal/runtime/rope"
 	"github.com/townsendmerino/goinfer/internal/runtime/sampling"
@@ -51,7 +51,7 @@ type DSpark struct {
 	confW    linalg.WeightMat // [1, hidden(+rank)]
 	confB    float32
 
-	st *embed.SafetensorsFile
+	st *safetensors.SafetensorsFile
 }
 
 // BlockSize is the trained block width; DSpark proposes all BlockSize positions.
@@ -107,9 +107,6 @@ func LoadDSpark(dir string) (*DSpark, error) {
 	if err := json.Unmarshal(cfgBytes, &c); err != nil {
 		return nil, fmt.Errorf("dspark: parse config: %w", err)
 	}
-	if c.HeadDim == 0 {
-		c.HeadDim = c.HiddenSize / c.NumAttentionHeads
-	}
 	switch {
 	case c.HiddenSize <= 0 || c.NumHiddenLayers <= 0 || c.NumAttentionHeads <= 0:
 		return nil, fmt.Errorf("dspark: bad dims (hidden=%d layers=%d heads=%d)", c.HiddenSize, c.NumHiddenLayers, c.NumAttentionHeads)
@@ -124,8 +121,11 @@ func LoadDSpark(dir string) (*DSpark, error) {
 		// than silently running the vanilla chain against gated weights.
 		return nil, fmt.Errorf("dspark: markov_head_type %q unsupported (only \"vanilla\")", c.MarkovHeadType)
 	}
+	if c.HeadDim == 0 { // defaulted only once the switch has refused a head count of zero
+		c.HeadDim = c.HiddenSize / c.NumAttentionHeads
+	}
 
-	st, err := embed.OpenSafetensorsMmap(filepath.Join(dir, "model.safetensors"))
+	st, err := safetensors.OpenSafetensorsMmap(filepath.Join(dir, "model.safetensors"))
 	if err != nil {
 		return nil, fmt.Errorf("dspark: open safetensors: %w", err)
 	}

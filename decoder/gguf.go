@@ -3,13 +3,12 @@ package decoder
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
 
-	"github.com/townsendmerino/aikit/embed"
+	"github.com/townsendmerino/aikit/v2/gguf"
 	"github.com/townsendmerino/goinfer/internal/runtime/giwcodec"
 
 	"github.com/townsendmerino/goinfer/internal/runtime/ggufconfig"
@@ -17,7 +16,6 @@ import (
 	"github.com/townsendmerino/goinfer/internal/runtime/logs"
 
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
-	"github.com/townsendmerino/goinfer/decoder/config"
 	"github.com/townsendmerino/goinfer/internal/runtime/wbuild"
 )
 
@@ -35,7 +33,7 @@ import (
 // ggufConfig reads a Config from a GGUF file's metadata (internal/runtime/ggufconfig), reporting a file no reader handles
 // as ErrUnsupportedModel with the reader's text. The resolved Config feeds resolveArchitecture, so a GGUF reuses the same
 // per-family adapter as the safetensors path.
-func ggufConfig(g *embed.GGUFFile) (*Config, error) {
+func ggufConfig(g *gguf.GGUFFile) (*Config, error) {
 	cfg, err := ggufconfig.Read(g)
 	if errors.Is(err, ggufconfig.ErrUnsupported) {
 		return nil, errorOfKind(ErrUnsupportedModel, "%s", err)
@@ -45,7 +43,7 @@ func ggufConfig(g *embed.GGUFFile) (*Config, error) {
 
 // loadGGUFWeights parses a .gguf file and builds the weight bundle, mapping
 // llama.cpp tensor names to the descriptor and un-permuting q/k.
-func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, skipRow4 bool, abort <-chan struct{}, seams *loadSeams, loadMTP, q4kOut bool) (*darch.Weights, error) {
+func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, skipRow4, native, amd64Row4 bool, abort <-chan struct{}, seams *loadSeams, loadMTP, q4kOut bool) (*darch.Weights, error) {
 	// mmap, not heap-read: the raw quantized bytes stay in reclaimable page
 	// cache while we dequantize tensor-by-tensor. The weights end up as fresh
 	// (f32 or int8) copies, so the mapping is unneeded once the build returns.
@@ -53,7 +51,7 @@ func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, ski
 	if n, ok := GGUFFileBytes(path); ok {
 		prof.SetBytes(n)
 	}
-	var g *embed.GGUFFile
+	var g *gguf.GGUFFile
 	// `map` is the storage-bound phase: open + mmap + header/metadata parse. Separated from
 	// `build` because a slow disk and a slow repack want different remedies.
 	if err := prof.Timed("map", func() (e error) { g, e = OpenGGUFMmap(path); return e }); err != nil {
@@ -69,12 +67,18 @@ func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, ski
 	// `build` is the CPU-bound phase: dequantize every tensor and re-quantize/repack it into the
 	// resident precision. On a large model this dominates, which is the fact the banner surfaces.
 	if err := prof.Timed("build", func() (e error) {
-		w, e = buildGGUFWeights(g, quant, embedInt4, needCanonical, skipRow4, abort, seams, loadMTP, q4kOut)
+		w, e = buildGGUFWeights(g, quant, embedInt4, needCanonical, skipRow4, native, amd64Row4, abort, seams, loadMTP, q4kOut)
 		return e
 	}); err != nil {
 		return nil, err
 	}
 	w.Prof = prof
+	if native {
+		if wbuild.CountNativeGGML(w) == 0 {
+			return nil, fmt.Errorf("decoder: NativeExperts: %s has no expert tensor in a native GGUF kind (Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS/XS/S) that its family's loader keeps as stored; load it without NativeExperts", path)
+		}
+		w.GGUF, keep = g, true
+	}
 	if shards, _ := GGUFShards(path); len(w.KQuant) > 0 {
 		w.LocateIQ3S(ggufrw.Finder(shards, ggufrw.TypeIQ3S))
 		w.KQuantFile, w.GGUFPath, keep = g, path, true
@@ -86,7 +90,7 @@ func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, ski
 // memory-mapped (loadGGUFWeights) or backed by an in-memory slice
 // (LoadGGUFBytes). It resolves the config + architecture from the GGUF's own
 // metadata, so both entry points produce an identical model.
-func buildGGUFWeights(g *embed.GGUFFile, quant quantMode, embedInt4, needCanonical, skipRow4 bool, abort <-chan struct{}, seams *loadSeams, loadMTP, q4kOut bool) (*darch.Weights, error) {
+func buildGGUFWeights(g *gguf.GGUFFile, quant quantMode, embedInt4, needCanonical, skipRow4, native, amd64Row4 bool, abort <-chan struct{}, seams *loadSeams, loadMTP, q4kOut bool) (*darch.Weights, error) {
 	cfg, err := ggufConfig(g)
 	if err != nil {
 		return nil, err
@@ -98,7 +102,7 @@ func buildGGUFWeights(g *embed.GGUFFile, quant quantMode, embedInt4, needCanonic
 	if err != nil {
 		return nil, err
 	}
-	return wbuild.BuildWeightsFromGGUF(cfg, arch, g, quant, embedInt4, needCanonical, skipRow4, nil, "", abort, wbuildHooks(seams).WithMTP(loadMTP).WithQ4KTiledOut(q4kOut))
+	return wbuild.BuildWeightsFromGGUF(cfg, arch, g, quant, embedInt4, needCanonical, skipRow4, native, nil, "", abort, wbuildHooks(seams).WithAMD64Row4(amd64Row4).WithMTP(loadMTP).WithQ4KTiledOut(q4kOut))
 }
 
 // StreamTranscodeGGUF transcodes the GGUF at path into a .giw weights body written to out (the GINFW serialization plus
@@ -133,9 +137,7 @@ func StreamTranscodeGGUF(ctx context.Context, path string, out io.Writer, quant 
 	// into cfg.EOSTokenID so it round-trips through the bundle. Without it a .giw would carry only the raw GGUF-metadata EOS,
 	// dropping any extra stop id from a sibling generation_config.json, and the stream would diverge from the resident bundle
 	// (TestStreamTranscodeMatchesResident byte-diffs the two).
-	if raw, jerr := json.Marshal(config.ResolveEOSIDs(filepath.Dir(path), cfg)); jerr == nil {
-		cfg.EOSTokenID = raw
-	}
+	giwcodec.FoldGenerationConfig(filepath.Dir(path), cfg)
 	if err := ggufconfig.ValidateDims(cfg); err != nil {
 		return 0, err
 	}
@@ -158,7 +160,8 @@ func StreamTranscodeGGUF(ctx context.Context, path string, out io.Writer, quant 
 	// decoder.Load's resident build only (see Options.LoadAbort).
 	h := wbuildHooks(wbuild.LoadSeamsOf(ctx))
 	wr := newGIWWriter(out, target, streamLayerBudget(), wbuild.StreamTestHooksOf(ctx), h)
-	if _, err := wbuild.BuildWeightsFromGGUF(cfg, arch, g, q, embedInt4, true, false, &wr.StreamWriter, id, nil, h); err != nil {
+	native := false // a .giw does not carry native experts
+	if _, err := wbuild.BuildWeightsFromGGUF(cfg, arch, g, q, embedInt4, true, false, native, &wr.StreamWriter, id, nil, h); err != nil {
 		return wr.N, err
 	}
 	var crc [4]byte
@@ -184,19 +187,21 @@ func (c *ctxWriter) Write(p []byte) (int, error) {
 	return c.w.Write(p)
 }
 
-// LoadGGUFBytes loads a GGUF model from an in-memory slice (e.g. an inflated
-// //go:embed asset) — same result as Load on the equivalent .gguf file, but
-// nothing touches the filesystem (no temp file, no writable disk needed). raw
-// is parsed in place and only needs to live until this returns; the built
-// weights are fresh copies.
-//
-// EOS ids come from the GGUF's own tokenizer metadata (there is no directory to
-// read a generation_config.json from), matching the file path's resolution for
-// a bare .gguf.
+// LoadGGUFBytes loads a GGUF model from an in-memory slice (e.g. an inflated //go:embed asset) — same result as Load on
+// the equivalent .gguf file, but nothing touches the filesystem. raw is parsed in place and only needs to live until this
+// returns; the built weights are fresh copies. EOS ids come from the GGUF's own tokenizer metadata (there is no directory
+// to read a generation_config.json from), as for a bare .gguf. It refuses what Load refuses for a .gguf: an unknown
+// backend, a LoRA adapter, and the resident build's refusals (RequireBackend, KV precision).
 func LoadGGUFBytes(raw []byte, opts Options) (*Model, error) {
 	opts = opts.withAutoBackend()
 	be, beErr := NewBackend(opts.Backend)
+	if be == nil {
+		return nil, beErr // an unknown backend name, refused as Load refuses it
+	}
 	quant, err := parseQuant(opts.Quant)
+	if err == nil && opts.LoRA != "" {
+		err = fmt.Errorf("decoder: LoRA merge needs a safetensors base, not a GGUF")
+	}
 	if err != nil {
 		closeBackend(be)
 		return nil, err
@@ -205,23 +210,28 @@ func LoadGGUFBytes(raw []byte, opts Options) (*Model, error) {
 		closeBackend(be)
 		return nil, err
 	}
-	g, err := embed.OpenGGUFBytes(raw)
+	if opts.NativeExperts {
+		closeBackend(be)
+		return nil, fmt.Errorf("decoder: NativeExperts needs a GGUF loaded from its path (Load), not from bytes")
+	}
+	g, err := gguf.OpenGGUFBytes(raw)
 	if err != nil {
 		closeBackend(be)
 		return nil, err
 	}
-	w, err := buildGGUFWeights(g, quant, opts.EmbedInt4, wantsCanonicalInt4(opts.Backend, be), !wbuild.WantsRow4Fallback(opts.layoutBackend()), opts.LoadAbort, opts.seams, loadKnob(opts, knobMTP) != "", loadKnob(opts, knobQ4KNativeSSMOut) == "1")
+	w, err := buildGGUFWeights(g, quant, opts.EmbedInt4, wantsCanonicalInt4(opts.Backend, be), !wbuild.WantsRow4Fallback(opts.layoutBackend()), false, opts.Knobs.values()["GOINFER_AMD64_ROW4"] == "1", opts.LoadAbort, opts.seams, loadKnob(opts, knobMTP) != "", loadKnob(opts, knobQ4KNativeSSMOut) == "1")
 	g.Close()
 	if err != nil {
 		closeBackend(be)
 		return nil, err
 	}
+	w.KQuant = nil // the file is closed: OpenKQuant reads no block back, so no plan may price a native upload (memprice.KQuantLane)
 	if beErr != nil {
 		logs.Warnf("%v", beErr) // webgpu requested but fell back — not fatal (stderr, not stdout — never contaminate a piped token stream)
 	}
 	m := modelFromOptions(w, be, opts)
 	m.quant = opts.Quant
-	return m.withBackendNames(opts.Backend, beErr).bindKnobs(opts.Knobs.values()).withResidency(), nil
+	return m.withBackendNames(opts.Backend, beErr).bindKnobs(opts.Knobs.values()).withResidencyOrAbort()
 }
 
 // ggufRowFilter, when non-nil, rewrites each dequantized layer-matmul row (streamMat,

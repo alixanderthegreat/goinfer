@@ -29,23 +29,25 @@ var Registry = map[string]Adapter{
 	"gemma":               gemmaArchitecture,  // Gemma 1 and CodeGemma: pre-norm, √hidden embed scale, (1+w) RMSNorm, GeGLU, tied head (gemma12.go)
 	"gemma2":              gemma2Architecture, // Gemma 2: gemma3's sandwich norms without QK-norm, sliding/full alternating, attention + final softcaps (gemma12.go)
 	"gemma3":              gemma3Architecture,
-	"gemma3_text":         gemma3Architecture,     // the 270M/1B text checkpoints
-	"gemma4":              Gemma4Architecture,     // Gemma 4 top-level model_type for the "gemma4" family wrapper (E2B/E4B/26B-A4B/31B — real vision+audio towers, not built here)
-	"gemma4_text":         Gemma4Architecture,     // that family's text_config.model_type
-	"gemma4_unified_text": Gemma4Architecture,     // the separate "gemma4_unified" family's text_config.model_type (12B-it: encoder-free multimodal wrapper, no PLE/MoE in its text decoder; K=V globals, model.language_model.* prefix)
-	"qwen3":               qwen3Architecture,      // Qwen3 dense (0.6B/1.7B/4B/8B/…)
-	"qwen2":               qwen2Architecture,      // Qwen2/Qwen2.5 dense (llama + q/k/v bias)
-	"qwen2_5_vl":          qwen2_5_vlArchitecture, // Qwen2.5-VL text decoder (qwen2 + m-RoPE; nested rope_parameters)
-	"voxtral":             voxtralArchitecture,    // Voxtral Mini's text decoder: exactly Llama (nested text_config, tensors under language_model.*, head_dim 128 != hidden/heads); the audio tower and projector are aikit/audio.VoxtralAudio
-	"qwen3_asr":           qwen3_asrArchitecture,  // Qwen3-ASR's text decoder: exactly Qwen3 (nested thinker_config.text_config, tensors under thinker.*); the audio encoder is aikit/audio
-	"qwen3_vl":            Qwen3VLArchitecture,    // Qwen3-VL TEXT decoder only (qwen3 + interleaved m-RoPE; nested text_config/rope_parameters)
-	"qwen2_moe":           qwen2MoeArchitecture,   // Qwen-MoE/Qwen2-MoE (qwen2 + sparse MoE + shared expert)
-	"qwen3_moe":           qwen3MoeArchitecture,   // Qwen3-30B-A3B / Qwen3-Coder-30B-A3B: qwen3's attention (QK-norm, no bias) + a sparse MoE on every layer, NO shared expert
-	"qwen3_vl_moe":        qwen3VLMoeArchitecture, // Qwen3-VL-30B-A3B: qwen3_moe + qwen3_vl's interleaved m-RoPE; DeepStack images through the dense Qwen3-VL's path
-	"llama":               llamaArchitecture,      // Llama-2/3 dense (single-base RoPE, no QK-norm)
-	"smollm3":             smollm3Architecture,    // SmolLM3-3B: llama dense + per-layer NoPE (no_rope_layers) on every 4th layer, tied embeddings
-	"olmo3":               olmo3Architecture,      // Olmo 3 (7B/32B): NormPostOnly (no pre-norm at all) + whole-vector QK-norm + sliding/full 3:1 + YaRN
-	"olmo_hybrid":         olmoHybridArchitecture, // Olmo Hybrid (7B): qwen3_5's Gated DeltaNet (3:1) + olmo3's own full-attention shape, mixed NormPlacement per layer kind, NoPE (rope_theta null)
+	"gemma3_text":         gemma3Architecture,       // the 270M/1B text checkpoints
+	"gemma4":              Gemma4Architecture,       // Gemma 4 top-level model_type for the "gemma4" family wrapper (E2B/E4B/26B-A4B/31B — real vision+audio towers, not built here)
+	"gemma4_text":         Gemma4Architecture,       // that family's text_config.model_type
+	"gemma4_unified_text": Gemma4Architecture,       // the separate "gemma4_unified" family's text_config.model_type (12B-it: encoder-free multimodal wrapper, no PLE/MoE in its text decoder; K=V globals, model.language_model.* prefix)
+	"qwen3":               qwen3Architecture,        // Qwen3 dense (0.6B/1.7B/4B/8B/…)
+	"aion_instruct":       aionInstructArchitecture, // Microsoft Aion 1.0 Instruct (2.3B): Qwen3-shaped GQA + per-head QK-norm + irregular sliding/full schedule + per-layer-type YaRN RoPE
+	"qwen2":               qwen2Architecture,        // Qwen2/Qwen2.5 dense (llama + q/k/v bias)
+	"qwen2_5_vl":          qwen2_5_vlArchitecture,   // Qwen2.5-VL text decoder (qwen2 + m-RoPE; nested rope_parameters)
+	"voxtral":             voxtralArchitecture,      // Voxtral Mini's text decoder: exactly Llama (nested text_config, tensors under language_model.*, head_dim 128 != hidden/heads); the audio tower and projector are aikit/audio.VoxtralAudio
+	"qwen3_asr":           qwen3_asrArchitecture,    // Qwen3-ASR's text decoder: exactly Qwen3 (nested thinker_config.text_config, tensors under thinker.*); the audio encoder is aikit/audio
+	"qwen3_vl":            Qwen3VLArchitecture,      // Qwen3-VL TEXT decoder only (qwen3 + interleaved m-RoPE; nested text_config/rope_parameters)
+	"qwen2_moe":           qwen2MoeArchitecture,     // Qwen-MoE/Qwen2-MoE (qwen2 + sparse MoE + shared expert)
+	"qwen3_moe":           qwen3MoeArchitecture,     // Qwen3-30B-A3B / Qwen3-Coder-30B-A3B: qwen3's attention (QK-norm, no bias) + a sparse MoE on every layer, NO shared expert
+	"qwen3_vl_moe":        qwen3VLMoeArchitecture,   // Qwen3-VL-30B-A3B: qwen3_moe + qwen3_vl's interleaved m-RoPE; DeepStack images through the dense Qwen3-VL's path
+	"llama":               llamaArchitecture,        // Llama-2/3 dense (single-base RoPE, no QK-norm)
+	"smollm3":             smollm3Architecture,      // SmolLM3-3B: llama dense + per-layer NoPE (no_rope_layers) on every 4th layer, tied embeddings
+	"olmo3":               olmo3Architecture,        // Olmo 3 (7B/32B): NormPostOnly (no pre-norm at all) + whole-vector QK-norm + sliding/full 3:1 + YaRN
+	"olmo_hybrid":         olmoHybridArchitecture,   // Olmo Hybrid (7B): qwen3_5's Gated DeltaNet (3:1) + olmo3's own full-attention shape, mixed NormPlacement per layer kind, NoPE (rope_theta null)
+	"olmicro":             olmicroArchitecture,      // Olmicro (Ai2, 275M-2.7B): Gated DeltaNet + NoPE full attention with per-head QK-norm, elementwise sigmoid attention gate, peri-norm on both layer kinds, and post-scale embedding RMSNorm
 	// InternLM3 is llama-shaped to the tensor name: self_attn.{q,k,v,o}_proj, mlp.{gate,up,down}_proj,
 	// input_layernorm/post_attention_layernorm, embed_tokens/lm_head, no biases, no QK-norm. Its only
 	// config departure is rope_scaling type "dynamic", which is exactly identity within the trained
@@ -63,8 +65,8 @@ var Registry = map[string]Adapter{
 	"mellum":           mellumArchitecture,        // JetBrains Mellum2: MoE + sliding/full interleave + YaRN
 	"qwen3_5_moe":      qwen35Architecture,        // Qwen3.5/3.6-MoE: Gated DeltaNet (linear) + softmax hybrid + MoE
 	"qwen3_5_moe_text": qwen35Architecture,        // the text-only checkpoint's model_type
-	"qwen4_moe":        qwen4MoeArchitecture,      // Qwen4 MoE: the qwen3_5_moe hybrid with Qwen Sparse Attention, a multi-stream hyper-connection residual and a hashed n-gram embedding; config and tensors check, the load then declines (no forward yet)
-	"qwen4_moe_text":   qwen4MoeArchitecture,      // its text_config's model_type, for text-only checkpoints
+	"qwen4_moe":        qwen4Architecture,         // Qwen4-MoE (e.g. Qwen4-35B-A3B): 4-stream gated residual, 3:1 Gated DeltaNet + QSA block-sparse attention, SparseMoE, and PLE n-gram layers
+	"qwen4_moe_text":   qwen4Architecture,         // the text-only Qwen4-MoE checkpoint's model_type
 	"qwen3_5":          qwen35DenseArchitecture,   // Qwen3.8 dense (Gated DeltaNet + softmax hybrid, plain SwiGLU FFN)
 	"qwen3_5_text":     qwen35DenseArchitecture,   // the text_config's own model_type, for text-only checkpoints
 	"qwen3_next":       qwen3NextArchitecture,     // Qwen3-Next: same DeltaNet/softmax/MoE hybrid shape as qwen3_5_moe, but layer_types is COMPUTED (full_attention_interval) and partial_rotary_factor is a top-level field, not nested
@@ -77,6 +79,8 @@ var Registry = map[string]Adapter{
 	"granite":          graniteDenseArchitecture,  // Granite 4.2 (3B/8B/30B) dense: llama skeleton + Granite's four scalar multipliers
 	"lfm2":             lfm2Architecture,          // LFM2 / LFM2.5: gated short-conv + GQA hybrid (layer_types), tied head, per-head RMSNorm QK-norm
 	"lfm2_vl":          lfm2Architecture,          // LFM2-VL / LFM2.5-VL: the lfm2 decoder of an Lfm2VlForConditionalGeneration, text_config extracted; its SigLIP2 tower is multimodal/aikit's
+	"lfm3":             lfm3Architecture,          // LFM3: tri-hybrid (gated short-conv + sliding GQA + full GQA), head-wise sigmoid attn gate, zero-tail partial RoPE, sandwich norms
+	"lfm3_vl":          lfm3Architecture,          // LFM3-VL: the lfm3 text decoder extracted from Lfm3VlForConditionalGeneration
 	"nemotron_h":       NemotronHArchitecture,     // Nemotron-H: single-op-per-block hybrid (mamba | NoPE-attention | relu² MLP)
 	"deepseek_v2":      deepseekArchitecture,      // DeepSeek-V2 (MLA + DeepSeekMoE; softmax routing, V2-Lite has no q-LoRA)
 	"deepseek_v3":      deepseekArchitecture,      // DeepSeek-V3 (MLA + DeepSeekMoE; sigmoid + e_score_correction_bias group-limited routing)
@@ -117,15 +121,21 @@ func Resolve(cfg *Config) (*darch.Architecture, *archparts.TensorSchema, error) 
 	return arch, schema, nil
 }
 
+// maxHeadDim bounds every per-head width a config states (head_dim and its per-family spellings). FinalizeRoPE allocates
+// an inverse-frequency table from it before validateResolved runs. The largest real head dimension is 512 (Gemma 4's
+// global_head_dim), so 1024 refuses nothing real. It is a guard threshold: changing it needs the maintainer's word.
+const maxHeadDim = 1024
+
 // ValidateConfigBounds rejects config dimensions that are implausible by orders of magnitude,
 // before any adapter allocates from them. The ceilings are the maxGGUF* ones — named for GGUF
 // because that is where they were first needed, but they are generic magnitude limits (largest
 // open models: ~120 layers, hidden ~16K, vocab ~256K) and apply to any source of config JSON.
 //
-// Zero and negative are left to validateResolved, which reports them per-field AFTER the
-// adapter has filled in what the config omitted (HeadDim is derived per family, and several
-// MoE checkpoints leave IntermediateDim at zero legitimately). This function exists only to
-// stop an allocation, so it checks only the upper bound.
+// Zero is left to validateResolved, which reports it per-field AFTER the adapter has filled in
+// what the config omitted (HeadDim is derived per family, and several MoE checkpoints leave
+// IntermediateDim at zero legitimately). A negative value is refused here: no field means
+// anything below zero, and validateResolved does not check every width (IntermediateDim among
+// them), so a negative one would reach a make() at the first decode.
 func ValidateConfigBounds(cfg *Config) error {
 	for _, d := range []struct {
 		name string
@@ -153,13 +163,28 @@ func ValidateConfigBounds(cfg *Config) error {
 		{"moe_shared_expert_intermediate_size", cfg.MoeSharedExpertIntermediateSize, maxGGUFIntermediate},
 		{"intermediate_size_mlp", cfg.IntermediateSizeMLP, maxGGUFIntermediate},
 		{"shared_intermediate_size", cfg.SharedIntermediateSize, maxGGUFIntermediate},
+		{"head_dim", cfg.HeadDim, maxHeadDim},
+		{"global_head_dim", cfg.GlobalHeadDim, maxHeadDim},
+		{"qk_rope_head_dim", cfg.QKRopeHeadDim, maxHeadDim},
+		{"qk_nope_head_dim", cfg.QKNopeHeadDim, maxHeadDim},
+		{"v_head_dim", cfg.VHeadDim, maxHeadDim},
+		{"attention_head_dim", cfg.AttentionHeadDim, maxHeadDim},
+		{"mamba_head_dim", cfg.MambaHeadDim, maxHeadDim},
+		{"linear_key_head_dim", cfg.LinearKeyHeadDim, maxHeadDim},
+		{"linear_value_head_dim", cfg.LinearValueHeadDim, maxHeadDim},
 	} {
 		if d.v > d.max {
 			return fmt.Errorf("decoder: %s %d exceeds the %d ceiling — refusing before it is "+
 				"allocated from (a hostile or corrupt config, not a real model)", d.name, d.v, d.max)
 		}
+		if d.v < 0 {
+			return fmt.Errorf("decoder: %s %d is negative (a hostile or corrupt config, not a real model)", d.name, d.v)
+		}
 	}
 	for i, v := range cfg.FFNPerLayer {
+		if v < 0 {
+			return fmt.Errorf("decoder: per-layer feed_forward_length[%d] %d is negative (a hostile or corrupt config, not a real model)", i, v)
+		}
 		if v > maxGGUFIntermediate {
 			return fmt.Errorf("decoder: per-layer feed_forward_length[%d] %d exceeds the %d ceiling — refusing before it is "+
 				"allocated from (a hostile or corrupt config, not a real model)", i, v, maxGGUFIntermediate)

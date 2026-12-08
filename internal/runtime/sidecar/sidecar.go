@@ -7,16 +7,20 @@ package sidecar
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/gguf"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	"github.com/townsendmerino/goinfer/internal/runtime/giw"
 	"github.com/townsendmerino/goinfer/internal/runtime/giwcodec"
 	"github.com/townsendmerino/goinfer/internal/runtime/logs"
@@ -65,7 +69,7 @@ type Ops struct {
 	VerifyMarkerPath func(path string) string
 	IsDirNoStream    func(error) bool
 	MarkGIWWritten   func(path string)
-	OpenGGUFMmap     func(path string) (*embed.GGUFFile, error)
+	OpenGGUFMmap     func(path string) (*gguf.GGUFFile, error)
 	GGUFFileBytes    func(path string) (int64, bool)
 	TargetForBackend func(backend string) giwcodec.Target
 	HeaderCheck      func(path string) error
@@ -78,6 +82,9 @@ type Ops struct {
 	ParseQuant       func(q string) (wbuild.QuantMode, error)
 	// AppliedScales, when set, replaces AppliedWeightScales's reading of src (a test's fixed list).
 	AppliedScales func(src string) ([]string, error)
+	// BundleGenerationConfig, when set, replaces reading the generation_config.json stamp from a bundle's header (a test's
+	// fixed stamp).
+	BundleGenerationConfig func(cache string) (string, error)
 }
 
 type TranscodePhases struct {
@@ -125,9 +132,10 @@ func TranscodeTimed(ops Ops, ctx context.Context, in, out, quant string, embedIn
 	// The temp name MUST still end in ".giw": selfCheck calls Load(tmp, ...), whose only entry to
 	// the bundle loader is strings.HasSuffix(dir, ".giw"). A plain `out + ".tmp"` fails selfCheck for every
 	// GGUF TranscodeGIW.
-	tmp := strings.TrimSuffix(out, ".giw") + ".tmp.giw"
+	SweepTempGIW(ops, out)
+	tmp := TempGIWPath(out)
 	t0 := time.Now()
-	f, err := os.Create(tmp)
+	f, err := createTempGIW(tmp)
 	if err != nil {
 		return ph, fmt.Errorf("create %s: %w", tmp, err)
 	}
@@ -147,7 +155,7 @@ func TranscodeTimed(ops Ops, ctx context.Context, in, out, quant string, embedIn
 	// 3) Verify the bundle loads through the real (mmap) load path: it deserializes and its shapes validate. Whether
 	// that load recomputes the whole-file CRC is markWritten's rule. On the TEMP file, so a bundle that fails it never
 	// becomes the sidecar even for an instant.
-	MarkWritten(tmp, in, ops.HostRAM, ops.MarkGIWWritten)
+	MarkWritten(ops, tmp, in)
 	if hooks := TestHooksOf(ctx); hooks.AfterWrite != nil {
 		hooks.AfterWrite(tmp)
 	}
@@ -157,12 +165,16 @@ func TranscodeTimed(ops Ops, ctx context.Context, in, out, quant string, embedIn
 		return ph, fmt.Errorf("self-check: %w", err)
 	}
 	ph.SelfCheck = time.Since(t1)
+	// A plain bundle carries no adapter, whatever an earlier build at this path did: the record goes before the publish.
+	if err := removeLoraRecord(out); err != nil {
+		RemoveTempGIW(ops, tmp)
+		return ph, err
+	}
 	if err := PublishGIW(ops, tmp, out); err != nil {
 		RemoveTempGIW(ops, tmp)
 		return ph, fmt.Errorf("publish %s: %w", out, err)
 	}
 	CarryVerifiedMarker(ops, tmp, out)
-	_ = os.Remove(LoraSidecar(out)) // a plain bundle carries no adapter, whatever an earlier build at this path did
 	if err := writeScalesMarker(ops, in, out); err != nil {
 		return ph, err
 	}
@@ -205,9 +217,10 @@ func TranscodeDir(ops Ops, ctx context.Context, dir, lora, out, quant string, em
 	// TEMP + RENAME, for the reason given in TranscodeGIW (the temp name must end in ".giw" too). This
 	// path is the most exposed to an interrupted write, since the resident fallback holds the whole
 	// quantized model in RAM while writing.
-	tmp := strings.TrimSuffix(out, ".giw") + ".tmp.giw"
+	SweepTempGIW(ops, out)
+	tmp := TempGIWPath(out)
 	t0 := time.Now()
-	f, err := os.Create(tmp)
+	f, err := createTempGIW(tmp)
 	if err != nil {
 		return ph, fmt.Errorf("create %s: %w", tmp, err)
 	}
@@ -237,7 +250,7 @@ func TranscodeDir(ops Ops, ctx context.Context, dir, lora, out, quant string, em
 		return ph, fmt.Errorf("write bundle: %w", werr)
 	}
 	ph.Stream = time.Since(t0)
-	MarkWritten(tmp, dir, ops.HostRAM, ops.MarkGIWWritten)
+	MarkWritten(ops, tmp, dir)
 	if hooks := TestHooksOf(ctx); hooks.AfterWrite != nil {
 		hooks.AfterWrite(tmp)
 	}
@@ -247,17 +260,22 @@ func TranscodeDir(ops Ops, ctx context.Context, dir, lora, out, quant string, em
 		return ph, fmt.Errorf("self-check: %w", err)
 	}
 	ph.SelfCheck = time.Since(t1)
+	// The adapter record at out names the bundle there now, so it is removed before the new bundle is published and the
+	// new one written after: a bundle never sits beside a record it was not built with. A failure or crash in between
+	// leaves a bundle with no record, which a head refuses (AdapterLoRA) rather than trusts.
+	if err := removeLoraRecord(out); err != nil {
+		RemoveTempGIW(ops, tmp)
+		return ph, err
+	}
 	if err := PublishGIW(ops, tmp, out); err != nil {
 		RemoveTempGIW(ops, tmp)
 		return ph, fmt.Errorf("publish %s: %w", out, err)
 	}
 	CarryVerifiedMarker(ops, tmp, out)
-	// The sidecar is published after the bundle, so a bundle never claims an adapter it was not built with; a crash in
-	// between leaves a bundle without its sidecar, which a head refuses (GIWAdapterLoRA) rather than trusts.
-	if side == nil {
-		_ = os.Remove(LoraSidecar(out))
-	} else if err := os.WriteFile(LoraSidecar(out), side, 0o644); err != nil {
-		return ph, fmt.Errorf("write %s: %w", LoraSidecar(out), err)
+	if side != nil {
+		if err := writeLoraRecord(out, side); err != nil {
+			return ph, err
+		}
 	}
 	return ph, nil
 }
@@ -295,7 +313,7 @@ func EnsureCached(ops Ops, ctx context.Context, ggufPath, quant, backend string,
 			}
 		}
 		if free, ok := ops.freeDisk(filepath.Dir(cache)); ok && free < need {
-			return "", fmt.Errorf("stream-weights: refusing to transcode %s — projected sidecar size ~%.1f GB exceeds %.1f GB free on this disk (a half-written sidecar on a full disk is worse than refusing up front); free some space and retry, or pass -direct-load to skip the sidecar entirely",
+			return "", fmt.Errorf("stream-weights: refusing to transcode %s — projected sidecar size ~%.1f GB exceeds %.1f GB free on this disk (a half-written sidecar on a full disk is worse than refusing up front); free some space and retry",
 				filepath.Base(ggufPath), float64(need)/1e9, float64(free)/1e9)
 		}
 	}
@@ -510,6 +528,10 @@ func CacheFresh(ops Ops, cache, src string) bool {
 			"load (%v) — rebuilding", filepath.Base(cache), err)
 		return false
 	}
+	if why := generationConfigStale(ops, cache, src); why != "" {
+		logs.Warnf("stream-weights: cache %s %s — rebuilding", filepath.Base(cache), why)
+		return false
+	}
 	return true
 }
 
@@ -592,10 +614,19 @@ func CacheNewer(ops Ops, cache, src string) bool {
 
 // sourceFiles is what a sidecar's freshness is judged against: every shard of a split GGUF, a single file itself, or
 // every regular file at the top of a safetensors directory. A directory's own mtime moves only when an entry is
-// added, removed or renamed, so a safetensors file rewritten in place would leave a stale sidecar judged fresh.
+// added, removed or renamed, so a safetensors file rewritten in place would leave a stale sidecar judged fresh. A GGUF's
+// set includes the generation_config.json beside it when there is one: the bundle bakes in the EOS set resolved from it,
+// and a load of the bundle does not resolve it again.
 func sourceFiles(ops Ops, src string) ([]string, error) {
 	if !IsDir(src) {
-		return ops.GGUFShards(src)
+		shards, err := ops.GGUFShards(src)
+		if err != nil {
+			return nil, err
+		}
+		if gc := filepath.Join(filepath.Dir(src), "generation_config.json"); fileExists(gc) {
+			shards = append(shards, gc)
+		}
+		return shards, nil
 	}
 	ents, err := os.ReadDir(src)
 	if err != nil {
@@ -623,6 +654,87 @@ func sidecarQuantLabel(q string) string {
 		return "f32"
 	}
 	return q
+}
+
+// tempInfix marks a temp bundle: TempGIWPath's name is <out without .giw>.<pid>-<random hex>.tmp.giw.
+const tempInfix = ".tmp.giw"
+
+// TempGIWPath is a fresh temp name for a build of out. The random part keeps two builds apart even when they share a pid
+// (containers on one model volume, each server pid 1); the pid is only for SweepTempGIW. It ends in ".giw" because the
+// self-check loads it through the bundle loader, which keys on that suffix. Open it with createTempGIW.
+func TempGIWPath(out string) string {
+	return tempGIWPath(out, os.Getpid())
+}
+
+func tempGIWPath(out string, pid int) string {
+	return fmt.Sprintf("%s.%d-%016x%s", strings.TrimSuffix(out, ".giw"), pid, rand.Uint64(), tempInfix)
+}
+
+// createTempGIW creates path for writing, with os.Create's mode, and fails if it exists: a name another build already
+// holds is never truncated under it.
+func createTempGIW(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
+}
+
+// SweepTempGIW removes the temp bundles of out whose name carries the pid of a process that has exited here, and the
+// fixed-name temp an earlier version wrote: a killed build leaves its temp behind. It sees only this host's PID
+// namespace, so a live build in another container or on another host looks exited; its temp is removed and that build
+// then fails at publish, with nothing published from it.
+func SweepTempGIW(ops Ops, out string) {
+	dir, stem := filepath.Dir(out), filepath.Base(strings.TrimSuffix(out, ".giw"))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name != stem+tempInfix && !orphanedTemp(name, stem) {
+			continue
+		}
+		RemoveTempGIW(ops, filepath.Join(dir, name))
+	}
+}
+
+// orphanedTemp reports whether name is a TempGIWPath name of stem whose process has exited.
+func orphanedTemp(name, stem string) bool {
+	mid, ok := strings.CutPrefix(name, stem+".")
+	if !ok {
+		return false
+	}
+	if mid, ok = strings.CutSuffix(mid, tempInfix); !ok {
+		return false
+	}
+	pidStr, tag, ok := strings.Cut(mid, "-")
+	if !ok {
+		return false
+	}
+	pid, err := strconv.Atoi(pidStr)
+	if _, terr := strconv.ParseUint(tag, 16, 64); err != nil || terr != nil {
+		return false
+	}
+	return !processRunning(pid)
+}
+
+// processRunning reports whether pid names a running process in this PID namespace. An error other than "finished" (a
+// process of another user) counts as running.
+func processRunning(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	defer p.Release()
+	if runtime.GOOS == "windows" {
+		return true // FindProcess opens a handle, and fails, only for a live process
+	}
+	return !errors.Is(p.Signal(syscall.Signal(0)), os.ErrProcessDone)
+}
+
+func fileExists(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.Mode().IsRegular()
 }
 
 // RemoveTempGIW deletes a temp bundle and its verified-marker.
@@ -698,6 +810,38 @@ func AppliedWeightScales(ops Ops, src string) ([]string, error) {
 	}
 	defer g.Close()
 	return wbuild.AppliedWeightScales(g)
+}
+
+// generationConfigStale says why the generation_config.json stamp in cache's header does not match the file beside src now
+// ("" when it does). The bundle bakes in the EOS set resolved from that file, so a file added, edited or deleted since the
+// build makes it stale; an mtime cannot see a deletion.
+func generationConfigStale(ops Ops, cache, src string) string {
+	dir := src
+	if !IsDir(src) {
+		dir = filepath.Dir(src)
+	}
+	read := ops.BundleGenerationConfig
+	if read == nil {
+		read = func(cache string) (string, error) { return bundleGenerationConfig(ops, cache) }
+	}
+	built, err := read(cache)
+	if err != nil {
+		return fmt.Sprintf("has no readable generation_config.json stamp (%v)", err)
+	}
+	return giwcodec.GenerationConfigStale(built, dir)
+}
+
+func bundleGenerationConfig(ops Ops, cache string) (string, error) {
+	data, err := ops.MapGIW(cache)
+	if err != nil {
+		return "", err
+	}
+	defer ops.UnmapGIW(data)
+	blob, _, err := giw.Read(data)
+	if err != nil {
+		return "", err
+	}
+	return giwcodec.ReadGenerationConfigStamp(blob)
 }
 
 // ScalesMarkerPath is the file beside a sidecar that lists the weight scales its transcode applied (AppliedWeightScales), one

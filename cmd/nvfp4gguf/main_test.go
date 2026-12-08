@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/townsendmerino/aikit/embed"
+	"github.com/townsendmerino/aikit/v2/gguf"
 	"github.com/townsendmerino/goinfer/decoder/quant"
 	"github.com/townsendmerino/goinfer/internal/runtime/ggufrw"
 	"github.com/townsendmerino/goinfer/internal/runtime/imatrix"
@@ -97,14 +97,14 @@ func source(t *testing.T) (*ggufrw.File, map[string][]float32) {
 	return g, vals
 }
 
-func rewriteToGGUF(t *testing.T, imp *imatrix.File, head string) (*embed.GGUFFile, string) {
+func rewriteToGGUF(t *testing.T, imp *imatrix.File, head string) (*gguf.GGUFFile, string) {
 	t.Helper()
 	src, _ := source(t)
 	var out, log bytes.Buffer
 	if err := rewrite(src, imp, &out, head, 3, &log); err != nil {
 		t.Fatal(err)
 	}
-	g, err := embed.OpenGGUFBytes(out.Bytes())
+	g, err := gguf.OpenGGUFBytes(out.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func expected(t *testing.T, w []float32, in int, importance []float32) ([]float3
 	return all, allScales
 }
 
-func scaled(t *testing.T, g *embed.GGUFFile, name string) []float32 {
+func scaled(t *testing.T, g *gguf.GGUFFile, name string) []float32 {
 	t.Helper()
 	_, w, err := g.Tensor(name)
 	if err != nil {

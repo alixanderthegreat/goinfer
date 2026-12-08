@@ -57,17 +57,6 @@
       "why": "decoder/quant (Tier 3, docs/layout.md) parses safetensors checkpoint quantization configs and reconstructs FP8, GPTQ, AWQ, NVFP4 and MLX quantized weights behind Reconstructor/RowStreamReconstructor. It sits below decoder and imports no goinfer package, decoder included."
     },
     {
-      "name": "kld-leaf",
-      "from": [
-        "internal/kld"
-      ],
-      "tests": true,
-      "forbid_goinfer": [
-        "*"
-      ],
-      "why": "internal/kld reads and writes llama.cpp's KL-divergence base files and computes llama-perplexity's --kl-divergence statistics (#31). It imports no goinfer package: a model is scored by the caller, which hands it logits."
-    },
-    {
       "name": "ggufconfig-leaf",
       "from": [
         "internal/runtime/ggufconfig"
@@ -108,7 +97,7 @@
       "forbid_goinfer": [
         "*"
       ],
-      "why": "internal/testassets resolves heavy test assets through testdata/assets.json, the one predicate for whether an asset is present. It imports no goinfer package and not testing, so a backend's tests can reach it without importing decoder."
+      "why": "internal/testassets resolves heavy test assets through testdata/assets.json, the one predicate for whether an asset is present, and writes the small synthetic fixtures more than one module's tests load. It imports no goinfer package and not testing, so a backend's tests can reach it without importing decoder."
     },
     {
       "name": "normact-leaf",
@@ -183,6 +172,7 @@
           "internal/runtime/families",
           "internal/runtime/hybridattn",
           "internal/runtime/inkling2",
+          "internal/runtime/qwen4",
           "internal/runtime/kvmgr",
           "internal/runtime/logs",
           "internal/runtime/mamba2",
@@ -412,8 +402,10 @@
         ]
       },
       "allow_external": [
-        "github.com/townsendmerino/aikit/linalg",
-        "github.com/townsendmerino/aikit/embed"
+        "github.com/townsendmerino/aikit/v2/linalg",
+        "github.com/townsendmerino/aikit/v2/gguf",
+        "github.com/townsendmerino/aikit/v2/safetensors",
+        "github.com/townsendmerino/aikit/v2/tokenizer"
       ],
       "why": "The towers moved from aikit (AX) as model semantics over aikit's kernels: no goinfer package, and from outside the standard library only aikit's linalg and embed. One exception: internal/audio may import internal/vision, whose tower program type the audio towers walk (Francis, 2026-10-29). A second: internal/vision may import internal/vision/imgproc, its own standard-library-only image math leaf, which this rule also covers (maintainer decision, 2026-11-27: the resize, normalization and patch math split out of the tower package without opening it to any other goinfer import)."
     },
@@ -1196,6 +1188,7 @@
       "internal/runtime/logs",
       "internal/runtime/mem",
       "internal/runtime/moecache",
+      "internal/runtime/nativetab",
       "internal/runtime/normact",
       "internal/runtime/program",
       "internal/runtime/residency",
@@ -1249,6 +1242,7 @@
       "internal/runtime/mem/probe",
       "internal/runtime/memprice",
       "internal/runtime/moecache",
+      "internal/runtime/nativetab",
       "internal/runtime/normact",
       "internal/runtime/program",
       "internal/runtime/residency",
@@ -1350,6 +1344,9 @@
       "decoder",
       "internal/runtime/prequant"
     ],
+    "cmd/repotool": [
+      "internal/runtime/mem/probe"
+    ],
     "cmd/serve": [
       "internal/app/serveapp"
     ],
@@ -1363,6 +1360,7 @@
       "decoder/config",
       "decoder/fit",
       "decoder/resident",
+      "internal/codec",
       "internal/cost",
       "internal/runtime/adapter",
       "internal/runtime/archparts",
@@ -1481,7 +1479,8 @@
       "internal/config",
       "internal/runtime/mem",
       "internal/runtime/modelload",
-      "internal/runtime/prequant"
+      "internal/runtime/prequant",
+      "pull"
     ],
     "internal/app/klapp": [
       "decoder",
@@ -1493,6 +1492,8 @@
       "internal/config"
     ],
     "internal/app/pullcmd": [
+      "internal/config",
+      "internal/runtime/sidecar",
       "pull"
     ],
     "internal/app/serveapp": [
@@ -1748,6 +1749,7 @@
       "internal/runtime/mamba2",
       "internal/runtime/normact",
       "internal/runtime/program",
+      "internal/runtime/qwen4",
       "internal/runtime/rope",
       "internal/runtime/thp",
       "internal/runtime/wbuild"
@@ -1823,6 +1825,10 @@
     ],
     "internal/runtime/prequant": [
       "decoder"
+    ],
+    "internal/runtime/qwen4": [
+      "decoder/arch",
+      "internal/runtime/archparts"
     ],
     "internal/runtime/residency": [
       "decoder/arch",
@@ -1926,6 +1932,7 @@
       "internal/runtime/modelload",
       "internal/runtime/program",
       "internal/runtime/sampling",
+      "internal/testassets",
       "internal/testgate",
       "internal/vision",
       "internal/wrappedupload",
@@ -1952,6 +1959,7 @@
       "internal/runtime/inkling2",
       "internal/runtime/mamba2",
       "internal/runtime/mem",
+      "internal/runtime/nativetab",
       "internal/runtime/normact",
       "internal/runtime/rope",
       "internal/runtime/sampling",
@@ -1984,6 +1992,7 @@
       "internal/runtime/moecache",
       "internal/runtime/prequant",
       "internal/runtime/program",
+      "internal/testassets",
       "internal/testgate",
       "internal/vision",
       "internal/wrappedupload",
@@ -2005,6 +2014,7 @@
       "internal/runtime/f16",
       "internal/runtime/hybridattn",
       "internal/runtime/mamba2",
+      "internal/runtime/nativetab",
       "internal/runtime/sampling"
     ],
     "backend/webgpu": [
@@ -2031,6 +2041,7 @@
     ],
     "backend/webgpu/internal/kernels": [
       "backend/webgpu/internal/wgsl",
+      "internal/runtime/adapter",
       "internal/runtime/hybridattn",
       "internal/runtime/mem",
       "internal/runtime/sampling",
@@ -2077,6 +2088,7 @@
       "decoder/quant",
       "decoder/resident",
       "internal/audio",
+      "internal/codec",
       "internal/cost",
       "internal/diag/sb2census",
       "internal/fidelity",
@@ -2101,6 +2113,7 @@
       "internal/runtime/normact",
       "internal/runtime/paging",
       "internal/runtime/program",
+      "internal/runtime/qwen4",
       "internal/runtime/residency",
       "internal/runtime/rope",
       "internal/runtime/sampling",
@@ -2142,13 +2155,15 @@
       "internal/batchio",
       "internal/vision",
       "multimodal",
+      "pull",
       "tokenizer"
     ],
     "internal/app/fitcmd": [
       "decoder",
       "decoder/fit",
       "internal/runtime/giw",
-      "internal/runtime/modelload"
+      "internal/runtime/modelload",
+      "pull"
     ],
     "internal/app/klapp": [
       "decoder",
@@ -2160,6 +2175,8 @@
       "internal/config"
     ],
     "internal/app/pullcmd": [
+      "internal/config",
+      "internal/runtime/sidecar",
       "pull"
     ],
     "internal/app/serveapp": [
@@ -2232,10 +2249,14 @@
       "multimodal"
     ],
     "internal/app/serveapp/towers": [
-      "internal/app/serveapp/media"
+      "internal/app/serveapp/media",
+      "internal/vision"
     ],
     "internal/audio": [
       "internal/vision"
+    ],
+    "internal/chat/inkling2": [
+      "internal/chat/chatcore"
     ],
     "internal/chat/toolwire": [
       "internal/chat/chatcore"
@@ -2324,6 +2345,9 @@
       "internal/runtime/archparts",
       "internal/runtime/program"
     ],
+    "internal/runtime/giwkv": [
+      "internal/runtime/cpuengine"
+    ],
     "internal/runtime/hostrelease": [
       "decoder",
       "internal/runtime/memprice"
@@ -2347,14 +2371,28 @@
       "internal/testpath",
       "tokenizer"
     ],
+    "internal/runtime/qwen4": [
+      "decoder/arch",
+      "internal/runtime/archparts"
+    ],
     "internal/runtime/rope": [
       "internal/testpath"
+    ],
+    "internal/runtime/sidecar": [
+      "internal/runtime/giwcodec"
+    ],
+    "internal/runtime/specdecode": [
+      "constrain"
     ],
     "internal/runtime/vlprep": [
       "decoder/arch",
       "internal/runtime/archparts",
       "internal/runtime/cpuengine",
       "internal/runtime/kvmgr"
+    ],
+    "internal/runtime/wbuild": [
+      "decoder/config",
+      "internal/runtime/families"
     ],
     "internal/runtime/whisper": [
       "internal/audio",
@@ -2370,6 +2408,7 @@
     ],
     "pull": [
       "decoder",
+      "internal/runtime/sidecar",
       "tokenizer"
     ]
   }

@@ -3,8 +3,8 @@ package wbuild
 import (
 	"fmt"
 
-	"github.com/townsendmerino/aikit/embed"
-	"github.com/townsendmerino/aikit/linalg"
+	"github.com/townsendmerino/aikit/v2/gguf"
+	"github.com/townsendmerino/aikit/v2/linalg"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/decoder/config"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
@@ -17,7 +17,7 @@ import (
 // (direct), attn_kv_a_mqa, attn_kv_a_norm, attn_kv_b, attn_output. GGUF stores each matrix
 // as dims [in, out] with the data row-major [out, in] — exactly the layout mlaWeights
 // expects (and what g.Tensor dequantizes to).
-func loadDeepseekAttnGGUF(g *embed.GGUFFile, p string, l *darch.LayerWeights, arch *darch.Architecture) error {
+func loadDeepseekAttnGGUF(g *gguf.GGUFFile, p string, l *darch.LayerWeights, arch *darch.Architecture) error {
 	pa := arch.MLA
 	qkHeadDim := pa.QKHeadDim()
 	f32 := func(name string, out, in int) ([]float32, error) {
@@ -92,7 +92,7 @@ func ggufRowFiltered(h *Hooks, name string, into func(start int, dst []float32) 
 // when native56 is set (q4kNative56). ok is false, with a nil error, for any other tensor; the
 // caller then loads it at int8 W8A8. The super-blocks are COPIED: loadGGUFWeights closes the
 // mapping once the load returns.
-func q4kMat(g *embed.GGUFFile, name string, out, in int, rowSrc func(r int) int, native56 bool) (linalg.WeightMat, bool, error) {
+func q4kMat(g *gguf.GGUFFile, name string, out, in int, rowSrc func(r int) int, native56 bool) (linalg.WeightMat, bool, error) {
 	wrap, rowBytes := linalg.WrapQ4K, linalg.Q4KRowBytes
 	dims, raw, ok, err := g.Q4KRaw(name)
 	if err == nil && !ok && native56 {
@@ -148,10 +148,12 @@ func q4kNative56(h *Hooks, needCanonical bool, sink *StreamWriter) bool {
 // When sink is non-nil, the weights are streamed to it (a .giw body) instead of retained: the header and globals are
 // written, then each layer is loaded, written and freed in turn, so peak RAM is about one layer, which is what lets a
 // model larger than RAM be transcoded. The returned *Weights then holds no layer tensors; the caller writes the trailing
-// CRC. Every family's branch streams. A branch that returns without driving the sink would write a header declaring N
+// CRC. native keeps expert tensors stored in a native GGUF kind as the file's blocks, aliasing g (openNativeExperts), so
+// the caller keeps g open while the weights live; a family loader that does not read native experts ignores it. Every
+// family's branch streams. A branch that returns without driving the sink would write a header declaring N
 // layers and then none, so any new family branch must stream too; decoder/gguf_streaming_shape_test.go checks its
 // closure reads only per-layer tensors, and TestGemma4GGUF_streamedMatchesResident-style byte identity is the gate.
-func BuildWeightsFromGGUF(cfg *config.Config, arch *darch.Architecture, g *embed.GGUFFile, quant QuantMode, embedInt4, needCanonical, skipRow4 bool, sink *StreamWriter, id string, abort <-chan struct{}, h Hooks) (*darch.Weights, error) {
+func BuildWeightsFromGGUF(cfg *config.Config, arch *darch.Architecture, g *gguf.GGUFFile, quant QuantMode, embedInt4, needCanonical, skipRow4, native bool, sink *StreamWriter, id string, abort <-chan struct{}, h Hooks) (*darch.Weights, error) {
 	hidden, hd := arch.HiddenDim, arch.HeadDim
 	w := &darch.Weights{Cfg: *cfg, Arch: arch, Layers: make([]darch.LayerWeights, arch.NumLayers)}
 	skipRow4 = skipRow4 || !RepackForDecode(sink) // every closure and family branch below takes it from here
@@ -428,7 +430,7 @@ func BuildWeightsFromGGUF(cfg *config.Config, arch *darch.Architecture, g *embed
 		}
 	}
 
-	b := &ggufBuild{arch: arch, g: g, w: w, quant: quant, needCanonical: needCanonical, skipRow4: skipRow4, sink: sink, abort: abort, h: h,
+	b := &ggufBuild{arch: arch, g: g, w: w, quant: quant, needCanonical: needCanonical, skipRow4: skipRow4, native: native, sink: sink, abort: abort, h: h,
 		hidden: hidden, streamMat: streamMat, mat: mat, vec: vec, vnorm: vnorm, stackedExperts: stackedExperts, hd: hd, permMat: permMat, cfg: cfg, embInto: embInto, id: id, fusedSplit: fusedSplit, scales: sc}
 
 	return b.load()
@@ -438,7 +440,7 @@ func BuildWeightsFromGGUF(cfg *config.Config, arch *darch.Architecture, g *embed
 // so a build does not hold the whole source resident beside the weights built from it. Every builder that reads a tensor
 // releases it (TestWbuild_everyTensorReadReleases); the fit guard prices the source on that basis (ggufInFlightSourceBytes).
 // Advisory: a later read re-faults the same bytes.
-func releaseTensor(g *embed.GGUFFile, name string) {
+func releaseTensor(g *gguf.GGUFFile, name string) {
 	_ = g.ReleaseTensors(name) //nolint:errcheck // advisory; the name was just read
 	for _, s := range scaleNames(name) {
 		_ = g.ReleaseTensors(s) //nolint:errcheck // absent on most tensors

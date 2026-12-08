@@ -11,7 +11,7 @@
   "programs": [
     "testdata/cohere-tiny"
   ],
-  "deps_hash": "sha256:e419615b361e7bea8b3ef5df49efdb357ff4f25f4b4540018dfc155a9b81b7bd",
+  "deps_hash": "sha256:12df90860076e7762ed3318d68c6d87aa047e35dee42cee8f42dce33f74e3827",
   "status": "validated",
   "validated_at": "47e6915f0",
   "date": "2026-12-04",

@@ -511,7 +511,8 @@ func selectFile(files []File, ref Ref) (f File, shard bool, err error) {
 				if multiPart.MatchString(f.Path) {
 					return f, true, nil
 				}
-				if err := checkPin(f, ref); err != nil {
+				f, err := pinFile(f, ref)
+				if err != nil {
 					return File{}, false, err
 				}
 				return f, false, nil
@@ -619,6 +620,19 @@ func nearestDir(dir string) string {
 	}
 }
 
+// NeedBytes is what fetching set into dir still needs on disk: DownloadSet refuses when dir's filesystem has less free.
+func NeedBytes(set []File, dir string) int64 {
+	var n int64
+	for _, f := range set {
+		n += bytesLeft(f, dir)
+	}
+	return n
+}
+
+// FreeBytes is the free space of the filesystem dir will be on (its nearest existing ancestor's), and whether it could be
+// read.
+func FreeBytes(dir string) (int64, bool) { return freeDiskBytes(nearestDir(dir)) }
+
 // SetBytes is the total size of a set of files.
 func SetBytes(set []File) int64 {
 	var n int64
@@ -636,11 +650,7 @@ func DownloadSet(ctx context.Context, repo string, set []File, dir string, progr
 	if len(set) == 0 {
 		return "", fmt.Errorf("%s: nothing to download", repo)
 	}
-	var need int64
-	for _, f := range set {
-		need += bytesLeft(f, dir)
-	}
-	if err := checkDiskSpace(repo, need, dir); err != nil {
+	if err := checkDiskSpace(repo, NeedBytes(set, dir), dir); err != nil {
 		return "", err
 	}
 	total := SetBytes(set)
@@ -810,15 +820,20 @@ func shardedError(f File, files []File, ref Ref) error {
 	return fmt.Errorf("%s", b.String())
 }
 
-// checkPin refuses a file whose upstream digest no longer matches what this build pinned.
+// pinFile refuses a file whose upstream digest no longer matches what this build pinned, and otherwise returns f with
+// the pin as its digest, so Download verifies the bytes against the pin even when the listing declares no sha256.
 // Fails BEFORE the download, not after: the pin exists precisely because `resolve/main` can
 // move, and verifying only against the API-declared digest would cheerfully confirm the new
 // file's own hash and report success.
-func checkPin(f File, ref Ref) error {
-	if ref.Pin == "" || f.SHA256 == "" || f.SHA256 == ref.Pin {
-		return nil
+func pinFile(f File, ref Ref) (File, error) {
+	if ref.Pin == "" || f.SHA256 == ref.Pin {
+		return f, nil
 	}
-	return fmt.Errorf("%s in %s no longer matches the digest goinfer pinned for it:\n  pinned   %s\n  upstream %s\nthe file was re-uploaded; pull it explicitly by name if you still want it", f.Path, ref.Repo, ref.Pin, f.SHA256)
+	if f.SHA256 == "" {
+		f.SHA256 = ref.Pin
+		return f, nil
+	}
+	return File{}, fmt.Errorf("%s in %s no longer matches the digest goinfer pinned for it:\n  pinned   %s\n  upstream %s\nthe file was re-uploaded; pull it explicitly by name if you still want it", f.Path, ref.Repo, ref.Pin, f.SHA256)
 }
 
 func render(files []File) string {
@@ -861,6 +876,30 @@ func CacheDir(repo string) (string, error) {
 	return filepath.Join(root, filepath.FromSlash(repo)), nil
 }
 
+// Head returns up to the first n bytes of f in repo (fewer when f is shorter), so a caller can read a GGUF's header before
+// deciding to fetch the rest. It asks for a byte range and stops reading at n when a server ignores the Range. The bytes
+// are not verified: the digest covers the whole file.
+func Head(ctx context.Context, repo string, f File, n int64) ([]byte, error) {
+	if !safeRepoPath(f.Path) {
+		return nil, fmt.Errorf("reading %s from %s: unsafe path", f.Path, repo)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolveURL(repo, f.Path), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", n-1))
+	resp, err := clientFrom(ctx).Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("reading the head of %s: %w", f.Path, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("reading the head of %s: %s", f.Path, resp.Status)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, n))
+}
+
 // Download streams f from repo into dir, verifying the sha256 HF declared for it, and returns the
 // final path.
 //
@@ -900,7 +939,7 @@ func Download(ctx context.Context, repo string, f File, dir string, progress fun
 		}
 	}
 
-	resp, err := getRange(ctx, hfCDN+"/"+repo+"/resolve/main/"+f.Path, resumeFrom)
+	resp, err := getRange(ctx, resolveURL(repo, f.Path), resumeFrom)
 	if err != nil {
 		return "", fmt.Errorf("downloading %s: %w", f.Path, err)
 	}

@@ -135,13 +135,16 @@ func TestEnsureCachedGIW_refusesOnInsufficientDisk(t *testing.T) {
 	if !strings.Contains(err.Error(), "free on this disk") {
 		t.Errorf("refusal %q does not name the disk-space reason", err.Error())
 	}
+	// The refusal is shared by the -stream-weights route, where -direct-load is ignored: the caller names the way out.
+	if strings.Contains(err.Error(), "direct-load") {
+		t.Errorf("refusal %q advises -direct-load, which -stream-weights ignores", err.Error())
+	}
 	cache := streamCachePath(src, "int8int8", false, GIWTargetNone)
 	if _, statErr := os.Stat(cache); statErr == nil {
 		t.Error("a disk-space refusal must not leave a half-written sidecar (or any sidecar) behind")
 	}
-	tmp := strings.TrimSuffix(cache, ".giw") + ".tmp.giw"
-	if _, statErr := os.Stat(tmp); statErr == nil {
-		t.Error("a disk-space refusal must not leave a .tmp.giw behind either — it must refuse BEFORE TranscodeGIW starts")
+	if tmps, _ := filepath.Glob(strings.TrimSuffix(cache, ".giw") + "*.tmp.giw"); len(tmps) != 0 {
+		t.Errorf("a disk-space refusal left %v behind: it must refuse BEFORE TranscodeGIW starts", tmps)
 	}
 }
 

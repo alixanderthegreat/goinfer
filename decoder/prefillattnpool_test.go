@@ -79,10 +79,12 @@ func TestPrefillAttnWorkerBudget(t *testing.T) {
 		if got < 1 {
 			t.Errorf("K=%d: workers = %d, must never be below 1", K, got)
 		}
-		if limit := cpuengine.PrefillAttnWorkerCap(); got > limit || got > nH {
-			t.Errorf("K=%d: workers = %d exceeds the worker/head cap (%d/%d)", K, got, limit, nH)
-		}
 		tile := attnRowTile(K, K)
+		// The pool's work units are (head, query tile) pairs, so a prompt longer than one tile may take more workers than heads.
+		units := nH * ((K + tile - 1) / tile)
+		if limit := cpuengine.PrefillAttnWorkerCap(); got > limit || got > units {
+			t.Errorf("K=%d: workers = %d exceeds the worker cap %d or the %d (head, tile) units", K, got, limit, units)
+		}
 		perSlot := 4 * (tile*K + 2*K*hd + 2*tile*hd)
 		t.Logf("K=%-6d tile=%-5d workers=%d  per-slot %.1f MB, total %.1f MB",
 			K, tile, got, float64(perSlot)/(1<<20), float64(perSlot*got)/(1<<20))

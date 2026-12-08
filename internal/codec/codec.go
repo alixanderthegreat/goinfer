@@ -17,11 +17,9 @@ import (
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
 
-// Template is the chat template tk's checkpoint declares: chat.Detect over its chat template, with its vocabulary as the
-// probe for a bare checkpoint. chat.ErrUnknownTemplate means the caller falls back to a raw completion.
-func Template(tk *tokenizer.Tokenizer) (*chat.Template, error) {
-	return chat.Detect(chat.Meta{ChatTemplate: tk.ChatTemplate(), HasToken: tk.Has})
-}
+// Template is the chat template tk's checkpoint declares, with tk prepared for it: chat.DetectFor. chat.ErrUnknownTemplate
+// means the caller falls back to a raw completion. Call it once per tokenizer, at load.
+func Template(tk *tokenizer.Tokenizer) (*chat.Template, error) { return chat.DetectFor(tk) }
 
 // Segments renders system and turns through tm, with the tool declarations when tools is non-empty.
 func Segments(tm *chat.Template, system string, turns []chat.Turn, tools []chat.Tool) []chat.Segment {

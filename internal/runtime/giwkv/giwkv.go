@@ -6,10 +6,10 @@
 // mismatch so a stale or foreign snapshot is skipped, not fatal. Keys and values are written as plain little-endian
 // payloads (the snapshot is an offline artifact, not the hot path).
 //
-// Format v3 (little-endian throughout, written with giwcodec.Writer and read with giwcodec.Reader):
+// Format v4 (little-endian throughout, written with giwcodec.Writer and read with giwcodec.Reader):
 //
 //	magic     [5]byte = "GINFK"
-//	version   uint32 = 3
+//	version   uint32 = 4
 //	id        str      (conversation/model identity, for tooling; not validated)
 //	adapter   str      (the compute-time LoRA adapter the KV was built under; "" = base)
 //	numLayers uint32   \
@@ -28,7 +28,7 @@
 //	                 else {f32 keys; f32 vals}   (KV-shared layers serialize len 0)
 //	crc       uint32   (CRC32-IEEE over every preceding byte)
 //
-// v1 (f32-global-only) and v2 (no adapter field) blobs are rejected by the version guard —
+// Every other version is rejected by the version guard —
 // snapshots are a regenerable cache, so a version bump just triggers a cold prefill.
 package giwkv
 
@@ -44,8 +44,10 @@ import (
 const (
 	// Magic opens every session snapshot.
 	Magic = "GINFK"
-	// Version is the snapshot format version this build writes and reads.
-	Version = 3 // v2: ring windowed persistence × {f32 | int8} payload; v3: + the adapter name
+	// Version is the snapshot format version this build writes and reads. v2: ring windowed persistence × {f32 | int8}
+	// payload; v3: + the adapter name; v4: the same layout, so a snapshot whose keys were computed under the old positions
+	// (Gemma 3 4B and larger, Qwen3 with rope_scaling, a Llama 4 GGUF past 8192 tokens) starts cold.
+	Version = 4
 )
 
 // SnapshotError is returned on any magic/version/geometry/CRC mismatch — distinct so callers can skip a stale or
@@ -272,7 +274,7 @@ func Decode(r *giwcodec.Reader, h Header, newCache func(capHint int) *cpuengine.
 	for l := range numLayers {
 		var err *SnapshotError
 		if rr := ref.Rings[l]; rr != nil {
-			err = decodeRing(r, rr, quant, kvDim)
+			err = decodeRing(r, rr, quant, kvDim, pos)
 		} else {
 			err = decodeGlobal(r, ref, l, quant, pos, kvDim, headDim)
 		}
@@ -288,7 +290,7 @@ func Decode(r *giwcodec.Reader, h Header, newCache func(capHint int) *cpuengine.
 }
 
 // decodeRing restores one ring layer's live window into rr, re-wrapping it into the W physical slots.
-func decodeRing(r *giwcodec.Reader, rr *cpuengine.Ring, quant cpuengine.KVQuant, kvDim int) *SnapshotError {
+func decodeRing(r *giwcodec.Reader, rr *cpuengine.Ring, quant cpuengine.KVQuant, kvDim, pos int) *SnapshotError {
 	rr.Count = int(r.U32())
 	nLive, st := int(r.U32()), int(r.U32())
 	rr.Stride = st
@@ -306,6 +308,12 @@ func decodeRing(r *giwcodec.Reader, rr *cpuengine.Ring, quant cpuengine.KVQuant,
 	// copies slice-panic. rr.HeadDim is model-derived (>0), so nKV is safe.
 	if st != kvDim || rr.Count < 0 || nLive > rr.W || rr.Count < nLive {
 		return &SnapshotError{"inconsistent ring geometry"}
+	}
+	// A written ring holds every position the cache does: the forward writes each ring layer once per token, and TruncateTo
+	// cuts rings and PosN together. Attention takes the ring's count as its key count and sizes its scores by position, so a
+	// count past pos reads out of bounds and a count below it attends over the wrong keys.
+	if rr.Count != pos {
+		return &SnapshotError{fmt.Sprintf("ring count %d for a snapshot of %d positions", rr.Count, pos)}
 	}
 	lo := max(0, rr.Count-rr.W)
 	nRows := rr.Count - lo // copy iterations = payload rows the writer emitted

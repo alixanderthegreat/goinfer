@@ -14,6 +14,7 @@
 //   - ink2_kv_store:      this position's K and V row through the block table (f32, or f16 in the kv16 twin module).
 //   - ink2_attend:        the relative-bias attention over the paged cache, one block per query head.
 //   - ink2_situ_quant:    the experts' SITU activation of a gate and up row, quantized to int8 with one scale.
+//   - ink2_situ_f32:      the same activation left in f32, for native-block down experts.
 //
 // Every float multiply and add is an explicit round-to-nearest intrinsic and none is fused unless it is __fmaf_rn: TestKernelFMALint
 // holds this file to the rule. The CPU reference works in float64, so the tests compare these kernels to it by tolerance, not bits.
@@ -85,14 +86,15 @@ __global__ void ink2_depth_mix(const float* queries, const float* states, float*
     __shared__ float w[128];
     const int q = blockIdx.x;
     const float* qv = queries + (long)q * H;
-    for (int j = 0; j < nStates; j++) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nWarps = blockDim.x >> 5;
+    for (int j = warp; j < nStates; j += nWarps) {
         const float* sv = states + (long)j * H;
         float d = 0.f;
-        for (int i = threadIdx.x; i < H; i += blockDim.x) d = __fmaf_rn(qv[i], sv[i], d);
-        float tot = ink_block_sum(d, red);
-        if (threadIdx.x == 0) w[j] = __fmul_rn(tot, scale);
-        __syncthreads();
+        for (int i = lane; i < H; i += 32) d = __fmaf_rn(qv[i], sv[i], d);
+        d = ink_warp_sum(d);
+        if (lane == 0) w[j] = __fmul_rn(d, scale);
     }
+    __syncthreads();
     if (threadIdx.x == 0) {
         float mx = w[0];
         for (int j = 1; j < nStates; j++) mx = fmaxf(mx, w[j]);
@@ -160,6 +162,313 @@ __global__ void ink2_control(float* x, const float* m, const float* down, const 
     }
 }
 
+
+// control_down: grid = rank, block 256. Computes g[r] = down[r, 0..H-1]·unitRMS(x) + down[r, H..2H-1]·unitRMS(m)
+// in one coalesced pass per row across all SMs, factoring out invX and invM.
+__global__ void ink2_control_down(const float* __restrict__ x, const float* __restrict__ m,
+                                  const float* __restrict__ down, float* __restrict__ g, int H) {
+    __shared__ float red[4][8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const float* dr = down + (long)blockIdx.x * (2 * H);
+    float sx = 0.f, sm = 0.f, dx = 0.f, dm = 0.f;
+    for (int i = tid; i < H; i += 256) {
+        float xi = x[i];
+        float mi = m[i];
+        sx = __fmaf_rn(xi, xi, sx);
+        sm = __fmaf_rn(mi, mi, sm);
+        dx = __fmaf_rn(dr[i], xi, dx);
+        dm = __fmaf_rn(dr[H + i], mi, dm);
+    }
+    sx = ink_warp_sum(sx);
+    sm = ink_warp_sum(sm);
+    dx = ink_warp_sum(dx);
+    dm = ink_warp_sum(dm);
+    if (lane == 0) {
+        red[0][warp] = sx;
+        red[1][warp] = sm;
+        red[2][warp] = dx;
+        red[3][warp] = dm;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float tx = 0.f, tm = 0.f, tdx = 0.f, tdm = 0.f;
+        for (int w = 0; w < 8; w++) {
+            tx = __fadd_rn(tx, red[0][w]);
+            tm = __fadd_rn(tm, red[1][w]);
+            tdx = __fadd_rn(tdx, red[2][w]);
+            tdm = __fadd_rn(tdm, red[3][w]);
+        }
+        float invX = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tx, (float)H), 1e-6f)));
+        float invM = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tm, (float)H), 1e-6f)));
+        g[blockIdx.x] = __fmaf_rn(tdx, invX, __fmul_rn(tdm, invM));
+    }
+}
+
+// control_apply: grid = ceil(H/8), block 256 (one warp per row i of gain[H, rank] and forget[H, rank]).
+// Coalesced across rank for every warp. rank <= 256.
+__global__ void ink2_control_apply(float* __restrict__ x, const float* __restrict__ m,
+                                   const float* __restrict__ gain, const float* __restrict__ forget,
+                                   const float* __restrict__ g, int H, int rank) {
+    __shared__ float sg[256];
+    const int tid = threadIdx.x;
+    if (tid < rank) sg[tid] = g[tid];
+    __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31;
+    const int i = blockIdx.x * 8 + warp;
+    if (i >= H) return;
+    const float* gr = gain + (long)i * rank;
+    const float* fr = forget + (long)i * rank;
+    float gn = 0.f, fg = 0.f;
+    for (int r = lane; r < rank; r += 32) {
+        float gv = sg[r];
+        gn = __fmaf_rn(gr[r], gv, gn);
+        fg = __fmaf_rn(fr[r], gv, fg);
+    }
+    gn = ink_warp_sum(gn);
+    fg = ink_warp_sum(fg);
+    if (lane == 0) {
+        float f = tanhf(fminf(fmaxf(fg, -15.f), 15.f));
+        float a = tanhf(fminf(fmaxf(gn, -15.f), 15.f));
+        x[i] = __fmaf_rn(a, m[i], __fmul_rn(__fsub_rn(1.f, f), x[i]));
+    }
+}
+
+
+// control_down3: grid = (rank, 3), block 256. Batched twin of ink2_control_down for the 3 attention inputs.
+__global__ void ink2_control_down3(const float* __restrict__ in3, const float* __restrict__ msgs3,
+                                   const float* __restrict__ down0, const float* __restrict__ down1, const float* __restrict__ down2,
+                                   float* __restrict__ g3, int H, int rank) {
+    __shared__ float red[4][8];
+    const int j = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const float* x = in3 + (long)j * H;
+    const float* m = msgs3 + (long)j * H;
+    const float* down = (j == 0) ? down0 : ((j == 1) ? down1 : down2);
+    const float* dr = down + (long)blockIdx.x * (2 * H);
+    float sx = 0.f, sm = 0.f, dx = 0.f, dm = 0.f;
+    for (int i = tid; i < H; i += 256) {
+        float xi = x[i];
+        float mi = m[i];
+        sx = __fmaf_rn(xi, xi, sx);
+        sm = __fmaf_rn(mi, mi, sm);
+        dx = __fmaf_rn(dr[i], xi, dx);
+        dm = __fmaf_rn(dr[H + i], mi, dm);
+    }
+    sx = ink_warp_sum(sx);
+    sm = ink_warp_sum(sm);
+    dx = ink_warp_sum(dx);
+    dm = ink_warp_sum(dm);
+    if (lane == 0) {
+        red[0][warp] = sx;
+        red[1][warp] = sm;
+        red[2][warp] = dx;
+        red[3][warp] = dm;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float tx = 0.f, tm = 0.f, tdx = 0.f, tdm = 0.f;
+        for (int w = 0; w < 8; w++) {
+            tx = __fadd_rn(tx, red[0][w]);
+            tm = __fadd_rn(tm, red[1][w]);
+            tdx = __fadd_rn(tdx, red[2][w]);
+            tdm = __fadd_rn(tdm, red[3][w]);
+        }
+        float invX = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tx, (float)H), 1e-6f)));
+        float invM = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tm, (float)H), 1e-6f)));
+        g3[(long)j * rank + blockIdx.x] = __fmaf_rn(tdx, invX, __fmul_rn(tdm, invM));
+    }
+}
+
+// control_apply3: grid = (ceil(H/8), 3), block 256. Batched twin of ink2_control_apply for the 3 attention inputs.
+__global__ void ink2_control_apply3(float* __restrict__ in3, const float* __restrict__ msgs3,
+                                    const float* __restrict__ gain0, const float* __restrict__ gain1, const float* __restrict__ gain2,
+                                    const float* __restrict__ forget0, const float* __restrict__ forget1, const float* __restrict__ forget2,
+                                    const float* __restrict__ g3, int H, int rank) {
+    __shared__ float sg[256];
+    const int j = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (tid < rank) sg[tid] = g3[(long)j * rank + tid];
+    __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31;
+    const int i = blockIdx.x * 8 + warp;
+    if (i >= H) return;
+    float* x = in3 + (long)j * H;
+    const float* m = msgs3 + (long)j * H;
+    const float* gain = (j == 0) ? gain0 : ((j == 1) ? gain1 : gain2);
+    const float* forget = (j == 0) ? forget0 : ((j == 1) ? forget1 : forget2);
+    const float* gr = gain + (long)i * rank;
+    const float* fr = forget + (long)i * rank;
+    float gn = 0.f, fg = 0.f;
+    for (int r = lane; r < rank; r += 32) {
+        float gv = sg[r];
+        gn = __fmaf_rn(gr[r], gv, gn);
+        fg = __fmaf_rn(fr[r], gv, fg);
+    }
+    gn = ink_warp_sum(gn);
+    fg = ink_warp_sum(fg);
+    if (lane == 0) {
+        float f = tanhf(fminf(fmaxf(fg, -15.f), 15.f));
+        float a = tanhf(fminf(fmaxf(gn, -15.f), 15.f));
+        x[i] = __fmaf_rn(a, m[i], __fmul_rn(__fsub_rn(1.f, f), x[i]));
+    }
+}
+
+// ink2_clip_q_rel: grid = 2*nH, block 32. Blocks 0..nH-1 run clip_scale on q, blocks nH..2*nH-1 on rel.
+__global__ void ink2_clip_q_rel(float* __restrict__ q, const float* __restrict__ qClip, int hd, float qkThr,
+                                float* __restrict__ rel, const float* __restrict__ relClip, int dRel, float relThr,
+                                int nH, int applyTau, int pos, float logFloor, float logAlpha) {
+    const int lane = threadIdx.x;
+    const bool isRel = (int)blockIdx.x >= nH;
+    const int h = isRel ? ((int)blockIdx.x - nH) : (int)blockIdx.x;
+    const int d = isRel ? dRel : hd;
+    float* row = (isRel ? rel : q) + (long)h * d;
+    const float* sc = (isRel ? relClip : qClip) + (long)h * d;
+    const float thr = isRel ? relThr : qkThr;
+    float ss = 0.f;
+    for (int i = lane; i < d; i += 32) {
+        float v = __fmul_rn(row[i], sc[i]);
+        row[i] = v;
+        ss = __fmaf_rn(v, v, ss);
+    }
+    ss = ink_warp_sum(ss);
+    float f = __fdiv_rn(thr, __fadd_rn(__fsqrt_rn(ss), 1e-6f));
+    float mul = f < 1.f ? f : 1.f;
+    if (applyTau != 0) {
+        float r = __fdiv_rn((float)(pos + 1), logFloor);
+        if (r >= 1.f) mul = __fmul_rn(mul, __fadd_rn(1.f, __fmul_rn(logAlpha, logf(r))));
+    }
+    if (mul != 1.f) {
+        for (int i = lane; i < d; i += 32) row[i] = __fmul_rn(row[i], mul);
+    }
+}
+
+// ink2_attn_post: grid = 1, block 256. Fuses conv_step(res) + optional add2(res, x) + unit_rms_rows(res -> stateOut).
+__global__ void ink2_attn_post(float* __restrict__ res, const float* __restrict__ x,
+                               const float* __restrict__ taps, float* __restrict__ win,
+                               float* __restrict__ stateOut, int H, int convK, float invDiv, int addX) {
+    __shared__ float red[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    float ss = 0.f;
+    for (int c = tid; c < H; c += 256) {
+        float in_c = res[c];
+        float s = __fmul_rn(taps[c * convK + (convK - 1)], in_c);
+        for (int lag = 1; lag < convK; lag++) {
+            float p = win[(convK - 1 - lag) * H + c];
+            s = __fmaf_rn(taps[c * convK + (convK - 1 - lag)], p, s);
+        }
+        if (convK > 1) {
+            for (int r = 0; r + 1 < convK - 1; r++) win[r * H + c] = win[(r + 1) * H + c];
+            win[(convK - 2) * H + c] = in_c;
+        }
+        float v = __fmul_rn(__fadd_rn(s, in_c), invDiv);
+        if (addX != 0) v = __fadd_rn(v, x[c]);
+        res[c] = v;
+        ss = __fmaf_rn(v, v, ss);
+    }
+    ss = ink_warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.f;
+        for (int w = 0; w < 8; w++) tot = __fadd_rn(tot, red[w]);
+        red[0] = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tot, (float)H), 1e-6f)));
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int c = tid; c < H; c += 256) {
+        stateOut[c] = __fmul_rn(res[c], inv);
+    }
+}
+
+// ink2_route: grid = 1, block 128. Parallel sigmoid + bias-selected top-k + normalized moeScale weights for nE <= 256.
+// Tie-breaks by lowest expert index, matching moe_route.
+__global__ void ink2_route(const float* __restrict__ logits, const float* __restrict__ bias,
+                           unsigned int* __restrict__ outIdx, float* __restrict__ outWgt,
+                           int nE, int topK, float moeScale) {
+    __shared__ float sig[256];
+    __shared__ float sel[256];
+    __shared__ float wMax[4];
+    __shared__ int wIdx[4];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    for (int e = tid; e < nE; e += 128) {
+        float sv = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-logits[e])));
+        sig[e] = sv;
+        sel[e] = __fadd_rn(sv, bias[e]);
+    }
+    __syncthreads();
+    float wsum = 0.f;
+    for (int k = 0; k < topK; k++) {
+        float bestV = -3.402823466e38f;
+        int bestI = nE;
+        for (int e = tid; e < nE; e += 128) {
+            float v = sel[e];
+            if (v > bestV || (v == bestV && e < bestI)) {
+                bestV = v;
+                bestI = e;
+            }
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bestV, o);
+            int oi = __shfl_xor_sync(0xffffffffu, bestI, o);
+            if (ov > bestV || (ov == bestV && oi < bestI)) {
+                bestV = ov;
+                bestI = oi;
+            }
+        }
+        if (lane == 0) {
+            wMax[warp] = bestV;
+            wIdx[warp] = bestI;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = wMax[0];
+            int bi = wIdx[0];
+            for (int w = 1; w < 4; w++) {
+                if (wMax[w] > bv || (wMax[w] == bv && wIdx[w] < bi)) {
+                    bv = wMax[w];
+                    bi = wIdx[w];
+                }
+            }
+            outIdx[k] = (unsigned int)bi;
+            float wv = sig[bi];
+            outWgt[k] = wv;
+            wsum = __fadd_rn(wsum, wv);
+            sel[bi] = -3.402823466e38f;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float inv = wsum > 0.f ? __fdiv_rn(moeScale, wsum) : moeScale;
+        for (int k = 0; k < topK; k++) outWgt[k] = __fmul_rn(outWgt[k], inv);
+    }
+}
+
+// ink2_wsum_conv_add: grid = ceil(H/256), block 256. Fuses ink2_wsum + conv_step(ff) + add2(x = res + ff).
+__global__ void ink2_wsum_conv_add(const float* __restrict__ moeDown, const float* __restrict__ res,
+                                   const float* __restrict__ taps, float* __restrict__ win,
+                                   float* __restrict__ xOut, int H, int topK, int convK, float invDiv) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= H) return;
+    float in_c = 0.f;
+    for (int j = 0; j < topK; j++) in_c = __fadd_rn(in_c, moeDown[(long)j * H + c]);
+    float s = __fmul_rn(taps[c * convK + (convK - 1)], in_c);
+    for (int lag = 1; lag < convK; lag++) {
+        float p = win[(convK - 1 - lag) * H + c];
+        s = __fmaf_rn(taps[c * convK + (convK - 1 - lag)], p, s);
+    }
+    if (convK > 1) {
+        for (int r = 0; r + 1 < convK - 1; r++) win[r * H + c] = win[(r + 1) * H + c];
+        win[(convK - 2) * H + c] = in_c;
+    }
+    float ff = __fmul_rn(__fadd_rn(s, in_c), invDiv);
+    xOut[c] = __fadd_rn(res[c], ff);
+}
+
 // clip_scale: grid = rows, block 32 (one warp a row). x *= scale when hasScale; then the row is scaled down to an L2 norm of thr;
 // then with applyTau the log position scale 1 + alpha ln((pos+1)/floor) when (pos+1)/floor >= 1.
 __global__ void ink2_clip_scale(float* x, const float* scale, int d, int hasScale, float thr, int applyTau, int pos, float logFloor, float logAlpha) {
@@ -217,6 +526,79 @@ __global__ void ink2_kv_store(const float* k, const float* v, KV_T* kc, KV_T* vc
     long row = KV_ROW(kvt, pos);
     KV_ST(kc + row * kvDim + i, k[i]);
     KV_ST(vc + row * kvDim + i, v[i]);
+}
+
+
+// ink2_kv_conv_norm_store: grid = nKV, block 128 (one block per KV head, hd <= 512).
+// Fuses conv_step(k) + clip_scale(k, no scale/tau) + conv_step(v) + unit_rms(v) + kv_store(k, v).
+__global__ void ink2_kv_conv_norm_store(float* __restrict__ k, float* __restrict__ v,
+                                        const float* __restrict__ kConv, const float* __restrict__ vConv,
+                                        const float* __restrict__ dk, const float* __restrict__ dv,
+                                        float* __restrict__ kWin, float* __restrict__ vWin,
+                                        KV_T* __restrict__ kc, KV_T* __restrict__ vc,
+                                        const int* __restrict__ kvt,
+                                        int kvDim, int hd, int convK, int hasDyn,
+                                        float invKVDiv, float qkClip, float eps, int pos) {
+    __shared__ float redK[128];
+    __shared__ float redV[128];
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int base = h * hd;
+    const int hBase = h * convK;
+    float kv_local[4];
+    float vv_local[4];
+    float sk = 0.f, sv = 0.f;
+    for (int slot = 0; slot < 4; slot++) {
+        int d = tid + slot * 128;
+        if (d >= hd) break;
+        int c = base + d;
+        float in_k = k[c];
+        float acc_k = __fmul_rn(kConv[c * convK + (convK - 1)], in_k);
+        if (hasDyn != 0) acc_k = __fmaf_rn(dk[hBase], in_k, acc_k);
+        for (int lag = 1; lag < convK; lag++) {
+            float p = kWin[(convK - 1 - lag) * kvDim + c];
+            acc_k = __fmaf_rn(kConv[c * convK + (convK - 1 - lag)], p, acc_k);
+            if (hasDyn != 0) acc_k = __fmaf_rn(dk[hBase + lag], p, acc_k);
+        }
+        if (convK > 1) {
+            for (int r = 0; r + 1 < convK - 1; r++) kWin[r * kvDim + c] = kWin[(r + 1) * kvDim + c];
+            kWin[(convK - 2) * kvDim + c] = in_k;
+        }
+        float ok = __fmul_rn(__fadd_rn(acc_k, in_k), invKVDiv);
+        kv_local[slot] = ok;
+        sk = __fmaf_rn(ok, ok, sk);
+
+        float in_v = v[c];
+        float acc_v = __fmul_rn(vConv[c * convK + (convK - 1)], in_v);
+        if (hasDyn != 0) acc_v = __fmaf_rn(dv[hBase], in_v, acc_v);
+        for (int lag = 1; lag < convK; lag++) {
+            float p = vWin[(convK - 1 - lag) * kvDim + c];
+            acc_v = __fmaf_rn(vConv[c * convK + (convK - 1 - lag)], p, acc_v);
+            if (hasDyn != 0) acc_v = __fmaf_rn(dv[hBase + lag], p, acc_v);
+        }
+        if (convK > 1) {
+            for (int r = 0; r + 1 < convK - 1; r++) vWin[r * kvDim + c] = vWin[(r + 1) * kvDim + c];
+            vWin[(convK - 2) * kvDim + c] = in_v;
+        }
+        float ov = __fmul_rn(__fadd_rn(acc_v, in_v), invKVDiv);
+        vv_local[slot] = ov;
+        sv = __fmaf_rn(ov, ov, sv);
+    }
+    float totK = ink_block_sum(sk, redK);
+    float totV = ink_block_sum(sv, redV);
+    float fk = __fdiv_rn(qkClip, __fadd_rn(__fsqrt_rn(totK), 1e-6f));
+    float mulK = fk < 1.f ? fk : 1.f;
+    float invV = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(totV, (float)hd), eps)));
+    long row = KV_ROW(kvt, pos);
+    for (int slot = 0; slot < 4; slot++) {
+        int d = tid + slot * 128;
+        if (d >= hd) break;
+        int c = base + d;
+        float ok = mulK != 1.f ? __fmul_rn(kv_local[slot], mulK) : kv_local[slot];
+        float ov = __fmul_rn(vv_local[slot], invV);
+        KV_ST(kc + row * kvDim + c, ok);
+        KV_ST(vc + row * kvDim + c, ov);
+    }
 }
 
 // attend: grid = nH, block 128. The logit of key s is scale·q·k + rel[h]·relBias[pos-s] inside the extent; sinks[h] is one more logit
@@ -327,6 +709,32 @@ __global__ void ink2_situ_quant(const float* g, const float* u, signed char* dq,
         float x = roundf(__fmul_rn(ink_situ(g[i], u[i], betaG, betaU), inv));
         dq[i] = (signed char)(int)fminf(127.f, fmaxf(-127.f, x));
     }
+}
+
+// ink2_situ_f32: dst[i] = SITU(g[i], u[i]) in f32, the down projection's activation when its experts are native GGUF blocks
+// (native_moe.cu reads f32). dst may be g: each element reads its own g[i] and u[i] before writing.
+__global__ void ink2_situ_f32(const float* g, const float* u, float* dst, int I, float betaG, float betaU) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < I) dst[i] = ink_situ(g[i], u[i], betaG, betaU);
+}
+
+
+// ink2_situ_f32_batch: grid = (ceil(I/256), topK), block 256. Reads gate||up at src + j*(2*I) and writes SITU to dst + j*I.
+__global__ void ink2_situ_f32_batch(const float* __restrict__ src, float* __restrict__ dst, int I, float betaG, float betaU, unsigned int rankPack) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= I) return;
+    int j = (int)((rankPack >> (4 * blockIdx.y)) & 15u);
+    const float* g = src + (long)j * (2 * I);
+    dst[(long)j * I + i] = ink_situ(g[i], g[I + i], betaG, betaU);
+}
+
+// ink2_wsum: grid = ceil(H/256), block 256. dst[i] = sum_{j=0..topK-1} src[j*H + i] in exact j order.
+__global__ void ink2_wsum(const float* __restrict__ src, float* __restrict__ dst, int H, int topK) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= H) return;
+    float acc = 0.f;
+    for (int j = 0; j < topK; j++) acc = __fadd_rn(acc, src[(long)j * H + i]);
+    dst[i] = acc;
 }
 
 // ink2_w8a8_moe: indexed stacked-expert W8A8 GEMV (rowsPerExpert rows per expert, 4 int8/word, per-row f32 scale).
