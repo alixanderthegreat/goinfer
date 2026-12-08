@@ -237,8 +237,8 @@ func TestServe_qwen4PagedTableLoadsDirect(t *testing.T) {
 	}
 }
 
-// A chat request with tools, as an agent client sends it (two of them: serve forces the call of a lone tool, and with it
-// turns thinking off, for every family), through the real handlers on the tiny Qwen4-MoE model: the
+// A chat request with tools, as an agent client sends it (two of them; one is TestServe_qwen4LoneToolKeepsThinking's), through
+// the real handlers on the tiny Qwen4-MoE model: the
 // prompt is the Qwen4 protocol's (the effort line, the tool declarations, the open think block), the reply's reasoning
 // is split from its answer, and a reply in the protocol's XML call form comes back as OpenAI tool_calls with the
 // arguments typed by the declared schema, streamed and not; the tool result goes back as a "tool" turn.

@@ -142,9 +142,9 @@ func TestHarmony_conversationMatchesHF(t *testing.T) {
 	}
 }
 
-// WithReasoningEffort acts on gpt-oss's template and on nothing else, and only for the three values its template takes — so a client
-// that sends a bare reasoning_effort to every endpoint (dsh does) moves no other model's prompt, and a value gpt-oss does not know
-// is ignored rather than written into the system block.
+// WithReasoningEffort acts on gpt-oss's template and on nothing else here, only for the three values its template takes and xhigh,
+// which is its highest level, high — so a client that sends a bare reasoning_effort to every endpoint (dsh does) moves no other
+// model's prompt, and a value gpt-oss does not know is ignored rather than written into the system block.
 func TestWithReasoningEffort(t *testing.T) {
 	defer func() { timeNow = time.Now }()
 	timeNow = func() time.Time { return time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC) }
@@ -154,25 +154,28 @@ func TestWithReasoningEffort(t *testing.T) {
 	if !strings.Contains(base, "Reasoning: medium\n\n") {
 		t.Fatal("setup: the default effort is medium")
 	}
-	for in, want := range map[string]string{"low": "low", "HIGH": "high", " Medium ": "medium"} {
+	for in, want := range map[string]string{"low": "low", "HIGH": "high", " Medium ": "medium", "xhigh": "high", "XHigh": "high"} {
 		got := Harmony().WithReasoningEffort(in).Render("", turns)
 		if got != strings.Replace(base, "Reasoning: medium", "Reasoning: "+want, 1) {
 			t.Errorf("effort %q: rendered %q", in, got)
 		}
 	}
-	for _, in := range []string{"", "none", "minimal", "xhigh", "ultra", "low\n\n# injected"} {
+	for _, in := range []string{"", "none", "minimal", "max", "ultra", "low\n\n# injected"} {
 		if got := Harmony().WithReasoningEffort(in); got.Render("", turns) != base {
 			t.Errorf("effort %q must be ignored, but the prompt changed", in)
 		}
 	}
 	// Every other family, and the nil template, are returned as they are.
 	for _, tm := range []*Template{ChatML(), Gemma4(), Llama3(), nil} {
-		if tm.WithReasoningEffort("high") != tm {
+		if tm.WithReasoningEffort("high") != tm || tm.WithReasoningEffort("xhigh") != tm {
 			t.Errorf("%v: WithReasoningEffort must be a no-op for a template with no such knob", nameOf(tm))
 		}
 	}
 	if e, ok := NormalizeReasoningEffort("Low "); !ok || e != "low" {
 		t.Errorf("NormalizeReasoningEffort(\"Low \") = %q, %v", e, ok)
+	}
+	if e, ok := NormalizeReasoningEffort(" XHIGH"); !ok || e != "xhigh" {
+		t.Errorf("NormalizeReasoningEffort(\" XHIGH\") = %q, %v", e, ok)
 	}
 }
 

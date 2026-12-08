@@ -77,7 +77,7 @@ func TestForcedTool_acceptsTheResponsesToolChoiceShape(t *testing.T) {
 		`{"type":"function","function":{"name":"b"}}`, // Chat Completions
 		`{"type":"function","name":"b"}`,              // Responses
 	} {
-		got := forcedTool(json.RawMessage(tc), tools, false)
+		got := forcedTool(json.RawMessage(tc), tools, false, false)
 		if got == nil || got.Name != "b" {
 			t.Errorf("tool_choice %s: forced %+v, want b", tc, got)
 		}

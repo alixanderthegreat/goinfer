@@ -295,10 +295,7 @@ func (s *server) respondTools(w http.ResponseWriter, r *http.Request, lm *loaded
 		writeErr(w, http.StatusBadRequest, terr.Error())
 		return
 	}
-	tm := lm.templateFor(ts)
-	if toolsConstrainedFromStart(forcedTool(req.ToolChoice, tools, endsWithToolResult(turns)), toolChoiceMode(req.ToolChoice) == "function", openAIUnionMode(req.ToolChoice), tools) {
-		tm = lm.constrainedTemplate(ts)
-	}
+	tm, tc := lm.openAIToolTurn(ts, req.ToolChoice, tools, turns)
 	ids, idsOut, err := lm.encodePrompt(tm, system, turns, tools, s.idsCheckFor(lm, r, carriers))
 	if err != nil {
 		writeServerErr(w, "encode: "+err.Error())
@@ -311,9 +308,7 @@ func (s *server) respondTools(w http.ResponseWriter, r *http.Request, lm *loaded
 		return
 	}
 	gr.id = id
-	forced := forcedTool(req.ToolChoice, tools, endsWithToolResult(turns))
-	namedForce := toolChoiceMode(req.ToolChoice) == "function"
-	if cerr := constrainForcedTool(lm, &gr, forced, namedForce, openAIUnionMode(req.ToolChoice), tools); cerr != nil {
+	if cerr := constrainForcedTool(lm, &gr, tc.forced, tc.named, tc.union, tools); cerr != nil {
 		writeErr(w, http.StatusBadRequest, cerr.Error())
 		return
 	}
