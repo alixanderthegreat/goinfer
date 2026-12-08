@@ -2235,3 +2235,95 @@ func TestQwen4ExpertSlots_matchLoop(t *testing.T) {
 		})
 	}
 }
+
+// TestQwen4IdxScoresRow_matchesTiles scores one decoded row's blocks with qsa_idx_scores_row and with qsa_idx_scores' tiles, at block
+// counts inside one CTA, at its edge and past it, and requires every score to be the same bits (goinfer #138).
+func TestQwen4IdxScoresRow_matchesTiles(t *testing.T) {
+	if err := gc.Init(); err != nil {
+		t.Skipf("cuInit failed (no driver): %v", err)
+	}
+	src := "../../decoder/testdata/qwen4-moe-tiny"
+	if _, err := os.Stat(src + "/model.safetensors"); err != nil {
+		t.Skipf("no qwen4_moe fixture at %s: %v", src, err)
+	}
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS(src)); err != nil {
+		t.Fatal(err)
+	}
+	m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	r, ok := m.ResidentForwardForTest().(*cudaResident)
+	if !ok || r.q4 == nil {
+		t.Fatalf("the fixture did not go resident as Qwen4-MoE: %s", m.ResidentDecline())
+	}
+	if r.q4.pIdxScoresRow == (Pipeline{}) {
+		t.Fatal("qsa_idx_scores_row did not load")
+	}
+	rng := rand.New(rand.NewPCG(138, 1))
+	// The fixture's indexer, and the 35B's (4 heads of 128).
+	for _, g := range []struct{ heads, dim int }{{r.q4.p.idxNH, r.q4.p.idxHD}, {4, 128}} {
+		for _, nBlk := range []int{1, 37, 255, 256, 257, 1000} {
+			t.Run(fmt.Sprintf("%dx%d/%d", g.heads, g.dim, nBlk), func(t *testing.T) {
+				saved := r.q4.p
+				defer func() { r.q4.p = saved }()
+				r.q4.p.idxNH, r.q4.p.idxHD = g.heads, g.dim
+				cr := r.q4.p.cr
+				pos := nBlk*cr + rng.IntN(cr) // a row whose complete blocks number nBlk
+				if (pos+1)/cr != nBlk {
+					pos = nBlk*cr - 1
+				}
+				if (pos+1)/cr != nBlk {
+					t.Fatalf("position %d has %d complete blocks, not %d", pos, (pos+1)/cr, nBlk)
+				}
+				qv, kv := make([]float32, g.heads*g.dim), make([]float32, nBlk*g.dim)
+				for i := range qv {
+					qv[i] = float32(rng.NormFloat64())
+				}
+				for i := range kv {
+					kv[i] = float32(rng.NormFloat64())
+				}
+				rowS, tileS := make([]float32, nBlk), make([]float32, nBlk)
+				err := r.do(func() error {
+					defer r.onLine(mem.LineTest)()
+					qb, kb := r.up32(qv), r.up32(kv)
+					dRow, dTile := wbuf[float32](r, nBlk), wbuf[float32](r, nBlk)
+					if e := r.qwen4IdxScores(qb, kb, pos, 1, nBlk, nBlk, dRow); e != nil {
+						return e
+					}
+					row := r.q4.pIdxScoresRow
+					r.q4.pIdxScoresRow = Pipeline{} // the tiles
+					e := r.qwen4IdxScores(qb, kb, pos, 1, nBlk, nBlk, dTile)
+					r.q4.pIdxScoresRow = row
+					if e != nil {
+						return e
+					}
+					if e := r.stream.Sync(); e != nil {
+						return e
+					}
+					if e := gpu.Download(dRow, rowS); e != nil {
+						return e
+					}
+					return gpu.Download(dTile, tileS)
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				nonzero := 0
+				for b := range nBlk {
+					if math.Float32bits(rowS[b]) != math.Float32bits(tileS[b]) {
+						t.Fatalf("block %d: qsa_idx_scores_row %v, qsa_idx_scores %v", b, rowS[b], tileS[b])
+					}
+					if tileS[b] != 0 {
+						nonzero++
+					}
+				}
+				if nonzero == 0 {
+					t.Fatal("every score is zero: the comparison would pass on nothing")
+				}
+			})
+		}
+	}
+}
