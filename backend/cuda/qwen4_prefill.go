@@ -5,6 +5,7 @@ package cuda
 import (
 	"fmt"
 	"slices"
+	"time"
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/launchgeom"
@@ -595,10 +596,13 @@ func (p *prefillPass) qwen4PLERows(pw *qwen4PLE) error {
 	q := r.q4
 	pp, H := q.p, p.hidden
 	hcH, E := pp.hc*H, pp.pleEmbed
-	for m := range M {
-		if e := qwen4NgramRows(b.pleHost[m*E:(m+1)*E], q.ids, p.startPos+m, pp, pw.w); e != nil {
-			return e
-		}
+	t := time.Now()
+	if e := qwen4GatherRows(b.pleHost, q.ids, p.startPos, M, pp, pw.w, q.ngram.serial); e != nil {
+		return e
+	}
+	q.ngram.gathered.Store(int64(p.startPos + M))
+	if r.prof != nil {
+		r.prof.ngram += time.Since(t)
 	}
 	if e := gpu.UploadPageableAsync(r.stream, b.pleEmb, b.pleHost); e != nil {
 		return e
