@@ -67,8 +67,7 @@ func warnPrefillDeclined(n int, err error) {
 // decode: plausible, wrong, HTTP 200. This mirrors the CPU rule: the canBatchN caller in forwardn.go declines batched prefill
 // whenever cache.lora != nil, because compute-time LoRA is wired only into the sequential forward.
 func (m *Model) residentPrefillSeed(ctx context.Context, prompt []int, from int, hasAdapter bool) ([]float32, error) {
-	logits, _, err := m.residentPrefillSeedMarked(ctx, prompt, from, hasAdapter, nil)
-	return logits, err
+	return m.residentPrefillRetrying(ctx, prompt, from, hasAdapter, nil, nil)
 }
 
 // prefillSeedFrom is where a prefill seed of prompt starts: from, or 0 when from is outside the prompt (the seed token, whose logits
@@ -94,23 +93,22 @@ func cutMarks(mk *prefillMark) []*prefillMark {
 	return out
 }
 
-// residentPrefillSeedMarked is residentPrefillSeed that, given a mark, has a resident that can (PrefillMarkedAvailable) call it back between two
-// passes of the batched prefill, at the mark's position: the prefix snapshot of a prompt whose tail after the stable section is long (kvsnap.go).
-// A resident that cannot, a prefill that does not reach the position at a pass boundary, or one that falls to the sequential loop, calls nothing.
-//
-// A prefill that continues from reused rows and fails is run again over the whole prompt, and cold reports that it was: the reused rows
-// (a slot's own, a copy, a restored snapshot) may be what it could not continue from, and a turn must not end with no answer while a cold
-// prefill can give one (prefillRetriesCold). Only the cold run's error is returned.
-func (m *Model) residentPrefillSeedMarked(ctx context.Context, prompt []int, from int, hasAdapter bool, mk *prefillMark) (logits []float32, cold bool, err error) {
-	logits, err = m.residentPrefillPass(ctx, prompt, from, hasAdapter, mk)
+// residentPrefillRetrying is residentPrefillSeedMarked run again over the whole prompt when it continued from reused rows (the slot's own,
+// a copy, a restored snapshot) and failed for a reason a cold run does not share (prefillRetriesCold): those rows may be what it could
+// not continue from, and a turn must not end with no answer while a cold prefill can give one. The retry drops the snapshots that could
+// restore the same prefix (Host.ColdRetry) and, given acq, records that nothing was reused. Only the cold run's error is returned.
+func (m *Model) residentPrefillRetrying(ctx context.Context, prompt []int, from int, hasAdapter bool, mk *prefillMark, acq *kvAcquired) ([]float32, error) {
+	logits, err := m.residentPrefillSeedMarked(ctx, prompt, from, hasAdapter, mk)
 	if !prefillRetriesCold(prompt, from, err) {
-		return logits, false, err
+		return logits, err
 	}
 	dropped := m.resHost().ColdRetry(prompt, from, kvScopeOf(ctx))
 	logs.Warnf("goinfer: a %d-token prompt's prefill from reused position %d failed, so it is prefilled from position 0 (%d held snapshot(s) "+
 		"it could have restored dropped): %v", len(prompt), from, dropped, err)
-	logits, err = m.residentPrefillPass(ctx, prompt, 0, hasAdapter, mk)
-	return logits, true, err
+	if acq != nil {
+		acq.Reuse, acq.SnapRows, acq.Shared = 0, 0, 0
+	}
+	return m.residentPrefillSeedMarked(ctx, prompt, 0, hasAdapter, mk)
 }
 
 // prefillRetriesCold reports whether a prefill of prompt from position from that ended in err is run again from position 0: it continued
@@ -123,13 +121,15 @@ func prefillRetriesCold(prompt []int, from int, err error) bool {
 	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrKVPoolFull)
 }
 
-// residentPrefillPass is residentPrefillSeedMarked's one attempt from from.
-func (m *Model) residentPrefillPass(ctx context.Context, prompt []int, from int, hasAdapter bool, mk *prefillMark) ([]float32, error) {
+// residentPrefillSeedMarked is residentPrefillSeed that, given a mark, has a resident that can (PrefillMarkedAvailable) call it back between two
+// passes of the batched prefill, at the mark's position: the prefix snapshot of a prompt whose tail after the stable section is long (kvsnap.go).
+// A resident that cannot, a prefill that does not reach the position at a pass boundary, or one that falls to the sequential loop, calls nothing.
+func (m *Model) residentPrefillSeedMarked(ctx context.Context, prompt []int, from int, hasAdapter bool, mk *prefillMark) ([]float32, error) {
 	from = m.prefillSeedFrom(prompt, from)
 	for _, c := range cutMarks(mk) {
 		// A cut: prefill up to the point as a prompt of its own length, call the mark, and go on from it. Its rows are written between passes,
 		// which is where a recurrent state exists.
-		if _, err := m.residentPrefillPass(ctx, prompt[:c.Q], from, hasAdapter, nil); err != nil {
+		if _, err := m.residentPrefillSeedMarked(ctx, prompt[:c.Q], from, hasAdapter, nil); err != nil {
 			return nil, err
 		}
 		c.At(c.Q)
