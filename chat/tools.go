@@ -50,9 +50,9 @@ func declaresQwen35XMLTools(tmpl string, r *Reasoning) bool {
 	return toolwire.DeclaresQwen35XML(tmpl, r.Hist)
 }
 
-// WithToolFormat returns a copy of t that renders tools in format f.
+// WithToolFormat returns a copy of t that renders tools in format f. Qwen4 has one tool form, its own, and ignores f.
 func (t *Template) WithToolFormat(f ToolFormat) *Template {
-	if t == nil || !t.nativeTools || t.toolFormat == f {
+	if t == nil || !t.nativeTools || t.toolFormat == f || t.name == "qwen4" {
 		return t
 	}
 	c := *t
@@ -123,6 +123,8 @@ func (t *Template) RenderToolsSegments(system string, turns []Turn, tools []Tool
 		return t.renderFlintTools(system, turns, tools)
 	case "inkling2":
 		return t.inkling2Segments(system, turns, tools)
+	case "qwen4":
+		return t.qwen4Segments(system, turns, tools)
 	}
 	return t.RenderSegments(system, turns)
 }
@@ -134,7 +136,7 @@ func (t *Template) renderFlintTools(system string, turns []Turn, tools []Tool) [
 // SupportsTools reports whether this family has a tool-calling template.
 func (t *Template) SupportsTools() bool {
 	switch t.name {
-	case "chatml", "mellum2", "mistral", "llama3", "gemma4", "harmony", "flint", "inkling2":
+	case "chatml", "mellum2", "mistral", "llama3", "gemma4", "harmony", "flint", "inkling2", "qwen4":
 		return true
 	}
 	return false
@@ -166,7 +168,7 @@ func (t *Template) ToolCallWrapper() (prefix, suffix, argsKey string, array, ok 
 // ParseToolCalls extracts structured tool calls and leading prose from the model's reply.
 func (t *Template) ParseToolCalls(out string) ([]ToolCall, string) {
 	switch t.name {
-	case "chatml", "mellum2":
+	case "chatml", "mellum2", "qwen4":
 		calls, lead := toolwire.ParseChatML(out, nil)
 		return fromCoreCalls(calls), lead
 	case "mistral":
@@ -194,7 +196,7 @@ func (t *Template) ParseToolCallsFor(out string, tools []Tool) ([]ToolCall, stri
 	var calls []ToolCall
 	var lead string
 	switch {
-	case t != nil && (t.name == "chatml" || t.name == "mellum2"):
+	case t != nil && (t.name == "chatml" || t.name == "mellum2" || t.name == "qwen4"):
 		cs, l := toolwire.ParseChatML(out, coreTools)
 		calls, lead = fromCoreCalls(cs), l
 	case t != nil && t.name == "flint":
@@ -229,7 +231,7 @@ func (t *Template) AcceptsBareToolCall() bool {
 // ToolCallOpener reports the literal bounding the prose lead and whether prose may be streamed incrementally.
 func (t *Template) ToolCallOpener() (string, bool) {
 	switch t.name {
-	case "chatml", "mellum2", "flint":
+	case "chatml", "mellum2", "flint", "qwen4":
 		return "<tool_call>", true
 	case "gemma4":
 		return "<|tool_call>", true

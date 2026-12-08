@@ -72,6 +72,19 @@ func NewFlintSpec() *Spec {
 	}
 }
 
+// NewQwen4Spec returns Qwen4's <think>...</think> reasoning spec: on unless the effort is "off", and a generation prompt
+// that ends inside the open block. Its effort and history are rendered by the family's own renderer, not by Suffix.
+func NewQwen4Spec() *Spec {
+	return &Spec{
+		OpenText:    "<think>",
+		CloseText:   "</think>",
+		OpenTok:     "<think>",
+		CloseTok:    "</think>",
+		DefaultIsOn: true,
+		OnOpens:     true,
+	}
+}
+
 func special(s string) tokenizer.Segment { return tokenizer.Segment{Text: s, Special: true} }
 func plain(s string) tokenizer.Segment   { return tokenizer.Segment{Text: s} }
 

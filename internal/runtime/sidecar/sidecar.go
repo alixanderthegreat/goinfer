@@ -644,6 +644,14 @@ func sourceFiles(ops Ops, src string) ([]string, error) {
 	return out, nil
 }
 
+// PagesFromSource reports whether a model type keeps weights paged from the checkpoint's own files after the load, which a
+// .giw cannot carry: a Qwen4-MoE n-gram table larger than the loader copies is read row by row from the mapped shards
+// (archparts.Qwen4PLEWeights.DiskShards). Such a directory loads directly, so the table's pages stay reclaimable file
+// cache; the codec refuses to write a paged table out (giwcodec.qwen4TableRefusal).
+func PagesFromSource(modelType string) bool {
+	return modelType == "qwen4_moe" || modelType == "qwen4_moe_text"
+}
+
 func IsDir(p string) bool {
 	fi, err := os.Stat(p)
 	return err == nil && fi.IsDir()

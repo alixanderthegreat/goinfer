@@ -100,7 +100,7 @@ func newTemplate(name string, stops []string, render func(system string, turns [
 }
 
 // Name is the family identifier ("chatml", "mellum2", "gemma3", "gemma4", "harmony", "llama3",
-// "mistral", "ministral", "phi3", "phi3_orig", "nemotron_h").
+// "mistral", "ministral", "phi3", "phi3_orig", "nemotron_h", "qwen4").
 func (t *Template) Name() string { return t.name }
 
 // Render builds the complete prompt string, including any leading BOS marker the family's template emits (encode with
@@ -229,6 +229,9 @@ func detect(meta Meta) (*Template, error) {
 		// XML tool calls, with no [gMASK]<sop> prefix.
 		case strings.Contains(t, "<|observation|>") && strings.Contains(t, "<|developer|>") && strings.Contains(t, "<arg_key>"):
 			return Flint(), nil
+		// Qwen4: ChatML markers, with its own system turn (the reasoning effort) and history; before the generic ChatML branch.
+		case isQwen4Template(t):
+			return Qwen4(), nil
 		// Mellum2 IS ChatML; its distinctive normalize_content macro lets Detect
 		// name it "mellum2" (banner/serve) before the generic <|im_start|> branch.
 		case strings.Contains(t, "normalize_content") && strings.Contains(t, "<|im_start|>"):

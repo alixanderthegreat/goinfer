@@ -94,7 +94,7 @@ func loadWeights(dir string, o weightLoadOpts) (*darch.Weights, error) {
 	// Release the source mapping now when nothing can alias it, instead of holding it for the model's whole life. The mapping
 	// is the bf16 checkpoint, while the quantized weights decode reads are a separate, much smaller allocation; holding the
 	// source lets dead pages compete with hot weights for page cache (higher RSS and slower decode).
-	if why := mmapAliasRisk(st); why == "" && !islandsMayAliasSource(w) && os.Getenv("GOINFER_P13_OFF") == "" {
+	if why := mmapAliasRisk(st); why == "" && !islandsMayAliasSource(w) && !arch.Qwen4Head.PagesFromSource() && os.Getenv("GOINFER_P13_OFF") == "" {
 		_ = st.Close()
 		w.ST = nil
 	}
