@@ -10,6 +10,11 @@
 //   - q4_gemm_f32_rows:  dst[m][n] = W[n]·a[m] for Q4G_TN weight rows x Q4G_TM activation rows a block. Thread t accumulates k = t,
 //                        t+256, ... with fused multiply-adds and the 256 partials are summed in gemv_f32_f32's tree, so each value
 //                        is gemv_f32_f32's at 256 threads.
+//   - q4_sgemm_f32:      the fast class's dst = a·Wᵀ: Q4S_BM activation rows by Q4S_BN weight rows a block, Q4S_BK of K staged a
+//                        step, each thread Q4S_TM x Q4S_TN outputs in registers. Each sum runs over k in order, so a value differs
+//                        from gemv_f32_f32's only by its summation order.
+//   - q4_gather_rows, q4_scatter_rows: the fast class's expert rows, gathered in expert order for the tensor-core GEMMs and their
+//                        outputs scattered back to rank-major rows. Copies only.
 //   - q4_route_rows:     moe_route for M rows, one thread a row (no group-limited routing).
 //   - q4_shared_combine_rows: shared_gate_combine's gated form, dst[m][i] += sigmoid(gl[m]) * shDown[m][i].
 //
@@ -19,6 +24,12 @@
 #define Q4G_TN 4        // weight rows a q4_gemm_f32_rows block
 #define Q4G_TM 8        // activation rows a q4_gemm_f32_rows block
 #define Q4R_MAX_E 512   // q4_route_rows' expert cap, moe.cu's MOE_MAX_E
+#define Q4S_BM 64       // activation rows a q4_sgemm_f32 block
+#define Q4S_BN 64       // weight rows a q4_sgemm_f32 block
+#define Q4S_BK 16       // K a q4_sgemm_f32 step stages
+#define Q4S_THREADS 256 // q4_sgemm_f32's threads: (Q4S_BM/Q4S_TM) x (Q4S_BN/Q4S_TN)
+#define Q4S_TM 4        // activation rows a q4_sgemm_f32 thread
+#define Q4S_TN 4        // weight rows a q4_sgemm_f32 thread
 #define Q4R_NEG_INF __int_as_float(0xff800000)
 
 extern "C" {
@@ -199,6 +210,75 @@ __global__ void __launch_bounds__(Q4G_THREADS) q4_gemm_f32_rows(const float* __r
         const int i = t / Q4G_TM, j = t - i * Q4G_TM;
         if (n0 + i < N && m0 + j < M) dst[(long)(m0 + j) * N + n0 + i] = red[t][0];
     }
+}
+
+// q4_sgemm_f32: grid (ceil(N/Q4S_BN), ceil(M/Q4S_BM)), Q4S_THREADS threads. dst[m*N + n] = Σ_k a[m*K + k] * W[n*K + k], each sum one
+// chain of fused multiply-adds over k in order. Both operands are K-contiguous rows, staged transposed in shared memory a Q4S_BK slice
+// at a time (rows past M or N and k past K read as zero); thread (ty, tx) holds the outputs of rows ty*Q4S_TM.. by weight rows
+// tx*Q4S_TN.. of the block.
+__global__ void __launch_bounds__(Q4S_THREADS) q4_sgemm_f32(const float* __restrict__ W, const float* __restrict__ a, int N, int K, int M,
+                                                            float* __restrict__ dst) {
+    __shared__ float sA[Q4S_BK][Q4S_BM + 4];
+    __shared__ float sW[Q4S_BK][Q4S_BN + 4];
+    const int t = threadIdx.x, tx = t % (Q4S_BN / Q4S_TN), ty = t / (Q4S_BN / Q4S_TN);
+    const int n0 = blockIdx.x * Q4S_BN, m0 = blockIdx.y * Q4S_BM;
+    // The staging: each thread loads Q4S_BM*Q4S_BK/Q4S_THREADS (4) consecutive k of one row of each operand.
+    const int lr = t / (Q4S_BK / 4), lk = (t % (Q4S_BK / 4)) * 4;
+    float acc[Q4S_TM][Q4S_TN];
+#pragma unroll
+    for (int i = 0; i < Q4S_TM; i++)
+#pragma unroll
+        for (int j = 0; j < Q4S_TN; j++) acc[i][j] = 0.0f;
+    const bool aRow = m0 + lr < M, wRow = n0 + lr < N;
+    const float* ap = a + (long)min(m0 + lr, M - 1) * K;
+    const float* wp = W + (long)min(n0 + lr, N - 1) * K;
+    for (int k0 = 0; k0 < K; k0 += Q4S_BK) {
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            const int k = k0 + lk + u;
+            sA[lk + u][lr] = aRow && k < K ? ap[k] : 0.0f;
+            sW[lk + u][lr] = wRow && k < K ? wp[k] : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < Q4S_BK; kk++) {
+            float av[Q4S_TM], wv[Q4S_TN];
+#pragma unroll
+            for (int i = 0; i < Q4S_TM; i++) av[i] = sA[kk][ty * Q4S_TM + i];
+#pragma unroll
+            for (int j = 0; j < Q4S_TN; j++) wv[j] = sW[kk][tx * Q4S_TN + j];
+#pragma unroll
+            for (int i = 0; i < Q4S_TM; i++)
+#pragma unroll
+                for (int j = 0; j < Q4S_TN; j++) acc[i][j] = __fmaf_rn(av[i], wv[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < Q4S_TM; i++) {
+        const int m = m0 + ty * Q4S_TM + i;
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < Q4S_TN; j++) {
+            const int n = n0 + tx * Q4S_TN + j;
+            if (n < N) dst[(long)m * N + n] = acc[i][j];
+        }
+    }
+}
+
+// q4_gather_rows: grid P, 256 threads. Pair p's quantized activation row src[idx[p]] (words int32 words) and its scale into row p.
+__global__ void q4_gather_rows(const int* __restrict__ src, const float* __restrict__ srcScale, const unsigned int* __restrict__ idx, int words,
+                               int* __restrict__ dst, float* __restrict__ dstScale) {
+    const int p = blockIdx.x;
+    const long r = idx[p];
+    for (int w = threadIdx.x; w < words; w += blockDim.x) dst[(long)p * words + w] = src[r * words + w];
+    if (threadIdx.x == 0) dstScale[p] = srcScale[r];
+}
+
+// q4_scatter_rows: grid (ceil(N/256), P), 256 threads. Row p of src (N floats) into row idx[p] of dst.
+__global__ void q4_scatter_rows(const float* __restrict__ src, const unsigned int* __restrict__ idx, int N, float* __restrict__ dst) {
+    const int p = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < N) dst[(long)idx[p] * N + j] = src[(long)p * N + j];
 }
 
 // q4_route_rows: moe_route for M rows, grid M, thread 0 of each block working: row m's logits are logits[m*nE ..], its expert ids and

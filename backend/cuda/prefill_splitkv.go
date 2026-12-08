@@ -122,7 +122,12 @@ func (r *cudaResident) prefillSplitKVPlan(M, keys int, fused func(hd int) bool, 
 // A prompt whose last pass routes no layer to the row kernels routes none in any pass: a shorter span is further under the bound,
 // and the fused attention that serves the last pass serves every pass at or above the fast floor (a pass under it is under the
 // bound). prefillSplitKVForceForTest routes every span, so it always takes the bound.
+//
+// A Qwen4-MoE pass has none of these; its span price is what its indexer's per-block buffers grow by at keys (qwen4ScratchBytes).
 func (r *cudaResident) PrefillSpanScratchBytes(rows, keys int) int64 {
+	if r.q4Plan != nil && rows > 0 {
+		return r.qwen4ScratchBytes(rows, max(keys, rows)) - r.qwen4ScratchBytes(rows, rows)
+	}
 	if r.prefillSpanScratchPass(rows, keys) == 0 && !(prefillSplitKVForceForTest && rows > 0 && keys > 0) {
 		return 0
 	}
@@ -133,7 +138,7 @@ func (r *cudaResident) PrefillSpanScratchBytes(rows, keys int) int64 {
 // the row-batched exact attention's scores and inverses, when a layer routes to it. It asks the fused question as the pass will
 // for an ordinary last-row prefill at that length, and TestKV3Tiled_spanScratchMatchesThePass holds the sum to the pass.
 func (r *cudaResident) prefillSpanScratchPass(rows, keys int) int64 {
-	if rows <= 0 || keys <= 0 {
+	if rows <= 0 || keys <= 0 || r.q4Plan != nil { // a Qwen4-MoE pass attends through QSA, whose buffers qwen4ScratchBytes prices
 		return 0
 	}
 	fused := func(hd int) bool {

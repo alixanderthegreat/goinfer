@@ -311,6 +311,20 @@ const (
 	Qwen4RouteMaxExperts = 512
 )
 
+// q4_sgemm_f32, the fast class's f32 GEMM: Qwen4SgemmBM activation rows by Qwen4SgemmBN weight rows a block of Qwen4SgemmThreads
+// threads (Q4S_BM, Q4S_BN, Q4S_THREADS). The prefill gives it the GEMMs of at least Qwen4SgemmMinN weight rows, one block's width.
+const (
+	Qwen4SgemmBM      = 64
+	Qwen4SgemmBN      = 64
+	Qwen4SgemmThreads = 256
+	Qwen4SgemmMinN    = Qwen4SgemmBN
+)
+
+// Qwen4SgemmGrid is q4_sgemm_f32's grid for N weight rows and M activation rows.
+func Qwen4SgemmGrid(N, M int) (x, y uint32) {
+	return uint32((N + Qwen4SgemmBN - 1) / Qwen4SgemmBN), uint32((M + Qwen4SgemmBM - 1) / Qwen4SgemmBM)
+}
+
 // Qwen4GemmGrid is q4_gemm_f32_rows' grid for N weight rows and M activation rows.
 func Qwen4GemmGrid(N, M int) (x, y uint32) {
 	return uint32((N + Qwen4GemmRowsN - 1) / Qwen4GemmRowsN), uint32((M + Qwen4GemmRowsM - 1) / Qwen4GemmRowsM)

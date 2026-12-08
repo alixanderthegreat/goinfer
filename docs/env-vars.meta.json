@@ -506,6 +506,14 @@
         },
         {
           "vars": [
+            "GOINFER_CUDA_QWEN4_ATTN_MMA"
+          ],
+          "cells": [
+            "`1` gives a Qwen4-MoE model's fast-class CUDA prefill the tensor-core sparse attention (`attn_qsa_rows_mma`, f16 operands) in place of the f32 one over shared tiles (`attn_qsa_rows`). It is faster at long prompts (about 5% of the whole prefill at 2k rows, 20% at 40k, on a synthetic model at the released shapes), and its rounding can flip a near-tied block selection the f32 path keeps (`backend/cuda/qwen4_prefill.go`)."
+          ]
+        },
+        {
+          "vars": [
             "GOINFER_CUDA_FAST_PREFILL_FLOOR"
           ],
           "cells": [

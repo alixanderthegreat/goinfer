@@ -25,8 +25,8 @@ import (
 // qwen4RowKernels is the batched prefill's pipelines: qwen4_rows.cu's, and qsa.cu's prefill-only ones (zero when they did not load,
 // when qsa_idx_scores and the exact attention serve).
 type qwen4RowKernels struct {
-	rep, groupNorm, mix, inject, gnormSig, pleGate, pleConv, gemm, route, shared Pipeline
-	scoresWide, attnMMA                                                          Pipeline
+	rep, groupNorm, mix, inject, gnormSig, pleGate, pleConv, gemm, sgemm, gather, scatter, route, shared Pipeline
+	scoresWide, attnMMA                                                                                  Pipeline
 }
 
 // loadQwen4RowKernels compiles qwen4_rows.ptx and binds qsa.cu's prefill kernels from qmod, or returns nil when a required kernel
@@ -43,7 +43,7 @@ func (r *cudaResident) loadQwen4RowKernels(qmod Library) *qwen4RowKernels {
 	}{
 		{&k.rep, "q4_rep_rows"}, {&k.groupNorm, "q4_group_norm_rows"}, {&k.mix, "q4_hc_mix_rows"}, {&k.inject, "q4_hc_inject_rows"},
 		{&k.gnormSig, "q4_gnorm_sig_rows"}, {&k.pleGate, "q4_ple_gate_rows"}, {&k.pleConv, "q4_ple_conv_rows"},
-		{&k.gemm, "q4_gemm_f32_rows"}, {&k.route, "q4_route_rows"}, {&k.shared, "q4_shared_combine_rows"},
+		{&k.gemm, "q4_gemm_f32_rows"}, {&k.sgemm, "q4_sgemm_f32"}, {&k.gather, "q4_gather_rows"}, {&k.scatter, "q4_scatter_rows"}, {&k.route, "q4_route_rows"}, {&k.shared, "q4_shared_combine_rows"},
 	} {
 		if *f.dst, err = r.dev.NewComputePipeline(mod, f.name); err != nil {
 			return nil
@@ -146,42 +146,71 @@ type qwen4PassBufs struct {
 	tmpGU, tq, tsc, tscr                   Buffer // one expert's gate||up rows and their quantized activation
 	shGU, shQ, shSc, shScr, shDown, shGl   Buffer // the shared expert's rows
 
-	fast     bool // the QSA attention takes attn_qsa_rows_mma (qwen4FastAttn)
-	partRows int  // the rows one exact-class attention launch takes: part holds their splits
+	attn     qwen4AttnMode // the QSA attention's kernel and tiling (qwen4AttnModeFor)
+	sgemm    bool          // the wide f32 GEMMs take q4_sgemm_f32 (the fast class's GEMM lever, useGemmMMA's conditions)
+	fastExp  bool          // the routed experts take the tensor-core GEMMs on gathered rows (qwen4ExpertsTC)
+	gA, gS   Buffer        // fastExp: every routed pair's activation row and scale, in expert order
+	pairOut  Buffer        // fastExp: every pair's gate||up row, then its down row
+	pq, psc  Buffer        // fastExp: every pair's quantized GLU output and scale
+	pscr     Buffer
+	partRows int // the rows one exact-class attention launch takes: part holds their splits
 	pleHost  []float32
 	hostIdx  []uint32
 }
 
-// qwen4FastAttn reports whether this pass's QSA attention takes the tensor-core kernel: the fast class (useAttnFused's conditions)
-// and an instance for every QSA layer's head dim and query group.
-func (r *cudaResident) qwen4FastAttn() bool {
-	if r.q4.rows.attnMMA == (Pipeline{}) || r.forceExactKernels || !r.fastAttn || !r.aboveFastPrefillFloor() {
-		return false
+// qwen4AttnMode is a pass's QSA attention: exact (attn_qsa_rows over one-row tiles at decode's key splits), tiled (attn_qsa_rows
+// over QSATileRows tiles in one launch) or mma (attn_qsa_rows_mma over QSAMMATileRows tiles).
+type qwen4AttnMode int
+
+const (
+	qwen4AttnExact qwen4AttnMode = iota
+	qwen4AttnTiled
+	qwen4AttnMMA
+)
+
+// qwen4AttnModeFor is this pass's attention: exact in the exact class (forceExactKernels, below the fast-prefill floor, or the fused
+// attention lever off); else tiled, f32, whose rows keep their block selections; or with GOINFER_CUDA_QWEN4_ATTN_MMA=1, mma where
+// every QSA layer's head dim and query group has an instance (f16 operands: faster at long prompts, and a near-tied selection can
+// flip).
+func (r *cudaResident) qwen4AttnModeFor() qwen4AttnMode {
+	if r.forceExactKernels || !r.fastAttn || !r.aboveFastPrefillFloor() {
+		return qwen4AttnExact
+	}
+	if r.q4.rows.attnMMA == (Pipeline{}) || r.knobValue("GOINFER_CUDA_QWEN4_ATTN_MMA") != "1" {
+		return qwen4AttnTiled
 	}
 	for l := range r.layers {
 		Ly := &r.layers[l]
-		if Ly.q4 == nil || Ly.q4.linear {
+		if Ly.isDeltaNet() {
 			continue
 		}
 		if _, ok := launchgeom.QSAMMATileRows(r.nH / Ly.nKV); !ok || !launchgeom.QSAMMAHeadDim(Ly.hd) {
-			return false
+			return qwen4AttnTiled
 		}
 	}
-	return true
+	return qwen4AttnMMA
 }
 
-// qwen4AttnShape is the QSA attention's tiling for a pass of M rows from startPos on layer Ly: rows a tile, tiles, union entries a
-// tile and the fast class's key splits.
-func (r *cudaResident) qwen4AttnShape(Ly *cudaLayer, startPos, M int, fast bool) (R, tiles, entCap, splits int) {
-	p := r.q4.p
-	nBlk := (startPos + M) / p.cr
-	R = 1
-	if fast {
+// qwen4Tiles is the QSA attention's tiling for a pass of M rows from startPos on layer Ly: rows a tile, tiles, and union entries a tile.
+func (r *cudaResident) qwen4Tiles(Ly *cudaLayer, startPos, M int, mode qwen4AttnMode) (R, tiles, entCap int) {
+	p := r.q4Plan.p
+	switch R = 1; mode {
+	case qwen4AttnTiled:
+		R = launchgeom.QSATileRows(r.nH / Ly.nKV)
+	case qwen4AttnMMA:
 		R, _ = launchgeom.QSAMMATileRows(r.nH / Ly.nKV)
 	}
 	tiles = (M + R - 1) / R
-	entCap = launchgeom.QSAEntCap(R, p.budget/p.cr, nBlk)
-	splits = min(launchgeom.QSASplits(tiles, Ly.nKV, entCap*p.cr, r.q4.sms), r.q4.maxSplits)
+	return R, tiles, launchgeom.QSAEntCap(R, p.budget/p.cr, (startPos+M)/p.cr)
+}
+
+// qwen4AttnShape is qwen4Tiles and a tiled or mma launch's key splits: decode's choice for the tiles (QSASplits), capped so the
+// partials of M rows stay within qwen4PartFloats.
+func (r *cudaResident) qwen4AttnShape(Ly *cudaLayer, startPos, M int, mode qwen4AttnMode) (R, tiles, entCap, splits int) {
+	p, q := r.q4Plan.p, r.q4
+	R, tiles, entCap = r.qwen4Tiles(Ly, startPos, M, mode)
+	splits = min(launchgeom.QSASplits(tiles, Ly.nKV, entCap*p.cr, q.sms), q.maxSplits)
+	splits = max(1, min(splits, qwen4PartFloats/(M*r.nH*(Ly.hd+2))))
 	return R, tiles, entCap, splits
 }
 
@@ -195,64 +224,165 @@ func (r *cudaResident) qwen4ExactSplits(Ly *cudaLayer, pos int) int {
 // qwen4PartFloats bounds the exact class's partials: its launches take at most partRows rows.
 const qwen4PartFloats = 16 << 20
 
-// allocQwen4 allocates the pass's Qwen4-MoE scratch.
+// allocQwen4 allocates the pass's Qwen4-MoE scratch: the class's choices, then qwen4Scratch's buffers.
 func (p *prefillPass) allocQwen4() {
 	r, M, b := p.r, p.M, &p.q4
-	q := r.q4
-	pp, H := q.p, r.hidden
+	b.attn = r.qwen4AttnModeFor()
+	b.sgemm = !r.forceExactKernels && r.fastGemm && r.aboveFastPrefillFloor()
+	b.fastExp = r.useGemmMMA("int4", r.hidden, M) && r.qwen4ExpertsTCShape()
+	splits := func(Ly *cudaLayer) int { _, _, _, ns := r.qwen4AttnShape(Ly, p.startPos, M, b.attn); return ns }
+	for _, a := range r.qwen4Scratch(b, M, p.startPos, splits) {
+		if a.ints {
+			*a.dst = p.ai(a.n)
+		} else {
+			*a.dst = p.af(a.n)
+		}
+	}
+	if b.pleEmb != (Buffer{}) {
+		b.pleHost = make([]float32, M*r.q4.p.pleEmbed)
+	}
+	b.hostIdx = make([]uint32, M*r.topK)
+}
+
+// qwen4ExpertsTCShape reports whether the routed experts' widths suit the tensor-core GEMMs (whole groups of 32 in both K).
+func (r *cudaResident) qwen4ExpertsTCShape() bool { return r.hidden%32 == 0 && r.moeInter%32 == 0 }
+
+// qwen4Alloc is one scratch buffer of a Qwen4-MoE pass: n 4-byte elements, int32 or f32.
+type qwen4Alloc struct {
+	dst  *Buffer
+	n    int
+	ints bool
+}
+
+// qwen4ScratchPlan is what a Qwen4-MoE pass's scratch depends on beyond the planned layer geometry: the family's widths and whether
+// this build's layers hold the n-gram block.
+type qwen4ScratchPlan struct {
+	p      *qwen4Params
+	hasPLE bool
+}
+
+// qwen4ScratchPlan is this build's qwen4ScratchPlan, or nil on another model.
+func (s *buildState) qwen4ScratchPlan() *qwen4ScratchPlan {
+	if s.q4P == nil {
+		return nil
+	}
+	pl := &qwen4ScratchPlan{p: s.q4P}
+	for l := range s.nLayers {
+		pl.hasPLE = pl.hasPLE || s.w.Arch.Qwen4Head.Layers[s.ml(l)].PLE != nil
+	}
+	return pl
+}
+
+// qwen4Scratch is a Qwen4-MoE pass's buffers for M rows from startPos in b's class (b.attn, b.fastExp), in allocation order, from the
+// planned geometry alone, so the build prices a pass before its kernels load (qwen4ScratchBytes). It sets b.partRows. The fast
+// attention's partials are priced at their bound, qwen4PartFloats (qwen4AttnShape caps its key splits to it); splits, which
+// need the device's SM count, are asked only when splits is non-nil, on the pass.
+func (r *cudaResident) qwen4Scratch(b *qwen4PassBufs, M, startPos int, splits func(Ly *cudaLayer) int) []qwen4Alloc {
+	pp, H := r.q4Plan.p, r.hidden
 	hcH := pp.hc * H
-	b.hyper, b.norm, b.up = p.af(M*hcH), p.af(M*hcH), p.af(M*hcH)
-	b.down, b.inj, b.mixed, b.sub = p.af(M*pp.lowrank), p.af(M*pp.hc), p.af(M*H), p.af(M*H)
-	hasPLE, maxQ, maxHd, minKV := false, 0, 0, r.nH
+	var out []qwen4Alloc
+	f := func(dst *Buffer, n int) { out = append(out, qwen4Alloc{dst, n, false}) }
+	i := func(dst *Buffer, n int) { out = append(out, qwen4Alloc{dst, n, true}) }
+	f(&b.hyper, M*hcH)
+	f(&b.norm, M*hcH)
+	f(&b.up, M*hcH)
+	f(&b.down, M*pp.lowrank)
+	f(&b.inj, M*pp.hc)
+	f(&b.mixed, M*H)
+	f(&b.sub, M*H)
+	if r.q4Plan.hasPLE {
+		f(&b.pleEmb, M*pp.pleEmbed)
+		f(&b.pleKey, M*hcH)
+		f(&b.pleVal, M*H)
+		f(&b.pleGated, M*hcH)
+	}
+	maxHd, ents, tilesMax, part := 0, 0, 0, 0
 	for l := range r.layers {
 		Ly := &r.layers[l]
-		if Ly.q4 == nil {
+		if Ly.isDeltaNet() {
 			continue
 		}
-		hasPLE = hasPLE || Ly.q4.ple != nil
-		if !Ly.q4.linear {
-			maxQ, maxHd, minKV = max(maxQ, Ly.qDim), max(maxHd, Ly.hd), min(minKV, Ly.nKV)
-		}
+		maxHd = max(maxHd, Ly.hd)
+		_, tiles, entCap := r.qwen4Tiles(Ly, startPos, M, b.attn)
+		ents, tilesMax = max(ents, tiles*entCap), max(tilesMax, tiles)
 	}
-	if hasPLE {
-		b.pleEmb, b.pleKey, b.pleVal, b.pleGated = p.af(M*pp.pleEmbed), p.af(M*hcH), p.af(M*H), p.af(M*hcH)
-		b.pleHost = make([]float32, M*pp.pleEmbed)
-	}
-	if maxQ > 0 {
-		nBlk := (p.startPos + M) / pp.cr
-		b.idxOut, b.qo = p.af(M*(pp.idxNH+1)*pp.idxHD), p.af(M*pp.idxNH*pp.idxHD)
-		b.scores, b.sel = p.af(M*max(nBlk, 1)), p.ai(M*launchgeom.QSASelWords(nBlk))
-		b.fast = r.qwen4FastAttn()
-		ents, tilesMax, partRows := 0, 0, 0
-		for l := range r.layers {
-			Ly := &r.layers[l]
-			if Ly.q4 == nil || Ly.q4.linear {
-				continue
-			}
-			_, tiles, entCap, splits := r.qwen4AttnShape(Ly, p.startPos, M, b.fast)
-			ents, tilesMax = max(ents, tiles*entCap), max(tilesMax, tiles)
-			if b.fast && splits > 1 {
-				partRows = max(partRows, M*splits)
-			}
-		}
+	if maxHd > 0 {
+		nBlk := (startPos + M) / pp.cr
+		f(&b.idxOut, M*(pp.idxNH+1)*pp.idxHD)
+		f(&b.qo, M*pp.idxNH*pp.idxHD)
+		f(&b.scores, M*max(nBlk, 1))
+		i(&b.sel, M*launchgeom.QSASelWords(nBlk))
 		perRow := r.nH * (maxHd + 2)
-		b.partRows = max(1, min(M, qwen4PartFloats/(perRow*q.maxSplits)))
-		if !b.fast {
-			partRows = b.partRows * q.maxSplits
+		b.partRows = max(1, min(M, qwen4PartFloats/(perRow*launchgeom.QSAMaxSplits)))
+		switch {
+		case b.attn == qwen4AttnExact:
+			part = b.partRows * launchgeom.QSAMaxSplits * perRow
+		case splits == nil:
+			part = qwen4PartFloats
+		default:
+			for l := range r.layers {
+				if Ly := &r.layers[l]; !Ly.isDeltaNet() {
+					if ns := splits(Ly); ns > 1 {
+						part = max(part, M*ns*perRow)
+					}
+				}
+			}
 		}
-		b.ent, b.emask, b.ecount = p.ai(ents), p.ai(ents), p.ai(tilesMax)
-		b.part = p.af(partRows * perRow)
+		i(&b.ent, ents)
+		i(&b.emask, ents)
+		i(&b.ecount, tilesMax)
+		f(&b.part, part)
 	}
-	gu := 2 * r.moeInter
-	b.logits, b.rIdx, b.rWgt = p.af(M*r.nE), p.ai(M*r.topK), p.af(M*r.topK)
-	b.moeOut = p.af(r.topK * M * H)
-	b.pairRow, b.pairDst, b.expIDs = p.ai(M*r.topK), p.ai(M*r.topK), p.ai(r.nE)
-	b.tmpGU, b.tq, b.tsc, b.tscr = p.af(M*gu), p.ai(M*r.moeInter/4+1), p.af(M), p.af(M*r.moeInter)
-	b.hostIdx = make([]uint32, M*r.topK)
+	gu, inter, P := 2*r.moeInter, r.moeInter, M*r.topK
+	f(&b.logits, M*r.nE)
+	i(&b.rIdx, P)
+	f(&b.rWgt, P)
+	f(&b.moeOut, P*H)
+	i(&b.pairRow, P)
+	i(&b.pairDst, P)
+	i(&b.expIDs, r.nE)
+	if b.fastExp {
+		i(&b.gA, P*H/4)
+		f(&b.gS, P)
+		f(&b.pairOut, P*max(gu, H))
+		i(&b.pq, P*inter/4)
+		f(&b.psc, P)
+		f(&b.pscr, P*inter)
+	} else {
+		f(&b.tmpGU, M*gu)
+		i(&b.tq, M*inter/4+1)
+		f(&b.tsc, M)
+		f(&b.tscr, M*inter)
+	}
 	if si := r.sharedInter; si > 0 {
-		b.shGU, b.shQ, b.shSc, b.shScr = p.af(M*2*si), p.ai(M*si/4+1), p.af(M), p.af(M*si)
-		b.shDown, b.shGl = p.af(M*H), p.af(M)
+		f(&b.shGU, M*2*si)
+		i(&b.shQ, M*si/4+1)
+		f(&b.shSc, M)
+		f(&b.shScr, M*si)
+		f(&b.shDown, M*H)
+		f(&b.shGl, M)
 	}
+	return out
+}
+
+// qwen4ScratchBytes is a Qwen4-MoE pass's scratch for rows rows whose last row attends keys keys: qwen4Scratch's buffers in the wider
+// of the classes. PrefillScratchBytes takes it at keys = rows; PrefillSpanScratchBytes adds what the indexer's per-block buffers
+// grow by at the context.
+func (r *cudaResident) qwen4ScratchBytes(rows, keys int) int64 {
+	var most int64
+	fastExp := r.fastGemm && r.qwen4ExpertsTCShape()
+	for _, c := range []struct {
+		attn    qwen4AttnMode
+		fastExp bool
+	}{{qwen4AttnExact, false}, {qwen4AttnTiled, fastExp}, {qwen4AttnMMA, fastExp}} {
+		b := qwen4PassBufs{attn: c.attn, fastExp: c.fastExp}
+		var sum int64
+		for _, a := range r.qwen4Scratch(&b, rows, max(keys-rows, 0), nil) {
+			sum += scratchBufBytes(a.n)
+		}
+		most = max(most, sum)
+	}
+	return most
 }
 
 // qwen4Inputs takes the pass's token ids into the token history the n-gram hashes read. The model's first range reads them from
@@ -292,38 +422,55 @@ func (p *prefillPass) qwen4Inputs() error {
 func (p *prefillPass) stepQwen4(l int, Ly *cudaLayer, g *prefillLayerGeom) error {
 	r, b, ql := p.r, &p.q4, Ly.q4
 	pp, H := r.q4.p, p.hidden
-	if l == 0 && r.part.lo == 0 {
-		if e := r.launch(r.q4.rows.rep, g1cfg(p.M*pp.hc*H, 256), Arg(p.xB), Arg(b.hyper), i32(H), i32(pp.hc), i32(p.M)); e != nil {
+	// timed runs one part of the step under a profile category (profTic: a no-op unless a test profiles the prefill). The mixers, the
+	// n-gram block and the injects count as glue, the DeltaNet and QSA as their projections (gemv), recurrence (rec) and indexer and
+	// attention (attn), and the routed and shared experts as moe.
+	timed := func(cat profCat, f func() error) error {
+		t := r.profTic()
+		e := f()
+		r.profToc(cat, t)
+		return e
+	}
+	steps := []struct {
+		cat profCat
+		f   func() error
+	}{
+		{glueCat, func() error {
+			if l > 0 || r.part.lo > 0 {
+				return nil
+			}
+			return r.launch(r.q4.rows.rep, g1cfg(p.M*pp.hc*H, 256), Arg(p.xB), Arg(b.hyper), i32(H), i32(pp.hc), i32(p.M))
+		}},
+		{glueCat, func() error {
+			if ql.ple == nil {
+				return nil
+			}
+			return p.qwen4PLERows(ql.ple)
+		}},
+		{glueCat, func() error { return p.qwen4MixRows(&ql.attn, b.mixed) }},
+		{-1, func() error {
+			if ql.linear {
+				return p.qwen4DeltaNetRows(Ly, timed)
+			}
+			return p.qwen4QSARows(l, Ly, g)
+		}},
+		{glueCat, p.qwen4InjectRows},
+		{glueCat, func() error { return p.qwen4MixRows(&ql.mlp, b.mixed) }},
+		{moeCat, func() error { return p.qwen4MoERows(Ly) }},
+		{glueCat, p.qwen4InjectRows},
+	}
+	for _, s := range steps {
+		var e error
+		if s.cat < 0 {
+			e = s.f()
+		} else {
+			e = timed(s.cat, s.f)
+		}
+		if e != nil {
 			return e
 		}
 	}
-	if ql.ple != nil {
-		if e := p.qwen4PLERows(ql.ple); e != nil {
-			return e
-		}
-	}
-	if e := p.qwen4MixRows(&ql.attn, b.mixed); e != nil {
-		return e
-	}
-	var e error
-	if ql.linear {
-		e = p.qwen4DeltaNetRows(Ly)
-	} else {
-		e = p.qwen4QSARows(l, Ly, g)
-	}
-	if e != nil {
-		return e
-	}
-	if e := p.qwen4InjectRows(); e != nil {
-		return e
-	}
-	if e := p.qwen4MixRows(&ql.mlp, b.mixed); e != nil {
-		return e
-	}
-	if e := p.qwen4MoERows(Ly); e != nil {
-		return e
-	}
-	return p.qwen4InjectRows()
+	return nil
 }
 
 func i32(v int) KernelArg { return gpu.ArgValue(int32(v)) }
@@ -332,6 +479,18 @@ func i32(v int) KernelArg { return gpu.ArgValue(int32(v)) }
 func (r *cudaResident) qwen4GemmRows(w, a Buffer, N, K, M int, dst Buffer) error {
 	gx, gy := launchgeom.Qwen4GemmGrid(N, M)
 	return r.launch(r.q4.rows.gemm, LaunchConfig{GridX: gx, GridY: gy, GridZ: 1, BlockX: launchgeom.Qwen4GemmThreads, BlockY: 1, BlockZ: 1},
+		Arg(w), Arg(a), i32(N), i32(K), i32(M), Arg(dst))
+}
+
+// qwen4Gemm is qwen4GemmRows, or in the fast class for at least Qwen4SgemmMinN weight rows, q4_sgemm_f32: the same sums in another
+// order. The router keeps qwen4GemmRows in both classes, so a row's experts are decode's.
+func (p *prefillPass) qwen4Gemm(w, a Buffer, N, K, M int, dst Buffer) error {
+	r := p.r
+	if !p.q4.sgemm || N < launchgeom.Qwen4SgemmMinN {
+		return r.qwen4GemmRows(w, a, N, K, M, dst)
+	}
+	gx, gy := launchgeom.Qwen4SgemmGrid(N, M)
+	return r.launch(r.q4.rows.sgemm, LaunchConfig{GridX: gx, GridY: gy, GridZ: 1, BlockX: launchgeom.Qwen4SgemmThreads, BlockY: 1, BlockZ: 1},
 		Arg(w), Arg(a), i32(N), i32(K), i32(M), Arg(dst))
 }
 
@@ -357,13 +516,13 @@ func (p *prefillPass) qwen4MixRows(hc *qwen4HC, dst Buffer) error {
 	if e := r.qwen4NormRows(b.hyper, hc.norm, b.norm, pp.hc, M); e != nil {
 		return e
 	}
-	if e := r.qwen4GemmRows(hc.down, b.norm, pp.lowrank, hcH, M, b.down); e != nil {
+	if e := p.qwen4Gemm(hc.down, b.norm, pp.lowrank, hcH, M, b.down); e != nil {
 		return e
 	}
 	if e := r.launch(q.pDownAct, g1cfg(M*pp.lowrank, 256), Arg(b.down), i32(M*pp.lowrank), gpu.ArgValue(invHC)); e != nil {
 		return e
 	}
-	if e := r.qwen4GemmRows(hc.up, b.down, hcH, pp.lowrank, M, b.up); e != nil {
+	if e := p.qwen4Gemm(hc.up, b.down, hcH, pp.lowrank, M, b.up); e != nil {
 		return e
 	}
 	if e := r.launch(q.rows.mix, LaunchConfig{GridX: uint32((H + 255) / 256), GridY: uint32(M), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
@@ -373,7 +532,7 @@ func (p *prefillPass) qwen4MixRows(hc *qwen4HC, dst Buffer) error {
 	if !hc.hasInject {
 		return nil
 	}
-	return r.qwen4GemmRows(hc.inject, b.norm, pp.hc, hcH, M, b.inj)
+	return p.qwen4Gemm(hc.inject, b.norm, pp.hc, hcH, M, b.inj)
 }
 
 // qwen4InjectRows adds each row's sublayer output into its streams (qwen4Inject).
@@ -400,13 +559,13 @@ func (p *prefillPass) qwen4PLERows(pw *qwen4PLE) error {
 		return e
 	}
 	pleQuery, pleGNorm := b.norm, b.up
-	if e := r.qwen4GemmRows(pw.key, b.pleEmb, hcH, E, M, b.pleKey); e != nil {
+	if e := p.qwen4Gemm(pw.key, b.pleEmb, hcH, E, M, b.pleKey); e != nil {
 		return e
 	}
 	if e := r.qwen4NormRows(b.pleKey, pw.normKey, b.pleKey, pp.hc, M); e != nil {
 		return e
 	}
-	if e := r.qwen4GemmRows(pw.val, b.pleEmb, H, E, M, b.pleVal); e != nil {
+	if e := p.qwen4Gemm(pw.val, b.pleEmb, H, E, M, b.pleVal); e != nil {
 		return e
 	}
 	if e := r.qwen4NormRows(b.hyper, pw.normQuery, pleQuery, pp.hc, M); e != nil {
@@ -425,20 +584,26 @@ func (p *prefillPass) qwen4PLERows(pw *qwen4PLE) error {
 
 // qwen4DeltaNetRows is qwen4DeltaNet over the pass's rows: the projections batched, the recurrence through deltaNetRecurRows, the
 // gated output norm and the output projection into sub.
-func (p *prefillPass) qwen4DeltaNetRows(Ly *cudaLayer) error {
+func (p *prefillPass) qwen4DeltaNetRows(Ly *cudaLayer, timed func(profCat, func() error) error) error {
 	r, M, b, dnB := p.r, p.M, &p.q4, p.dnB
 	dp := r.dnet
-	if e := r.qwen4QuantRows(b.mixed, p.hidden, M, p.aqB, p.aScB); e != nil {
-		return e
-	}
-	for _, pr := range []struct {
-		w   cudaWQ
-		dst Buffer
-	}{{Ly.dnQKV, dnB.mix}, {Ly.dnB, dnB.bt}, {Ly.dnA, dnB.at}, {Ly.dnZ, dnB.z}} {
-		if e := r.bGemvB(pr.w, p.aqB, p.aScB, ArgNull(), pr.dst, M, 0); e != nil {
+	if e := timed(gemvCat, func() error {
+		if e := r.qwen4QuantRows(b.mixed, p.hidden, M, p.aqB, p.aScB); e != nil {
 			return e
 		}
+		for _, pr := range []struct {
+			w   cudaWQ
+			dst Buffer
+		}{{Ly.dnQKV, dnB.mix}, {Ly.dnB, dnB.bt}, {Ly.dnA, dnB.at}, {Ly.dnZ, dnB.z}} {
+			if e := r.bGemvB(pr.w, p.aqB, p.aScB, ArgNull(), pr.dst, M, 0); e != nil {
+				return e
+			}
+		}
+		return nil
+	}); e != nil {
+		return e
 	}
+	t := r.profTic()
 	if e := r.deltaNetRecurRows(Ly, M, dnB, dnPrefillBufs{}, 0); e != nil {
 		return e
 	}
@@ -450,10 +615,13 @@ func (p *prefillPass) qwen4DeltaNetRows(Ly *cudaLayer) error {
 		Arg(dnB.core), Arg(dnB.z), Arg(Ly.dnNormW), Arg(dnB.g), i32(dp.nv), i32(dp.hv), gpu.ArgValue(Ly.dnGNormEps)); e != nil {
 		return e
 	}
-	if e := r.qwen4QuantRows(dnB.g, dp.valueDim, M, dnB.gq, dnB.gsc); e != nil {
-		return e
-	}
-	return r.bGemvB(Ly.dnOut, dnB.gq, dnB.gsc, ArgNull(), b.sub, M, 0)
+	r.profToc(recCat, t)
+	return timed(gemvCat, func() error {
+		if e := r.qwen4QuantRows(dnB.g, dp.valueDim, M, dnB.gq, dnB.gsc); e != nil {
+			return e
+		}
+		return r.bGemvB(Ly.dnOut, dnB.gq, dnB.gsc, ArgNull(), b.sub, M, 0)
+	})
 }
 
 // qwen4QSARows is qwen4QSA over the pass's rows: q with its gate, k and v, the QK norms, the rotation and the cache store, the indexer
@@ -462,6 +630,7 @@ func (p *prefillPass) qwen4QSARows(l int, Ly *cudaLayer, g *prefillLayerGeom) er
 	r, M, b, dnB := p.r, p.M, &p.q4, p.dnB
 	q := r.q4
 	pp := q.p
+	t := r.profTic()
 	if e := r.qwen4QuantRows(b.mixed, p.hidden, M, p.aqB, p.aScB); e != nil {
 		return e
 	}
@@ -481,10 +650,12 @@ func (p *prefillPass) qwen4QSARows(l int, Ly *cudaLayer, g *prefillLayerGeom) er
 		Arg(p.qBb), Arg(p.kBb), Arg(Ly.qNorm), Arg(Ly.kNorm), i32(r.nH), i32(Ly.nKV), i32(Ly.hd), gpu.ArgValue(r.eps), i32(1), i32(M)); e != nil {
 		return e
 	}
+	r.profToc(gemvCat, t)
 	if e := p.ropeStore(l, Ly, g, p.startPos, M); e != nil {
 		return e
 	}
-	if e := r.qwen4GemmRows(Ly.q4.idxQK, b.mixed, (pp.idxNH+1)*pp.idxHD, p.hidden, M, b.idxOut); e != nil {
+	t = r.profTic()
+	if e := p.qwen4Gemm(Ly.q4.idxQK, b.mixed, (pp.idxNH+1)*pp.idxHD, p.hidden, M, b.idxOut); e != nil {
 		return e
 	}
 	if e := p.qwen4IndexerRows(Ly); e != nil {
@@ -493,6 +664,9 @@ func (p *prefillPass) qwen4QSARows(l int, Ly *cudaLayer, g *prefillLayerGeom) er
 	if e := p.qwen4AttnRows(l, Ly); e != nil {
 		return e
 	}
+	r.profToc(attnCat, t)
+	t = r.profTic()
+	defer r.profToc(gemvCat, t)
 	if e := r.launch(r.dnAttnGate, g1cfg(M*Ly.qDim, 256), Arg(p.cctxB), Arg(dnB.gate), i32(M*Ly.qDim)); e != nil {
 		return e
 	}
@@ -563,7 +737,7 @@ func (p *prefillPass) qwen4AttnRows(l int, Ly *cudaLayer) error {
 	q := r.q4
 	pp := q.p
 	W := launchgeom.QSASelWords((s + M) / pp.cr)
-	R, tiles, entCap, splits := r.qwen4AttnShape(Ly, s, M, b.fast)
+	R, tiles, entCap, splits := r.qwen4AttnShape(Ly, s, M, b.attn)
 	if e := r.launch(q.pUnion, LaunchConfig{GridX: uint32(tiles), GridY: 1, GridZ: 1, BlockX: launchgeom.QSAThreads, BlockY: 1, BlockZ: 1},
 		Arg(b.sel), i32(W), i32(M), i32(R), i32(entCap), Arg(b.ent), Arg(b.emask), Arg(b.ecount)); e != nil {
 		return e
@@ -583,9 +757,13 @@ func (p *prefillPass) qwen4AttnRows(l int, Ly *cudaLayer) error {
 		return r.launch(q.pCombine, LaunchConfig{GridX: uint32(r.nH), GridY: uint32(n), GridZ: 1, BlockX: uint32(Ly.hd), BlockY: 1, BlockZ: 1},
 			Arg(b.part), i32(ns), i32(r.nH), i32(Ly.hd), Arg(p.cctxB.At(m0*qd*4)))
 	}
-	if b.fast {
+	switch b.attn {
+	case qwen4AttnMMA:
 		return attn(q.rows.attnMMA, LaunchConfig{GridX: uint32(Ly.nKV), GridY: uint32(launchgeom.QSAMMABlocks(tiles)), GridZ: uint32(splits),
 			BlockX: launchgeom.QSAMMAThreads, BlockY: 1, BlockZ: 1}, 0, M, splits)
+	case qwen4AttnTiled:
+		return attn(q.pAttn, LaunchConfig{GridX: uint32(Ly.nKV), GridY: uint32(tiles), GridZ: uint32(splits), BlockX: launchgeom.QSAThreads,
+			BlockY: 1, BlockZ: 1, SharedMemBytes: launchgeom.QSAAttnShmem(Ly.hd)}, 0, M, splits)
 	}
 	for m0 := 0; m0 < M; {
 		ns := r.qwen4ExactSplits(Ly, s+m0)
@@ -654,7 +832,7 @@ func (p *prefillPass) qwen4MoERows(Ly *cudaLayer) error {
 	if e := r.bGemvB(Ly.shDown, b.shQ, b.shSc, ArgNull(), b.shDown, M, 0); e != nil {
 		return e
 	}
-	if e := r.qwen4GemmRows(Ly.q4.shGate, b.mixed, 1, H, M, b.shGl); e != nil {
+	if e := p.qwen4Gemm(Ly.q4.shGate, b.mixed, 1, H, M, b.shGl); e != nil {
 		return e
 	}
 	return r.launch(q.rows.shared, g1cfg(M*H, 256), Arg(b.sub), Arg(b.shDown), Arg(b.shGl), i32(H), i32(M))
@@ -685,6 +863,9 @@ func (p *prefillPass) qwen4ExpertsRows(Ly *cudaLayer) error {
 		if e := gpu.Upload(up.dst, up.src); e != nil {
 			return e
 		}
+	}
+	if b.fastExp {
+		return p.qwen4ExpertsTC(Ly, experts, start)
 	}
 	for i := range experts {
 		p0, n := start[i], start[i+1]-start[i]
@@ -797,4 +978,42 @@ func (p *prefillPass) qwen4TailHandoff() error {
 		p.outs[m] = row
 	}
 	return r.launchErr
+}
+
+// qwen4ExpertsTC is qwen4ExpertsRows in the fast class: every pair's activation row gathered in expert order (b.pairRow, uploaded),
+// each expert's gate||up as a batched GEMM over its rows on its slice of the stack (bGemvB, the tensor-core GEMM from its row floor),
+// one GLU over every pair, each expert's down GEMM, and the down rows scattered to moeOut's rank-major rows (b.pairDst).
+func (p *prefillPass) qwen4ExpertsTC(Ly *cudaLayer, experts []uint32, start []int) error {
+	r, b := p.r, &p.q4
+	H, inter := p.hidden, r.moeInter
+	gu, P := 2*inter, start[len(start)-1]
+	if e := r.launch(r.q4.rows.gather, LaunchConfig{GridX: uint32(P), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+		Arg(p.mqB), Arg(p.mScB), Arg(b.pairRow), i32(H/4), Arg(b.gA), Arg(b.gS)); e != nil {
+		return e
+	}
+	// slice is expert e's rows of stack w (n rows of K): its words and f16 group scales.
+	slice := func(w cudaWQ, e uint32, n int) cudaWQ {
+		v := w
+		v.W, v.ws16 = w.W.At(int(e)*n*(w.K/8)*4), w.ws16.At(int(e)*n*(w.K/32)*2)
+		v.N = n
+		return v
+	}
+	for i, ex := range experts {
+		p0, n := start[i], start[i+1]-start[i]
+		if e := r.bGemvB(slice(Ly.expGU, ex, gu), b.gA.At(p0*H), b.gS.At(p0*4), ArgNull(), b.pairOut.At(p0*gu*4), n, 0); e != nil {
+			return e
+		}
+	}
+	if e := r.launch(r.bGluRows, LaunchConfig{GridX: uint32(P), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 32 * 4},
+		Arg(b.pairOut), i32(gu), i32(0), i32(inter), i32(inter), gpu.ArgValue(r.act), Arg(b.pq), Arg(b.psc), Arg(b.pscr)); e != nil {
+		return e
+	}
+	for i, ex := range experts {
+		p0, n := start[i], start[i+1]-start[i]
+		if e := r.bGemvB(slice(Ly.expDown, ex, H), b.pq.At(p0*inter), b.psc.At(p0*4), ArgNull(), b.pairOut.At(p0*H*4), n, 0); e != nil {
+			return e
+		}
+	}
+	return r.launch(r.q4.rows.scatter, LaunchConfig{GridX: uint32((H + 255) / 256), GridY: uint32(P), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+		Arg(b.pairOut), Arg(b.pairDst), i32(H), Arg(b.moeOut))
 }

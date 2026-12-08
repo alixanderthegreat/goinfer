@@ -502,6 +502,7 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 	// and the fused-attention flags are set again where the modules load. Read recurrent floats before starting the executor
 	// goroutine so an early error never leaks the locked OS thread.
 	r.layers = planLayerGeometry(m, hls, nH, r)
+	r.q4Plan = s.qwen4ScratchPlan()
 	if e := r.readRecurrentFloats(m); e != nil {
 		return nil, decline(e)
 	}

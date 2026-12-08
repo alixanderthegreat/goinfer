@@ -193,7 +193,7 @@ func TestQwen4Rows_matchesCuDefines(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]int{"Q4G_THREADS": Qwen4GemmThreads, "Q4G_TN": Qwen4GemmRowsN, "Q4G_TM": Qwen4GemmRowsM,
-		"Q4R_MAX_E": Qwen4RouteMaxExperts} {
+		"Q4R_MAX_E": Qwen4RouteMaxExperts, "Q4S_BM": Qwen4SgemmBM, "Q4S_BN": Qwen4SgemmBN, "Q4S_THREADS": Qwen4SgemmThreads} {
 		m := regexp.MustCompile(`(?m)^#define ` + name + ` +(\d+)\b`).FindSubmatch(b)
 		if m == nil {
 			t.Fatalf("qwen4_rows.cu has no #define %s", name)
