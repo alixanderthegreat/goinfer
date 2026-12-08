@@ -4,6 +4,7 @@ package cuda
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"math"
