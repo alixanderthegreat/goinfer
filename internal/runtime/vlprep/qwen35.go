@@ -70,7 +70,8 @@ func PrefillQwen35VLBatched(ctx context.Context, eng *cpuengine.Engine, ids []in
 	return eng.LogitsFromNormed(hn[len(hn)-hidden:], cache), nil
 }
 
-// PrefillQwen35VLPerToken runs a Qwen3.5 multimodal prefill one token at a time through RunLayersFromEmbed.
+// PrefillQwen35VLPerToken runs a Qwen3.5 multimodal prefill one token at a time through RunLayersFromEmbed. A Qwen4-MoE row
+// carries its token id, the placeholder's on an image row, for the n-gram layers to hash.
 func PrefillQwen35VLPerToken(ctx context.Context, eng *cpuengine.Engine, ids []int, imageFeats []float32, spans []ImageSpan, cache *cpuengine.Cache) ([]float32, error) {
 	hidden := eng.W.Arch.HiddenDim
 	all := make([]float32, len(ids)*hidden)
@@ -85,7 +86,12 @@ func PrefillQwen35VLPerToken(ctx context.Context, eng *cpuengine.Engine, ids []i
 		}
 		h := all[i*hidden : (i+1)*hidden]
 		var err error
-		if last, err = eng.RunLayersFromEmbed(h, cache); err != nil {
+		if eng.W.Arch.Qwen4 != nil {
+			last, err = eng.RunLayersFromEmbedPLE(h, ids[i], cache)
+		} else {
+			last, err = eng.RunLayersFromEmbed(h, cache)
+		}
+		if err != nil {
 			return nil, err
 		}
 	}

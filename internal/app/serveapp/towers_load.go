@@ -73,7 +73,9 @@ func (s *server) loadVisionTower(cfg config) error {
 			if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
 				if visionModelType(cand) == "qwen2_5_vl" {
 					dir = cand
-				} else if towers.IsQwen35VisionDir(cand) {
+				} else if towers.IsQwen35VisionDir(cand) && visionModelType(cand) != "qwen4_moe" {
+					// A Qwen4-MoE checkpoint carries its tower too, but takes it only when -vision names the directory: on a
+					// device the tower's reserve comes out of the KV budget, which a load that never asked for images keeps.
 					dir = cand
 				} else if towers.IsGlmOcrVisionDir(cand) {
 					dir = cand
@@ -123,7 +125,7 @@ func (s *server) loadVisionTower(cfg config) error {
 	if mt == "qwen2_5_vl" {
 		return s.loadQwenVisionTower(dir, int8Tower, vbe, cfg.requireBE)
 	}
-	if mt == "qwen3_5" || mt == "qwen3_5_moe" || mt == "qwen3_vl" || mt == "qwen3_vl_moe" {
+	if mt == "qwen3_5" || mt == "qwen3_5_moe" || mt == "qwen3_vl" || mt == "qwen3_vl_moe" || mt == "qwen4_moe" {
 		return s.loadQwen35VisionTower(dir, int8Tower, vbe, cfg.requireBE)
 	}
 	if mt == "qwen3_asr" {

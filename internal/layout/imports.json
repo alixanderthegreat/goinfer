@@ -1828,7 +1828,8 @@
     ],
     "internal/runtime/qwen4": [
       "decoder/arch",
-      "internal/runtime/archparts"
+      "internal/runtime/archparts",
+      "internal/runtime/rope"
     ],
     "internal/runtime/residency": [
       "decoder/arch",
@@ -2210,6 +2211,7 @@
       "internal/runtime/prequant",
       "internal/runtime/scheduler",
       "internal/runtime/whisper",
+      "internal/testassets",
       "internal/testgate",
       "internal/testpath",
       "internal/vision",
