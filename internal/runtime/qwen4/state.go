@@ -61,6 +61,7 @@ type layerState struct {
 	vCache       []float32 // [pos * kvDim]
 	idxTail      []float32 // raw indexer keys in current incomplete block [tailLen * idxHeadDim]
 	idxTailLen   int
+	idxTailRope  RopePos   // the rope position of the tail's first token, which rotates its compressed key
 	idxCompKeys  []float32 // compressed+normed+RoPE'd group keys [numGroups * idxHeadDim]
 	idxCompCount int
 
@@ -196,6 +197,7 @@ func (s *State) Reset() {
 		ls.vCache = ls.vCache[:0]
 		clear(ls.idxTail)
 		ls.idxTailLen = 0
+		ls.idxTailRope = RopePos{}
 		ls.idxCompKeys = ls.idxCompKeys[:0]
 		ls.idxCompCount = 0
 		for i := range ls.tokHist {

@@ -6,11 +6,18 @@ import (
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 )
 
-// RunLayer executes decoder layer l of Qwen4-MoE at sequence position pos, updating h ([HiddenDim]) in place.
-// On layer 0, h holds the token embedding and is replicated across all hc_count hyper-connection streams;
-// on intermediate layers, h receives stream 0 for capture hooks; on the last layer, FinalMixer collapses
-// all hc_count streams into h (ready for LMHead without an extra FinalNorm).
-func RunLayer(l int, h []float32, id, pos int, w *darch.Weights, s *State) error {
+// RopePos is a token's rope position as m-RoPE's (temporal, height, width) components; a text token's three are equal.
+type RopePos [3]int
+
+// TextRope is the rope position of a text token at scalar position p.
+func TextRope(p int) RopePos { return RopePos{p, p, p} }
+
+// RunLayer executes decoder layer l of Qwen4-MoE at sequence position pos, rotated at rope position rp, updating h ([HiddenDim])
+// in place. id is the token id behind h, which the n-gram (PLE) layers hash: an image row passes the image placeholder's id, as
+// the reference's ple_input_ids do. On layer 0, h holds the token embedding and is replicated across all hc_count
+// hyper-connection streams; on intermediate layers, h receives stream 0 for capture hooks; on the last layer, FinalMixer
+// collapses all hc_count streams into h (ready for LMHead without an extra FinalNorm).
+func RunLayer(l int, h []float32, id, pos int, rp RopePos, w *darch.Weights, s *State) error {
 	a := w.Arch
 	q4 := a.Qwen4
 	head := a.Qwen4Head
@@ -37,7 +44,7 @@ func RunLayer(l int, h []float32, id, pos int, w *darch.Weights, s *State) error
 	if a.IsLinearLayer(l) {
 		gdnForward(s, s.subOut, s.mixed, a, lw, ls)
 	} else {
-		qsaAttnForward(s, s.subOut, s.mixed, l, a, lw, ql.Indexer, ls, pos)
+		qsaAttnForward(s, s.subOut, s.mixed, l, a, lw, ql.Indexer, ls, pos, rp)
 	}
 	injectResidual(s.hyper, s.subOut, s.hcInj, hcCount, hd)
 
@@ -61,7 +68,7 @@ func RunToken(dst []float32, id int, w *darch.Weights, s *State) error {
 	w.Embed.Row(id, dst)
 	pos := s.Pos
 	for l := range w.Arch.NumLayers {
-		if err := RunLayer(l, dst, id, pos, w, s); err != nil {
+		if err := RunLayer(l, dst, id, pos, TextRope(pos), w, s); err != nil {
 			return err
 		}
 	}

@@ -20,10 +20,11 @@ func (m *Engine) Qwen35BatchN(K int, cache *Cache) bool {
 
 // Qwen35BatchNAnyPos is qwen35BatchN without its m-RoPE exclusion: the image prefill (prefillLogitsQwen35VL) runs this forward
 // over a cache that carries m-RoPE positions, which runLayersQwen35N rotates the full-attention layers' q and k by. qwen35BatchN
-// keeps the exclusion for its other callers (prefix sharing documents "no m-RoPE" as a precondition).
+// keeps the exclusion for its other callers (prefix sharing documents "no m-RoPE" as a precondition). Qwen4-MoE, which carries the
+// hybrid's geometry, has no batched CPU walk (its layer is one per-token operation).
 func (m *Engine) Qwen35BatchNAnyPos(K int, cache *Cache) bool {
 	a := m.W.Arch
-	return K > 1 && a.Qwen35 != nil && !a.Qwen35.PlainFullAttn && a.NormPlacementLinear == nil &&
+	return K > 1 && a.Qwen35 != nil && a.Qwen4 == nil && !a.Qwen35.PlainFullAttn && a.NormPlacementLinear == nil &&
 		a.NormPlacement == darch.NormPre2 && m.LayerPager == nil && cache.CaptureLayers == nil && cache.TreeMask == nil &&
 		!cache.LocalAny && m.W.Embed.Rows() != 0 &&
 		(a.MoE != nil || a.Act == darch.ActSiLU)

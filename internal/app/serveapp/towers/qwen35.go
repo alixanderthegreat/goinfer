@@ -81,7 +81,7 @@ func (q *Qwen3Tower) Features(pv []float32, grid [3]int) ([]float32, error) {
 // Qwen3TowerFamily reports whether model_type mt uses Qwen3Tower and whether it carries DeepStack sets.
 func Qwen3TowerFamily(mt string) (ok, deepstack bool) {
 	switch mt {
-	case "qwen3_5", "qwen3_5_moe":
+	case "qwen3_5", "qwen3_5_moe", "qwen4_moe": // Qwen4-MoE's qwen4_moe_vision is the Qwen3.5 tower, tensor for tensor
 		return true, false
 	case "qwen3_vl", "qwen3_vl_moe":
 		return true, true
