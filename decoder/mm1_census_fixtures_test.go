@@ -96,6 +96,7 @@ var censusFixtures = []string{
 	"testdata/qwen3_5_moe-tiny",
 	"testdata/qwen4-moe-tiny",
 	"testdata/qwen4_moe-tiny",
+	"testdata/qwen4_moe-vl-tiny",
 	"testdata/spark2-5-tiny",
 }
 
