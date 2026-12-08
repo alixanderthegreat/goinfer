@@ -1,0 +1,1753 @@
+{
+ "checkpoint": "Qwen/Qwen4-35B-A3B",
+ "chat_template": "{#- Qwen4 Jinja chat template for compatibility only. Deliberate omissions:\n    - tool-result ordering is limited to text-only runs with explicit tool_call_id.\n      Media runs keep input order: HF collects media before rendering this template.\n      Missing/null tool_call_id never falls back to id: newer HF versions strip null\n      fields before rendering, so these cases cannot be distinguished here.\n      For full Python ordering semantics, reorder messages before media collection.\n    - tool_calls[].function.arguments is only read as a dict; other types cause exceptions.\n    - no anti-injection: the encoder tokenizes data with allow_special=false, so message\n      text can never become a control token. A flat string cannot express that, and\n      re-tokenizing it does not reproduce the encoder's token ids -- use the Qwen4\n      tokenizer's apply_chat_template(tokenize=True) for exact ids.\n    - the generation blocks (return_assistant_tokens_mask) cover a whole assistant\n      body; the encoder additionally masks out media placeholders inside it.\n-#}\n{%- macro render_content(content) -%}\n    {%- if content is string -%}\n        {{- content -}}\n    {%- elif content is iterable and content is not mapping -%}\n        {%- for item in content -%}\n            {%- if item is string -%}\n                {{- item -}}\n            {%- elif item.get('type') == 'text' -%}\n                {{- item.get('text', '') | default('', true) -}}\n            {%- elif item.get('type') in ('image', 'image_url') -%}\n                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}\n            {%- elif item.get('type') in ('video', 'video_url') -%}\n                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}\n            {%- elif item.get('type') in ('audio', 'audio_url') -%}\n                {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}\n            {%- else -%}\n                {{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '. Supported types are text, image, image_url, video, video_url, audio and audio_url.') -}}\n            {%- endif -%}\n        {%- endfor -%}\n    {%- elif content is not none -%}\n        {{- content | tojson -}}\n    {%- endif -%}\n{%- endmacro -%}\n{%- macro render_reasoning(reasoning) -%}\n    {%- if reasoning is string -%}\n        {{- reasoning -}}\n    {%- elif reasoning is iterable and reasoning is not mapping -%}\n        {%- for item in reasoning -%}\n            {%- if item is string -%}\n                {{- item -}}\n            {%- elif item.get('type') in (none, 'text') -%}\n                {{- item.get('text', '') | default('', true) -}}\n            {%- else -%}\n                {{- item | tojson -}}\n            {%- endif -%}\n        {%- endfor -%}\n    {%- elif reasoning is not none -%}\n        {{- reasoning | tojson -}}\n    {%- endif -%}\n{%- endmacro -%}\n{%- macro render_tools(tools) -%}\n    {{- '# Tools\\n\\nYou may call one or more functions to assist with the user query.\\n\\nYou are provided with function signatures within <tools></tools> XML tags:\\n<tools>\\n' -}}\n    {%- for tool in tools -%}\n        {%- if tool is not mapping -%}\n            {{- raise_exception('Unexpected tool spec ' ~ tool ~ '. Expected a function schema dict.') -}}\n        {%- elif tool.get('type') == 'function' and 'function' in tool -%}\n            {{- tool | tojson -}}\n        {%- elif 'function' in tool -%}\n            {{- ({'type': 'function', 'function': tool['function']}) | tojson -}}\n        {%- else -%}\n            {{- ({'type': 'function', 'function': tool}) | tojson -}}\n        {%- endif -%}\n        {{- '\\n' -}}\n    {%- endfor -%}\n    {{- '</tools>\\n\\nIf you choose to call a function, use exactly this format:\\n' -}}\n    {{- '<tool_call>\\n<function={function-name}>\\n<parameter={parameter-name}>\\n{parameter-value}\\n</parameter>\\n</function>\\n</tool_call>' -}}\n{%- endmacro -%}\n{%- macro render_tool_calls(tool_calls) -%}\n    {%- for tool_call in tool_calls -%}\n        {%- if tool_call.function is mapping -%}\n            {%- set name = tool_call.function.get('name', '') -%}\n            {%- set arguments = tool_call.function.get('arguments') -%}\n        {%- else -%}\n            {%- set name = tool_call.get('name', '') -%}\n            {%- set arguments = tool_call.get('arguments') -%}\n        {%- endif -%}\n        {{- '<tool_call>\\n<function=' ~ name ~ '>\\n' -}}\n        {%- if arguments is mapping -%}\n            {%- for arg_name, arg_value in arguments | items -%}\n                {{- '<parameter=' ~ (arg_name if arg_name is string else arg_name | tojson) ~ '>\\n' -}}\n                {{- arg_value if arg_value is string else arg_value | tojson -}}\n                {{- '\\n</parameter>\\n' -}}\n            {%- endfor -%}\n        {%- elif arguments is not none and (arguments is not string or (arguments | trim) != '')  -%}\n            {{- raise_exception('Unexpected argument types. Expected dict.') -}}\n        {%- endif -%}\n        {{- '</function>\\n</tool_call>' -}}\n    {%- endfor -%}\n{%- endmacro -%}\n{%- set enable_thinking = enable_thinking | default(none) -%}\n{%- if enable_thinking is not none and enable_thinking is not boolean -%}\n    {{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking ~ '. Expected true, false or none.') -}}\n{%- endif -%}\n{%- set reasoning_effort = reasoning_effort | default(none) -%}\n{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\n    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}\n{%- endif -%}\n{%- if enable_thinking is none -%}\n    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\n{%- elif enable_thinking -%}\n    {%- if reasoning_effort == 'off' -%}\n        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}\n    {%- endif -%}\n    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\n{%- else -%}\n    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}\n        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}\n    {%- endif -%}\n    {%- set effort = 'off' -%}\n{%- endif -%}\n{%- set preserve_thinking = preserve_thinking | default(true) -%}\n{%- if preserve_thinking is not none and preserve_thinking is not boolean -%}\n    {{- raise_exception('Unexpected preserve_thinking ' ~ preserve_thinking ~ '. Expected true, false or none.') -}}\n{%- endif -%}\n{%- set preserve_thinking = true if preserve_thinking is none else preserve_thinking -%}\n{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}\n{%- if tools -%}\n    {{- '\\n\\n' -}}\n    {{- render_tools(tools) -}}\n{%- endif -%}\n{{- '<|im_end|>\\n' -}}\n{#- Sort text-only tool-result runs only when every explicit tool_call_id resolves. -#}\n{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}\n{%- for message in messages + [none] -%}\n    {%- if message is none or message.get('role') != 'tool' -%}\n        {%- if not order.unresolved -%}\n            {%- set order.pending = order.pending | sort(attribute='position') -%}\n        {%- endif -%}\n        {%- for item in order.pending -%}\n            {%- set order.messages = order.messages + [item.message] -%}\n        {%- endfor -%}\n        {%- set order.pending = [] -%}\n        {%- set order.unresolved = false -%}\n        {%- if message is not none -%}\n            {%- if message.get('role') == 'assistant' -%}\n                {%- set order.call_ids = [] -%}\n                {%- for call in message.get('tool_calls') or [] -%}\n                    {%- if call is mapping and call.get('id') is not none -%}\n                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}\n                    {%- endif -%}\n                {%- endfor -%}\n            {%- endif -%}\n            {%- set order.messages = order.messages + [message] -%}\n        {%- endif -%}\n    {%- else -%}\n        {#- Do not reorder media independently of the processor's already-collected inputs. -#}\n        {%- set content = message.get('content') -%}\n        {%- if content is iterable and content is not string and content is not mapping -%}\n            {%- for part in content -%}\n                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}\n                    {%- set order.unresolved = true -%}\n                {%- endif -%}\n            {%- endfor -%}\n        {%- elif content is not none and content is not string -%}\n            {%- set order.unresolved = true -%}\n        {%- endif -%}\n        {%- set cid = message.get('tool_call_id') -%}\n        {%- set match = namespace(position=none) -%}\n        {%- for call_id in order.call_ids -%}\n            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}\n                {%- set match.position = loop.index0 -%}\n            {%- endif -%}\n        {%- endfor -%}\n        {%- if match.position is none -%}\n            {%- set order.unresolved = true -%}\n        {%- endif -%}\n        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}\n    {%- endif -%}\n{%- endfor -%}\n{%- set messages = order.messages -%}\n{#- with preserve_thinking=false, reasoning survives only on and after the last user turn -#}\n{%- set ns = namespace(last_user=-1) -%}\n{%- if not preserve_thinking -%}\n    {%- for message in messages -%}\n        {%- if message.get('role') == 'user' -%}\n            {%- set ns.last_user = loop.index0 -%}\n        {%- endif -%}\n    {%- endfor -%}\n{%- endif -%}\n{%- for message in messages -%}\n    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}\n    {%- if role in ('system', 'user') -%}\n        {{- '<|im_start|>' + role + '\\n' + render_content(message.get('content')) + '<|im_end|>\\n' -}}\n    {%- elif role == 'assistant' -%}\n        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}\n            {%- set reasoning = '' -%}\n        {%- elif 'reasoning_content' in message -%}\n            {%- set reasoning = render_reasoning(message['reasoning_content']) | trim -%}\n        {%- elif 'reasoning' in message -%}\n            {%- set reasoning = render_reasoning(message['reasoning']) | trim -%}\n        {%- else -%}\n            {%- set reasoning = '' -%}\n        {%- endif -%}\n        {%- set content = render_content(message.get('content')) | trim -%}\n        {{- '<|im_start|>assistant\\n<think>' -}}\n        {#- Keep prefilled tags outside the assistant loss mask. -#}\n        {%- if effort == 'off' and not reasoning -%}\n            {{- '</think>' -}}\n            {%- set think_completion = '' -%}\n        {%- else -%}\n            {%- set think_completion = reasoning + '</think>' -%}\n        {%- endif -%}\n        {%- generation -%}\n        {{- think_completion + content -}}\n        {%- if message.get('tool_calls') -%}\n            {{- render_tool_calls(message['tool_calls']) -}}\n        {%- endif -%}\n        {{- '<|im_end|>' -}}\n        {%- endgeneration -%}\n        {{- '\\n' -}}\n    {%- elif role == 'tool' -%}\n        {{- '<|im_start|>tool\\n' + render_content(message.get('content')) + '\\n<|im_end|>\\n' -}}\n    {%- else -%}\n        {{- raise_exception('Unexpected message role ' ~ message.get('role') ~ '. Supported roles are system, developer, user, assistant and tool.') -}}\n    {%- endif -%}\n{%- endfor -%}\n{%- if add_generation_prompt -%}\n    {{- '<|im_start|>assistant\\n' -}}\n    {{- '<think>' -}}\n    {%- if effort == 'off' -%}\n        {{- '</think>' -}}\n    {%- endif -%}\n{%- endif -%}\n",
+ "cases": [
+  {
+   "name": "plain",
+   "kwargs": {},
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello there."
+    }
+   ],
+   "tools": [],
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello there.<|im_end|>\n<|im_start|>assistant\n<think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to high.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Hello there.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    }
+   ]
+  },
+  {
+   "name": "system_off",
+   "kwargs": {
+    "enable_thinking": false
+   },
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are terse."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "tools": [],
+   "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to off.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "You are terse.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Hi",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    },
+    {
+     "text": "</think>",
+     "special": true
+    }
+   ]
+  },
+  {
+   "name": "on_low",
+   "kwargs": {
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "content": "2+2?"
+    }
+   ],
+   "tools": [],
+   "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to low.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "2+2?",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    }
+   ]
+  },
+  {
+   "name": "effort_xhigh",
+   "kwargs": {
+    "reasoning_effort": "xhigh"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "content": "Prove it."
+    }
+   ],
+   "tools": [],
+   "prompt": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nProve it.<|im_end|>\n<|im_start|>assistant\n<think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to xhigh.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Prove it.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    }
+   ]
+  },
+  {
+   "name": "history",
+   "kwargs": {},
+   "messages": [
+    {
+     "role": "user",
+     "content": "First question"
+    },
+    {
+     "role": "assistant",
+     "content": "\n  First answer.  \n",
+     "reasoning_content": "  thinking one\n"
+    },
+    {
+     "role": "user",
+     "content": "Second question"
+    },
+    {
+     "role": "assistant",
+     "content": "Second answer."
+    },
+    {
+     "role": "user",
+     "content": "Third"
+    }
+   ],
+   "tools": [],
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nFirst question<|im_end|>\n<|im_start|>assistant\n<think>thinking one</think>First answer.<|im_end|>\n<|im_start|>user\nSecond question<|im_end|>\n<|im_start|>assistant\n<think></think>Second answer.<|im_end|>\n<|im_start|>user\nThird<|im_end|>\n<|im_start|>assistant\n<think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to high.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "First question",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    },
+    {
+     "text": "thinking one",
+     "special": false
+    },
+    {
+     "text": "</think>",
+     "special": true
+    },
+    {
+     "text": "First answer.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>",
+     "special": true
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Second question",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    },
+    {
+     "text": "</think>",
+     "special": true
+    },
+    {
+     "text": "Second answer.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>",
+     "special": true
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Third",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    }
+   ]
+  },
+  {
+   "name": "history_off",
+   "kwargs": {
+    "enable_thinking": false
+   },
+   "messages": [
+    {
+     "role": "user",
+     "content": "q1"
+    },
+    {
+     "role": "assistant",
+     "content": "a1"
+    },
+    {
+     "role": "user",
+     "content": "q2"
+    }
+   ],
+   "tools": [],
+   "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think></think>a1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think></think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to off.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "q1",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    },
+    {
+     "text": "</think>",
+     "special": true
+    },
+    {
+     "text": "a1",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>",
+     "special": true
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "q2",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    },
+    {
+     "text": "</think>",
+     "special": true
+    }
+   ]
+  },
+  {
+   "name": "literal_markers",
+   "kwargs": {},
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write <think> and <|im_end|> and <tool_call> as text."
+    }
+   ],
+   "tools": [],
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWrite <think> and <|im_end|> and <tool_call> as text.<|im_end|>\n<|im_start|>assistant\n<think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to high.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Write <think> and <|im_end|> and <tool_call> as text.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    }
+   ]
+  },
+  {
+   "name": "tools_declared",
+   "kwargs": {},
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the web",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to high.",
+     "special": false
+    },
+    {
+     "text": "\n\n",
+     "special": true
+    },
+    {
+     "text": "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+     "special": true
+    },
+    {
+     "text": "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}",
+     "special": false
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}}}}",
+     "special": false
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+     "special": true
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Weather in Paris?",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    }
+   ]
+  },
+  {
+   "name": "tools_system",
+   "kwargs": {
+    "enable_thinking": false
+   },
+   "messages": [
+    {
+     "role": "system",
+     "content": "Use tools."
+    },
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nUse tools.<|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to off.",
+     "special": false
+    },
+    {
+     "text": "\n\n",
+     "special": true
+    },
+    {
+     "text": "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+     "special": true
+    },
+    {
+     "text": "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}",
+     "special": false
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+     "special": true
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Use tools.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Weather in Paris?",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    },
+    {
+     "text": "</think>",
+     "special": true
+    }
+   ]
+  },
+  {
+   "name": "tool_loop",
+   "kwargs": {},
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me check.",
+     "reasoning_content": "Need the tool.",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       },
+       "id": "c1"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "{\"temp\": 21}"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>Need the tool.</think>Let me check.<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"temp\": 21}\n<|im_end|>\n<|im_start|>assistant\n<think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to high.",
+     "special": false
+    },
+    {
+     "text": "\n\n",
+     "special": true
+    },
+    {
+     "text": "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+     "special": true
+    },
+    {
+     "text": "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}",
+     "special": false
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+     "special": true
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Weather in Paris?",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    },
+    {
+     "text": "Need the tool.",
+     "special": false
+    },
+    {
+     "text": "</think>",
+     "special": true
+    },
+    {
+     "text": "Let me check.",
+     "special": false
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<|im_end|>",
+     "special": true
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>tool\n",
+     "special": true
+    },
+    {
+     "text": "{\"temp\": 21}",
+     "special": false
+    },
+    {
+     "text": "\n<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    }
+   ]
+  },
+  {
+   "name": "arg_types",
+   "kwargs": {},
+   "messages": [
+    {
+     "role": "user",
+     "content": "Go"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "query": "café 75001",
+         "limit": 5,
+         "exact": true,
+         "lang": null,
+         "tags": [
+          "x",
+          "y"
+         ],
+         "opts": {
+          "k": 1.5
+         }
+        }
+       },
+       "id": "a"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "ok"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the web",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nGo<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=search>\n<parameter=query>\ncafé 75001\n</parameter>\n<parameter=limit>\n5\n</parameter>\n<parameter=exact>\ntrue\n</parameter>\n<parameter=lang>\nnull\n</parameter>\n<parameter=tags>\n[\"x\", \"y\"]\n</parameter>\n<parameter=opts>\n{\"k\": 1.5}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nok\n<|im_end|>\n<|im_start|>assistant\n<think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to high.",
+     "special": false
+    },
+    {
+     "text": "\n\n",
+     "special": true
+    },
+    {
+     "text": "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+     "special": true
+    },
+    {
+     "text": "{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}}}}",
+     "special": false
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+     "special": true
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Go",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    },
+    {
+     "text": "</think>",
+     "special": true
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function=search>\n<parameter=query>\ncafé 75001\n</parameter>\n<parameter=limit>\n5\n</parameter>\n<parameter=exact>\ntrue\n</parameter>\n<parameter=lang>\nnull\n</parameter>\n<parameter=tags>\n[\"x\", \"y\"]\n</parameter>\n<parameter=opts>\n{\"k\": 1.5}\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<|im_end|>",
+     "special": true
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>tool\n",
+     "special": true
+    },
+    {
+     "text": "ok",
+     "special": false
+    },
+    {
+     "text": "\n<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    }
+   ]
+  },
+  {
+   "name": "two_calls_reordered",
+   "kwargs": {},
+   "messages": [
+    {
+     "role": "user",
+     "content": "Both"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Oslo"
+        }
+       },
+       "id": "x1"
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "query": "news"
+        }
+       },
+       "id": "x2"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "x2",
+     "content": "news result"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "x1",
+     "content": "weather result"
+    },
+    {
+     "role": "assistant",
+     "content": "Done."
+    },
+    {
+     "role": "user",
+     "content": "Thanks"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the web",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nBoth<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=search>\n<parameter=query>\nnews\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nweather result\n<|im_end|>\n<|im_start|>tool\nnews result\n<|im_end|>\n<|im_start|>assistant\n<think></think>Done.<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n<|im_start|>assistant\n<think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to high.",
+     "special": false
+    },
+    {
+     "text": "\n\n",
+     "special": true
+    },
+    {
+     "text": "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+     "special": true
+    },
+    {
+     "text": "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}",
+     "special": false
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}}}}",
+     "special": false
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+     "special": true
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Both",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    },
+    {
+     "text": "</think>",
+     "special": true
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function=search>\n<parameter=query>\nnews\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<|im_end|>",
+     "special": true
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>tool\n",
+     "special": true
+    },
+    {
+     "text": "weather result",
+     "special": false
+    },
+    {
+     "text": "\n<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>tool\n",
+     "special": true
+    },
+    {
+     "text": "news result",
+     "special": false
+    },
+    {
+     "text": "\n<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    },
+    {
+     "text": "</think>",
+     "special": true
+    },
+    {
+     "text": "Done.",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>",
+     "special": true
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Thanks",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    }
+   ]
+  },
+  {
+   "name": "unknown_id_keeps_order",
+   "kwargs": {},
+   "messages": [
+    {
+     "role": "user",
+     "content": "Both"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Oslo"
+        }
+       },
+       "id": "x1"
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "query": "news"
+        }
+       },
+       "id": "x2"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "x2",
+     "content": "news result"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "zz",
+     "content": "stray result"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the web",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nBoth<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=search>\n<parameter=query>\nnews\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nnews result\n<|im_end|>\n<|im_start|>tool\nstray result\n<|im_end|>\n<|im_start|>assistant\n<think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to high.",
+     "special": false
+    },
+    {
+     "text": "\n\n",
+     "special": true
+    },
+    {
+     "text": "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+     "special": true
+    },
+    {
+     "text": "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}",
+     "special": false
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}}}}",
+     "special": false
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+     "special": true
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Both",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    },
+    {
+     "text": "</think>",
+     "special": true
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function=search>\n<parameter=query>\nnews\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<|im_end|>",
+     "special": true
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>tool\n",
+     "special": true
+    },
+    {
+     "text": "news result",
+     "special": false
+    },
+    {
+     "text": "\n<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>tool\n",
+     "special": true
+    },
+    {
+     "text": "stray result",
+     "special": false
+    },
+    {
+     "text": "\n<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    }
+   ]
+  },
+  {
+   "name": "tool_result_whitespace",
+   "kwargs": {
+    "enable_thinking": false
+   },
+   "messages": [
+    {
+     "role": "user",
+     "content": "Go"
+    },
+    {
+     "role": "assistant",
+     "content": "  ",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "query": "a\nb"
+        }
+       },
+       "id": "t"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "t",
+     "content": "  line one\n\n"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the web",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "limit": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "prompt": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nGo<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=search>\n<parameter=query>\na\nb\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n  line one\n\n\n<|im_end|>\n<|im_start|>assistant\n<think></think>",
+   "segments": [
+    {
+     "text": "<|im_start|>system\n",
+     "special": true
+    },
+    {
+     "text": "Reasoning effort is set to off.",
+     "special": false
+    },
+    {
+     "text": "\n\n",
+     "special": true
+    },
+    {
+     "text": "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+     "special": true
+    },
+    {
+     "text": "{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}}}}",
+     "special": false
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+     "special": true
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>user\n",
+     "special": true
+    },
+    {
+     "text": "Go",
+     "special": false
+    },
+    {
+     "text": "<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    },
+    {
+     "text": "</think>",
+     "special": true
+    },
+    {
+     "text": "",
+     "special": false
+    },
+    {
+     "text": "<tool_call>\n",
+     "special": true
+    },
+    {
+     "text": "<function=search>\n<parameter=query>\na\nb\n</parameter>\n</function>\n",
+     "special": false
+    },
+    {
+     "text": "</tool_call>",
+     "special": true
+    },
+    {
+     "text": "<|im_end|>",
+     "special": true
+    },
+    {
+     "text": "\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>tool\n",
+     "special": true
+    },
+    {
+     "text": "  line one\n\n",
+     "special": false
+    },
+    {
+     "text": "\n<|im_end|>\n",
+     "special": true
+    },
+    {
+     "text": "<|im_start|>assistant\n",
+     "special": true
+    },
+    {
+     "text": "<think>",
+     "special": true
+    },
+    {
+     "text": "</think>",
+     "special": true
+    }
+   ]
+  }
+ ]
+}

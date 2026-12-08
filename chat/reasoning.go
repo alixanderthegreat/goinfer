@@ -70,6 +70,9 @@ func (t *Template) WithThinking(m ThinkMode) *Template {
 	if t != nil && t.name == "inkling2" && m != t.think {
 		return t.inklingWith(t.effort, m)
 	}
+	if t != nil && t.name == "qwen4" {
+		return t.qwen4With(t.effort, m)
+	}
 	if t == nil || t.reason == nil || m == t.think {
 		return t
 	}
@@ -144,7 +147,7 @@ func (t *Template) renderThinking(system string, turns []Turn) []Segment {
 		on, _ := r.EffectiveOn(t.think)
 		return gemma4Segments(system, turns, gemma4Opts{think: on, hist: r.Hist == histGemma4 || r.OldGemma4, old: r.OldGemma4, scaffold: r.offScaffold()})
 	}
-	if t.name == "flint" {
+	if t.name == "flint" || t.name == "qwen4" {
 		return t.render(system, turns)
 	}
 	segs := chatMLSegments(system, turns, r.Hist)

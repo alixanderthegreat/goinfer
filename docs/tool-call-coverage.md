@@ -17,6 +17,7 @@ into one of ten renderers, and the renderer decides tools:
 | llama3 | yes | bare `{…}` | constrained from token 1 | constrained when the reply begins `{"name": "`; a call after prose is parsed only |
 | gemma4 | yes | its own call syntax | named: 400; `required` / `any`: unconstrained, and a reply with no call is an error | parsed only |
 | harmony (gpt-oss) | yes | a Harmony message to `functions.NAME` (`chat/harmony_tools.go`) | named: 400; `required` / `any`: unconstrained, and a reply with no call is an error | parsed only |
+| qwen4 | yes | its own XML form, `<tool_call>\n<function=NAME>…</function>\n</tool_call>` (`internal/chat/toolwire/qwen4.go`) | named: 400; `required` / `any`: unconstrained, and a reply with no call is an error | parsed only |
 | gemma3, ministral, phi3, phi3_orig | no | — | 400 on a named choice | — |
 | none recognised | no | — | raw completion | — |
 

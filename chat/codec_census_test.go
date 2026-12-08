@@ -831,6 +831,7 @@ var ownDialect = map[string][]string{
 	"gemma4":  {"gemma4_one", "gemma4_two"},
 	"harmony": {"harmony_call", "harmony_analysis_then_call"},
 	"flint":   {"flint_one", "flint_two"},
+	"qwen4":   {"qwen_xml"},
 }
 
 // neverACall are outputs no family may read a call from: prose, malformed calls, a Harmony final answer, and Ministral 3's

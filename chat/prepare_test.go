@@ -31,7 +31,7 @@ func TestMediaSentinels_areMultimodals(t *testing.T) {
 // and checks each yields its stop strings among the sources.
 func TestMarkerSources_everyFamily(t *testing.T) {
 	for _, tm := range []*Template{Gemma3(), Gemma4(), Harmony(), ChatML(), Phi3(), Phi3Orig(), GlmOCR(), Mellum2(), Llama3(),
-		Mistral(), Ministral(), NemotronH(), Flint(), Inkling2()} {
+		Mistral(), Ministral(), NemotronH(), Flint(), Inkling2(), Qwen4()} {
 		src := tm.markerSources("")
 		for _, s := range tm.Stops().Strings {
 			if !slices.Contains(src, s) {
