@@ -283,6 +283,10 @@ func (s *buildState) admit() error {
 			return decline(fmt.Errorf("per-32 activations: the Gemma 4 path is not implemented"))
 		case sconvP != nil:
 			return decline(fmt.Errorf("per-32 activations: the short-conv path is not implemented"))
+		case dnetOK && sandwich:
+			// The per-32 DeltaNet path is built and checked on the Qwen3.5 hybrids (NormPre2, no separate output gate); Olmicro's
+			// sandwich-normed DeltaNet layers with their output-gate projection are not covered.
+			return decline(fmt.Errorf("per-32 activations: the Gated DeltaNet path with sandwich norms is not implemented"))
 		case layerNorm, postOnly, parallelBlock:
 			return decline(fmt.Errorf("per-32 activations: LayerNorm / post-norm-only / parallel-block families are not implemented"))
 		case H%32 != 0 || I%32 != 0:
