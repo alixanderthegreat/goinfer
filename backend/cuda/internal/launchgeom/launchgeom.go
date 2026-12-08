@@ -215,6 +215,19 @@ func GemmTC80Grid(n, m, bm int) (x, y uint32) {
 	return uint32((n + GemmTC80BN - 1) / GemmTC80BN), uint32((m + bm - 1) / bm)
 }
 
+// Qwen4GroupedTile is the token tile of gemm_w4a8_tc80's grouped kernels for P routed pairs over experts distinct experts: 32 when an
+// expert holds at most 40 pairs on average, else 64, so a typical expert's rows fill one or two tiles.
+func Qwen4GroupedTile(P, experts int) int {
+	if P <= 40*max(experts, 1) {
+		return 32
+	}
+	return 64
+}
+
+// Qwen4GroupedTilesMax bounds the grouped kernels' tiles for P pairs over at most nE experts at either tile: one partial tile an
+// expert beyond the whole ones.
+func Qwen4GroupedTilesMax(P, nE int) int { return P/32 + nE }
+
 // GumbelThreads is GB_THREADS in gumbel.cu, the block size of gumbel_stage1 and gumbel_stage2; each stage-1 thread covers 4
 // vocabulary entries. TestGumbel_matchesCuDefine holds it to the .cu.
 const GumbelThreads = 256
@@ -311,6 +324,13 @@ const (
 	Qwen4RouteMaxExperts = 512
 )
 
+// q4_hc_pre_rows runs Qwen4PreThreads threads a row (Q4P_THREADS, the lanes of q4_group_norm's and gemv_f32_f32's reductions) over at
+// most Qwen4PreMaxStreams streams (Q4P_MAX_S).
+const (
+	Qwen4PreThreads    = 256
+	Qwen4PreMaxStreams = 4
+)
+
 // q4_sgemm_f32, the fast class's f32 GEMM: Qwen4SgemmBM activation rows by Qwen4SgemmBN weight rows a block of Qwen4SgemmThreads
 // threads (Q4S_BM, Q4S_BN, Q4S_THREADS). The prefill gives it the GEMMs of at least Qwen4SgemmMinN weight rows, one block's width.
 const (
@@ -323,6 +343,16 @@ const (
 // Qwen4SgemmGrid is q4_sgemm_f32's grid for N weight rows and M activation rows.
 func Qwen4SgemmGrid(N, M int) (x, y uint32) {
 	return uint32((N + Qwen4SgemmBN - 1) / Qwen4SgemmBN), uint32((M + Qwen4SgemmBM - 1) / Qwen4SgemmBM)
+}
+
+// Qwen4SgemmWide is q4_sgemm_f32_wide's block side (Q4S_WIDE): that many activation rows by as many weight rows, at Qwen4SgemmThreads.
+const Qwen4SgemmWide = 128
+
+// Qwen4SgemmWideGrid is q4_sgemm_f32_wide's grid for N weight rows and M activation rows, and whether it holds at least two blocks
+// for each of sms multiprocessors; with fewer, q4_sgemm_f32's smaller blocks keep the device busier.
+func Qwen4SgemmWideGrid(N, M, sms int) (x, y uint32, ok bool) {
+	x, y = uint32((N+Qwen4SgemmWide-1)/Qwen4SgemmWide), uint32((M+Qwen4SgemmWide-1)/Qwen4SgemmWide)
+	return x, y, int(x)*int(y) >= 2*sms
 }
 
 // Qwen4GemmGrid is q4_gemm_f32_rows' grid for N weight rows and M activation rows.
