@@ -13,6 +13,7 @@ import (
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/fitdecide"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/decoder/resident"
 )
 
 // A layer split runs a model too large for one device across several, the way llama.cpp's layer split does: each device holds
@@ -659,6 +660,27 @@ func (d splitDecodeSub) ForwardArgmax(embedding []float32, pos int) (int, error)
 		return 0, err
 	}
 	return d.s.last().ForwardArgmax(row, pos)
+}
+
+// TopKAvailable: the last range reduces the logits row to its k best on its device, as ForwardArgmax reduces it to one, so a filtered
+// sample (top_k, top_p, min_p) reads back the candidates and not the whole row (goinfer #143). The rule is the last range's.
+func (d splitDecodeSub) TopKAvailable() bool { return d.s.last().TopKAvailable() }
+func (d splitDecodeSub) ForwardTopK(embedding []float32, pos, k int, temperature float64, wantZ bool) (resident.TopKRow, error) {
+	row, err := d.s.through(embedding, pos)
+	if err != nil {
+		return resident.TopKRow{}, err
+	}
+	return d.s.last().ForwardTopK(row, pos, k, temperature, wantZ)
+}
+
+// SampleAvailable: the last range draws a temperature-only sample on its device (Gumbel-max) and returns just the id.
+func (d splitDecodeSub) SampleAvailable() bool { return d.s.last().SampleAvailable() }
+func (d splitDecodeSub) ForwardSample(embedding []float32, pos int, temperature float64, seed, draw uint64) (int, error) {
+	row, err := d.s.through(embedding, pos)
+	if err != nil {
+		return 0, err
+	}
+	return d.s.last().ForwardSample(row, pos, temperature, seed, draw)
 }
 
 // NoLogitsAvailable: a prompt token whose logits nobody reads writes its K/V in every range and skips the head.
