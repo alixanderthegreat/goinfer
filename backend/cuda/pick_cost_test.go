@@ -4,13 +4,13 @@ package cuda
 
 import (
 	"math/rand"
-	"os"
 	"testing"
 	"time"
 
 	gc "github.com/eitamring/gocudrv/cuda"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/launchgeom"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/testgate"
 )
 
 // TestPickCost_timesTheAritmeticArms is the instrument goinfer #148 asks for: what does the on-device pick
@@ -26,21 +26,17 @@ import (
 // A wall clock over N launches gives each arm's per-call cost; PickSyncsForTest reads the sync count rather
 // than inferring it, so the count is measured here and not reasoned about.
 //
-// Run on a card: GOINFER_HEAVY_TESTS=1 go test -tags 'cuda goinfer_testhooks' -run TestPickCost -v ./backend/cuda/
+// Run on a card: GOINFER_HEAVY_TESTS=1 GOINFER_MEASURE_TESTS=1 go test -tags 'cuda goinfer_testhooks' -run TestPickCost -v ./backend/cuda/
 func TestPickCost_timesTheArms(t *testing.T) {
-	if os.Getenv("GOINFER_HEAVY_TESTS") == "" {
-		t.Skip("set GOINFER_HEAVY_TESTS=1 (loads a 0.5B model for the compiled pick kernels)")
-	}
+	testgate.RequireMeasure(t)
+	testgate.RequireHeavy(t)
 	if err := gc.Init(); err != nil {
-		t.Skipf("cuInit: %v", err)
+		testgate.RequireDevice(t, "cuda", err)
 	}
 	if _, err := gc.GetDevice(0); err != nil {
-		t.Skipf("no device: %v", err)
+		testgate.RequireDevice(t, "cuda", err)
 	}
-	path := modelPath("qwen2.5-coder-0.5b-instruct-q4_k_m.gguf")
-	if _, err := os.Stat(path); err != nil {
-		t.Skipf("no fixture at %s", path)
-	}
+	path := testgate.RequireModel(t, "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf")
 	mc, err := decoder.Load(path, decoder.Options{Backend: "cuda", Quant: "int4"})
 	if err != nil {
 		t.Fatalf("load: %v", err)
