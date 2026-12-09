@@ -37,6 +37,9 @@ var decoderRatchetExempt = map[string]bool{
 	"backend/cuda/sb2_census_test.go":   true,
 	"backend/webgpu/sb2_census_test.go": true,
 	"backend/metal/sb2_census_test.go":  true,
+	// A resident-level timing instrument drives *cudaResident's own launches, so it must live in package
+	// cuda and load a model through decoder; it cannot move to a package that does not import decoder.
+	"backend/cuda/pick_cost_test.go": true,
 }
 
 // goFile is one parsed Go file: its directory relative to the repository root, whether it is a test file, and the
