@@ -107,6 +107,7 @@ type qwen4Layer struct {
 	tailFloats          int
 	ple                 *qwen4PLE
 	shGate              Buffer
+	steps               []qwen4Step // the layer's token as steps (qwen4Steps), built at its first visit
 }
 
 // qwen4PLE is the n-gram block's device weights, its conv ring, and the load's table the rows are gathered from.
@@ -161,6 +162,8 @@ type qwen4Resident struct {
 	selTap             qwen4SelTap // a test's view of every block selection and routing (qwen4TapBlocks); nil in production
 	// attnMMA gives the fast-class prefill attn_qsa_rows_mma (qwen4AttnModeFor); off unless a test sets it (SetQwen4AttnMMAForTest).
 	attnMMA bool
+	// graphs is the token under CUDA graphs (qwen4_graphs.go), captured at the build when GOINFER_CUDA_GRAPHS asked; nil otherwise.
+	graphs *qwen4Graphs
 }
 
 // buildQwen4Params resolves a Qwen4-MoE model's geometry, or nil for any other model, and declines what this path does not run.
@@ -730,51 +733,38 @@ func (r *cudaResident) familyHead() error {
 // qwen4Visit runs local layer l of a Qwen4-MoE model at pos, rotating at ropePos (pos but past an image, where ForwardMRoPE
 // gives the text row's m-RoPE position): the CPU forward's RunLayer (internal/runtime/qwen4) on the hyper-connection state
 // q.hyper, which the model's first layer fills from the embedding row in r.x and a later split range takes from the range before
-// (uploadEmb). Every range keeps the token history, so the one holding an n-gram block hashes it.
+// (uploadEmb). Every range keeps the token history, so the one holding an n-gram block hashes it. The layer runs as its steps
+// (qwen4Steps), the same list CUDA graphs capture the static ones of (qwen4_graphs.go).
 func (r *cudaResident) qwen4Visit(Ly *cudaLayer, l, pos, ropePos int) error {
-	q, ql := r.q4, Ly.q4
-	p, H := q.p, r.hidden
-	if l == 0 {
-		if q.tok < 0 {
-			return fmt.Errorf("cuda qwen4: the embedding row carries no token id")
-		}
-		if pos > len(q.ids) {
-			return fmt.Errorf("cuda qwen4: position %d after a history of %d tokens", pos, len(q.ids))
-		}
-		q.ids = append(q.ids[:pos], q.tok)
-		if r.part.lo == 0 {
-			if e := r.launch(q.pRep, g1cfg(p.hc*H, 256), Arg(r.x), Arg(q.hyper), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(p.hc))); e != nil {
-				return e
-			}
-		}
+	ql := Ly.q4
+	if ql.steps == nil {
+		ql.steps = r.qwen4Steps(Ly, l)
 	}
-	if ql.ple != nil {
-		if e := r.qwen4PLE(ql.ple, pos); e != nil {
+	for _, st := range ql.steps {
+		if e := st.run(pos, ropePos); e != nil {
 			return e
 		}
 	}
-	if e := r.qwen4Mix(&ql.attn, q.mixed); e != nil {
-		return e
+	return nil
+}
+
+// qwen4History records the token at pos in the host's history, which the n-gram block hashes: layer 0's first step on every range.
+func (r *cudaResident) qwen4History(pos int) error {
+	q := r.q4
+	if q.tok < 0 {
+		return fmt.Errorf("cuda qwen4: the embedding row carries no token id")
 	}
-	var e error
-	if ql.linear {
-		e = r.qwen4DeltaNet(Ly)
-	} else {
-		e = r.qwen4QSA(Ly, l, pos, ropePos)
+	if pos > len(q.ids) {
+		return fmt.Errorf("cuda qwen4: position %d after a history of %d tokens", pos, len(q.ids))
 	}
-	if e != nil {
-		return e
-	}
-	if e := r.qwen4Inject(); e != nil {
-		return e
-	}
-	if e := r.qwen4Mix(&ql.mlp, q.mixed); e != nil {
-		return e
-	}
-	if e := r.qwen4MoE(Ly); e != nil {
-		return e
-	}
-	return r.qwen4Inject()
+	q.ids = append(q.ids[:pos], q.tok)
+	return nil
+}
+
+// qwen4Replicate fills the four streams from the embedding row in r.x: the model's first layer, on the range that holds it.
+func (r *cudaResident) qwen4Replicate() error {
+	q, H := r.q4, r.hidden
+	return r.launch(q.pRep, g1cfg(q.p.hc*H, 256), Arg(r.x), Arg(q.hyper), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(q.p.hc)))
 }
 
 // qwen4Final mixes the four streams into r.x through the final mixer, the LM head's input (Qwen4-MoE has no final norm).
@@ -923,11 +913,15 @@ func (r *cudaResident) qwen4DeltaNet(Ly *cudaLayer) error {
 	return r.doG(Ly.dnOut, r.dnGq, r.dnGSc, nullBias, q.sub, 0)
 }
 
-// qwen4QSA is a QSA layer's gated attention on q.mixed, its output projected into q.sub: q (with its interleaved gate), k and v, the
-// per-head (1+w) norms, the partial rotation and the cache store, then the indexer (its query, the block's compressed key or the
-// tail's raw one, the block scores and the top budget/cr blocks) and the sparse attention over the chosen blocks and the tail. At
-// or under the budget every block is chosen, which is the dense attention.
-func (r *cudaResident) qwen4QSA(Ly *cudaLayer, l, pos, ropePos int) error {
+// A QSA layer's gated attention on q.mixed, its output projected into q.sub, runs in three steps: q (with its interleaved gate), k and v,
+// the per-head (1+w) norms and the indexer's query projection (qwen4QSAIn); the partial rotation and the cache store, the indexer (its
+// query, the block's compressed key or the tail's raw one, the block scores and the top budget/cr blocks) and the sparse attention over
+// the chosen blocks and the tail (qwen4QSACore); the gate and the output projection (qwen4QSAOut). At or under the budget every block is
+// chosen, which is the dense attention. Only the core binds the position; CUDA graphs capture the other two.
+
+// qwen4QSAIn is a QSA layer's projections from q.mixed: q and its gate, k, v, the per-head norms, and the indexer's query and key
+// projection (which reads q.mixed alone, so it runs before the rotation and store, whose buffers it does not touch).
+func (r *cudaResident) qwen4QSAIn(Ly *cudaLayer) error {
 	q, ql := r.q4, Ly.q4
 	p := q.p
 	nullBias := ArgNull()
@@ -951,25 +945,30 @@ func (r *cudaResident) qwen4QSA(Ly *cudaLayer, l, pos, ropePos int) error {
 		gpu.ArgValue(r.eps), gpu.ArgValue(int32(1))); e != nil {
 		return e
 	}
+	return r.qwen4Gemv(ql.idxQK, q.mixed, (p.idxNH+1)*p.idxHD, r.hidden, q.idxOut)
+}
+
+// qwen4QSACore is the part of a QSA layer that binds the position: the rotation and cache store, the indexer and the sparse attention
+// into r.cctx. Its launch arguments and grids change with pos, so it runs live under CUDA graphs.
+func (r *cudaResident) qwen4QSACore(Ly *cudaLayer, l, pos, ropePos int) error {
 	if e := r.decodeRopeStore(Ly, l, pos, ropePos, 1); e != nil {
-		return e
-	}
-	if e := r.qwen4Gemv(ql.idxQK, q.mixed, (p.idxNH+1)*p.idxHD, r.hidden, q.idxOut); e != nil {
 		return e
 	}
 	if e := r.qwen4Indexer(Ly, pos, ropePos); e != nil {
 		return e
 	}
-	if e := r.qwen4SparseAttn(Ly, l, pos); e != nil {
-		return e
-	}
+	return r.qwen4SparseAttn(Ly, l, pos)
+}
+
+// qwen4QSAOut gates the attention context and projects it into q.sub.
+func (r *cudaResident) qwen4QSAOut(Ly *cudaLayer) error {
 	if e := r.launch(r.dnAttnGate, g1cfg(Ly.qDim, 256), Arg(r.cctx), Arg(r.dnAGate), gpu.ArgValue(int32(Ly.qDim))); e != nil {
 		return e
 	}
 	if e := r.qwen4Quant(r.cctx, Ly.qDim, r.cq, r.cSc); e != nil {
 		return e
 	}
-	return r.doG(Ly.o, r.cq, r.cSc, nullBias, q.sub, 0)
+	return r.doG(Ly.o, r.cq, r.cSc, ArgNull(), r.q4.sub, 0)
 }
 
 // qwen4Plan is one decode row's QSA shapes at pos (one row, one tile), as qsa.cu's launches take them.

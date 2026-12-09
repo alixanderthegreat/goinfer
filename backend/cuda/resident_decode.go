@@ -554,6 +554,9 @@ func (r *cudaResident) segC(Ly *cudaLayer, l int, x Buffer) error {
 // !g4cap and launchToken's useGraphs gates on !subCap. A capture failure is a build error → the
 // resident declines to the staged path, never runs a half-captured chain.
 func (r *cudaResident) captureGraphs() error {
+	if r.q4 != nil {
+		return r.captureQwen4Graphs() // its layers are one step each; the graphs span its static steps across layers
+	}
 	for l := range r.layers {
 		Ly, ll := &r.layers[l], l
 		switch Ly.walk.Mixer {

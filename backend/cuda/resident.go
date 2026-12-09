@@ -914,6 +914,10 @@ func (r *cudaResident) Close() error {
 				}
 			}
 		}
+		if r.q4 != nil {
+			r.q4.graphs.close()
+			r.q4.graphs = nil
+		}
 		// Release demoted host-mmap KV snapshots explicitly: each snapshot holds a back-pointer to r and a finalizer,
 		// so leaving r.kvDemoted populated forms a finalized reference cycle that can prevent reclamation.
 		for s := range r.kvDemoted {
@@ -1269,6 +1273,15 @@ func (r *cudaResident) launchRow(put func() error, pos, ropePos int, head bool) 
 	gA := useGraphs && (r.graphMask == "" || strings.Contains(r.graphMask, "A"))
 	gB := useGraphs && (r.graphMask == "" || strings.Contains(r.graphMask, "B"))
 	gC := useGraphs && (r.graphMask == "" || strings.Contains(r.graphMask, "C"))
+	if r.qwen4GraphsOn() {
+		if e := r.qwen4Replay(pos, ropePos, head); e != nil {
+			return e
+		}
+		if head {
+			r.profMark(&r.profHead)
+		}
+		return r.launchErr
+	}
 	for l := 0; l < r.nLayers; l++ {
 		Ly := &r.layers[l]
 		if legacyLayerForTest != nil {

@@ -63,6 +63,15 @@ func (r *cudaResident) graphsSelfTest() error {
 	for i := range emb {
 		emb[i] = float32((i%13)-6) * 0.05 // deterministic, non-trivial
 	}
+	// A Qwen4-MoE range takes a row with its token id, and one without the head (a split range before the last) is compared by the
+	// streams and id it hands on.
+	head, n := true, r.vocab
+	if r.q4 != nil {
+		emb, head = r.qwen4SelfTestRow(), r.lmW.N != 0
+		if !head {
+			n = r.q4.handoffFloats(r.hidden)
+		}
+	}
 	read := func(useGraphs bool) ([]float32, error) {
 		// Reset first, or this comparison is invalid for a recurrent model: its premise, that the same input twice gives the
 		// same logits, holds for attention (writing K/V at position 0 is idempotent), but a Gated-DeltaNet mixer advances its
@@ -72,13 +81,16 @@ func (r *cudaResident) graphsSelfTest() error {
 			return nil, e
 		}
 		r.graphs = useGraphs
-		if e := r.launchToken(emb, 0, 0, true); e != nil {
+		if e := r.launchToken(emb, 0, 0, head); e != nil {
 			return nil, e
 		}
 		if e := r.stream.Sync(); e != nil {
 			return nil, e
 		}
-		out := make([]float32, r.vocab)
+		out := make([]float32, n)
+		if !head {
+			return out, r.downloadHandoff(out)
+		}
 		if e := gpu.Download(r.logits, out); e != nil {
 			return nil, e
 		}

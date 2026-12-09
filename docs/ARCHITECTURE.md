@@ -801,6 +801,9 @@ The `backend/cuda/` module, built with `-tags cuda` and `CGO_ENABLED=0`.
   expert-streamed models.
 - **CUDA graphs** are opt-in (`GOINFER_CUDA_GRAPHS`). They are off for MLA, and admitted only on an
   exclusive-process or MPS GPU after a self-test.
+  - Qwen4-MoE captures its own way (`backend/cuda/qwen4_graphs.go`): each run of static steps, across
+    layers, is one graph, and the position-bound steps (the n-gram block, each QSA layer's rotation,
+    indexer and attention) run live between them. A split range captures its own.
 - **MoE** runs fully resident, or with **C′ expert streaming** (`--moe-cache-experts`,
   `--moe-cache-slots`).
   - The experts stay in pinned host memory, and a VRAM slot cache is filled per token.
