@@ -200,6 +200,8 @@ func buildQwen4Params(s *buildState) (*qwen4Params, error) {
 		return nil, fmt.Errorf("cuda qwen4: hidden %d is not a multiple of 32", H)
 	case q4.HCCount < 1 || q4.HCLowrank < 1:
 		return nil, fmt.Errorf("cuda qwen4: hc_count %d, hc_lowrank %d", q4.HCCount, q4.HCLowrank)
+	case q4.HCCount > qwen4MaxStreams:
+		return nil, fmt.Errorf("cuda qwen4: hc_count %d; q4_hc_inject keeps at most %d streams' gates", q4.HCCount, qwen4MaxStreams)
 	case q4.IndexerKVHeads != 1:
 		return nil, fmt.Errorf("cuda qwen4: the indexer has %d key heads; qsa.cu takes one", q4.IndexerKVHeads)
 	case q4.IndexerCompressRatio < 1 || q4.IndexerBudget < q4.IndexerCompressRatio:
@@ -806,6 +808,15 @@ func (r *cudaResident) uploadStreams(row []float32) error {
 	return gpu.UploadPageableAsync(r.stream, q.hyper, row[:n])
 }
 
+// qwen4ElemBlock is the block size of the mixer's per-element kernels in decode (q4_hc_down_act over lowrank values, q4_hc_mix over
+// H). Each element takes double-precision sigmoids, and FP64 is a small fraction of FP32 on consumer cards, so the work wants every SM:
+// at 256 a block the 35B's mix ran on 8 blocks (5.9 us), at 64 on 32 (2.9 us). Each thread computes one element as before, so the
+// output bits do not depend on it.
+const qwen4ElemBlock = 64
+
+// qwen4MaxStreams is q4_hc_inject's Q4_MAX_STREAMS (qwen4.cu): the most streams whose gates one block keeps in shared memory.
+const qwen4MaxStreams = 32
+
 // qwen4Mix is a hyper-connection mixer's read of the streams (applyGatedResidual up to the sublayer): the per-stream norm into q.norm,
 // the low-rank mix into dst, and, for a mixer that injects, the per-stream inject logits into q.inj.
 func (r *cudaResident) qwen4Mix(hc *qwen4HC, dst Buffer) error {
@@ -820,13 +831,13 @@ func (r *cudaResident) qwen4Mix(hc *qwen4HC, dst Buffer) error {
 	if e := r.qwen4MatGemv(hc.down, q.norm, p.lowrank, hcH, q.down); e != nil {
 		return e
 	}
-	if e := r.launch(q.pDownAct, g1cfg(p.lowrank, 256), Arg(q.down), gpu.ArgValue(int32(p.lowrank)), gpu.ArgValue(invHC)); e != nil {
+	if e := r.launch(q.pDownAct, g1cfg(p.lowrank, qwen4ElemBlock), Arg(q.down), gpu.ArgValue(int32(p.lowrank)), gpu.ArgValue(invHC)); e != nil {
 		return e
 	}
 	if e := r.qwen4MatGemv(hc.up, q.down, hcH, p.lowrank, q.up); e != nil {
 		return e
 	}
-	if e := r.launch(q.pMix, g1cfg(H, 256), Arg(q.up), Arg(q.norm), Arg(dst), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(p.hc)), gpu.ArgValue(invHC)); e != nil {
+	if e := r.launch(q.pMix, g1cfg(H, qwen4ElemBlock), Arg(q.up), Arg(q.norm), Arg(dst), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(p.hc)), gpu.ArgValue(invHC)); e != nil {
 		return e
 	}
 	if !hc.hasInject {
