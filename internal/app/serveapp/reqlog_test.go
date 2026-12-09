@@ -40,7 +40,7 @@ func TestRequestLog_oneLinePerGenerationRequest(t *testing.T) {
 		return resp, b
 	}
 	lines := func() []string { return strings.Split(strings.TrimRight(logbuf.String(), "\n"), "\n") }
-	re := regexp.MustCompile(`^request: POST /v1/chat/completions model=(\S+) status=(\d+) prompt_tokens=(\S+) completion_tokens=(\S+) ttft=(\S+) total=(\d+)ms reused=(\S+) slot=(\S+) div=(\S+) canon=([01-]) ids=(\S+) ids_fallback=(\S+) kv=(f32|f16|i8|n/a)$`)
+	re := regexp.MustCompile(`^request: POST /v1/chat/completions model=(\S+) status=(\d+) prompt_tokens=(\S+) completion_tokens=(\S+) ttft=(\S+) total=(\d+)ms reused=(\S+) slot=(\S+) div=(\S+) canon=([01-]) ids=(\S+) ids_fallback=(\S+) kv=(f32|f16|i8|n/a) dec=(cpu|row|topk|draw|draw-chain|argmax|argmax-chain|optfwd)$`)
 
 	// 1. A normal request: the line's counts are the response's own usage.
 	resp, body := post(`{"model":"tiny","max_tokens":4,"temperature":0,"messages":[{"role":"user","content":"Hi"}]}`)
@@ -174,5 +174,23 @@ func TestRequestLog_speculationFields(t *testing.T) {
 	plain.generated(lm, genRequest{}, &genReport{}, nil)
 	if l := plain.line("/v1/chat/completions", 200, time.Now()); strings.Contains(l, "spec=") || strings.Contains(l, "lazy=") {
 		t.Fatalf("a request that did not speculate carries the fields: %q", l)
+	}
+}
+
+// TestRequestLog_decodePath holds -log-requests' decode-path fields (goinfer #145): dec=<path> names how the first generation's
+// tokens were made, so a fallback to the host's full row reads as dec=row, not as latency; topk_fb=<n> sums the top-K steps that
+// read the full row after all. A path that chose nothing keeps the line without them.
+func TestRequestLog_decodePath(t *testing.T) {
+	lm := &loadedModel{modelIdentity: modelIdentity{name: "m"}}
+	tr := &reqTrace{start: time.Now()}
+	tr.generated(lm, genRequest{}, &genReport{DecodePath: "topk", TopKFallbacks: 2}, nil)
+	tr.generated(lm, genRequest{}, &genReport{DecodePath: "row", TopKFallbacks: 1}, nil)
+	if l := tr.line("/v1/chat/completions", 200, time.Now()); !strings.Contains(l, " dec=topk ") && !strings.HasSuffix(l, " dec=topk") || !strings.Contains(l, " topk_fb=3") {
+		t.Fatalf("line %q: want dec=topk (the first generation's) and topk_fb=3", l)
+	}
+	plain := &reqTrace{start: time.Now()}
+	plain.generated(lm, genRequest{}, &genReport{}, nil)
+	if l := plain.line("/v1/chat/completions", 200, time.Now()); strings.Contains(l, "dec=") || strings.Contains(l, "topk_fb=") {
+		t.Fatalf("a request whose path chose nothing carries the fields: %q", l)
 	}
 }

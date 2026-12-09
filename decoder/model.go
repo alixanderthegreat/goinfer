@@ -1166,6 +1166,9 @@ type Generation struct {
 	TopKServed, TopKFallbacks int
 	// DeviceSampled counts decode steps whose token the resident drew on-device by Gumbel-max; 0 unless that fast path was active.
 	DeviceSampled int
+	// DecodePath names how this generation's tokens were made: argmax, argmax-chain, topk, draw, draw-chain, optfwd, row (the
+	// full logits row read back and sampled on the host) or cpu. "" on a path that does not choose (speculative, VL).
+	DecodePath string
 	// Logprobs holds one entry per emitted token (in order) when
 	// SamplingParams.Logprobs was set — the chosen token's log-probability and
 	// any requested top alternatives. Complete once the stream has closed.
