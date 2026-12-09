@@ -454,6 +454,16 @@ func startServer(cfg config, authKey string) (*server, *http.ServeMux, int64, fu
 		}
 		fmt.Fprintf(os.Stderr, "admin socket: %s (mode 0600, no api-key — file permissions are the auth; /admin/* is NOT registered on the TCP listener while this is set)\n", cfg.adminSocket)
 	}
+	if cfg.pprofSocket != "" {
+		closePprof, err := startPprofSocket(cfg.pprofSocket)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: -pprof-socket %s: %v\n", cfg.pprofSocket, err)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "pprof socket: %s (mode 0600, no api-key — file permissions are the auth; not on the TCP listener)\n", cfg.pprofSocket)
+		closeAdmin := closeAdminSock
+		closeAdminSock = func() { closeAdmin(); closePprof() }
+	}
 	return srv, mux, textCap, closeAdminSock
 }
 
