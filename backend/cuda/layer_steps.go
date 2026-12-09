@@ -5,6 +5,7 @@ package cuda
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/internal/runtime/program"
@@ -200,6 +201,17 @@ func (r *cudaResident) walkLayer(Ly *cudaLayer, l, pos, ropePos int, qTempScale 
 		}
 	}
 	return nil
+}
+
+// graphSegs is which static segments replay their captured graphs this token. Replay is gated on !subCap: the sublayer-capture
+// diagnostic syncs mid-segment, which a captured graph cannot do (and which a test may enable on a graphs-built runner), so it falls
+// back to the live seg calls. GOINFER_CUDA_GRAPHS_ONLY (graphMask) replays only the named segments.
+func (r *cudaResident) graphSegs() (gA, gB, gC bool) {
+	useGraphs := r.graphs && !r.subCap
+	gA = useGraphs && (r.graphMask == "" || strings.Contains(r.graphMask, "A"))
+	gB = useGraphs && (r.graphMask == "" || strings.Contains(r.graphMask, "B"))
+	gC = useGraphs && (r.graphMask == "" || strings.Contains(r.graphMask, "C"))
+	return gA, gB, gC
 }
 
 // runStep emits one step's launches, replaying a static step's captured graph when graphs are on.

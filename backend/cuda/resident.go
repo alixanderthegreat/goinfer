@@ -9,7 +9,6 @@ import (
 	"os"
 	"reflect"
 	"slices"
-	"strings"
 	"time"
 	"unsafe"
 
@@ -914,6 +913,7 @@ func (r *cudaResident) Close() error {
 				}
 			}
 		}
+		r.q4.closeGraphs()
 		// Release demoted host-mmap KV snapshots explicitly: each snapshot holds a back-pointer to r and a finalizer,
 		// so leaving r.kvDemoted populated forms a finalized reference cycle that can prevent reclamation.
 		for s := range r.kvDemoted {
@@ -1262,13 +1262,10 @@ func (r *cudaResident) launchRow(put func() error, pos, ropePos int, head bool) 
 	if r.cacheProf {
 		r.profT0 = time.Now()
 	}
-	// useGraphs replays the captured static segments instead of re-issuing their launches. Gated on
-	// !subCap: the sublayer-capture diagnostic syncs mid-segment, which a captured graph cannot do
-	// (and which a test may enable on a graphs-built runner) — so it falls back to the live seg calls.
-	useGraphs := r.graphs && !r.subCap
-	gA := useGraphs && (r.graphMask == "" || strings.Contains(r.graphMask, "A"))
-	gB := useGraphs && (r.graphMask == "" || strings.Contains(r.graphMask, "B"))
-	gC := useGraphs && (r.graphMask == "" || strings.Contains(r.graphMask, "C"))
+	if r.qwen4GraphsOn() {
+		return r.qwen4Token(pos, ropePos, head)
+	}
+	gA, gB, gC := r.graphSegs()
 	for l := 0; l < r.nLayers; l++ {
 		Ly := &r.layers[l]
 		if legacyLayerForTest != nil {

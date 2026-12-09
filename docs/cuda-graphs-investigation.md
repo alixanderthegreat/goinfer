@@ -337,6 +337,42 @@ the launch-bound regime graphs are best at, and the one where losing the overlap
 the same A/B on real prompts, with the hit rate reported, plus the tenancy/Ampere+ questions in §8.
 Log: `~/goinfer-logs/env-config/graphs26b.log`.
 
+## 8c. Qwen4-MoE (2026-12-09, goinfer #150)
+
+Qwen4-MoE decode on a two-card layer split was measured launch-bound: about 1,556 kernel launches a token, the host's issue
+rate setting the step (goinfer #148). Its layers had been excluded from graphs (`r.q4 == nil` in the build's gate), because
+the per-layer `segA/B/C` cut does not fit them: a Qwen4 layer is one `qwen4Visit`. It now captures its own way
+(`backend/cuda/qwen4_graphs.go`):
+
+- A layer is a list of steps (`qwen4Steps`), static or live; the live path runs them all, so one list serves both.
+- **Live** (bound to the token): the host's token history (layer 0), the n-gram block (a host gather, and the conv takes the
+  position), and each QSA layer's core: the rotation and cache store, the indexer and the sparse attention, whose arguments and
+  grids follow the position.
+- **Static** (captured): the hyper-connection mixers and injects, the Gated-DeltaNet layers whole, the QSA projections in and
+  out, and the MoE (the router's top-k stays on the device; the expert kernels read it there). Consecutive static steps are
+  one graph **across layer boundaries**; the final mixer and the LM head are one more.
+- The indexer's query projection moved ahead of the rotation and store, into the static step before them: it reads
+  `q.mixed` alone and writes a buffer they do not touch, so the order does not change a bit, and it saves a graph a layer.
+
+On the real model (30 DeltaNet layers, 10 QSA layers, the n-gram block at layer 2) a 20-layer range is about six graphs and
+its QSA cores. Each split range captures its own; the hand-off between ranges is unchanged.
+
+Not admitted: more than one KV slot (a recurrent layer's state is the bound slot's and a graph holds its pointer; the existing
+gate), a selection tap, `GOINFER_CUDA_GRAPHS_ONLY`, the sublayer capture. The tenancy gate and the startup self-test are the
+same as every family's; the self-test feeds a Qwen4 range its token id, and a range without the head compares the streams it
+hands on.
+
+**Checked** (`backend/cuda/b35_split_prefill_test.go`, the Qwen4 graph tests, RTX 5060 Ti, DEFAULT compute mode so via `GOINFER_CUDA_GRAPHS_UNSAFE`):
+- `TestQwen4Graphs_matchLive`: both tiny fixtures, whole and split three ways on one device, every decode path (Forward,
+  ForwardNoLogits, greedy, device top-K, device draws) and decode after a 150-token batched prefill: bit-identical to live.
+- `TestQwen4Graphs_selfTestCatches`: the startup self-test fails when a live step (the n-gram block) is missing from the pieces.
+- `TestQwen4Graphs_hostTime`: the micro fixture's greedy step, split 3-3-2: 322 launches live, 22 outside the graphs under
+  graphs; 926 µs to 706 µs a step. A tiny model's step is all dispatch and hand-off; this measures the mechanism, not the
+  real model.
+
+**Not yet measured**: the real model on the real split (a GPU window), and whether replay stays bit-exact there under the
+tenancy production runs in (DEFAULT compute mode). Until both, graphs stay opt-in for Qwen4 as for every family.
+
 ## 9. File / commit map
 
 - `aikit/gpu/cuda.go` — `Queue.Capture`, `Graph.Replay/Close` (`gpu/v0.21.0`, `b4fb5c1`);
