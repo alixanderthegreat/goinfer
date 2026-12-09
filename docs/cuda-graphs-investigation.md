@@ -362,7 +362,7 @@ gate), a selection tap, `GOINFER_CUDA_GRAPHS_ONLY`, the sublayer capture. The te
 same as every family's; the self-test feeds a Qwen4 range its token id, and a range without the head compares the streams it
 hands on.
 
-**Checked** (`backend/cuda/qwen4_graphs_test.go`, RTX 5060 Ti, DEFAULT compute mode so via `GOINFER_CUDA_GRAPHS_UNSAFE`):
+**Checked** (`backend/cuda/b35_split_prefill_test.go`, the Qwen4 graph tests, RTX 5060 Ti, DEFAULT compute mode so via `GOINFER_CUDA_GRAPHS_UNSAFE`):
 - `TestQwen4Graphs_matchLive`: both tiny fixtures, whole and split three ways on one device, every decode path (Forward,
   ForwardNoLogits, greedy, device top-K, device draws) and decode after a 150-token batched prefill: bit-identical to live.
 - `TestQwen4Graphs_selfTestCatches`: the startup self-test fails when a live step (the n-gram block) is missing from the pieces.
