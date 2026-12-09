@@ -34,6 +34,10 @@ type Report struct {
 	// speculate; LazyArmed is a lazy-union turn (lazyTurn) whose call opener armed the constrained phase.
 	SpecDrafted, SpecAccepted int
 	LazyArmed                 bool
+	// DecodePath and TopKFallbacks are how the tokens were made (decoder.Generation.DecodePath) and the top-K steps that read
+	// the full row after all.
+	DecodePath    string
+	TopKFallbacks int
 
 	Err error
 }
@@ -62,6 +66,7 @@ func reportOf(gen *decoder.Generation) *Report {
 		CheckpointRestored: gen.CheckpointRestored, CheckpointRestore: gen.CheckpointRestore,
 		CheckpointDeclined: gen.CheckpointDeclined, CheckpointSaved: gen.CheckpointSaved, CheckpointSave: gen.CheckpointSave,
 		ImgPrefillResident: gen.ImgPrefillResident, ImgPrefillDecline: gen.ImgPrefillDecline, DecodeResident: gen.DecodeResident,
+		DecodePath: gen.DecodePath, TopKFallbacks: gen.TopKFallbacks,
 		Err: gen.Err(),
 	}
 	if s := gen.Spec; s != nil {

@@ -8,7 +8,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
@@ -702,6 +704,7 @@ func qwen4SplitMatchesWhole(t *testing.T, host *decoder.Model, eos int, splits [
 			}
 			sr.pipelineOff = false
 
+			qwen4SplitOffersLastRange(t, sr)
 			dec := splitDecodeSub{s: sr}
 			got := qwen4SplitRun(t, host, eos, qwen4SplitRunner{sr.Forward, dec.ForwardNoLogits, dec.ForwardArgmax, dec.ForwardTopK,
 				dec.ForwardSample, sr.Reset})
@@ -797,5 +800,57 @@ func TestPipelinePassCost_qwen4(t *testing.T) {
 	q4.passRowsDense = true
 	if got := pipelineChunk(2060, 2048, 2, q4.pipelinePassCost()); got != 128 {
 		t.Errorf("with passRowsDense, a Qwen4-MoE split cuts 2060 rows in chunks of %d, want the dense model's 128", got)
+	}
+}
+
+// qwen4SplitDiffers is every capability a split may answer differently from its last range, with why. Any other difference
+// fails qwen4SplitOffersLastRange: a wrapper that embeds a no-op subsystem drops what it doesn't override and falls back
+// without a sound (goinfer #143, #145), so a capability is wired through or listed here on purpose. The entries marked
+// unexamined are the baseline found when the check was written (#146): each is a decision still to make, wire it or say why not.
+var qwen4SplitDiffers = func() map[string]string {
+	m := map[string]string{}
+	for _, k := range []string{
+		"Decode.BatchStepperAvailable", "Decode.RaggedStepperAvailable",
+		"KV.KVCopierAvailable", "KV.KVDemoterAvailable", "KV.KVSlotterAvailable", "KV.KVUploadPassAvailable", "KV.ReusableKVSlotAvailable",
+		"Prefill.ImageBlocksPrefillAvailable", "Prefill.ImagePrefillAvailable", "Prefill.MRoPEDeepstackPrefillAvailable",
+		"Prefill.MRoPEPrefillAvailable", "Prefill.PrefillChunksAvailable", "Prefill.PrefillRowsAvailable", "Prefill.SpanPrefillAvailable",
+		"Runtime.AdapterAvailable", "Runtime.CostAvailable", "Runtime.ExpertCacheAvailable",
+	} {
+		m[k] = "not wired through the split; unexamined (#146)"
+	}
+	return m
+}()
+
+// qwen4SplitOffersLastRange compares every Available() of the split's four subsystems with its last range's, by reflection
+// over the interfaces, so a capability added later is covered without anyone remembering the split.
+func qwen4SplitOffersLastRange(t *testing.T, sr *splitResident) {
+	t.Helper()
+	got, want := sr.ResidentSubsystems(), sr.last().ResidentSubsystems()
+	for _, d := range []struct {
+		name      string
+		iface     reflect.Type
+		got, want any
+	}{
+		{"Decode", reflect.TypeFor[resident.DecodeSubsystem](), got.Decode, want.Decode},
+		{"Prefill", reflect.TypeFor[resident.PrefillSubsystem](), got.Prefill, want.Prefill},
+		{"KV", reflect.TypeFor[resident.KVSubsystem](), got.KV, want.KV},
+		{"Runtime", reflect.TypeFor[resident.RuntimeSubsystem](), got.Runtime, want.Runtime},
+	} {
+		for i := range d.iface.NumMethod() {
+			m := d.iface.Method(i)
+			if !strings.HasSuffix(m.Name, "Available") || m.Type.NumIn() != 0 || m.Type.NumOut() != 1 || m.Type.Out(0).Kind() != reflect.Bool {
+				continue
+			}
+			g := reflect.ValueOf(d.got).MethodByName(m.Name).Call(nil)[0].Bool()
+			w := reflect.ValueOf(d.want).MethodByName(m.Name).Call(nil)[0].Bool()
+			key := d.name + "." + m.Name
+			why, listed := qwen4SplitDiffers[key]
+			switch {
+			case g != w && !listed:
+				t.Errorf("%s: the split says %v, its last range %v; wire it through the split or list it in qwen4SplitDiffers with why", key, g, w)
+			case g != w:
+				t.Logf("%s: split %v, last range %v (%s)", key, g, w, why)
+			}
+		}
 	}
 }

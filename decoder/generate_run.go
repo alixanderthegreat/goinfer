@@ -356,7 +356,29 @@ func (r *genRun) chooseFastPaths() {
 		r.optGate = &optFwdGate{}
 		r.g.OptFwd = &OptFwdStats{}
 	}
+	r.g.DecodePath = r.decodePathName()
+}
 
+// decodePathName names the path chooseFastPaths picked for this generation's tokens, for the request log (goinfer #145): a slow
+// fallback is a label anyone can read, not latency someone has to measure. Speculation is reported on its own (spec=).
+func (r *genRun) decodePathName() string {
+	switch {
+	case !r.useGPU:
+		return "cpu"
+	case r.useChain:
+		return "argmax-chain"
+	case r.fastGreedy, r.batchGreedy:
+		return "argmax"
+	case r.optFwd:
+		return "optfwd"
+	case r.sChainRF != nil:
+		return "draw-chain"
+	case r.sampleOn:
+		return "draw"
+	case r.topKOn:
+		return "topk"
+	}
+	return "row"
 }
 
 // bindDecodeExits defines exitDecode and commitResident: the two exits a decode ends through (a batched generation leaves the decoding count; the resident records what its KV now holds).

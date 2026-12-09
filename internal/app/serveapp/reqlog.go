@@ -61,8 +61,10 @@ type reqTrace struct {
 	lazyArmed                 bool
 	ids                       idsOutcome
 	idsSeen                   bool
-	fast                      bool // the request named the fast alias (fast_alias.go)
-	snapRows                  int  // rows a host snapshot restored for the first generation (decoder.Generation.KVSnapRestored)
+	fast                      bool   // the request named the fast alias (fast_alias.go)
+	snapRows                  int    // rows a host snapshot restored for the first generation (decoder.Generation.KVSnapRestored)
+	decPath                   string // how the first generation's tokens were made (decoder.Generation.DecodePath)
+	topkFallbacks             int    // top-K steps, summed, that read the full row after all
 	// the first generation's recurrent checkpoint: whether its prompt's end was saved and the copy's time, the position it
 	// restored from and that copy's time, or why a checkpoint hit prefilled cold (decoder.Generation's Checkpoint fields)
 	ckptSaved    bool
@@ -104,6 +106,7 @@ func (t *reqTrace) generated(lm *loadedModel, gr genRequest, rep *genReport, ids
 		if rep != nil {
 			t.reuseKnown, t.reused, t.slot, t.match = true, rep.PrefillReused, rep.PrefillSlot, rep.PrefillMatch
 			t.snapRows = rep.KVSnapRestored
+			t.decPath = rep.DecodePath
 			t.ckptSaved, t.ckptSave = rep.CheckpointSaved, rep.CheckpointSave
 			t.ckptRestored, t.ckptRestore, t.ckptDeclined = rep.CheckpointRestored, rep.CheckpointRestore, rep.CheckpointDeclined
 			if lm.model != nil {
@@ -120,6 +123,7 @@ func (t *reqTrace) generated(lm *loadedModel, gr genRequest, rep *genReport, ids
 			t.specAccepted += rep.SpecAccepted
 		}
 		t.lazyArmed = t.lazyArmed || rep.LazyArmed
+		t.topkFallbacks += rep.TopKFallbacks
 	}
 	t.mu.Unlock()
 	if t.tl != nil {
@@ -313,6 +317,12 @@ func (t *reqTrace) line(route string, status int, end time.Time) string {
 	}
 	if t.fast {
 		line += " fast=1" // only a request that named the alias carries the field, so every other line keeps its shape
+	}
+	if t.decPath != "" {
+		line += " dec=" + t.decPath // the decode path; a slow fallback reads as dec=row, not as latency (#145)
+	}
+	if t.topkFallbacks > 0 {
+		line += fmt.Sprintf(" topk_fb=%d", t.topkFallbacks)
 	}
 	if t.snapRows > 0 {
 		line += fmt.Sprintf(" snap=%d", t.snapRows) // rows a host snapshot restored; absent when none did

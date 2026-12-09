@@ -1087,6 +1087,11 @@ to ignore.**
   through. `GET /v1/models` advertises it in the model's own entry (`fast_model`); the alias is not an entry of its own, so a listing is still one model. A
   model served under the alias's name takes the name. `-log-requests` ends a request that named the alias with ` fast=1`. `connect`
   points Claude Code's small/fast model and opencode's `small_model` at it. A request under the model's own name is unchanged.
+- **How a request's tokens were made.** `-log-requests` gives every generating request ` dec=<path>` after `kv=`: `argmax` (the device
+  picks the greedy token), `argmax-chain`, `topk` (the device reduces the row to its k best, the host draws among them), `draw` (the
+  device draws a temperature-only sample), `draw-chain`, `optfwd`, `row` (the whole logits row read back and sampled on the host) or
+  `cpu`. ` topk_fb=<n>` follows when n top-K steps read the whole row after all. A sampled request on a GPU that logs `dec=row` has
+  fallen back from the device paths; that fallback is correct and slow, and nothing else reports it (goinfer #143, #145).
 - **The KV precision a request ran at.** `--kv f32`, `f16` or `i8` is delivered on the path the load resolves to, or the load refuses
   at startup and says why (`docs/kv-precision-matrix.md` has every backend and family; `auto` is the backend's pick). The banner's
   context line prints each cache's precision with the one requested, and `-log-requests` gives every generating request ` kv=<f32|f16|i8|n/a>`,
