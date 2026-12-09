@@ -42,12 +42,24 @@ __global__ void q4_group_norm(const float* __restrict__ src, const float* __rest
     for (int i = t; i < n; i += nt) ss = __fma_rn((double)x[i], (double)x[i], ss);
     q4red[t] = ss;
     __syncthreads();
-    for (int o = nt >> 1; o > 0; o >>= 1) {
+    // The tree pairs t with t+o for o = nt/2 .. 1. Down to o = 32 through shared memory; the last five steps inside warp 0 by shuffle,
+    // which pairs lane t with lane t+o exactly as the shared-memory steps did, so thread 0 adds the same values in the same order.
+    for (int o = nt >> 1; o >= 32; o >>= 1) {
         if (t < o) q4red[t] = __dadd_rn(q4red[t], q4red[t + o]);
         __syncthreads();
     }
-    const float inv = (float)(1.0 / sqrt(q4red[0] / n + eps));
+    if (t < 32) {
+        double v = q4red[t];
+        for (int o = (nt >= 64 ? 16 : nt >> 1); o > 0; o >>= 1) v = __dadd_rn(v, __shfl_down_sync(0xffffffffu, v, o));
+        if (t == 0) q4red[0] = v;
+    }
     __syncthreads();
+    // The double divide and square root once, by thread 0 (FP64 is a small fraction of FP32 on consumer cards: every thread taking it
+    // was most of this kernel's time). The same expression, so the same bits.
+    __shared__ float q4inv;
+    if (t == 0) q4inv = (float)(1.0 / sqrt(q4red[0] / n + eps));
+    __syncthreads();
+    const float inv = q4inv;
     for (int i = t; i < n; i += nt) {
         const long k = (long)g * n + i;
         dst[k] = __fmul_rn(__fmul_rn(src[k], inv), __fadd_rn(1.0f, w[k]));
@@ -71,14 +83,18 @@ __global__ void q4_hc_mix(const float* __restrict__ up, const float* __restrict_
     mixed[j] = __fmul_rn(m, invHC);
 }
 
-// q4_hc_inject: hyper[s*H + j] += sub[j] * 2*sigmoid(inj[s] * invHC). Grid over H*streams.
+// q4_hc_inject: hyper[s*H + j] += sub[j] * 2*sigmoid(inj[s] * invHC). Grid over H*streams; streams <= Q4_MAX_STREAMS and <= blockDim.
+// Each block takes the streams' gates once into shared memory (a double sigmoid each) instead of once per element.
+#define Q4_MAX_STREAMS 32
 __global__ void q4_hc_inject(float* __restrict__ hyper, const float* __restrict__ sub, const float* __restrict__ inj, int H, int streams,
                              float invHC) {
+    __shared__ float gate[Q4_MAX_STREAMS];
+    if (threadIdx.x < streams) gate[threadIdx.x] = __fmul_rn(2.0f, q4_sigmoid(__fmul_rn(inj[threadIdx.x], invHC)));
+    __syncthreads();
     int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= H * streams) return;
     const int s = t / H;
-    const float g = __fmul_rn(2.0f, q4_sigmoid(__fmul_rn(inj[s], invHC)));
-    hyper[t] = __fadd_rn(hyper[t], __fmul_rn(sub[t - s * H], g));
+    hyper[t] = __fadd_rn(hyper[t], __fmul_rn(sub[t - s * H], gate[s]));
 }
 
 // q4_gnorm_sig: delta_gnorm with the sigmoid output gate. One block per value head, blockDim a power of two.
