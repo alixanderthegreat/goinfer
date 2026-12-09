@@ -6971,6 +6971,17 @@ alone), then reads what route_gptoss's first launch takes on top. That figure is
 could not see on gpt-oss before the fix.
 ```
 
+## The router pool after moe_route's shared scratch (2026-12-09, goinfer #150)
+
+`moe_route` and `q4_route_rows` keep their scratch in shared memory and run on a block (256 threads at
+every launch), so neither declares local memory. Of the routers only `route_gptoss` (4608 B/thread) still
+does, and `payRoutePool` forces it wherever it is bound, before the plan reads free memory, as G-13(b)
+requires. Every other build pays no router pool: the kernels left with local memory reserve theirs, at most
+`maxDeferredLocal` bytes a thread, on their first launch after the fit check, as on a dense build, and
+`TestKSH6C_moeModelPaysItsPool` bounds that drop. `TestRouteGptOssGrowsPoolPastMoERoute` became
+`TestRouteGptOssIsTheRouterPool`; `TestMoERouteDemandThreshold` and its child were removed with the pool they
+bisected. On the RTX 2070 SUPER the old pool was 138,412,032 B (`TestMoERouteFirstLaunchReservation`, above).
+
 ## TestS10DeepstackPrefillCUDA_real
 
 Moved from `backend/cuda/s10_deepstack_prefill_test.go` (the comment above `TestS10DeepstackPrefillCUDA_real`) on 2026-10-09.

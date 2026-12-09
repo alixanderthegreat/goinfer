@@ -74,7 +74,7 @@ func TestGemma4_26B_1bBound(t *testing.T) {
 		_ = r.launch(r.fRmsNW, onecfg(256, 256*4), Arg(r.x), Arg(r.g4rn), gpu.ArgValue(int32(r.hidden)), gpu.ArgValue(r.eps))
 		_ = r.launch(r.fRouterF32, LaunchConfig{GridX: uint32(r.nE), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 256 * 4},
 			Arg(L.routerW), Arg(r.g4rn), gpu.ArgValue(int32(r.nE)), gpu.ArgValue(int32(r.hidden)), Arg(r.rLogits))
-		_ = r.launch(r.fRoute, onecfg(1, 0), Arg(r.rLogits), Arg(L.routerB), Arg(r.rIdx), Arg(r.rWgt),
+		_ = r.launch(r.fRoute, routeCfg(), Arg(r.rLogits), Arg(L.routerB), Arg(r.rIdx), Arg(r.rWgt),
 			gpu.ArgValue(int32(r.nE)), gpu.ArgValue(int32(r.topK)), gpu.ArgValue(int32(0)), gpu.ArgValue(int32(1)), gpu.ArgValue(float32(1)), gpu.ArgValue(int32(1)), gpu.ArgValue(int32(1)))
 		_ = r.launch(r.fScaleWgt, LaunchConfig{GridX: 1, GridY: 1, GridZ: 1, BlockX: uint32(r.topK), BlockY: 1, BlockZ: 1},
 			Arg(r.rWgt), Arg(r.rIdx), Arg(L.perExpertScaleB), gpu.ArgValue(int32(r.topK)))

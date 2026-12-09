@@ -12,10 +12,10 @@ import (
 
 // memReadings are the free-VRAM figures a resident build's memory decisions read, in the order the build reads them. Each
 // figure has an ok flag: false means no reading, which each decision treats as the build does (it passes).
-//   - WeightsOpen: what a MoE build's openForPlan checks the weights against, before moe_route's pool is paid. Read only by
+//   - WeightsOpen: what a MoE build's openForPlan checks the weights against, before a router's pool is paid. Read only by
 //     a MoE build whose context is planned.
-//   - Plan: what the context plan reads (resolveCtxCapFitFree), only when the context is planned. A MoE build reads it after
-//     the pool is paid.
+//   - Plan: what the context plan reads (resolveCtxCapFitFree), only when the context is planned. A gpt-oss build reads it
+//     after its router's pool is paid.
 //   - Weights: what the setup job checks the weights against, against the planned margin.
 //   - KV: what checkKVFits reads, after the weights and scratch are on the device.
 //   - Ckpt: what the recurrent checkpoint is sized against, after the KV pools.
@@ -36,7 +36,7 @@ type memReadings struct {
 // ("weightsOpen", "weights" or "kv"); empty when none did. A plan stopped by a weights refusal has no KV fields; one stopped at
 // weightsOpen has no planned context either, and its Margin and ExtraBytes are what that check priced (the margin at the floor,
 // the companion's weights). PoolPaid is
-// true for a MoE build whose context is planned: its plan and later readings are taken after moe_route's pool is paid.
+// true for a gpt-oss build whose context is planned: its plan and later readings are taken after its router's pool is paid.
 //
 // The post-allocation decisions follow the KV fit: the recurrent checkpoint's bytes or the reason none is kept, the windowed slack after
 // its grants, the expert-cache slots per layer (a refusal there is DeclineAt "slots"), and the prefill width. The plan assumes every
@@ -64,8 +64,8 @@ type memPlan struct {
 }
 
 // memPlanRun carries a memory plan through buildResidentMode: the readings in, the record out. With derive set, only in.WeightsOpen
-// is given and each later reading is derived from it as the plan goes (cudaBackend.deriveMemory); pool is moe_route's pool, taken
-// off the plan's reading when the build pays it first, and skew is added to the derived KV reading, which every later one follows.
+// is given and each later reading is derived from it as the plan goes (cudaBackend.deriveMemory); pool is a router's local-memory
+// pool (route_gptoss's, paid on gpt-oss only), taken off the plan's reading when the build pays it first, and skew is added to the derived KV reading, which every later one follows.
 type memPlanRun struct {
 	in     memReadings
 	out    memPlan
@@ -151,7 +151,7 @@ func (r *cudaResident) finishMemPlan(m residentModel, hls []hlayer, planned []cu
 	r.kvWindowSetup(m)
 	if mp.derive {
 		mp.in.KV, mp.in.KVOK = mp.in.Weights-m.ResidentDenseWeightBytesFor("cuda")-r.allocSlackBytes-r.recurrentStateCharged(), true
-		if (r.moe || r.gemma4Moe) && !mp.out.PoolPaid {
+		if paysRouterPool(m) && !mp.out.PoolPaid {
 			mp.in.KV -= mp.pool // payRoutePool pays it in the setup job, before checkKVFits, when the plan did not
 		}
 		mp.in.KV += mp.skew

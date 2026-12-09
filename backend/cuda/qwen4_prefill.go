@@ -879,7 +879,7 @@ func (p *prefillPass) qwen4MoERows(Ly *cudaLayer) error {
 	if e := r.qwen4GemmRows(Ly.routerW, b.mixed, r.nE, H, M, b.logits); e != nil {
 		return e
 	}
-	if e := r.launch(q.rows.route, LaunchConfig{GridX: uint32(M), GridY: 1, GridZ: 1, BlockX: 32, BlockY: 1, BlockZ: 1},
+	if e := r.launch(q.rows.route, LaunchConfig{GridX: uint32(M), GridY: 1, GridZ: 1, BlockX: routeThreads, BlockY: 1, BlockZ: 1},
 		Arg(b.logits), Arg(Ly.routerB), Arg(b.rIdx), Arg(b.rWgt), i32(r.nE), i32(r.topK), gpu.ArgValue(r.moeSigmoid),
 		gpu.ArgValue(r.moeNormTopK), gpu.ArgValue(r.moeScale)); e != nil {
 		return e

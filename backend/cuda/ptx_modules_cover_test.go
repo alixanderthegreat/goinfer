@@ -11,7 +11,7 @@ import (
 )
 
 // TestPTXModules_coverEveryEmbed holds TestKernelLocalMemoryCensus's module list to what kernels.go actually embeds, so
-// the census's "moe_route declares the maximum local memory" precondition is checked against every module (a
+// the census's "route_gptoss declares the maximum local memory" precondition is checked against every module (a
 // hand-written list had left gptoss_act.ptx, the gpt-oss expert-cache path, out). TestKernelFMALint_coversEmbeddedPTX
 // closes the same gap for the FMA lint.
 func TestPTXModules_coverEveryEmbed(t *testing.T) {

@@ -92,7 +92,7 @@ func TestResidentLaunchVRAMProbe(t *testing.T) {
 			int64(r.dbgFreeAfter)-int64(r.dbgFreeBeforeLaunch))
 	}
 	if r.dbgFreeBeforeLaunch > 0 && r.dbgFreePreLaunch > 0 {
-		t.Logf("  DECREMENT first launch→last launch %13d B  (the deferred first-launch reservations;\n    138,412,032 of it is moe_route — see TestMoERouteFirstLaunchReservation)",
+		t.Logf("  DECREMENT first launch→last launch %13d B  (the deferred first-launch reservations — see TestKernelLocalMemoryCensus)",
 			int64(r.dbgFreeBeforeLaunch)-int64(r.dbgFreePreLaunch))
 	}
 	for _, ln := range r.dbgLaunchTrace {

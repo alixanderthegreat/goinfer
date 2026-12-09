@@ -50,17 +50,14 @@ func TestKSH6C_marginAtTheReturnedContext(t *testing.T) {
 
 // TestKSH6C_planSeesTheMoEPool is H6C-S6: qwen35-tiny (DeltaNet and MoE), its window raised so the plan runs, unpinned, the startup
 // self-test skipped. The free VRAM the plan reads must be at most 64 MiB above the fit check's: the weights and the pre-KV buffers,
-// not moe_route's pool, which openForPlan pays first. KSH6C_S6_PLANT=1 skips that warm-up, leaving the pool to payRoutePool between
-// the two readings; it must run in its own process, since the context keeps the pool once it is paid.
+// and no pool the build takes after the plan has read. Its router is moe_route, which reserves none; only gpt-oss pays a router pool
+// (openForPlan, before the plan). It must run in its own process, since the context keeps a pool once it is reserved.
 func TestKSH6C_planSeesTheMoEPool(t *testing.T) {
 	const base = "../../testdata/qwen35-tiny"
 	requireDeviceAndFixture(t, base)
 	if os.Getenv("KSH6C_S6") == "" {
 		t.Skip("set KSH6C_S6=1 (it needs a fresh process: the context keeps the pool once paid)")
 	}
-	plant := os.Getenv("KSH6C_S6_PLANT") != ""
-	prePlanPoolOffForTest = plant
-	defer func() { prePlanPoolOffForTest = false }()
 	decoder.SkipSelfTests()
 	dir := kv3LongContextCopy(t, base, 32768)
 	var planFree int64
@@ -89,14 +86,8 @@ func TestKSH6C_planSeesTheMoEPool(t *testing.T) {
 	}
 	mib := func(b int64) float64 { return float64(b) / (1 << 20) }
 	gap := planFree - fitByR[r]
-	fmt.Fprintf(os.Stderr, "[H6C-S6] plant %v: the plan read %.1f MiB free, the fit check %.1f MiB: %.1f MiB between them; context %d (planned %d)\n",
-		plant, mib(planFree), mib(fitByR[r]), mib(gap), r.ctxCap, r.ctxPlanned)
-	if plant {
-		if gap < 130<<20 {
-			t.Errorf("plant: with the warm-up before the plan skipped, the plan read only %.1f MiB more than the fit check (want >= 130): the gate cannot see it", mib(gap))
-		}
-		return
-	}
+	fmt.Fprintf(os.Stderr, "[H6C-S6] the plan read %.1f MiB free, the fit check %.1f MiB: %.1f MiB between them; context %d (planned %d)\n",
+		mib(planFree), mib(fitByR[r]), mib(gap), r.ctxCap, r.ctxPlanned)
 	if gap > 64<<20 {
 		t.Errorf("the plan read %.1f MiB more than the fit check (want <= 64): it priced a pool the build then took", mib(gap))
 	}

@@ -14,7 +14,7 @@
 //                        or 64 outputs in registers. Each sum runs over k in order, so a value differs
 //                        from gemv_f32_f32's only by its summation order.
 //   - q4_gather_rows:    the fast class's expert rows, gathered in expert order for the grouped tensor-core GEMMs. A copy.
-//   - q4_route_rows:     moe_route for M rows, one thread a row (no group-limited routing).
+//   - q4_route_rows:     moe_route for M rows, a block a row (no group-limited routing).
 //   - q4_moe_fold_rows:  moe_fold_wacc's rank-order fold of the routed experts, then shared_gate_combine's gated form,
 //                        dst[m][i] += sigmoid(gl[m]) * shDown[m][i], in one pass.
 //
@@ -467,50 +467,115 @@ __global__ void q4_gather_rows(const int* __restrict__ src, const float* __restr
     if (threadIdx.x == 0) dstScale[p] = srcScale[r];
 }
 
-// q4_route_rows: moe_route for M rows, grid M, thread 0 of each block working: row m's logits are logits[m*nE ..], its expert ids and
-// weights outIdx/outWgt[m*k ..]. sigmoid, norm and scale as moe_route takes them; nGroup is 1 (no group-limited routing).
+// The (value, index) and max folds of q4_route_rows' reductions over a warp's first width lanes, into lane 0. A pick keeps the
+// larger value, ties to the lower index, which is the serial scan's first index of its largest value.
+__device__ __forceinline__ void q4r_pick(float v, int i, float& bv, int& bi) {
+    if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+}
+
+__device__ __forceinline__ void q4r_warp_pick(float& bv, int& bi, int lane, int width) {
+    const unsigned mask = width == 32 ? 0xffffffffu : (1u << width) - 1u;
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(mask, bv, off);
+        const int oi = __shfl_down_sync(mask, bi, off);
+        if (lane + off < width) q4r_pick(ov, oi, bv, bi);
+    }
+}
+
+__device__ __forceinline__ float q4r_warp_max(float v, int lane, int width) {
+    const unsigned mask = width == 32 ? 0xffffffffu : (1u << width) - 1u;
+    for (int off = 16; off > 0; off >>= 1) {
+        const float o = __shfl_down_sync(mask, v, off);
+        if (lane + off < width) v = fmaxf(v, o);
+    }
+    return v;
+}
+
+// q4_route_rows: moe_route for M rows, grid M, a block of any size up to 1024 threads a row: row m's logits are logits[m*nE ..], its
+// expert ids and weights outIdx/outWgt[m*k ..]. sigmoid, norm and scale as moe_route takes them; nGroup is 1 (no group-limited
+// routing). The block works as moe_route's does: what is exact in any order (each score and sel, the softmax max, each round's
+// argmax) runs across the threads; the softmax sum and the weights' sum, norm and scale stay on thread 0 in index order, so the
+// result does not depend on the block size. The scratch is shared memory.
 __global__ void q4_route_rows(const float* __restrict__ logitsAll, const float* __restrict__ bias, unsigned int* __restrict__ outIdxAll,
                               float* __restrict__ outWgtAll, int nE, int k, int sigmoid, int norm, float scale) {
-    if (threadIdx.x != 0) return;
+    __shared__ float score[Q4R_MAX_E];
+    __shared__ float sel[Q4R_MAX_E];
+    __shared__ float redV[32]; // one partial a warp
+    __shared__ int redI[32];
+    __shared__ float inv;
     const long m = blockIdx.x;
     const float* logits = logitsAll + m * nE;
     unsigned int* outIdx = outIdxAll + m * k;
     float* outWgt = outWgtAll + m * k;
-    float score[Q4R_MAX_E];
-    float sel[Q4R_MAX_E];
+    const int t = threadIdx.x, nt = blockDim.x;
+    const int lane = t & 31, warp = t >> 5, nWarps = (nt + 31) >> 5;
+    const int width = min(32, nt - (warp << 5)); // the last warp of a block that is not a multiple of 32 is partial
+
     if (sigmoid) {
-        for (int i = 0; i < nE; i++) score[i] = 1.0f / __fadd_rn(1.0f, __expf(-logits[i]));
+        for (int i = t; i < nE; i += nt) score[i] = 1.0f / __fadd_rn(1.0f, __expf(-logits[i]));
     } else {
         float mx = logits[0];
-        for (int i = 1; i < nE; i++) mx = fmaxf(mx, logits[i]);
-        float sum = 0.f;
-        for (int i = 0; i < nE; i++) {
-            float e = __expf(logits[i] - mx);
-            score[i] = e;
-            sum = __fadd_rn(sum, e);
+        for (int i = t; i < nE; i += nt) mx = fmaxf(mx, logits[i]);
+        mx = q4r_warp_max(mx, lane, width);
+        if (lane == 0) redV[warp] = mx;
+        __syncthreads();
+        if (warp == 0) {
+            mx = lane < nWarps ? redV[lane] : logits[0];
+            mx = q4r_warp_max(mx, lane, width);
+            if (lane == 0) redV[0] = mx;
         }
-        float inv = 1.0f / sum;
-        for (int i = 0; i < nE; i++) score[i] = __fmul_rn(score[i], inv);
+        __syncthreads();
+        mx = redV[0];
+        for (int i = t; i < nE; i += nt) score[i] = __expf(logits[i] - mx);
+        __syncthreads();
+        if (t == 0) {
+            float sum = 0.f;
+            for (int i = 0; i < nE; i++) sum = __fadd_rn(sum, score[i]);
+            inv = 1.0f / sum;
+        }
+        __syncthreads();
+        for (int i = t; i < nE; i += nt) score[i] = __fmul_rn(score[i], inv);
     }
-    for (int i = 0; i < nE; i++) sel[i] = __fadd_rn(score[i], bias[i]);
+    for (int i = t; i < nE; i += nt) sel[i] = __fadd_rn(score[i], bias[i]);
+    __syncthreads();
+
+    // Each round: a thread keeps the first index of its largest sel, then the block keeps the largest, ties to the lowest index; an
+    // empty pick (every sel -inf or NaN) is index 0, as the serial scan's. (-inf, Q4R_MAX_E) is the neutral pair.
     float wsum = 0.f;
     for (int j = 0; j < k; j++) {
-        int best = 0;
         float bv = Q4R_NEG_INF;
-        for (int i = 0; i < nE; i++)
+        int bi = Q4R_MAX_E;
+        for (int i = t; i < nE; i += nt)
             if (sel[i] > bv) {
                 bv = sel[i];
-                best = i;
+                bi = i;
             }
-        outIdx[j] = (unsigned int)best;
-        outWgt[j] = score[best];
-        wsum = __fadd_rn(wsum, score[best]);
-        sel[best] = Q4R_NEG_INF;
+        q4r_warp_pick(bv, bi, lane, width);
+        if (lane == 0) {
+            redV[warp] = bv;
+            redI[warp] = bi;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            bv = lane < nWarps ? redV[lane] : Q4R_NEG_INF;
+            bi = lane < nWarps ? redI[lane] : Q4R_MAX_E;
+            q4r_warp_pick(bv, bi, lane, width);
+            if (t == 0) {
+                const int best = bi == Q4R_MAX_E ? 0 : bi;
+                outIdx[j] = (unsigned int)best;
+                outWgt[j] = score[best];
+                wsum = __fadd_rn(wsum, score[best]);
+                sel[best] = Q4R_NEG_INF;
+            }
+        }
+        __syncthreads();
     }
-    if (norm && wsum > 0.f)
-        for (int j = 0; j < k; j++) outWgt[j] = outWgt[j] / wsum;
-    if (scale != 0.f && scale != 1.f)
-        for (int j = 0; j < k; j++) outWgt[j] = __fmul_rn(outWgt[j], scale);
+    if (t == 0) {
+        if (norm && wsum > 0.f)
+            for (int j = 0; j < k; j++) outWgt[j] = outWgt[j] / wsum;
+        if (scale != 0.f && scale != 1.f)
+            for (int j = 0; j < k; j++) outWgt[j] = __fmul_rn(outWgt[j], scale);
+    }
 }
 
 // q4_moe_fold_rows: flat over M*H, dst[m][i] = the routed experts' outputs val[j][m][i] (rank-major, [topK][M][H]) folded in rank order

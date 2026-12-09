@@ -14,30 +14,21 @@
 // CUDA-native spelling and is what the fp32 +inf bit pattern means anyway.
 #define MOE_NEG_INF (-__int_as_float(0x7f800000))
 
-// MOE_MAX_E bounds moe_route's per-thread scratch (score[]/sel[] below). Raised 256 → 512 so
-// Kimi-K2 (384 routed experts) stops declining to CPU on this backend; DeepSeek-V4-Pro's 384 is
-// covered by the same number. It stops SHORT of Kimi-K3's 896 on purpose — that family is not built,
-// and an unbuilt model should not set a validated limit.
+// MOE_MAX_E bounds moe_route's shared scratch (score[]/sel[] below): 512 covers the 384-expert
+// families (Kimi-K2, DeepSeek-V4-Pro). buildMoE rejects a model with more.
 //
-// CHANGING THIS REQUIRES REGENERATING THE AUDITED moe.ptx. That is allowed, but only at the PINNED
-// SAME toolchain (NVRTC 12.6.85) and only with the byte-identical rebuild-unchanged control run
-// first — see cuda/testdata/REGEN.md, and the expanded policy note in router_f32.cu. The 256→512
-// regen's entire PTX diff was moe_route's stack depot (2368 → 4416 B = 2×512×4 score/sel + 64×4
-// gscore + 64 keep) plus three stack offsets; gemv_f32_a8 / gemv_w4a8_moe / gemv_w4a8_moe_wacc /
-// shared_gate_combine came out byte-identical.
-//
-// Cost when nE is SMALL: the depot is sized unconditionally, so every MoE model now carries a 4416-B
-// per-thread local frame instead of 2368. moe_route runs ONE thread once per layer per token, so
-// that is ~2 KB of extra local memory on a single thread — measured no decode regression on a
-// mixtral-class model at 8 experts (see the CHANGELOG entry for the A/B).
+// CHANGING THIS FILE REQUIRES REGENERATING THE AUDITED moe.ptx, at the PINNED toolchain (NVRTC
+// 12.6.85) and only after the byte-identical rebuild-unchanged control run: see
+// cuda/testdata/REGEN.md and the policy note in router_f32.cu.
 #define MOE_MAX_E 512 // router cap; buildMoE rejects larger
 #define MOE_MAX_G 64  // group-limited routing cap
+#define MOE_ROUTE_MAX_THREADS 1024 // 32 warps: the cross-warp step reduces one partial a warp in one warp
 
 extern "C" {
 
-// moe_route: score -> select top-k -> weights. ONE thread: nE is <=MOE_MAX_E and this runs once per
-// layer per token, so the parallel version would cost more in launch/reduction overhead than it
-// saves. Semantics mirror decoder's CPU router exactly (see gpu/moe.go, metal/moe.go).
+// moe_route: score -> select top-k -> weights, for one token, in ONE block of any size (1 up to
+// MOE_ROUTE_MAX_THREADS; the resident launches 256). Semantics mirror decoder's CPU router exactly
+// (see gpu/moe.go, metal/moe.go), and the outputs are bit-identical at every block size:
 //
 //   sigmoid=0 -> softmax over logits; sigmoid=1 -> per-expert sigmoid (DeepSeek/GLM).
 //   sel = score + bias   (bias is zeros when the arch has none)
@@ -46,60 +37,134 @@ extern "C" {
 //   top-k on sel (strict > so ties take the LOWEST index — matches the CPU), but the emitted
 //   weight is score[best], NOT sel[best]: the bias steers SELECTION only, never the weight.
 //   norm=1 -> renormalize the k weights to sum 1; scale != 0,1 -> routed_scaling_factor.
+//
+// What runs in parallel is what is exact in any order: each element's score and sel, the softmax
+// max (fmaxf), and each top-k round's argmax (the largest value, ties to the lowest index). What
+// depends on order stays on thread 0 in index order, as in the serial router: the softmax sum, the
+// group scores and group pick, and the weights' sum, norm and scale. The reductions run in warp
+// shuffles, then once across the warps' partials, so a round costs two block barriers.
+__device__ __forceinline__ void moe_route_pick(float v, int i, float& bv, int& bi) {
+    if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+}
+
+// moe_route_warp_pick folds the (value, index) pairs of a warp's first width lanes into lane 0.
+__device__ __forceinline__ void moe_route_warp_pick(float& bv, int& bi, int lane, int width) {
+    unsigned mask = width == 32 ? 0xffffffffu : (1u << width) - 1u;
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(mask, bv, off);
+        int oi = __shfl_down_sync(mask, bi, off);
+        if (lane + off < width) moe_route_pick(ov, oi, bv, bi);
+    }
+}
+
+// moe_route_warp_max folds fmaxf over a warp's first width lanes into lane 0.
+__device__ __forceinline__ float moe_route_warp_max(float v, int lane, int width) {
+    unsigned mask = width == 32 ? 0xffffffffu : (1u << width) - 1u;
+    for (int off = 16; off > 0; off >>= 1) {
+        float o = __shfl_down_sync(mask, v, off);
+        if (lane + off < width) v = fmaxf(v, o);
+    }
+    return v;
+}
+
 __global__ void moe_route(const float* __restrict__ logits, const float* __restrict__ bias,
                           unsigned int* __restrict__ outIdx, float* __restrict__ outWgt,
                           int nE, int k, int sigmoid, int norm, float scale,
                           int nGroup, int topkGroup) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    float score[MOE_MAX_E];
-    float sel[MOE_MAX_E];
+    __shared__ float score[MOE_MAX_E];
+    __shared__ float sel[MOE_MAX_E];
+    __shared__ float redV[MOE_MAX_G]; // one partial a warp; the group scores when nGroup > 1
+    __shared__ int redI[MOE_MAX_G];   // the partials' indices; the kept groups when nGroup > 1
+    __shared__ float inv;
+    if (blockIdx.x != 0) return;
+    const int t = threadIdx.x, nt = blockDim.x;
+    const int lane = t & 31, warp = t >> 5, nWarps = (nt + 31) >> 5;
+    const int width = min(32, nt - (warp << 5)); // the last warp of a block that is not a multiple of 32 is partial
+
     if (sigmoid) {
-        for (int i = 0; i < nE; i++) score[i] = 1.0f / (1.0f + __expf(-logits[i]));
+        for (int i = t; i < nE; i += nt) score[i] = 1.0f / (1.0f + __expf(-logits[i]));
     } else {
         float mx = logits[0];
-        for (int i = 1; i < nE; i++) mx = fmaxf(mx, logits[i]);
-        float sum = 0.f;
-        for (int i = 0; i < nE; i++) { float e = __expf(logits[i] - mx); score[i] = e; sum += e; }
-        float inv = 1.0f / sum;
-        for (int i = 0; i < nE; i++) score[i] *= inv;
+        for (int i = t; i < nE; i += nt) mx = fmaxf(mx, logits[i]);
+        mx = moe_route_warp_max(mx, lane, width);
+        if (lane == 0) redV[warp] = mx;
+        __syncthreads();
+        if (warp == 0) {
+            mx = lane < nWarps ? redV[lane] : logits[0];
+            mx = moe_route_warp_max(mx, lane, width);
+            if (lane == 0) redV[0] = mx;
+        }
+        __syncthreads();
+        mx = redV[0];
+        for (int i = t; i < nE; i += nt) score[i] = __expf(logits[i] - mx);
+        __syncthreads();
+        if (t == 0) {
+            float sum = 0.f;
+            #pragma unroll 8
+            for (int i = 0; i < nE; i++) sum += score[i];
+            inv = 1.0f / sum;
+        }
+        __syncthreads();
+        for (int i = t; i < nE; i += nt) score[i] *= inv;
     }
-    for (int i = 0; i < nE; i++) sel[i] = score[i] + bias[i];
+    for (int i = t; i < nE; i += nt) sel[i] = score[i] + bias[i];
+    __syncthreads();
 
     if (nGroup > 1) {
-        int gsz = nE / nGroup;
-        float gscore[MOE_MAX_G];
-        for (int g = 0; g < nGroup; g++) {
-            float t1 = MOE_NEG_INF, t2 = MOE_NEG_INF;
-            for (int i = g * gsz; i < (g + 1) * gsz; i++) {
-                float v = sel[i];
-                if (v > t1) { t2 = t1; t1 = v; }
-                else if (v > t2) { t2 = v; }
+        if (t == 0) {
+            int gsz = nE / nGroup;
+            float* gscore = redV;
+            int* keep = redI;
+            for (int g = 0; g < nGroup; g++) {
+                float t1 = MOE_NEG_INF, t2 = MOE_NEG_INF;
+                for (int i = g * gsz; i < (g + 1) * gsz; i++) {
+                    float v = sel[i];
+                    if (v > t1) { t2 = t1; t1 = v; }
+                    else if (v > t2) { t2 = v; }
+                }
+                gscore[g] = t1 + t2;
             }
-            gscore[g] = t1 + t2;
+            for (int g = 0; g < nGroup; g++) keep[g] = 0;
+            for (int j = 0; j < topkGroup; j++) {
+                int bg = 0; float bv = MOE_NEG_INF; bool found = false;
+                for (int g = 0; g < nGroup; g++) if (!keep[g] && gscore[g] > bv) { bv = gscore[g]; bg = g; found = true; }
+                if (found) keep[bg] = 1;
+            }
+            for (int g = 0; g < nGroup; g++)
+                if (!keep[g])
+                    for (int i = g * gsz; i < (g + 1) * gsz; i++) sel[i] = MOE_NEG_INF;
         }
-        bool keep[MOE_MAX_G];
-        for (int g = 0; g < nGroup; g++) keep[g] = false;
-        for (int j = 0; j < topkGroup; j++) {
-            int bg = 0; float bv = MOE_NEG_INF; bool found = false;
-            for (int g = 0; g < nGroup; g++) if (!keep[g] && gscore[g] > bv) { bv = gscore[g]; bg = g; found = true; }
-            if (found) keep[bg] = true;
-        }
-        for (int g = 0; g < nGroup; g++)
-            if (!keep[g])
-                for (int i = g * gsz; i < (g + 1) * gsz; i++) sel[i] = MOE_NEG_INF;
+        __syncthreads();
     }
 
+    // Each round: a thread keeps the first index of its largest sel (strict >, ascending), then the
+    // block keeps the largest value, ties to the lowest index; an empty pick (every sel -inf or NaN)
+    // is index 0, as the serial scan's initial best. (-inf, MOE_MAX_E) is the neutral pair.
     float wsum = 0.f;
     for (int j = 0; j < k; j++) {
-        int best = 0; float bv = MOE_NEG_INF;
-        for (int i = 0; i < nE; i++) if (sel[i] > bv) { bv = sel[i]; best = i; }
-        outIdx[j] = (unsigned int)best;
-        outWgt[j] = score[best]; // the WEIGHT is the raw score; bias only steered selection
-        wsum += score[best];
-        sel[best] = MOE_NEG_INF;
+        float bv = MOE_NEG_INF; int bi = MOE_MAX_E;
+        for (int i = t; i < nE; i += nt) if (sel[i] > bv) { bv = sel[i]; bi = i; }
+        moe_route_warp_pick(bv, bi, lane, width);
+        if (lane == 0) { redV[warp] = bv; redI[warp] = bi; }
+        __syncthreads();
+        if (warp == 0) {
+            bv = lane < nWarps ? redV[lane] : MOE_NEG_INF;
+            bi = lane < nWarps ? redI[lane] : MOE_MAX_E;
+            moe_route_warp_pick(bv, bi, lane, width);
+            if (t == 0) {
+                int best = bi == MOE_MAX_E ? 0 : bi;
+                outIdx[j] = (unsigned int)best;
+                outWgt[j] = score[best]; // the WEIGHT is the raw score; bias only steered selection
+                wsum += score[best];
+                sel[best] = MOE_NEG_INF;
+            }
+        }
+        __syncthreads();
     }
-    if (norm && wsum > 0.f) for (int j = 0; j < k; j++) outWgt[j] /= wsum;
-    if (scale != 0.f && scale != 1.f) for (int j = 0; j < k; j++) outWgt[j] *= scale;
+    if (t == 0) {
+        if (norm && wsum > 0.f) for (int j = 0; j < k; j++) outWgt[j] /= wsum;
+        if (scale != 0.f && scale != 1.f) for (int j = 0; j < k; j++) outWgt[j] *= scale;
+    }
 }
 
 // gemv_f32_a8: the ROUTER projection — f32 weights [nE, H] against the int8-quantized

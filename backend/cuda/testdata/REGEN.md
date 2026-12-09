@@ -61,6 +61,31 @@ sha256sum testdata/moe.ptx                          # MUST equal BEFORE
 Comments and whitespace in the `.cu` are codegen-neutral — verified by rebuilding after a
 comment-only edit and getting the same sha — so documenting a kernel never dirties the artifact.
 
+## Record: `moe_route` and `q4_route_rows` on a block, shared scratch (2026-12-09, goinfer #150)
+
+Both routers ran their serial scan on one thread with `float[512]` arrays in local memory. They now
+run on a block of any size (the resident launches 256) with the scratch in shared memory; what
+depends on order stays on thread 0 in index order, so the output is the same bits at every block
+size and the same bits as before. Built in `golang:1.27.2-bookworm` with NVRTC 12.6.85 from the
+pinned wheel.
+
+| module | step | sha256 (first 16) | bytes |
+|---|---|---|---|
+| `moe.ptx` | checked-in, before anything | `318b13650080e62c` | 81735 |
+| `moe.ptx` | **control**: rebuilt UNCHANGED at 12.6.85 | `318b13650080e62c` ✅ identical | 81735 |
+| `moe.ptx` | after the rewrite | `dddcdfac498241de` | 95445 |
+| `qwen4_rows.ptx` | checked-in, before anything (stamped 12.9.86, `.version 8.8`) | `d79210aa27cc293c` | 338501 |
+| `qwen4_rows.ptx` | **control**: rebuilt UNCHANGED at 12.6.85 | `33110f436d6f4ff0` (header only: every entry byte-identical) | 338501 |
+| `qwen4_rows.ptx` | after the rewrite | `e92b277995274bc5` | 352884 |
+
+The checked-in `qwen4_rows.ptx` was built off the pin, at 12.9.86; its control rebuild differs only in the
+four header lines (toolchain stamp and `.version`), so this regeneration also returns it to the pin.
+
+**Per-kernel audit** (each `.visible .entry` section hashed): `moe.ptx`: `moe_route` CHANGED;
+`gemv_f32_a8`, `gemv_w4a8_moe`, `gemv_w4a8_moe_wacc`, `gemv_w4a8_moe_wacc_bias`, `shared_gate_combine`
+byte-identical. `qwen4_rows.ptx`: `q4_route_rows` CHANGED; the other 12 entries byte-identical. Neither
+file has a `.local` declaration left.
+
 ## Record: re-pin at 12.6.85 after three ambient drifts (2026-09-10, audit M-35)
 
 No source edit — this is option (a) closing the M-35 status note above. `moe.ptx`, `glue.ptx`,

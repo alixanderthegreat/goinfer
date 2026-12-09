@@ -18,8 +18,7 @@ import (
 // unchanged (the demand identity still closes to the byte); only the environment-dependent component moved.
 // Figures: docs/code-notes/cuda.md#foreign_context_test.header.
 //
-// WHY THIS HELPER EXISTS AT ALL. moe_route_demand_test.go used to discriminate the two regimes with
-// `warm := freeBefore < pinnedDeviceFloor`, a heuristic that infers device state from a number and goes red
+// WHY THIS HELPER EXISTS AT ALL. Inferring the regime from a number (`warm := freeBefore < pinnedFloor`) goes red
 // claiming a broken identity once the floor moves. This asks the device.
 //
 // nvidia-smi rather than NVML bindings: this is test-only, runs once, and adding a library dependency to answer

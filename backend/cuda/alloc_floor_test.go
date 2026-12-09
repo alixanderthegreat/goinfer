@@ -68,10 +68,8 @@ func TestAllocFloor(t *testing.T) {
 	}
 
 	// The floor is pinned to a WINDOW, not a byte: it is a machine property (driver, display stack, device
-	// state), and a byte-exact pin on one is brittle. Re-derive on a new box or a driver change, and re-check
-	// the demand identity of TestMoERouteDemandThreshold (demand == floor + residual), which is downstream of
-	// this number: an unpinned number another gate depends on stops being watched, and when this floor
-	// moved unpinned that gate went red accusing the kernel. A smaller floor means more headroom than the cap
+	// state), and a byte-exact pin on one is brittle. Re-derive on a new box or a driver change: an unpinned
+	// number another gate depends on stops being watched. A smaller floor means more headroom than the cap
 	// analysis assumed, and the window's lower edge now falls below zero, so the bottom is guarded by the
 	// `floor <= 0` fatal above and "moved" can only mean "grew". Re-derivation record:
 	// docs/code-notes/cuda.md#TestAllocFloor.pin.
@@ -96,7 +94,7 @@ func TestAllocFloor(t *testing.T) {
 		}
 		// The pin is a property of an EXCLUSIVE device: a foreign CUDA context raises this floor, so asserting
 		// the exclusive number against a desktop session would report a machine change that has not happened
-		// and send the reader toward TestMoERouteDemandThreshold and the A1/A5/A7/A9 pins over a window manager.
+		// and send the reader toward the A1/A5/A7/A9 pins over a window manager.
 		// So SKIP rather than fail, and say why. A skip is not a pass (`gate gpu` lists it as uncovered), whereas
 		// a red that everyone learns to expect on a desktop is a gate nobody reads.
 		foreign, known := foreignCUDAContexts()
@@ -115,10 +113,8 @@ func TestAllocFloor(t *testing.T) {
 		}
 		t.Errorf("the device allocation floor moved: measured %d B, pinned %d±%d B%s. This is a "+
 			"MACHINE property (driver, display stack, device state), not a property of this repo, so "+
-			"the first question is what changed underneath rather than what changed in the tree. "+
-			"TestMoERouteDemandThreshold's identity (demand == floor + residual) is DOWNSTREAM of "+
-			"this number and will go red too; re-derive it from the new floor rather than editing "+
-			"its pin.", floor, int64(pinnedFloor), int64(floorWindow), hint)
+			"the first question is what changed underneath rather than what changed in the tree.",
+			floor, int64(pinnedFloor), int64(floorWindow), hint)
 	}
 
 	// What WOULD be a defect is the drain reaching zero, which would mean there is no floor and the

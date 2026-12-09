@@ -71,11 +71,8 @@ func ptxModules() []struct {
 // every embedded module, and checks the backing-store multiplier against a measured reservation.
 //
 // Local memory per thread is a per-kernel compile-time property, so any kernel with per-thread
-// arrays carries its own deferred reservation (moe_route's first launch reserves 138,412,032 B,
-// TestMoERouteFirstLaunchReservation); this is the loop over all of them. It also settles the
-// multiplier: "MOE_MAX_E 256 -> 512 doubled the cost" assumes the backing store is linear in
-// per-thread bytes with a constant occupancy factor, an assumption about the driver that is checked
-// here against multiProcessorCount x maxThreadsPerMultiProcessor rather than asserted.
+// arrays carries its own deferred reservation, which the driver backs for the device's occupancy
+// on the kernel's first launch; this is the loop over all of them.
 func TestKernelLocalMemoryCensus(t *testing.T) {
 	dev, err := CreateSystemDefaultDevice()
 	if err != nil {
@@ -191,10 +188,9 @@ func TestKernelLocalMemoryCensus(t *testing.T) {
 	//
 	// This is the enumerated form, not a sample: every entry point with non-zero local memory is
 	// listed, so a regeneration that gives any kernel per-thread scratch trips the gate even if
-	// moe_route is untouched. LOCAL_SIZE_BYTES is read from the compiled shipped artifact, so it
-	// tracks the PTX rather than the source constant — MOE_MAX_E cannot change without moving it.
+	// the rest are untouched. LOCAL_SIZE_BYTES is read from the compiled shipped artifact, so it
+	// tracks the PTX rather than the source. moe_route is absent: its scratch is shared memory.
 	pinned := map[string]int{
-		"moe_route":       4416, // two float[MOE_MAX_E] at MOE_MAX_E=512, plus the group scratch
 		"rope_kv":         32,
 		"rope_kv_batched": 32,
 		// The ragged step's twin of rope_kv_batched (prefill_batched.cu): the same 28 B cosf/sinf slow-path scratch, so the same
@@ -202,7 +198,7 @@ func TestKernelLocalMemoryCensus(t *testing.T) {
 		"rope_kv_ragged": 32,
 		// The next two come from modules the census reads only because ptxModules() is derived from
 		// kernels.go's embeds.
-		"route_gptoss":          4608, // gptoss_act.ptx; larger than moe_route, so backend.go forces it too
+		"route_gptoss":          4608, // gptoss_act.ptx; the largest, so payRoutePool forces it wherever it is bound
 		"rope_kv_mrope_batched": 32,   // rope_mrope_prefill.ptx
 		// rope_pairwise.ptx: the GPT-J pairwise twins; the same 28 B cosf/sinf slow-path scratch
 		// (argument reduction) as their NeoX counterparts above.
@@ -245,64 +241,35 @@ func TestKernelLocalMemoryCensus(t *testing.T) {
 		}
 	}
 
-	// ---- the moe_route-forcing precondition ----
+	// ---- the forced pool ----
 	//
-	// BuildResident forces moe_route BY NAME before sizing the expert cache, which is only sound
-	// because the local-memory backing store is shared and sized by the LARGEST kernel (launching the
-	// whole census gives a threshold and residual identical to moe_route alone, to the byte). Forcing
-	// the maximum forces the pool for everything.
-	//
-	// That moe_route IS the maximum is checked here rather than assumed. Without this, a new kernel
-	// with deeper per-thread scratch would make the warm-up force the wrong pool, allocSlots would
-	// again size against memory about to be taken, and nothing would say so — naming one member of a
-	// set is the sibling-drift shape, and this is what keeps the naming honest.
-	//
-	// route_gptoss is the one exception, and it declares more. It is bound only on gpt-oss,
-	// and backend.go forces it in the same warm-up wherever it is bound; that launch is checked below.
-	// Every other kernel runs where moe_route alone is forced, so moe_route must be the maximum of
-	// the rest.
+	// payRoutePool forces route_gptoss before the fit check wherever it is bound, which pays the pool for every kernel because the
+	// backing store is shared and sized by the largest kernel launched. That is sound only while route_gptoss IS the largest, and
+	// this checks it rather than assuming it. Every other kernel reserves its pool on its first launch, after the fit check, as on
+	// a dense build; maxDeferredLocal is their maximum, and TestKSH6C_moeModelPaysItsPool bounds what serving may take by it.
 	maxFn, maxLocal := "", -1
 	for _, r := range rows {
 		if r.fn != "route_gptoss" && r.local > maxLocal {
 			maxFn, maxLocal = r.fn, r.local
 		}
 	}
-	if maxFn != "moe_route" {
-		t.Errorf("%s declares %d B/thread, more than moe_route's %d — cuda/backend.go forces "+
-			"moe_route before allocSlots to pay the deferred local-memory reservation, and that is "+
-			"sound only while moe_route is the maximum. Force %s there instead, or force both, and "+
-			"re-measure the demand threshold", maxFn, maxLocal, pinned["moe_route"], maxFn)
+	if maxLocal != maxDeferredLocal {
+		t.Errorf("%s declares %d B/thread, the most of any kernel but route_gptoss; maxDeferredLocal says %d. The deferred pool "+
+			"a build reserves after its fit check is sized by this maximum: update maxDeferredLocal and re-read what it bounds",
+			maxFn, maxLocal, maxDeferredLocal)
+	}
+	if got["route_gptoss"] <= maxLocal {
+		t.Errorf("route_gptoss declares %d B/thread, no more than %s's %d: payRoutePool forces route_gptoss to pay the pool for "+
+			"every kernel, and that is sound only while it is the largest. Force %s there too", got["route_gptoss"], maxFn, maxLocal, maxFn)
 	}
 	if be, err := os.ReadFile("backend.go"); err != nil {
 		t.Fatalf("read backend.go: %v", err)
 	} else if !strings.Contains(string(be), "r.stream.Launch(r.gptOssRoute, onecfg(1, 0),") {
-		t.Errorf("backend.go no longer forces route_gptoss before allocSlots, and it declares %d B/thread "+
-			"against moe_route's %d: on gpt-oss the larger local-memory pool would grow after the "+
-			"expert cache was sized (G-13(b))", got["route_gptoss"], pinned["moe_route"])
-	}
-
-	// ---- the multiplier, checked rather than assumed ----
-	//
-	// moe_route's reservation was measured at 138,412,032 B (TestMoERouteFirstLaunchReservation). If the
-	// naive form local x SMs x maxThreadsPerSM reproduces it, the "256 -> 512 doubles it" derivation is
-	// sound. If it does not, the multiplier carries something else and the derivation was doing more
-	// work than it looked.
-	const measuredMoERoute = 138412032
-	for _, r := range rows {
-		if r.fn != "moe_route" {
-			continue
-		}
-		t.Logf("moe_route: local %d B/thread, naive form predicts %d B, MEASURED %d B (ratio %.4f)",
-			r.local, r.predicted, int64(measuredMoERoute), float64(measuredMoERoute)/float64(r.predicted))
-		if r.predicted != measuredMoERoute {
-			t.Logf("  => the naive multiplier does NOT reproduce the measurement. The occupancy "+
-				"factor is not SMs x maxThreadsPerSM (%d x %d); proportionality in local-bytes is "+
-				"therefore UNVERIFIED, and any 'halving MOE_MAX_E halves the cost' claim must be "+
-				"measured by building at 256 rather than derived from this form.", sms, maxT)
-		} else {
-			t.Logf("  => the naive multiplier reproduces the measurement exactly, so the backing " +
-				"store is linear in per-thread bytes at fixed occupancy and the halving derivation " +
-				"is sound.")
-		}
+		t.Errorf("backend.go no longer forces route_gptoss before allocSlots, and it declares %d B/thread: on gpt-oss its "+
+			"local-memory pool would grow after the expert cache was sized (G-13(b))", got["route_gptoss"])
 	}
 }
+
+// maxDeferredLocal is the most per-thread local memory any kernel other than route_gptoss declares (delta_rule_rows_128 and its
+// verify twin): the pools a build reserves after its fit check are sized by it.
+const maxDeferredLocal = 96
