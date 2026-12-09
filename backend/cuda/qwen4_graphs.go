@@ -94,6 +94,15 @@ type qwen4Graphs struct {
 	launches, graphs int
 }
 
+// closeGraphs destroys the token's captured graphs, if any; the resident's Close calls it before the context's teardown.
+func (q *qwen4Resident) closeGraphs() {
+	if q == nil {
+		return
+	}
+	q.graphs.close()
+	q.graphs = nil
+}
+
 // close destroys every captured graph; before the context's teardown.
 func (g *qwen4Graphs) close() {
 	if g == nil {
@@ -191,7 +200,18 @@ func (r *cudaResident) qwen4GraphsOn() bool {
 		walkPlant == walkPlantNone && legacyLayerForTest == nil
 }
 
-// qwen4Replay runs a token's layers from the graphs, and the head when asked: launchRow's body under graphs.
+// qwen4Token is launchRow's body under graphs: the layers and the head from the graphs, then any launch error the live steps left.
+func (r *cudaResident) qwen4Token(pos, ropePos int, head bool) error {
+	if e := r.qwen4Replay(pos, ropePos, head); e != nil {
+		return e
+	}
+	if head {
+		r.profMark(&r.profHead)
+	}
+	return r.launchErr
+}
+
+// qwen4Replay runs a token's layers from the graphs, and the head when asked.
 func (r *cudaResident) qwen4Replay(pos, ropePos int, head bool) error {
 	g := r.q4.graphs
 	for _, p := range g.pieces {

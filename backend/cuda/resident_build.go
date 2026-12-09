@@ -1447,7 +1447,6 @@ func (s *buildState) selectFusion(r *cudaResident) error {
 	// EXCLUSIVE_PROCESS tenancy or MPS, so a shared-GPU box under DEFAULT declines to the live path
 	// (docs/cuda-graphs-investigation.md).
 	// A windowed layer's K/V pointer moves with its base, so a captured graph would replay a stale one: graphs decline under windowed KV.
-	// Qwen4-MoE captures its own way (qwen4_graphs.go): its static steps across layers, its position-bound steps live between them.
 	r.graphs = os.Getenv("GOINFER_CUDA_GRAPHS") != "" && !r.g4cap && !r.isMLA && !r.kvWin && r.mamba == nil && r.ink == nil &&
 		!(r.dnet != nil && r.KVSlots() > 1) // a captured segment holds one slot's window and state
 	r.graphsSync = os.Getenv("GOINFER_CUDA_GRAPHS_SYNC") != "" // debug: serialize replays (bisect ordering hazards)
