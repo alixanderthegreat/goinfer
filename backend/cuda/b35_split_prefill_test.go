@@ -13,6 +13,7 @@ import (
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 	"github.com/townsendmerino/goinfer/internal/runtime/modelload"
 
@@ -529,17 +530,22 @@ func TestQwen4Split_matchesWhole(t *testing.T) {
 	}
 }
 
-// qwen4SplitTrace is one run's every logit row and greedy id, in order.
+// qwen4SplitTrace is one run's every logit row and greedy id, in order, then its device top-K rows and device draws.
 type qwen4SplitTrace struct {
-	rows [][]float32
-	ids  []int
+	rows    [][]float32
+	ids     []int
+	topk    []resident.TopKRow
+	sampled []int
 }
 
-// qwen4SplitRunner is what the trace drives: the base contract and the two decode paths the decoder takes besides Forward.
+// qwen4SplitRunner is what the trace drives: the base contract and the decode paths the decoder takes besides Forward (a sampled
+// request's device top-K and temperature draw among them, goinfer #143).
 type qwen4SplitRunner struct {
 	fwd      func([]float32, int) ([]float32, error)
 	noLogits func([]float32, int) error
 	argmax   func([]float32, int) (int, error)
+	topk     func([]float32, int, int, float64, bool) (resident.TopKRow, error)
+	sample   func([]float32, int, float64, uint64, uint64) (int, error)
 	reset    func()
 }
 
@@ -587,6 +593,34 @@ func qwen4SplitRun(t *testing.T, host *decoder.Model, eos int, r qwen4SplitRunne
 		tr.ids = append(tr.ids, id)
 		next = id
 	}
+	// A filtered sample's path: the 20 best logits at temperature 1 with their normaliser, the next token the best of them.
+	r.reset()
+	for i := range 16 {
+		fwd(tok(i), i)
+	}
+	next = argmaxF32(tr.rows[len(tr.rows)-1])
+	for pos := 16; pos < 24; pos++ {
+		row, err := r.topk(host.EmbedResidentForTest(next), pos, 20, 1, true)
+		if err != nil {
+			t.Fatalf("top-K at %d: %v", pos, err)
+		}
+		tr.topk = append(tr.topk, resident.TopKRow{IDs: slices.Clone(row.IDs), Logits: slices.Clone(row.Logits), Z: row.Z})
+		next = int(row.IDs[0])
+	}
+	// A temperature-only sample's path: the device's Gumbel-max draw at temperature 0.8.
+	r.reset()
+	for i := range 16 {
+		fwd(tok(i), i)
+	}
+	next = argmaxF32(tr.rows[len(tr.rows)-1])
+	for pos := 16; pos < 24; pos++ {
+		id, err := r.sample(host.EmbedResidentForTest(next), pos, 0.8, 143, uint64(pos))
+		if err != nil {
+			t.Fatalf("draw at %d: %v", pos, err)
+		}
+		tr.sampled = append(tr.sampled, id)
+		next = id
+	}
 	return tr
 }
 
@@ -605,6 +639,7 @@ func qwen4SplitMatchesWhole(t *testing.T, host *decoder.Model, eos int, splits [
 	nLayers := host.Config().NumLayers
 	var want, wantPF qwen4SplitTrace
 	var wholeLeased int64
+	var whole0TopK, whole0Sample bool
 	func() {
 		s := &buildState{m: host}
 		whole, err := s.build(false, nil)
@@ -614,7 +649,9 @@ func qwen4SplitMatchesWhole(t *testing.T, host *decoder.Model, eos int, splits [
 		}
 		defer whole.Close()
 		wholeLeased = qwen4WeightsLeased(t, whole)
-		want = qwen4SplitRun(t, host, eos, qwen4SplitRunner{whole.Forward, whole.ForwardNoLogits, whole.ForwardArgmax, whole.Reset})
+		whole0TopK, whole0Sample = whole.TopKAvailable(), whole.SampleAvailable()
+		want = qwen4SplitRun(t, host, eos, qwen4SplitRunner{whole.Forward, whole.ForwardNoLogits, whole.ForwardArgmax, whole.ForwardTopK,
+			whole.ForwardSample, whole.Reset})
 		wantPF = qwen4SplitPrefillRun(t, host, eos, whole.PrefillLast, whole.Forward, whole.Reset)
 	}()
 
@@ -666,7 +703,8 @@ func qwen4SplitMatchesWhole(t *testing.T, host *decoder.Model, eos int, splits [
 			sr.pipelineOff = false
 
 			dec := splitDecodeSub{s: sr}
-			got := qwen4SplitRun(t, host, eos, qwen4SplitRunner{sr.Forward, dec.ForwardNoLogits, dec.ForwardArgmax, sr.Reset})
+			got := qwen4SplitRun(t, host, eos, qwen4SplitRunner{sr.Forward, dec.ForwardNoLogits, dec.ForwardArgmax, dec.ForwardTopK,
+				dec.ForwardSample, sr.Reset})
 			if len(got.rows) != len(want.rows) {
 				t.Fatalf("%d logit rows, the whole model %d", len(got.rows), len(want.rows))
 			}
@@ -688,6 +726,21 @@ func qwen4SplitMatchesWhole(t *testing.T, host *decoder.Model, eos int, splits [
 			}
 			if i := firstDiff(want.ids, got.ids); i >= 0 {
 				t.Errorf("greedy id %d differs: split %v, whole %v", i, got.ids, want.ids)
+			}
+			if !dec.TopKAvailable() || !dec.SampleAvailable() {
+				t.Errorf("the split offers device top-K %v and device draws %v; the whole model %v and %v", dec.TopKAvailable(),
+					dec.SampleAvailable(), whole0TopK, whole0Sample)
+			}
+			same := func(a, b float32) bool { return math.Float32bits(a) == math.Float32bits(b) }
+			for i := range want.topk {
+				w, g := want.topk[i], got.topk[i]
+				if !slices.Equal(w.IDs, g.IDs) || !slices.EqualFunc(w.Logits, g.Logits, same) || math.Float64bits(w.Z) != math.Float64bits(g.Z) {
+					t.Errorf("top-K row %d differs: split %v %v Z %v, whole %v %v Z %v", i, g.IDs, g.Logits, g.Z, w.IDs, w.Logits, w.Z)
+					break
+				}
+			}
+			if i := firstDiff(want.sampled, got.sampled); i >= 0 {
+				t.Errorf("device draw %d differs: split %v, whole %v", i, got.sampled, want.sampled)
 			}
 		})
 	}
