@@ -8,23 +8,37 @@ import (
 	"os"
 	"testing"
 
+	gc "github.com/eitamring/gocudrv/cuda"
 	"github.com/townsendmerino/goinfer/decoder"
 )
 
-// TestKSH6C_moeModelPaysItsPool is H6C-S5: a MoE resident built
-// with the startup self-test skipped pays moe_route's local-memory pool before its fit check (payRoutePool), so serving it takes
-// nothing the fit check did not see. qwen35-tiny (DeltaNet and MoE) is loaded through decoder.Load, then one prefill and 8 decode
-// tokens. KSH6C_S5_PLANT=1 skips the warm-up, and must run in its own process: the context keeps the pool once it is paid.
+// TestKSH6C_moeModelPaysItsPool is H6C-S5: a MoE resident built with the startup self-test skipped takes, while serving, nothing the
+// fit check did not see beyond the deferred local-memory pool its kernels reserve on first launch. Its router, moe_route, reserves
+// none, so no warm-up pays a pool for it (payRoutePool pays route_gptoss's, on gpt-oss only); the kernels left declare at most
+// maxDeferredLocal bytes a thread (TestKernelLocalMemoryCensus pins them), which bounds what serving may take. qwen35-tiny (DeltaNet
+// and MoE) is loaded through decoder.Load, then one prefill and 8 decode tokens. It must run in its own process: the context keeps
+// a pool once it is reserved.
 func TestKSH6C_moeModelPaysItsPool(t *testing.T) {
 	const base = "../../testdata/qwen35-tiny"
 	requireDeviceAndFixture(t, base)
 	if os.Getenv("KSH6C_S5") == "" {
 		t.Skip("set KSH6C_S5=1 (it needs a fresh process: the context keeps the pool once paid)")
 	}
-	plant := os.Getenv("KSH6C_S5_PLANT") != ""
-	routePoolOffForTest = plant
-	defer func() { routePoolOffForTest = false }()
-	decoder.SkipSelfTests() // the probe's MoE fixture would pay the pool first
+	deferredBound := func() int64 {
+		dev, err := CreateSystemDefaultDevice()
+		if err != nil {
+			t.Fatalf("device: %v", err)
+		}
+		defer dev.ReleaseObjects() // released before the load: a held handle would keep the primary context alive across it
+		raw := dev.Context().Device()
+		sms, e1 := raw.Attribute(gc.DeviceAttributeMultiprocessorCount)
+		maxT, e2 := raw.Attribute(gc.DeviceAttributeMaxThreadsPerMultiprocessor)
+		if e1 != nil || e2 != nil {
+			t.Fatalf("device attributes: %v, %v", e1, e2)
+		}
+		return int64(maxDeferredLocal)*int64(sms)*int64(maxT) + 2<<20
+	}()
+	decoder.SkipSelfTests() // the probe's MoE fixture would reserve the pool first
 	// A short-lived device per reading (decoder.FreeBytesFor): a held handle would keep the primary context alive across the load.
 	free := func() int64 {
 		f, ok := decoder.FreeBytesFor("cuda")
@@ -66,16 +80,11 @@ func TestKSH6C_moeModelPaysItsPool(t *testing.T) {
 	}
 	after := free()
 	mib := func(b int64) float64 { return float64(b) / (1 << 20) }
-	fmt.Fprintf(os.Stderr, "[H6C-S5] plant %v: free %.1f MiB before the load, %.1f at the fit check, %.1f at the end of the load, %.1f after a prefill and 8 tokens: the drop across serving %.1f MiB\n",
-		plant, mib(beforeWarm), mib(fitFree), mib(loaded), mib(after), mib(loaded-after))
-	drop := loaded - after
-	if plant {
-		if drop < 130<<20 {
-			t.Errorf("plant: with the warm-up skipped serving took %.1f MiB, want >= 130 (the pool): the gate cannot see it", mib(drop))
-		}
-		return
-	}
-	if drop > 2<<20 {
-		t.Errorf("serving took %.1f MiB the fit check did not see (want <= 2): the pool was not paid before it", mib(drop))
+	fmt.Fprintf(os.Stderr, "[H6C-S5] free %.1f MiB before the load, %.1f at the fit check, %.1f at the end of the load, %.1f after a prefill and 8 tokens: the drop across serving %.1f MiB (bound %.1f)\n",
+		mib(beforeWarm), mib(fitFree), mib(loaded), mib(after), mib(loaded-after), mib(deferredBound))
+	if drop := loaded - after; drop > deferredBound {
+		t.Errorf("serving took %.1f MiB the fit check did not see, more than the %.1f MiB the kernels' deferred pool can reserve "+
+			"(%d B a thread at full occupancy, plus 2 MiB): a pool larger than the census's pins was reserved after the fit check",
+			mib(drop), mib(deferredBound), maxDeferredLocal)
 	}
 }

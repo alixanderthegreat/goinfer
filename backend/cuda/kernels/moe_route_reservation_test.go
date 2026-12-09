@@ -19,11 +19,11 @@ import (
 //
 // It matters because goinfer sizes the expert cache from a free-VRAM reading; a cost paid after
 // that reading is invisible to the cap arithmetic and, not scaling with slots, to any
-// between-slot-count delta. The first launch of moe_route reserves local memory (two
-// float[MOE_MAX_E] per-thread arrays, 4 KiB/thread at MOE_MAX_E=512) for the device's occupancy,
-// whatever grid goinfer launches it with, so raising MOE_MAX_E raises a hidden fixed cost. Two
+// between-slot-count delta. A kernel with per-thread local arrays reserves local memory for the
+// device's occupancy on its first launch, whatever grid it is launched with. moe_route keeps its
+// scratch in shared memory, so its first launch, as the resident makes it, must reserve nothing. Two
 // instruments read at every step (cuMemGetInfo and nvidia-smi); where they disagree, that is the
-// finding. Measured table: docs/code-notes/cuda.md#TestMoERouteFirstLaunchReservation.
+// finding.
 func TestMoERouteFirstLaunchReservation(t *testing.T) {
 	dev, err := CreateSystemDefaultDevice()
 	if err != nil {
@@ -123,15 +123,18 @@ func TestMoERouteFirstLaunchReservation(t *testing.T) {
 		t.Fatalf("launching shared_gate_combine failed (launch=%v sync=%v) — the materialisation "+
 			"cost cannot be read from a launch that did not happen", lerr, serr)
 	}
-	// ---- the kernel with a local-memory footprint: moe_route ----
+	cost := beforeLaunch - afterLaunch
+	if cost != 0 {
+		t.Errorf("shared_gate_combine's first launch consumed %d B — it declares no per-thread "+
+			"scratch, so a non-zero reading means the model of what a first launch costs is wrong", cost)
+	}
+
+	// ---- the router: moe_route ----
 	//
-	// shared_gate_combine materialises the module but reserves nothing. moe_route declares
-	// `float score[MOE_MAX_E]; float sel[MOE_MAX_E]` with MOE_MAX_E = 512 — 4 KB of LOCAL memory per
-	// thread — and the driver backs local memory for the device's full occupancy on the first launch
-	// of such a kernel, however small the grid goinfer launches it with. nE and k are variable so the
-	// reservation can be tested for launch-configuration dependence: local memory is a compile-time
-	// property, so a dependence would itself be a finding.
-	nE, k := 8, 2
+	// moe_route's score, sel and reduction scratch are shared memory, so its first launch reserves no local memory. It is
+	// launched as the resident launches it, one block of 256 threads, at the widest common shape (256 experts, top-8); the
+	// count is overridable to test for launch-configuration dependence, which would itself be a finding.
+	nE, k := 256, 8
 	if v, e := strconv.Atoi(os.Getenv("GOINFER_A9_NE")); e == nil && v > 0 {
 		nE = v
 	}
@@ -142,7 +145,7 @@ func TestMoERouteFirstLaunchReservation(t *testing.T) {
 	rIdx, rWgt := aun(dev, k), afn(dev, k)
 	beforeRoute := read()
 	smi("before moe_route")
-	rerr := q.Launch(pipes[0], LaunchConfig{GridX: 1, GridY: 1, GridZ: 1, BlockX: 1, BlockY: 1, BlockZ: 1},
+	rerr := q.Launch(pipes[0], LaunchConfig{GridX: 1, GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
 		Arg(rLogits), Arg(rBias), Arg(rIdx), Arg(rWgt),
 		gpu.ArgValue(int32(nE)), gpu.ArgValue(int32(k)), gpu.ArgValue(int32(1)),
 		gpu.ArgValue(int32(0)), gpu.ArgValue(float32(1)),
@@ -154,52 +157,16 @@ func TestMoERouteFirstLaunchReservation(t *testing.T) {
 		t.Fatalf("launching moe_route failed (launch=%v sync=%v)", rerr, rserr)
 	}
 	routeCost := beforeRoute - afterRoute
-	t.Logf("  launch config nE=%d k=%d", nE, k)
+	t.Logf("  launch config nE=%d k=%d, 256 threads", nE, k)
 	t.Logf("  free before first moe_route     %11d B", beforeRoute)
-	t.Logf("  free after  first moe_route     %11d B   (cost %d B = %.1f MiB)",
-		afterRoute, routeCost, float64(routeCost)/(1<<20))
-	// Predicted local-memory backing store, stated as a form rather than a constant so the number
-	// is derived: bytesPerThread x maxThreadsPerSM x SMs. MOE_MAX_E=512 gives two float[512] arrays.
-	const bytesPerThread = 2 * 512 * 4
-	t.Logf("  local-memory reservation predicted as %d B/thread x maxThreads/SM x SMs; at 1024x40 "+
-		"that is %d B (%.0f MiB)", bytesPerThread, bytesPerThread*1024*40, float64(bytesPerThread*1024*40)/(1<<20))
-
-	cost := beforeLaunch - afterLaunch
-	if cost != 0 {
-		t.Errorf("shared_gate_combine's first launch consumed %d B — it declares no per-thread "+
-			"scratch, so a non-zero reading means the model of what a first launch costs is wrong", cost)
+	t.Logf("  free after  first moe_route     %11d B   (cost %d B)", afterRoute, routeCost)
+	// WHAT THIS ESTABLISHES. Module code costs 0 B, by both instruments, at CompileLibrary, at NewComputePipeline, and at the
+	// first launch of a kernel that declares no scratch; moe_route is now one of them. Local memory is the deferred cost, and
+	// TestKernelLocalMemoryCensus pins which kernels declare it.
+	if routeCost != 0 {
+		t.Errorf("moe_route's first launch consumed %d B. It declares no per-thread scratch, so this is a deferred cost the "+
+			"expert-cache sizing does not see: check TestKernelLocalMemoryCensus for a local-memory figure on it", routeCost)
 	}
-
-	// WHAT THIS ESTABLISHES. Module code costs 0 B, by both instruments, at CompileLibrary, at
-	// NewComputePipeline, and at the first launch of a kernel that declares no scratch, so "moePTX's
-	// load is charged after the cap is computed" is false. Local memory is the deferred cost:
-	// moe_route's first launch reserves the measured figure above, because it declares two
-	// float[MOE_MAX_E] per-thread arrays and the driver backs local memory for the device's occupancy
-	// on first use — paid at first launch, long after allocSlots sized the cache.
-	//
-	// PINNED. Asserting only "> 0" would let a MOE_MAX_E change double a hidden cost with the gate
-	// still green. This is the RESIDUAL cost; TestMoERouteDemandThreshold pins the launch's peak demand.
-	const pinnedReservation = 138412032
-
-	// THE PRECONDITION IS ASSERTED, not assumed. This measures a FIRST launch, and the reservation is
-	// a CONTEXT property: once an earlier test in the process has launched moe_route the store is
-	// already reserved and this reads 0 B — a measurement that never had its precondition, not a
-	// changed reservation. 0 B is therefore reported as COULD NOT EVALUATE, not as a moved constant;
-	// any other unexpected value is a real finding and fails.
-	if routeCost == 0 {
-		t.Skipf("could not evaluate: moe_route's backing store was ALREADY reserved before this test "+
-			"ran, so this is not its first launch in the process and the reading is 0 B rather than "+
-			"the %d B reservation. Run this test alone (-run '^%s$') to measure it.",
-			int64(pinnedReservation), t.Name())
-	}
-	if routeCost != pinnedReservation {
-		t.Errorf("moe_route's first-launch reservation is %d B, pinned at %d B. This is a deferred "+
-			"fixed cost the expert-cache sizing does not account for, so a change here invalidates "+
-			"the cap analysis — re-run TestMoERouteDemandThreshold and "+
-			"update both figures together, or the residual and the peak drift apart",
-			routeCost, int64(pinnedReservation))
-	}
-
 }
 
 func af1(dev *Device) Buffer { return gpu.NewBufferLenOf[float32](dev, 1) }

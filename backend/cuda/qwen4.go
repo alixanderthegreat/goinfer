@@ -1085,7 +1085,7 @@ func (r *cudaResident) qwen4MoE(Ly *cudaLayer) error {
 	if e := r.qwen4Gemv(Ly.routerW, q.mixed, r.nE, H, r.rLogits); e != nil {
 		return e
 	}
-	if e := r.launch(r.fRoute, onecfg(1, 0), Arg(r.rLogits), Arg(Ly.routerB), Arg(r.rIdx), Arg(r.rWgt),
+	if e := r.launch(r.fRoute, routeCfg(), Arg(r.rLogits), Arg(Ly.routerB), Arg(r.rIdx), Arg(r.rWgt),
 		gpu.ArgValue(int32(r.nE)), gpu.ArgValue(int32(r.topK)), gpu.ArgValue(r.moeSigmoid), gpu.ArgValue(r.moeNormTopK), gpu.ArgValue(r.moeScale),
 		gpu.ArgValue(int32(r.nGroup)), gpu.ArgValue(int32(r.topkGroup))); e != nil {
 		return e

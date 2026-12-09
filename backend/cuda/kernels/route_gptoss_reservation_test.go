@@ -8,20 +8,14 @@ import (
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 )
 
-// TestRouteGptOssGrowsPoolPastMoERoute measures the gap G-13(b) (audit-2026-09-10) closed.
+// TestRouteGptOssIsTheRouterPool holds payRoutePool's premise. Of the routers only route_gptoss declares per-thread local memory,
+// so its first launch reserves the pool, and forcing it before the expert cache is sized (G-13(b)) leaves nothing for a later
+// launch to take. moe_route, launched first as the resident launches it, must take nothing; route_gptoss's first launch after it
+// must take the pool; and once it is forced, a launch shaped like a real gpt-oss-20b token (nE=32, k=4) must cost nothing.
 //
-// BuildResident pays the deferred local-memory reservation before sizing the expert cache by launching the kernel with
-// the most per-thread scratch (see TestMoERouteFirstLaunchReservation for the mechanism). That is moe_route, 4416
-// B/thread, while route_gptoss declares 4608 and is the router on gpt-oss, the model the expert cache exists for. This
-// replays the old warm-up (moe_route alone), then reads what route_gptoss's first launch takes on top: the figure
-// allocSlots could not see on gpt-oss before the fix.
-//
-// The fix's own property is checked after that: once both are forced, a launch shaped like a real
-// gpt-oss-20b token (nE=32, k=4) must cost nothing.
-//
-// The reservation belongs to the context, so this measures only if nothing earlier in the process
-// launched either kernel. Run it alone.
-func TestRouteGptOssGrowsPoolPastMoERoute(t *testing.T) {
+// The reservation belongs to the context, so this measures only if nothing earlier in the process launched route_gptoss. Run it
+// alone.
+func TestRouteGptOssIsTheRouterPool(t *testing.T) {
 	dev, err := CreateSystemDefaultDevice()
 	if err != nil {
 		t.Skipf("no CUDA device: %v", err)
@@ -69,29 +63,28 @@ func TestRouteGptOssGrowsPoolPastMoERoute(t *testing.T) {
 		}
 	}
 
-	// backend.go's warm-up before G-13(b): moe_route alone, with its arguments.
-	route := cost("moe_route (the old warm-up)", func() error {
-		return q.Launch(fRoute, one, Arg(logits), Arg(logits), Arg(idx), Arg(wgt),
-			gpu.ArgValue(int32(1)), gpu.ArgValue(int32(1)), gpu.ArgValue(int32(1)),
-			gpu.ArgValue(int32(0)), gpu.ArgValue(float32(1)),
+	route := cost("moe_route, 256 threads (shared scratch only)", func() error {
+		return q.Launch(fRoute, LaunchConfig{GridX: 1, GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+			Arg(logits), Arg(logits), Arg(idx), Arg(wgt),
+			gpu.ArgValue(int32(32)), gpu.ArgValue(int32(4)), gpu.ArgValue(int32(0)),
+			gpu.ArgValue(int32(1)), gpu.ArgValue(float32(1)),
 			gpu.ArgValue(int32(1)), gpu.ArgValue(int32(1)))
 	})
-	if route == 0 {
+	pool := cost("route_gptoss, first launch (the pool)", gptOss(1, 1))
+	if pool == 0 {
 		t.Skipf("could not evaluate: the local-memory pool was already reserved before this test ran, "+
-			"so moe_route's first launch read 0 B. Run it alone (-run '^%s$').", t.Name())
+			"so route_gptoss's first launch read 0 B. Run it alone (-run '^%s$').", t.Name())
 	}
-	grow := cost("route_gptoss after moe_route (the gap)", gptOss(1, 1))
-	onToken := cost("route_gptoss at nE=32 k=4, both forced", gptOss(32, 4))
+	onToken := cost("route_gptoss at nE=32 k=4, forced", gptOss(32, 4))
 
-	if grow <= 0 {
-		t.Errorf("route_gptoss's first launch after moe_route took %d B. It declares more local memory "+
-			"than moe_route (4608 against 4416 B/thread), and backend.go's G-13(b) comment says that "+
-			"left the pool to grow after allocSlots on gpt-oss. A non-positive reading refutes that "+
-			"comment: correct it rather than this assertion", grow)
+	if route != 0 {
+		t.Errorf("moe_route's first launch took %d B: it declares no local memory, and payRoutePool pays no pool for it", route)
+	}
+	if pool < 0 {
+		t.Errorf("route_gptoss's first launch read %d B, a release, not a reservation: the instrument is not measuring a pool", pool)
 	}
 	if onToken != 0 {
-		t.Errorf("with moe_route and route_gptoss both forced, a gpt-oss-shaped launch still took %d B: "+
-			"forcing both does not cover the pool, so the expert cache would be sized against "+
-			"memory about to be taken", onToken)
+		t.Errorf("with route_gptoss forced, a gpt-oss-shaped launch still took %d B: forcing it does not cover the pool, so "+
+			"the expert cache would be sized against memory about to be taken", onToken)
 	}
 }

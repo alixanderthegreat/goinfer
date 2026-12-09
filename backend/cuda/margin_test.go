@@ -278,9 +278,9 @@ func TestKVFitDecision_trimPlant(t *testing.T) {
 }
 
 // TestPlanMemory_moePlannedContext plans qwen3next-tiny, a MoE fixture whose window (32768) puts its context through the plan:
-// the plan reads the supplied figure (PoolPaid, a context above the floor), a short pre-pool reading refuses at weightsOpen with
-// the margin and slot request it was judged against recorded, and the plan fires no reading hook (they record the real build's
-// readings only).
+// the plan reads the supplied figure (no router pool, which only gpt-oss pays, and a context above the floor), a short reading
+// before the weights refuses at weightsOpen with the margin and slot request it was judged against recorded, and the plan fires no
+// reading hook (they record the real build's readings only).
 func TestPlanMemory_moePlannedContext(t *testing.T) {
 	m, err := decoder.Load("../../testdata/qwen3next-tiny", decoder.Options{Backend: "cpu", Quant: "int4"})
 	if err != nil {
@@ -298,20 +298,20 @@ func TestPlanMemory_moePlannedContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.PoolPaid || p.CtxPlanned <= cudaCtxCapDefault || p.Decline != "" {
-		t.Errorf("room everywhere: %+v, want the pool paid and a context planned above %d", p, cudaCtxCapDefault)
+	if p.PoolPaid || p.CtxPlanned <= cudaCtxCapDefault || p.Decline != "" {
+		t.Errorf("room everywhere: %+v, want no router pool and a context planned above %d", p, cudaCtxCapDefault)
 	}
 	short := full
 	short.WeightsOpen = 1
 	p, err = b.planMemory(m, short)
 	if err != nil || p.DeclineAt != "weightsOpen" {
-		t.Fatalf("short pre-pool reading: %+v %v, want a refusal at weightsOpen", p, err)
+		t.Fatalf("short reading before the weights: %+v %v, want a refusal at weightsOpen", p, err)
 	}
 	if p.Margin <= 0 || p.KVSlotsReq < 1 {
 		t.Errorf("weightsOpen refusal: %+v, want the margin and slot request it was judged against", p)
 	}
 	if p.PoolPaid {
-		t.Errorf("weightsOpen refusal: %+v reports the pool paid; the build pays it only after that check passes", p)
+		t.Errorf("weightsOpen refusal: %+v reports a router pool paid; qwen3next pays none", p)
 	}
 	if len(hooks) != 0 {
 		t.Errorf("the memory plan fired reading hooks %v: they record the real build's readings only", hooks)
@@ -490,8 +490,9 @@ func TestDeriveMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !plan.PoolPaid || in.Plan != p-pool || in.Weights != p-pool || in.WeightsOpen != p {
-		t.Errorf("qwen3next-tiny: pool paid %v, readings open %d plan %d weights %d, want %d, %d, %d", plan.PoolPaid, in.WeightsOpen, in.Plan, in.Weights, p, p-pool, p-pool)
+	// Its router is moe_route, which reserves no local memory: no pool comes off the plan's reading (only gpt-oss pays one).
+	if plan.PoolPaid || in.Plan != p || in.Weights != p || in.WeightsOpen != p {
+		t.Errorf("qwen3next-tiny: pool paid %v, readings open %d plan %d weights %d, want no pool and %d for each", plan.PoolPaid, in.WeightsOpen, in.Plan, in.Weights, p)
 	}
 	if !in.CkptOK || in.GrantOK {
 		t.Errorf("qwen3next-tiny: read ckpt %v grant %v; want the checkpoint's site read (recurrent state) and no grant (not windowed)", in.CkptOK, in.GrantOK)
@@ -765,9 +766,10 @@ func TestDeriveMemory_windowed(t *testing.T) {
 	}
 }
 
-// TestDeriveMemory_poolInSetup: a MoE build whose context is not planned (the expert cache) pays moe_route's pool in the setup job,
-// just before the KV fit (payRoutePool), so the derived KV reading is the figure less the dense weights, the slack and the pool.
-func TestDeriveMemory_poolInSetup(t *testing.T) {
+// TestDeriveMemory_noPoolInSetup: a MoE build whose context is not planned (the expert cache) and whose router is moe_route pays no
+// router pool in the setup job (payRoutePool pays route_gptoss's only), so the derived KV reading is the figure less the dense
+// weights and the slack, with the profile's pool left on the device.
+func TestDeriveMemory_noPoolInSetup(t *testing.T) {
 	const p, pool = int64(7 << 30), int64(138412032)
 	m, err := decoder.Load("../../testdata/glm-tiny", decoder.Options{Backend: "cpu", Quant: "int4", MoECacheExperts: true})
 	if err != nil {
@@ -778,7 +780,7 @@ func TestDeriveMemory_poolInSetup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := p - m.ResidentDenseWeightBytesFor("cuda") - m.PlanSlack("cuda") - pool; plan.PoolPaid || in.KV != want {
-		t.Errorf("glm-tiny with the expert cache: pool paid before the plan %v, KV reading %d, want %d (the pool paid in the setup job)", plan.PoolPaid, in.KV, want)
+	if want := p - m.ResidentDenseWeightBytesFor("cuda") - m.PlanSlack("cuda"); plan.PoolPaid || in.KV != want {
+		t.Errorf("glm-tiny with the expert cache: pool paid before the plan %v, KV reading %d, want %d (no router pool: moe_route reserves none)", plan.PoolPaid, in.KV, want)
 	}
 }

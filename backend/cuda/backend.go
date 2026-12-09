@@ -328,57 +328,51 @@ func (s *buildState) build(planOnly bool, mp *memPlanRun) (*cudaResident, error)
 // build allocates between them (TestKSH6C_marginPriced).
 var kvPoolsDoneForTest, postPoolDoneForTest func()
 
-// routePoolOffForTest, when set (tests only), skips payRoutePool: H6C-S5's plant.
-var routePoolOffForTest bool
-
-// payRoutePool pays moe_route's deferred first-launch local-memory reservation before checkKVFits and allocSlots read free VRAM,
-// so the context and the expert cache are sized net of it by construction rather than covered by a margin. moe_route declares
-// per-thread local scratch, and the driver backs it for the device's occupancy the first time the kernel runs, not at module
-// load: on the RTX 2070 SUPER the launch demands about 289 MB and retains about 138 MB. A MoE build whose context is planned pays
-// it before the plan (openForPlan); every MoE build pays it here before the fit check, where, once the pool exists, it costs one
-// launch and no memory. The startup self-test's own pool goes with its context, so it does not count.
+// payRoutePool pays the router's deferred first-launch local-memory reservation before checkKVFits and allocSlots read free VRAM,
+// so the context and the expert cache are sized net of it by construction rather than covered by a margin. Of the routers only
+// route_gptoss declares per-thread local scratch, which the driver backs for the device's occupancy the first time the kernel
+// runs, not at module load; moe_route keeps its scratch in shared memory and reserves nothing, so a build without route_gptoss
+// pays nothing here. A gpt-oss build whose context is planned pays it before the plan (openForPlan); every gpt-oss build pays it
+// here before the fit check, where, once the pool exists, it costs one launch and no memory. The startup self-test's own pool
+// goes with its context, so it does not count.
 //
-// Naming moe_route is safe because the backing store is shared and sized by the largest kernel launched, and
-// TestKernelLocalMemoryCensus enumerates every entry point in every embedded module and fails, naming this site, if another kernel
-// declares more. route_gptoss does (4608 B/thread against 4416), so it is forced too wherever it is bound
-// (TestRouteGptOssGrowsPoolPastMoERoute). This was measured with sequential single-stream launches, which is what goinfer does;
-// concurrent streams would reopen whether the bound is the max or a sum. A dense build binds neither and pays nothing.
+// Forcing route_gptoss covers every other kernel because the backing store is shared and sized by the largest kernel launched,
+// and TestKernelLocalMemoryCensus fails, naming this site, if another kernel declares more. The kernels left declare at most a few
+// dozen bytes a thread and reserve their pool on their first launch, as they do on a dense build. This holds for sequential
+// single-stream launches, which is what goinfer does; concurrent streams would reopen whether the bound is the max or a sum.
 func (r *cudaResident) payRoutePool() error {
 	defer r.onLine(mem.LineScratch)()
-	if r.fRoute == (Pipeline{}) || routePoolOffForTest {
+	if r.gptOssRoute == (Pipeline{}) {
 		return nil
 	}
-	// nE=1, k=1, nGroup=1 does the least work the kernel can do, on scratch released below: only the allocation side effect is
-	// wanted (logits and bias are read uninitialised, the index and weight outputs discarded).
+	// nE=1, k=1 does the least work the kernel can do, on scratch released below: only the allocation side effect is wanted
+	// (the logits, also passed as the bias, are read uninitialised; the index and weight outputs are discarded).
 	lg, idx, wgt := gpu.NewBufferLenOfOn[float32](r.dev, r.line, 1), gpu.NewBufferLenOfOn[uint32](r.dev, r.line, 1), gpu.NewBufferLenOfOn[float32](r.dev, r.line, 1)
 	defer func() { r.dev.ReleaseBuf(lg); r.dev.ReleaseBuf(idx); r.dev.ReleaseBuf(wgt) }()
-	if e := r.stream.Launch(r.fRoute, onecfg(1, 0),
+	if e := r.stream.Launch(r.gptOssRoute, onecfg(1, 0),
 		Arg(lg), Arg(lg), Arg(idx), Arg(wgt),
-		gpu.ArgValue(int32(1)), gpu.ArgValue(int32(1)), gpu.ArgValue(int32(1)),
-		gpu.ArgValue(int32(0)), gpu.ArgValue(float32(1)),
 		gpu.ArgValue(int32(1)), gpu.ArgValue(int32(1))); e != nil {
-		return fmt.Errorf("pre-sizing warm-up of moe_route failed: %w", e)
-	}
-	if r.gptOssRoute != (Pipeline{}) {
-		// nE=1, k=1, with the same discarded outputs and the logits as the bias.
-		if e := r.stream.Launch(r.gptOssRoute, onecfg(1, 0),
-			Arg(lg), Arg(lg), Arg(idx), Arg(wgt),
-			gpu.ArgValue(int32(1)), gpu.ArgValue(int32(1))); e != nil {
-			return fmt.Errorf("pre-sizing warm-up of route_gptoss failed: %w", e)
-		}
+		return fmt.Errorf("pre-sizing warm-up of route_gptoss failed: %w", e)
 	}
 	// Synchronise: the reservation must be a fact before free VRAM is read, and an async launch would let the fit check read the
 	// pre-launch figure.
 	if e := r.stream.Sync(); e != nil {
-		return fmt.Errorf("pre-sizing warm-up of moe_route failed to complete: %w", e)
+		return fmt.Errorf("pre-sizing warm-up of route_gptoss failed to complete: %w", e)
 	}
 	return nil
 }
 
-// openForPlan is a MoE build's step before its plan, on the executor thread: it creates the build's device and stream, checks the
-// weights fit (checkWeightsFit, against the margin set before it), binds moe_route (and route_gptoss on gpt-oss) from their own
-// modules, and pays the local-memory pool (payRoutePool), so the plan's free reading is net of it. The setup job compiles those
-// modules again with the rest of their kernels.
+// paysRouterPool reports whether m's build pays a router's local-memory pool (payRoutePool): gpt-oss, whose route_gptoss declares
+// per-thread scratch. moe_route declares none.
+func paysRouterPool(m residentModel) bool {
+	_, _, gptOss := m.BackendView().GptOssAct()
+	return gptOss
+}
+
+// openForPlan is a MoE build's step before its plan, on the executor thread: it creates the build's device and stream and checks
+// the weights fit (checkWeightsFit, against the margin set before it). On gpt-oss it also binds route_gptoss from its own module
+// and pays its local-memory pool (payRoutePool), so the plan's free reading is net of it; the setup job compiles that module
+// again with the rest of its kernels.
 func (r *cudaResident) openForPlan(m residentModel) error {
 	var e error
 	if r.dev, e = r.createDevice(); e != nil {
@@ -391,31 +385,18 @@ func (r *cudaResident) openForPlan(m residentModel) error {
 	if e := r.checkWeightsFit(m); e != nil {
 		return e
 	}
-	if prePlanPoolOffForTest {
+	if !paysRouterPool(m) {
 		return nil
 	}
-	mod, e := r.dev.CompileLibrary(moePTX)
+	gmod, e := r.dev.CompileLibrary(gptOssActPTX)
 	if e != nil {
 		return e
 	}
-	if r.fRoute, e = r.dev.NewComputePipeline(mod, "moe_route"); e != nil {
+	if r.gptOssRoute, e = r.dev.NewComputePipeline(gmod, "route_gptoss"); e != nil {
 		return e
-	}
-	if _, _, isGptOss := m.BackendView().GptOssAct(); isGptOss {
-		gmod, ge := r.dev.CompileLibrary(gptOssActPTX)
-		if ge != nil {
-			return ge
-		}
-		if r.gptOssRoute, e = r.dev.NewComputePipeline(gmod, "route_gptoss"); e != nil {
-			return e
-		}
 	}
 	return r.payRoutePool()
 }
-
-// prePlanPoolOffForTest, when set (tests only), makes openForPlan skip the warm-up: H6C-S6's plant, the pool paid only before the
-// fit check, after the plan has read free VRAM.
-var prePlanPoolOffForTest bool
 
 // cudaKVSlotsRequest is how many resident KV slots a build asks checkKVFits for: the model's request on this backend
 // (decoder.Model.ResidentKVSlotsRequestFor), forced to 1 on expert streaming (MoECacheExperts), which takes whatever VRAM is

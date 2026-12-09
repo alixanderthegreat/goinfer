@@ -827,7 +827,7 @@ func (r *cudaResident) inkling2AttnAndRoute(Ly *cudaLayer, l, pos int) error {
 			gpu.ArgValue(int32(p.nE)), gpu.ArgValue(int32(p.topK)), gpu.ArgValue(r.moeScale)); e != nil {
 			return e
 		}
-	} else if e := r.launch(r.fRoute, onecfg(1, 0), Arg(r.rLogits), Arg(pl.routerBias), Arg(r.rIdx), Arg(r.rWgt),
+	} else if e := r.launch(r.fRoute, routeCfg(), Arg(r.rLogits), Arg(pl.routerBias), Arg(r.rIdx), Arg(r.rWgt),
 		gpu.ArgValue(int32(p.nE)), gpu.ArgValue(int32(p.topK)), gpu.ArgValue(int32(1)), gpu.ArgValue(int32(1)),
 		gpu.ArgValue(r.moeScale), gpu.ArgValue(int32(1)), gpu.ArgValue(int32(1))); e != nil {
 		return e

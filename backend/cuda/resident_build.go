@@ -527,11 +527,11 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 		r.fastAttn, r.fastGemm = false, false
 	}
 	r.planning = true
-	// A MoE build whose context is planned opens its device and pays moe_route's local-memory pool (payRoutePool) before the plan
-	// reads free VRAM, on the context it keeps: the startup self-test's pool is released with its own context before the build, so
-	// nothing else has paid it. It checks the weights
-	// first, against the margin at the floor, so a model that does not fit gets checkWeightsFit's decline rather than a warm-up's
-	// failure. The setup job keeps this device and stream, and checks the weights again against the margin it plans.
+	// A MoE build whose context is planned opens its device before the plan reads free VRAM, and on gpt-oss pays the router's
+	// local-memory pool (payRoutePool) there, on the context it keeps: the startup self-test's pool is released with its own context
+	// before the build, so nothing else has paid it. It checks the weights first, against the margin at the floor, so a model that
+	// does not fit gets checkWeightsFit's decline rather than a warm-up's failure. The setup job keeps this device and stream, and
+	// checks the weights again against the margin it plans.
 	if _, floor, plans := ctxPlanRange(m, m.ResidentContextRequest(), m.Config().MaxPositions); r.moe && plans && !s.part.split() {
 		r.ctxMarginBytes = r.ctxMarginFor(floor)
 		if mp != nil {
@@ -539,8 +539,8 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 			if e := mp.weightsCheck(m, "weightsOpen", r.ctxMargin()); e != nil {
 				return nil, e
 			}
-			mp.out.PoolPaid = true // openForPlan pays the pool only after this check passes
-			if mp.derive {
+			mp.out.PoolPaid = paysRouterPool(m) // openForPlan pays the pool only after this check passes
+			if mp.out.PoolPaid && mp.derive {
 				mp.in.Plan, mp.in.Weights = mp.in.WeightsOpen-mp.pool, mp.in.WeightsOpen-mp.pool
 			}
 		} else if e := r.do(func() error { return r.openForPlan(m) }); e != nil {
@@ -553,7 +553,7 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 	// earlier (the split-KV score scratch among them), and a zero-value ctxCap makes those 0-byte allocations that fail the whole
 	// resident build. cap = min(model context window, request); request 0 ⇒ the 4096 default, so a caller who did not ask
 	// allocates exactly what they always did.
-	// The plan reads free VRAM: a MoE build has paid its local-memory pool above, on the context it keeps.
+	// The plan reads free VRAM: a gpt-oss build has paid its router's local-memory pool above, on the context it keeps.
 	readFree := liveCtxFree
 	if mp != nil {
 		readFree = func() (int64, bool) {

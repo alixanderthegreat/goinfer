@@ -644,7 +644,7 @@ func (r *cudaResident) checkWeightsFit(m residentModel) error {
 	free, _, err := r.dev.Context().MemInfo()
 	site := "weights"
 	if r.planning {
-		site = "weightsOpen" // openForPlan's check, before the plan and before moe_route's pool is paid
+		site = "weightsOpen" // openForPlan's check, before the plan and before a router's pool is paid
 	}
 	if memReadSeenForTest != nil {
 		memReadSeenForTest(site, int64(free), err == nil)

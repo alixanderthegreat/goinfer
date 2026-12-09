@@ -207,7 +207,7 @@ func (r *cudaResident) moeRouteRows(ctx interface{ Err() error }, Ly *cudaLayer,
 			gpu.ArgValue(int32(r.hidden)), Arg(r.rLogits)); e != nil {
 			return e
 		}
-		if e := r.launch(r.fRoute, onecfg(1, 0),
+		if e := r.launch(r.fRoute, routeCfg(),
 			Arg(r.rLogits), Arg(Ly.routerB), Arg(idxAll.At(m*r.topK*4)), Arg(st.wgtAll.At(m*r.topK*4)),
 			gpu.ArgValue(int32(r.nE)), gpu.ArgValue(int32(r.topK)), gpu.ArgValue(r.moeSigmoid),
 			gpu.ArgValue(r.moeNormTopK), gpu.ArgValue(r.moeScale),

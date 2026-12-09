@@ -23,7 +23,7 @@ import (
 // WHAT THE RECONCILIATION DOES AND DOES NOT CATCH. A derivation miss on a MARKED test shows up as a main-tier
 // skip with no matching drain-tier run, and the gate fails on the mismatch. It says NOTHING about a drainer
 // that never calls this helper: that test is invisible to both the derivation and the reconciliation and runs
-// in the main tier as if it were harmless (TestMoERouteDemandThreshold was one until it was marked). COVERAGE
+// in the main tier as if it were harmless. COVERAGE
 // HERE IS BY INSPECTION: this helper enforces the partition for tests someone remembered to mark, and nothing
 // more.
 //

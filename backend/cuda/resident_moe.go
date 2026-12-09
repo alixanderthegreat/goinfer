@@ -44,7 +44,7 @@ func (r *cudaResident) moeMLPPre(Ly *cudaLayer, x Buffer) error {
 	// compares the full sequence (cuda/mla_resident_test.go). Typed launch wrappers make a transposition a COMPILE error but
 	// cannot check that a value is the right way round; see the reciprocal trap at decoder/features.go's cuda entry and
 	// docs/parity-coverage-policy.md § "Relevant".
-	if e := r.launch(r.fRoute, onecfg(1, 0),
+	if e := r.launch(r.fRoute, routeCfg(),
 		Arg(r.rLogits), Arg(Ly.routerB), Arg(r.rIdx), Arg(r.rWgt),
 		gpu.ArgValue(int32(r.nE)), gpu.ArgValue(int32(r.topK)), gpu.ArgValue(r.moeSigmoid),
 		gpu.ArgValue(r.moeNormTopK), gpu.ArgValue(r.moeScale),
@@ -241,7 +241,7 @@ func (r *cudaResident) gemma4MoeMLPPre(Ly *cudaLayer, l int, x Buffer) error {
 		return e
 	}
 	// softmax (sigmoid=0), UNCONDITIONAL renorm (norm=1), scale=1, no group routing.
-	if e := r.launch(r.fRoute, onecfg(1, 0), Arg(r.rLogits), Arg(Ly.routerB), Arg(r.rIdx), Arg(r.rWgt),
+	if e := r.launch(r.fRoute, routeCfg(), Arg(r.rLogits), Arg(Ly.routerB), Arg(r.rIdx), Arg(r.rWgt),
 		gpu.ArgValue(int32(r.nE)), gpu.ArgValue(int32(r.topK)), gpu.ArgValue(int32(0)), gpu.ArgValue(int32(1)),
 		gpu.ArgValue(float32(1)), gpu.ArgValue(int32(1)), gpu.ArgValue(int32(1))); e != nil {
 		return e
@@ -426,3 +426,10 @@ type gptOssState struct {
 	gptOssDownBias           []Buffer // [layer] → [nExpert*hidden] per-expert down-projection bias
 	gptOssExpBias            []Buffer // [layer] → [nExpert·2·moeInter] gate‖up biases, indexed on-device by the router
 }
+
+// routeCfg is moe_route's launch: one block of routeThreads threads (the block may be any size, moe.cu), which q4_route_rows takes
+// a row. 256 covers a 256-expert router in one strided pass and the 384- and 512-expert caps in two; the scratch is static shared
+// memory, so the launch passes none.
+func routeCfg() LaunchConfig { return onecfg(routeThreads, 0) }
+
+const routeThreads = 256

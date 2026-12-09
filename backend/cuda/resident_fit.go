@@ -102,7 +102,7 @@ func resolveCtxCapFitFree(m residentModel, request, modelCtx, slots int, margin 
 
 // ctxPlanRange is resolveCtxCapFitSlack's context range: the widest context it asks Plan for and the floor, and whether it asks
 // Plan at all (and so reads free VRAM). candidate is 0 when the context is not planned (a genuine pin, fit disabled, the expert
-// cache): resolveCtxCap decides it. A MoE build pays its local-memory pool before the plan only when plans is true (openForPlan).
+// cache): resolveCtxCap decides it. A gpt-oss build pays its router's local-memory pool before the plan only when plans is true (openForPlan).
 func ctxPlanRange(m residentModel, request, modelCtx int) (candidate, floor int, plans bool) {
 	if (request > 0 && m.ResidentContextPinned()) || m.FitDisabled() || m.MoECacheExperts() {
 		return 0, 0, false
