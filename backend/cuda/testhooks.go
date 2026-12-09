@@ -11,6 +11,7 @@ import (
 	"time"
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
+	"github.com/townsendmerino/goinfer/backend/cuda/internal/launchgeom"
 	"github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 )
@@ -196,6 +197,71 @@ func (r *cudaResident) GumbelForTest(logits []float32, temperature float64, seed
 		return e
 	})
 	return id, err
+}
+
+// PickLaunchForTest is the timing instrument for "what does the pick cost", the launch-only arm
+// TopKLaunchForTest is for top-K: it runs the pick over whatever r.logits currently holds — no upload, so the
+// H2D the other hooks add is not in the number — and returns the id it drew. Timing instrument only; the row
+// must already be on the device (a real forward's, or TopKForTest's).
+//
+// kind picks the arm: "gumbel" runs gumbelPick (two launches, one sync, one readback), "argmax" runs
+// argmaxPick (one launch, one sync, one readback), "topk" runs topkReadback. The A/B this exists for: gumbel
+// and top-K cost the same extra over argmax, and the reason is the SHAPE of the call — two launches and two
+// syncs against one and one — which is why it is measured here rather than reasoned about.
+func (r *cudaResident) PickLaunchForTest(kind string, v int, temperature float64, seed, draw uint64, wantZ bool) (int, error) {
+	var id int
+	err := r.do(func() error {
+		switch kind {
+		case "gumbel":
+			var e error
+			id, e = r.gumbelPick(v, float32(1/temperature), seed, draw)
+			return e
+		case "argmax":
+			var e error
+			id, e = r.argmaxPick(v)
+			return e
+		case "topk":
+			_, e := r.topkReadback(v, 256, temperature, wantZ)
+			return e
+		default:
+			return fmt.Errorf("PickLaunchForTest: unknown kind %q", kind)
+		}
+	})
+	return id, err
+}
+
+// PickSyncsForTest reports how many stream synchronizes a pick's launch sequence performs: the count the
+// shape claim is about, so it can be read rather than inferred. It replays the same launches PickLaunchForTest
+// runs for that kind, and counts the syncs after them. Timing instrument only, like the arm above.
+func (r *cudaResident) PickSyncsForTest(kind string, v int, temperature float64, seed, draw uint64) (uint64, error) {
+	var n uint64
+	err := r.do(func() error {
+		switch kind {
+		case "gumbel":
+			nb := launchgeom.GumbelBlocks(v)
+			cfg1 := LaunchConfig{GridX: uint32(nb), GridY: 1, GridZ: 1, BlockX: launchgeom.GumbelThreads, BlockY: 1, BlockZ: 1}
+			if e := r.launch(r.fGumbel1, cfg1, Arg(r.logits), gpu.ArgValue(int32(v)), gpu.ArgValue(float32(1/temperature)),
+				gpu.ArgValue(uint32(seed)), gpu.ArgValue(uint32(seed>>32)),
+				gpu.ArgValue(uint32(draw)), gpu.ArgValue(uint32(draw>>32)), Arg(r.gbKey), Arg(r.gbIdx)); e != nil {
+				return e
+			}
+			if e := r.launch(r.fGumbel2, onecfg(launchgeom.GumbelThreads, 0), Arg(r.gbKey), Arg(r.gbIdx), gpu.ArgValue(int32(nb)), Arg(r.gbOut)); e != nil {
+				return e
+			}
+		case "argmax":
+			if e := r.launch(r.fArg, onecfg(256, 256*4+256*4), Arg(r.logits), gpu.ArgValue(int32(v)), Arg(r.argIdx), Arg(r.argVal)); e != nil {
+				return e
+			}
+		default:
+			return fmt.Errorf("PickSyncsForTest: unknown kind %q", kind)
+		}
+		if e := r.stream.Sync(); e != nil {
+			return e
+		}
+		n++
+		return nil
+	})
+	return n, err
 }
 
 // SetSMShapeForTest makes every cudaResident built after this call size its wave-based fused-projection grids as if the
