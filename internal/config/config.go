@@ -155,6 +155,7 @@ var Settings = []Setting{
 	{Name: "allowed-hosts", Flag: "allowed-hosts", Apps: Serve, Doc: "docs/flags.md"},
 	{Name: "allow-admin", Flag: "allow-admin", Apps: Serve, Default: "false", Doc: "docs/flags.md"},
 	{Name: "admin-socket", Flag: "admin-socket", Apps: Serve, Doc: "docs/flags.md"},
+	{Name: "pprof-socket", Flag: "pprof-socket", Apps: Serve, Doc: "docs/flags.md"},
 	{Name: "halt-file", Flag: "halt-file", Apps: Serve, Doc: "docs/flags.md"},
 	{Name: "halt-exit-code", Flag: "halt-exit-code", Apps: Serve, Default: "0", Doc: "docs/flags.md"},
 	{Name: "unload-drain-wait", Flag: "unload-drain-wait", Apps: Serve, Default: "5s", Doc: "docs/flags.md"},

@@ -385,6 +385,11 @@
    "summary": "Serve `/admin/*` on a Unix socket (mode 0600, no key check: file permissions are the auth) instead of TCP. Refused in a directory its group or everyone can write, unless it is sticky like `/tmp`. The same binary controls it with `status`, `ls`, `cancel`, `halt` and `resume`."
   },
   {
+   "name": "pprof-socket",
+   "group": "Admin and halt",
+   "summary": "Serve Go's runtime profiles (`net/http/pprof`: CPU, heap, goroutines, trace) on a Unix socket, mode 0600, with no key check (file permissions are the auth), never on TCP: profile a running server under its real traffic without a restart or a port. The same directory rules as `--admin-socket`."
+  },
+  {
    "name": "halt-file",
    "group": "Admin and halt",
    "summary": "Poll this path every 250 ms: present halts the server (inference routes return 503 and in-flight generations are cancelled), absent resumes it. A supervisor halts with `touch` and resumes with `rm`."
