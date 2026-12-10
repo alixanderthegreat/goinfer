@@ -329,6 +329,172 @@ func residualDiff(a, b [][]float32) (diff, total int) {
 	return
 }
 
+// TestMoERows_pairsEqualPerPair: gemv_w4a8_moe_pairs against gemv_w4a8_moe, one launch per pair, in both of a short pass's uses
+// (goinfer #156): gate||up (every pair of row m reads activation row m, pair-major out) and down (pair s reads its own activation row,
+// rank-major out row j*M + m). Experts drawn at random per pair, repeats in a row allowed, at a geometry with the 64-word loop and a
+// ragged tail and at a tail-only K, for M = 1, 2, 5 and 16 rows of topK = 8.
+func TestMoERows_pairsEqualPerPair(t *testing.T) {
+	if err := gc.Init(); err != nil {
+		t.Skipf("cuInit: %v", err)
+	}
+	dev, err := gc.GetDevice(0)
+	if err != nil {
+		t.Skipf("no device: %v", err)
+	}
+	cx, err := dev.Primary()
+	if err != nil {
+		t.Skipf("primary ctx: %v", err)
+	}
+	defer cx.Close()
+	bg := context.Background()
+	moeMod, err := cx.LoadModule(moePTX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fnOld, err := moeMod.Function("gemv_w4a8_moe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowsMod, err := cx.LoadModule(moeRowsPTX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fnPairs, err := rowsMod.Function("gemv_w4a8_moe_pairs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := mustStream(t, cx)
+	var rng uint32 = 20261210
+	next := func() uint32 { rng = rng*1664525 + 1013904223; return rng }
+	sync := func() {
+		t.Helper()
+		if e := stream.Synchronize(bg); e != nil {
+			t.Fatal(e)
+		}
+	}
+	const nExperts, topK = 5, 8
+	checked := 0
+	for _, g := range []struct{ N, K int }{{1024, 2048}, {2048, 544}, {40, 96}} {
+		kw, kg := g.K/8, (g.K+31)/32
+		ptrs := make([]*linalg.WeightMat, nExperts)
+		for e := range ptrs {
+			f := make([]float32, g.N*g.K)
+			for i := range f {
+				f[i] = float32(int32(next()>>8)%2000-1000) / 700
+			}
+			w := linalg.QuantizeInt4(f, g.N, g.K, 32)
+			ptrs[e] = &w
+		}
+		stack, err := packWeightStack(ptrs...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dW, dGs := mustAlloc[uint32](t, cx, len(stack.wpk)), mustAlloc[uint16](t, cx, len(stack.ws16))
+		if e := gc.CopyHtoD(bg, dW, stack.wpk); e != nil {
+			t.Fatal(e)
+		}
+		if e := gc.CopyHtoD(bg, dGs, stack.ws16); e != nil {
+			t.Fatal(e)
+		}
+		aWords := 2 * kw
+		for _, M := range []int{1, 2, 5, 16} {
+			P := M * topK
+			idx := make([]uint32, P)
+			for i := range idx {
+				idx[i] = next() % nExperts
+			}
+			act := make([]int32, P*aWords) // P rows: the down use reads one per pair, the gate||up use the first M
+			for i := range act {
+				var v int32
+				for b := range 4 {
+					v |= (int32(int8(next()>>24)) & 0xff) << (8 * uint(b))
+				}
+				act[i] = v
+			}
+			scale := make([]float32, P)
+			for i := range scale {
+				scale[i] = float32(next()>>10%1000+1) / 40000
+			}
+			dIdx, dA, dSc := mustAlloc[uint32](t, cx, P), mustAlloc[int32](t, cx, len(act)), mustAlloc[float32](t, cx, P)
+			for _, e := range []error{gc.CopyHtoD(bg, dIdx, idx), gc.CopyHtoD(bg, dA, act), gc.CopyHtoD(bg, dSc, scale)} {
+				if e != nil {
+					t.Fatal(e)
+				}
+			}
+			for _, use := range []struct {
+				name               string
+				aPerRow, rankMajor int32
+			}{{"gate||up", 1, 0}, {"down", 0, 1}} {
+				dOut := mustAlloc[float32](t, cx, P*g.N)
+				if e := cx.Synchronize(bg); e != nil {
+					t.Fatal(e)
+				}
+				if e := fnPairs.LaunchOn(bg, stream, gc.LaunchConfig{GridX: uint32((g.N + 7) / 8), GridY: uint32(P), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+					gc.Arg(dW), gc.Arg(dA), gc.Arg(dGs), gc.Arg(dSc), gc.Arg(dIdx), gc.ArgValue(int32(g.N)), gc.ArgValue(int32(g.N)), gc.ArgValue(int32(kw)),
+					gc.ArgValue(int32(kg)), gc.ArgValue(int32(topK)), gc.ArgValue(int32(M)), gc.ArgValue(use.aPerRow), gc.ArgValue(use.rankMajor), gc.Arg(dOut)); e != nil {
+					t.Fatal(e)
+				}
+				sync()
+				got := make([]float32, P*g.N)
+				if e := gc.CopyDtoH(bg, got, dOut); e != nil {
+					t.Fatal(e)
+				}
+				distinct := map[uint32]bool{}
+				for s := range P {
+					m, j := s/topK, s%topK
+					arow, drow := s, s
+					if use.aPerRow == 1 {
+						arow = m
+					}
+					if use.rankMajor == 1 {
+						drow = j*M + m
+					}
+					rowA, rowS := mustAlloc[int32](t, cx, aWords), mustAlloc[float32](t, cx, 1)
+					dRef := mustAlloc[float32](t, cx, g.N)
+					for _, e := range []error{gc.CopyHtoD(bg, rowA, act[arow*aWords:(arow+1)*aWords]), gc.CopyHtoD(bg, rowS, scale[arow:arow+1])} {
+						if e != nil {
+							t.Fatal(e)
+						}
+					}
+					if e := cx.Synchronize(bg); e != nil {
+						t.Fatal(e)
+					}
+					if e := fnOld.LaunchOn(bg, stream, gc.LaunchConfig{GridX: uint32((g.N + 7) / 8), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+						gc.Arg(dW), gc.Arg(rowA), gc.Arg(dGs), gc.Arg(rowS), gc.Arg(dIdx), gc.ArgValue(int32(s)), gc.ArgValue(int32(g.N)),
+						gc.ArgValue(int32(g.N)), gc.ArgValue(int32(kw)), gc.ArgValue(int32(kg)), gc.Arg(dRef)); e != nil {
+						t.Fatal(e)
+					}
+					sync()
+					want := make([]float32, g.N)
+					if e := gc.CopyDtoH(bg, want, dRef); e != nil {
+						t.Fatal(e)
+					}
+					rowA.Close()
+					rowS.Close()
+					dRef.Close()
+					for i, w := range want {
+						distinct[math.Float32bits(w)] = true
+						if gv := got[drow*g.N+i]; math.Float32bits(gv) != math.Float32bits(w) {
+							t.Fatalf("N=%d K=%d M=%d %s pair %d row %d: pairs %v, per-pair %v", g.N, g.K, M, use.name, s, i, gv, w)
+						}
+					}
+					checked++
+				}
+				if len(distinct) < g.N/2 {
+					t.Fatalf("VOID: N=%d K=%d M=%d %s: the reference holds only %d distinct values, the comparison proves nothing", g.N, g.K, M, use.name, len(distinct))
+				}
+				dOut.Close()
+			}
+			dIdx.Close()
+			dA.Close()
+			dSc.Close()
+		}
+		dW.Close()
+		dGs.Close()
+	}
+	t.Logf("%d pairs equal gemv_w4a8_moe's bits", checked)
+}
+
 // TestMoERows_residualIdenticalToPerPair: with the cache evicting, every prompt row's residual after the last layer is the same bits whether the experts run
 // as grouped launches or as per-pair launches, at prompt lengths around the 8-pair tile (the pairs per expert are about M*topK/8). The per-pair path is held
 // to the per-row path and to the fully resident build by TestMoEExpertMajorCUDA_residualIdentical.

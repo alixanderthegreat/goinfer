@@ -189,6 +189,27 @@ __global__ void gemv_w4a8_moe_slots(const unsigned int* __restrict__ W, const in
     if (lane == 0) dst[(long)slot * N + row] = __fmul_rn(f, *aScalePtr);
 }
 
+// gemv_w4a8_moe_pairs: gemv_w4a8_moe_slots for every (row, rank) pair of a short pass in one launch, the routing read on the device:
+// pair s = m*topK + j (the router's [M][topK] order) runs expert idx[s] against activation row aRow = (aPerRow ? m : s), scale
+// aScale[aRow], into dst row drow = (rankMajor ? j*M + m : s):
+//   dst[drow*N + row] = (sum over K of dequant(W[idx[s]*rowsPerExpert + row, k]) * a[aRow][k]) * aScale[aRow]
+// grid (ceil(N/8), M*topK), 256 threads. Each value is gemv_w4a8_moe's for the pair, bit for bit (mr_w4a8_row, then the scale), and
+// so gemv_w4a8_moe_rows' too: a gate||up launch (aPerRow, pair-major out) and a down launch (pair rows in, rank-major out for
+// q4_moe_fold_rows) stand in for the grouped path's host readback of the routing and its three launches per distinct expert.
+__global__ void gemv_w4a8_moe_pairs(const unsigned int* __restrict__ W, const int* __restrict__ a, const __half* __restrict__ gs,
+                                    const float* __restrict__ aScale, const unsigned int* __restrict__ idx, int rowsPerExpert, int N,
+                                    int Kwords, int Kgroups, int topK, int M, int aPerRow, int rankMajor, float* __restrict__ dst) {
+    int row = blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
+    if (row >= N) return;
+    int lane = threadIdx.x & 31, s = blockIdx.y;
+    int m = s / topK, j = s - m * topK;
+    long arow = aPerRow ? (long)m : (long)s;
+    long drow = rankMajor ? (long)j * M + m : (long)s;
+    long wrow = (long)idx[s] * rowsPerExpert + row;
+    float f = mr_w4a8_row(W + wrow * Kwords, gs + wrow * Kgroups, a + arow * 2 * Kwords, Kwords, lane);
+    if (lane == 0) dst[drow * N + row] = __fmul_rn(f, aScale[arow]);
+}
+
 // gemv_w4a8_moe_wacc_slots: gemv_w4a8_moe_wacc (moe.cu) for slots 0..nSlots-1 in one launch, slot s reading its own activation row
 // a + s*2*Kwords and scale aScale[s], into dst from zero:
 //   dst[row] = fold over s in order of acc = fma(result_s * aScale[s], wgt[s], acc), acc starting at 0

@@ -430,7 +430,13 @@ func (r *cudaResident) choosePassKernels(startPos, M, tail int, rows []stepRow) 
 		// have.
 		r.deepPlan != nil ||
 		// a prompt with a layer on the row-batched attention past its bound (prefillPastBoundExact)
-		r.prefillPastBoundExact(r.passPromptLen)
+		r.prefillPastBoundExact(r.passPromptLen) ||
+		// A Qwen4-MoE pass of fewer than gemmMMAMinRows rows: the KV class rule records such a pass as exact whatever the prompt's
+		// length (residency.FastPrefillMinRows), and the other families' levers all start at that many rows, but Qwen4's fast class
+		// (the tensor-core GEMMs, q4_sgemm_f32 over widened mixes, the tiled attention, the grouped experts) took any M. It is also
+		// the slower class there: an 8-row continuation at 10K context spent 25 of its 57 ms of kernels widening the int4 mixes and
+		// running 64-row f32 tiles on 8 rows (goinfer #156).
+		r.q4 != nil && M < gemmMMAMinRows
 	// Per-32 activations (the q4k lane) keep the levers off too: they have no fidelity evidence on it, and on the exact kernels
 	// its pass is bit-identical to the sequential path (prefill_g32.cu). Its own lever, the tensor-core q4k GEMM, may take an
 	// ordinary prompt's pass when GOINFER_CUDA_Q4K_TC asks, and nothing else would keep the pass exact.

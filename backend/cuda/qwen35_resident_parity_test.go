@@ -1283,7 +1283,9 @@ func qwen4RelayoutMicroCUDA(src, dst string) error { return testassets.RelayoutQ
 // three, so the indexer tail and keys, the n-gram ring, the DeltaNet state and the token history carry between passes), then 24
 // greedy tokens decoded after it.
 //
-//   - exact (GOINFER_CUDA_FAST_PREFILL=0): every row's block selection and routed experts in every layer equal the sequential path's,
+//   - exact (GOINFER_CUDA_FAST_PREFILL=0), and exact with passes of 12 rows (the routed experts on gemv_w4a8_moe_pairs, goinfer #156;
+//     a pass under 16 rows runs the exact class in every arm, so the 5-row prompt takes them in the fast and mma arms too):
+//     every row's block selection and routed experts in every layer equal the sequential path's,
 //     and the prompt's last logits, the decoded tokens' logits and the state the prefill leaves (each DeltaNet window and state, KV
 //     rows, indexer keys and tail, n-gram ring) are its bits.
 //   - fast (GOINFER_CUDA_FAST_PREFILL_FLOOR=0: the tensor-core GEMMs, q4_sgemm_f32, the tensor-core experts and the f32 tiled
@@ -1304,6 +1306,9 @@ func TestQwen4Prefill_matchesSequential(t *testing.T) {
 			knobs decoder.Knobs
 		}{
 			{"exact", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0", "GOINFER_PREFILL_CHUNK": "64"}},
+			// Passes of 12 rows: every pass is short (qwen4PairsFor), so the routed experts run on gemv_w4a8_moe_pairs with the routing
+			// on the device, from position 0 and continuing from earlier passes (goinfer #156).
+			{"exact short passes", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0", "GOINFER_PREFILL_CHUNK": "12"}},
 			{"fast", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL_FLOOR": "0", "GOINFER_PREFILL_CHUNK": "64"}},
 			{"mma", decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL_FLOOR": "0", "GOINFER_PREFILL_CHUNK": "64"}},
 		} {
@@ -1332,9 +1337,20 @@ func TestQwen4Prefill_matchesSequential(t *testing.T) {
 				if batched, why := r.PrefillPath(); !batched {
 					t.Fatalf("PrefillPath = sequential: %s", why)
 				}
-				for _, n := range []int{5, 40, 150} {
-					qwen4PrefillAgainstSequential(t, m, r, fx.eos, n, arm.name)
+				name := arm.name
+				if name == "exact short passes" {
+					name = "exact" // held to the sequential path's bits
 				}
+				for _, n := range []int{5, 40, 150} {
+					qwen4PrefillAgainstSequential(t, m, r, fx.eos, n, name)
+				}
+				// Every arm prefills a 5-row prompt: a pass under gemmMMAMinRows rows runs the exact class whatever the arm
+				// (choosePassKernels), so its experts take gemv_w4a8_moe_pairs in the fast and mma arms too.
+				pairLayers := r.q4.pairsLayers
+				if pairLayers == 0 {
+					t.Fatal("VOID: no pass ran its routed experts on gemv_w4a8_moe_pairs")
+				}
+				t.Logf("%d layers ran their routed experts on gemv_w4a8_moe_pairs", pairLayers)
 			})
 		}
 	}
