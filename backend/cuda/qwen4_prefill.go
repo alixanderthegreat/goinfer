@@ -168,6 +168,7 @@ type qwen4PassBufs struct {
 	attn     qwen4AttnMode // the QSA attention's kernel and tiling (qwen4AttnModeFor)
 	sgemm    bool          // the wide f32 GEMMs take q4_sgemm_f32 (the fast class's GEMM lever, useGemmMMA's conditions)
 	fastExp  bool          // the routed experts take the grouped tensor-core GEMMs on gathered rows (qwen4ExpertsTC)
+	pairs    bool          // the routed experts take gemv_w4a8_moe_pairs, the routing left on the device (qwen4ExpertsPairs)
 	gA, gS   Buffer        // fastExp: every routed pair's activation row and scale, in expert order
 	pairOut  Buffer        // fastExp: every pair's gate||up row
 	tiles    Buffer        // fastExp: the grouped GEMMs' tiles, (expert, first pair, pairs) each
@@ -250,6 +251,7 @@ func (p *prefillPass) allocQwen4() {
 	b.attn = r.qwen4AttnModeFor()
 	b.sgemm = !r.forceExactKernels && r.fastGemm && r.aboveFastPrefillFloor()
 	b.fastExp = r.useGemmMMA("int4", r.hidden, M) && r.qwen4ExpertsTCShape() && r.q4.rows.grouped64 != (Pipeline{})
+	b.pairs = !b.fastExp && r.qwen4PairsFor(M)
 	splits := func(Ly *cudaLayer) int { _, _, _, ns := r.qwen4AttnShape(Ly, p.startPos, M, b.attn); return ns }
 	for _, a := range r.qwen4Scratch(b, M, p.startPos, splits) {
 		if a.ints {
@@ -261,7 +263,23 @@ func (p *prefillPass) allocQwen4() {
 	if b.pleEmb != (Buffer{}) {
 		b.pleHost = make([]float32, M*r.q4.p.pleEmbed)
 	}
-	b.hostIdx = make([]uint32, M*r.topK)
+	if !b.pairs {
+		b.hostIdx = make([]uint32, M*r.topK)
+	}
+}
+
+// qwen4PairsMaxRows is the most rows a pass runs its routed experts on gemv_w4a8_moe_pairs. Under it a pass is short, and the grouped
+// path's fixed cost (a stream sync and the routing read back to the host at every layer, then three launches per distinct expert)
+// outweighs loading an expert's weights once per pair rather than once per eight: 59 ms for 8 rows on Qwen4-35B-A3B's split,
+// against a 10.5 ms decode step (goinfer #156). The pairs' values are the grouped path's, bit for bit.
+const qwen4PairsMaxRows = 16
+
+// qwen4PairsLayerForTest, when a test sets it, is called once per layer whose routed experts ran on gemv_w4a8_moe_pairs.
+var qwen4PairsLayerForTest func()
+
+// qwen4PairsFor reports whether a pass of M rows runs its routed experts on gemv_w4a8_moe_pairs (qwen4ExpertsPairs).
+func (r *cudaResident) qwen4PairsFor(M int) bool {
+	return M <= qwen4PairsMaxRows && r.q4 != nil && r.q4.pPairs != (Pipeline{}) && r.moeInter%8 == 0 && r.hidden%8 == 0
 }
 
 // qwen4ExpertsTCShape reports whether the routed experts' widths suit the tensor-core GEMMs (whole groups of 32 in both K).
@@ -380,10 +398,14 @@ func (r *cudaResident) qwen4Scratch(b *qwen4PassBufs, M, startPos int, splits fu
 		f(&b.psc, P)
 		f(&b.pscr, P*inter)
 	} else {
-		f(&b.tmpGU, M*gu)
-		i(&b.tq, M*inter/4+1)
-		f(&b.tsc, M)
-		f(&b.tscr, M*inter)
+		n := M // the grouped path runs one expert's pairs at a time, at most M; the pairs path holds every pair
+		if b.pairs {
+			n = P
+		}
+		f(&b.tmpGU, n*gu)
+		i(&b.tq, n*inter/4+1)
+		f(&b.tsc, n)
+		f(&b.tscr, n*inter)
 	}
 	if si := r.sharedInter; si > 0 {
 		f(&b.shGU, M*2*si)
@@ -403,10 +425,10 @@ func (r *cudaResident) qwen4ScratchBytes(rows, keys int) int64 {
 	var most int64
 	fastExp := r.fastGemm && r.qwen4ExpertsTCShape()
 	for _, c := range []struct {
-		attn    qwen4AttnMode
-		fastExp bool
-	}{{qwen4AttnExact, false}, {qwen4AttnTiled, fastExp}, {qwen4AttnMMA, fastExp}} {
-		b := qwen4PassBufs{attn: c.attn, fastExp: c.fastExp}
+		attn           qwen4AttnMode
+		fastExp, pairs bool
+	}{{qwen4AttnExact, false, false}, {qwen4AttnExact, false, rows <= qwen4PairsMaxRows}, {qwen4AttnTiled, fastExp, false}, {qwen4AttnMMA, fastExp, false}} {
+		b := qwen4PassBufs{attn: c.attn, fastExp: c.fastExp, pairs: c.pairs}
 		var sum int64
 		for _, a := range r.qwen4Scratch(&b, rows, max(keys-rows, 0), nil) {
 			sum += scratchBufBytes(a.n)
@@ -884,17 +906,23 @@ func (p *prefillPass) qwen4MoERows(Ly *cudaLayer) error {
 		gpu.ArgValue(r.moeNormTopK), gpu.ArgValue(r.moeScale)); e != nil {
 		return e
 	}
-	if e := r.stream.Sync(); e != nil {
-		return e
-	}
-	if e := gpu.Download(b.rIdx, b.hostIdx); e != nil {
-		return e
-	}
 	if e := r.qwen4TapRoute(Ly.idx, p.startPos, M, b.rIdx); e != nil {
 		return e
 	}
-	if e := p.qwen4ExpertsRows(Ly); e != nil {
-		return e
+	if b.pairs {
+		if e := p.qwen4ExpertsPairs(Ly); e != nil {
+			return e
+		}
+	} else {
+		if e := r.stream.Sync(); e != nil {
+			return e
+		}
+		if e := gpu.Download(b.rIdx, b.hostIdx); e != nil {
+			return e
+		}
+		if e := p.qwen4ExpertsRows(Ly); e != nil {
+			return e
+		}
 	}
 	shDown, shGl := ArgNull(), ArgNull()
 	if Ly.hasShared {
@@ -967,6 +995,32 @@ func (p *prefillPass) qwen4ExpertsRows(Ly *cudaLayer) error {
 		}
 	}
 	return nil
+}
+
+// qwen4ExpertsPairs is qwen4ExpertsRows for a short pass (qwen4PairsFor): every (row, rank) pair in one gate||up launch, one GLU
+// launch and one down launch on gemv_w4a8_moe_pairs, the routing read where the router wrote it, so the layer neither waits for the
+// device nor launches per expert. Each pair's unweighted output lands in moeOut's rank-major row rank*M + row, as the grouped
+// path's does, bit for bit, for q4_moe_fold_rows.
+func (p *prefillPass) qwen4ExpertsPairs(Ly *cudaLayer) error {
+	r, M, b := p.r, p.M, &p.q4
+	H, inter, topK := p.hidden, r.moeInter, r.topK
+	gu, P := 2*inter, M*topK
+	if qwen4PairsLayerForTest != nil {
+		qwen4PairsLayerForTest()
+	}
+	if e := r.launch(r.q4.pPairs, LaunchConfig{GridX: uint32((gu + 7) / 8), GridY: uint32(P), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+		Arg(Ly.expGU.W), Arg(p.mqB), Arg(Ly.expGU.ws16), Arg(p.mScB), Arg(b.rIdx), i32(gu), i32(gu), i32(H/8), i32(H/32),
+		i32(topK), i32(M), i32(1), i32(0), Arg(b.tmpGU)); e != nil {
+		return e
+	}
+	if e := r.launch(r.bGluRows, LaunchConfig{GridX: uint32(P), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1, SharedMemBytes: 32 * 4},
+		Arg(b.tmpGU), i32(gu), i32(0), i32(inter), i32(inter), gpu.ArgValue(r.act), Arg(b.tq), Arg(b.tsc), Arg(b.tscr)); e != nil {
+		return e
+	}
+	// A narrow expert (an inter not a multiple of 32) is one short group, as qwen4MoE's down launch reads it.
+	return r.launch(r.q4.pPairs, LaunchConfig{GridX: uint32((H + 7) / 8), GridY: uint32(P), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+		Arg(Ly.expDown.W), Arg(b.tq), Arg(Ly.expDown.ws16), Arg(b.tsc), Arg(b.rIdx), i32(H), i32(H), i32(inter/8), i32((inter+31)/32),
+		i32(topK), i32(M), i32(0), i32(1), Arg(b.moeOut))
 }
 
 // qwen4TailLastRow ends a tailLastLogits pass on a Qwen4-MoE model: the last row's streams into the decode state, then decode's own

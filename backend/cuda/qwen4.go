@@ -128,6 +128,7 @@ type qwen4Resident struct {
 	pRep, pGroupNorm, pDownAct, pMix, pInject, pGNormSig, pPLEGate, pPLEConv      Pipeline
 	pDequantW4, pW4F32, pW4F32Rows                                                Pipeline
 	pSlotsGU, pGluRows, pSlotsDown                                                Pipeline
+	pPairs                                                                        Pipeline // gemv_w4a8_moe_pairs: a short pass's experts (goinfer #156)
 	pIdxScoresRow                                                                 Pipeline // qsa_idx_scores for a decoded row (goinfer #138)
 	pIdxQuery, pIdxCompress, pIdxTail, pIdxScores, pTopK, pUnion, pAttn, pCombine Pipeline
 
@@ -478,6 +479,7 @@ func (r *cudaResident) loadQwen4Kernels(p *qwen4Params) error {
 		{&q.pPLEConv, mod, "q4_ple_conv"}, {&q.pDequantW4, mod, "q4_dequant_w4"},
 		{&q.pW4F32, wmod, "gemv_w4f32"}, {&q.pW4F32Rows, wmod, "gemv_w4f32_rows"},
 		{&q.pSlotsGU, emod, "gemv_w4a8_moe_slots"}, {&q.pGluRows, emod, "glu_quant_rows"}, {&q.pSlotsDown, emod, "gemv_w4a8_moe_wacc_slots"},
+		{&q.pPairs, emod, "gemv_w4a8_moe_pairs"},
 		{&q.pIdxQuery, qmod, "qsa_idx_query"}, {&q.pIdxCompress, qmod, "qsa_idx_compress"}, {&q.pIdxTail, qmod, "qsa_idx_tail"},
 		{&q.pIdxScores, qmod, "qsa_idx_scores"}, {&q.pIdxScoresRow, qmod, "qsa_idx_scores_row"}, {&q.pTopK, qmod, "qsa_topk"},
 		{&q.pUnion, qmod, "qsa_union"},
