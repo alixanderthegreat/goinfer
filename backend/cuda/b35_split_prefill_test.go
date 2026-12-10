@@ -1007,6 +1007,51 @@ func TestQwen4Graphs_matchLive(t *testing.T) {
 	}
 }
 
+// TestQwen4SideStream_matchesOneStream holds the side stream (on unless a test sets qwen4OneStream, goinfer #150) to bit-identity: the shared
+// expert run beside the router and routed experts must give every decoded row exactly as on one stream, whole and split, and after a
+// batched prefill.
+func TestQwen4SideStream_matchesOneStream(t *testing.T) {
+	requireCUDADevice(t)
+	for _, fx := range qwen4GraphsFixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			host := qwen4GraphsHost(t, fx.name, fx.micro)
+			var want, wantPF qwen4SplitTrace
+			t.Run("one stream", func(t *testing.T) {
+				testgate.SetForTest(t, &qwen4OneStream, true)
+				run, parts, done := qwen4GraphsBuild(t, host, nil, false)
+				defer done()
+				want = qwen4SplitRun(t, host, fx.eos, run)
+				wantPF = qwen4SplitPrefillRun(t, host, fx.eos, parts[0].PrefillLast, run.fwd, run.reset)
+			})
+			if want.rows == nil {
+				t.FailNow()
+			}
+			for _, counts := range [][]int{nil, fx.split} {
+				t.Run(fmt.Sprintf("side stream split %v", counts), func(t *testing.T) {
+					run, parts, done := qwen4GraphsBuild(t, host, counts, false)
+					defer done()
+					for _, p := range parts {
+						if !p.q4.sideOn {
+							t.Fatalf("range %d-%d: the side stream is off", p.part.lo, p.part.hi)
+						}
+					}
+					if d := qwen4TracesEqual(want, qwen4SplitRun(t, host, fx.eos, run)); d != "" {
+						t.Errorf("decode on the side stream: %s", d)
+					}
+					prefill := parts[0].PrefillLast
+					if counts != nil {
+						sr := &splitResident{parts: parts}
+						prefill = sr.PrefillLast
+					}
+					if d := qwen4TracesEqual(wantPF, qwen4SplitPrefillRun(t, host, fx.eos, prefill, run.fwd, run.reset)); d != "" {
+						t.Errorf("decode after a batched prefill on the side stream: %s", d)
+					}
+				})
+			}
+		})
+	}
+}
+
 // TestQwen4Graphs_selfTestCatches holds the startup self-test to its job on a Qwen4-MoE range: a graph that replays a stale step
 // (here, the n-gram block's live step dropped from the pieces, so its contribution never lands) must fail it.
 func TestQwen4Graphs_selfTestCatches(t *testing.T) {
