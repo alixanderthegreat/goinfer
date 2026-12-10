@@ -1007,7 +1007,7 @@ func TestQwen4Graphs_matchLive(t *testing.T) {
 	}
 }
 
-// TestQwen4SideStream_matchesOneStream holds the side stream (GOINFER_QWEN4_SIDE_STREAM, goinfer #150) to bit-identity: the shared
+// TestQwen4SideStream_matchesOneStream holds the side stream (on unless GOINFER_QWEN4_SIDE_STREAM=0, goinfer #150) to bit-identity: the shared
 // expert run beside the router and routed experts must give every decoded row exactly as on one stream, whole and split, and after a
 // batched prefill.
 func TestQwen4SideStream_matchesOneStream(t *testing.T) {
@@ -1017,6 +1017,7 @@ func TestQwen4SideStream_matchesOneStream(t *testing.T) {
 			host := qwen4GraphsHost(t, fx.name, fx.micro)
 			var want, wantPF qwen4SplitTrace
 			t.Run("one stream", func(t *testing.T) {
+				t.Setenv("GOINFER_QWEN4_SIDE_STREAM", "0")
 				run, parts, done := qwen4GraphsBuild(t, host, nil, false)
 				defer done()
 				want = qwen4SplitRun(t, host, fx.eos, run)
@@ -1027,7 +1028,6 @@ func TestQwen4SideStream_matchesOneStream(t *testing.T) {
 			}
 			for _, counts := range [][]int{nil, fx.split} {
 				t.Run(fmt.Sprintf("side stream split %v", counts), func(t *testing.T) {
-					t.Setenv("GOINFER_QWEN4_SIDE_STREAM", "1")
 					run, parts, done := qwen4GraphsBuild(t, host, counts, false)
 					defer done()
 					for _, p := range parts {
