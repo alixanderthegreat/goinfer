@@ -274,9 +274,6 @@ func (p *prefillPass) allocQwen4() {
 // against a 10.5 ms decode step (goinfer #156). The pairs' values are the grouped path's, bit for bit.
 const qwen4PairsMaxRows = 16
 
-// qwen4PairsLayerForTest, when a test sets it, is called once per layer whose routed experts ran on gemv_w4a8_moe_pairs.
-var qwen4PairsLayerForTest func()
-
 // qwen4PairsFor reports whether a pass of M rows runs its routed experts on gemv_w4a8_moe_pairs (qwen4ExpertsPairs).
 func (r *cudaResident) qwen4PairsFor(M int) bool {
 	return M <= qwen4PairsMaxRows && r.q4 != nil && r.q4.pPairs != (Pipeline{}) && r.moeInter%8 == 0 && r.hidden%8 == 0
@@ -1005,9 +1002,7 @@ func (p *prefillPass) qwen4ExpertsPairs(Ly *cudaLayer) error {
 	r, M, b := p.r, p.M, &p.q4
 	H, inter, topK := p.hidden, r.moeInter, r.topK
 	gu, P := 2*inter, M*topK
-	if qwen4PairsLayerForTest != nil {
-		qwen4PairsLayerForTest()
-	}
+	r.q4.pairsLayers++
 	if e := r.launch(r.q4.pPairs, LaunchConfig{GridX: uint32((gu + 7) / 8), GridY: uint32(P), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
 		Arg(Ly.expGU.W), Arg(p.mqB), Arg(Ly.expGU.ws16), Arg(p.mScB), Arg(b.rIdx), i32(gu), i32(gu), i32(H/8), i32(H/32),
 		i32(topK), i32(M), i32(1), i32(0), Arg(b.tmpGU)); e != nil {

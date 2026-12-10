@@ -129,6 +129,7 @@ type qwen4Resident struct {
 	pDequantW4, pW4F32, pW4F32Rows                                                Pipeline
 	pSlotsGU, pGluRows, pSlotsDown                                                Pipeline
 	pPairs                                                                        Pipeline // gemv_w4a8_moe_pairs: a short pass's experts (goinfer #156)
+	pairsLayers                                                                   int      // layers whose routed experts ran on pPairs, counted for the prefill test to show the path was taken
 	pIdxScoresRow                                                                 Pipeline // qsa_idx_scores for a decoded row (goinfer #138)
 	pIdxQuery, pIdxCompress, pIdxTail, pIdxScores, pTopK, pUnion, pAttn, pCombine Pipeline
 

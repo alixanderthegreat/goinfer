@@ -1337,8 +1337,7 @@ func TestQwen4Prefill_matchesSequential(t *testing.T) {
 				if batched, why := r.PrefillPath(); !batched {
 					t.Fatalf("PrefillPath = sequential: %s", why)
 				}
-				name, pairLayers := arm.name, 0
-				testgate.SetForTest(t, &qwen4PairsLayerForTest, func() { pairLayers++ })
+				name := arm.name
 				if name == "exact short passes" {
 					name = "exact" // held to the sequential path's bits
 				}
@@ -1347,6 +1346,7 @@ func TestQwen4Prefill_matchesSequential(t *testing.T) {
 				}
 				// Every arm prefills a 5-row prompt: a pass under gemmMMAMinRows rows runs the exact class whatever the arm
 				// (choosePassKernels), so its experts take gemv_w4a8_moe_pairs in the fast and mma arms too.
+				pairLayers := r.q4.pairsLayers
 				if pairLayers == 0 {
 					t.Fatal("VOID: no pass ran its routed experts on gemv_w4a8_moe_pairs")
 				}
