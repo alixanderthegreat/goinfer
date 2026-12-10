@@ -5,7 +5,6 @@ package cuda
 import (
 	"fmt"
 	"math"
-	"os"
 
 	"github.com/townsendmerino/aikit/v2/linalg"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
@@ -166,8 +165,8 @@ type qwen4Resident struct {
 	// graphs is the token under CUDA graphs (qwen4_graphs.go), captured at the build when GOINFER_CUDA_GRAPHS asked; nil otherwise.
 	graphs *qwen4Graphs
 	// side runs a MoE layer's shared expert beside its router and routed experts (qwen4MoE, goinfer #150): forked from r.stream at
-	// evFork once the input is quantized, joined back at evJoin before the combine reads it. On unless GOINFER_QWEN4_SIDE_STREAM=0,
-	// and never under graphs.
+	// evFork once the input is quantized, joined back at evJoin before the combine reads it. On unless a test asks for one stream
+	// (qwen4OneStream), and never under graphs.
 	side           Queue
 	evFork, evJoin gpu.Event
 	sideOn         bool
@@ -1176,12 +1175,16 @@ func (r *cudaResident) qwen4SharedBeside(Ly *cudaLayer) error {
 	return q.side.Record(q.evJoin)
 }
 
-// qwen4SideStream makes the side queue and its two events, unless GOINFER_QWEN4_SIDE_STREAM=0 or graphs are on (a capture records one
-// stream's launches); then the shared expert stays on r.stream. Measured on Qwen4-35B-A3B over two cards: decode 10.7 -> 10.4 ms a
+// qwen4OneStream keeps a MoE layer's shared expert on r.stream: a test's baseline for the side stream (docs/env-vars.md: a diagnostic is
+// a package variable a test sets, not an environment variable).
+var qwen4OneStream bool
+
+// qwen4SideStream makes the side queue and its two events, unless qwen4OneStream or graphs are on (a capture records one stream's
+// launches); then the shared expert stays on r.stream. Measured on Qwen4-35B-A3B over two cards: decode 10.7 -> 10.4 ms a
 // token greedy, 12.8 -> 11.9 sampled, at 10K tokens (goinfer #150).
 func (r *cudaResident) qwen4SideStream() error {
 	q := r.q4
-	if os.Getenv("GOINFER_QWEN4_SIDE_STREAM") == "0" || r.graphs {
+	if qwen4OneStream || r.graphs {
 		return nil
 	}
 	var e error
