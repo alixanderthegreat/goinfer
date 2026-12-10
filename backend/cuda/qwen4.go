@@ -5,6 +5,7 @@ package cuda
 import (
 	"fmt"
 	"math"
+	"os"
 
 	"github.com/townsendmerino/aikit/v2/linalg"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
@@ -164,6 +165,12 @@ type qwen4Resident struct {
 	attnMMA bool
 	// graphs is the token under CUDA graphs (qwen4_graphs.go), captured at the build when GOINFER_CUDA_GRAPHS asked; nil otherwise.
 	graphs *qwen4Graphs
+	// side runs a MoE layer's shared expert beside its router and routed experts (qwen4MoE, goinfer #150): forked from r.stream at
+	// evFork once the input is quantized, joined back at evJoin before the combine reads it. Off (sideOn false) unless
+	// GOINFER_QWEN4_SIDE_STREAM asks, and never under graphs.
+	side           Queue
+	evFork, evJoin gpu.Event
+	sideOn         bool
 }
 
 // buildQwen4Params resolves a Qwen4-MoE model's geometry, or nil for any other model, and declines what this path does not run.
@@ -596,6 +603,9 @@ func (r *cudaResident) allocQwen4Scratch() error {
 		if Ly := &r.layers[l]; Ly.q4 != nil && !Ly.q4.linear {
 			maxQ, maxHd = max(maxQ, Ly.qDim), max(maxHd, Ly.hd)
 		}
+	}
+	if e := r.qwen4SideStream(); e != nil {
+		return e
 	}
 	q.maxSplits = launchgeom.QSAMaxSplits
 	// A split range may hold no QSA layer; its partials buffer still takes one float.
@@ -1088,9 +1098,14 @@ func (r *cudaResident) qwen4SparseAttn(Ly *cudaLayer, l, pos int) error {
 func (r *cudaResident) qwen4MoE(Ly *cudaLayer) error {
 	q := r.q4
 	H := r.hidden
-	nullBias := ArgNull()
 	if e := r.qwen4Quant(q.mixed, H, r.mq, r.mSc); e != nil {
 		return e
+	}
+	side := Ly.hasShared && q.sideOn && !r.graphs
+	if side {
+		if e := r.qwen4SharedBeside(Ly); e != nil {
+			return e
+		}
 	}
 	if e := r.qwen4Gemv(Ly.routerW, q.mixed, r.nE, H, r.rLogits); e != nil {
 		return e
@@ -1113,6 +1128,21 @@ func (r *cudaResident) qwen4MoE(Ly *cudaLayer) error {
 	if !Ly.hasShared {
 		return nil
 	}
+	if !side {
+		if e := r.qwen4Shared(Ly); e != nil {
+			return e
+		}
+	} else if e := r.stream.Wait(q.evJoin); e != nil {
+		return e
+	}
+	return r.launch(r.fSharedCombine, g1cfg(H, 256), Arg(q.sub), Arg(r.shDownOut), Arg(r.shGl), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(0)))
+}
+
+// qwen4Shared is the layer's shared expert on r.stream: its SwiGLU MLP from mq/mSc into shDownOut and its gate from q.mixed into shGl,
+// which the combine reads. It writes only the shared scratch (shGUout, shQ, shSc, shScr, shDownOut, shGl), none of which the router
+// or the routed experts touch, so it may run beside them.
+func (r *cudaResident) qwen4Shared(Ly *cudaLayer) error {
+	nullBias := ArgNull()
 	if e := r.doG(Ly.shGU, r.mq, r.mSc, nullBias, r.shGUout, 0); e != nil {
 		return e
 	}
@@ -1122,10 +1152,47 @@ func (r *cudaResident) qwen4MoE(Ly *cudaLayer) error {
 	if e := r.doG(Ly.shDown, r.shQ, r.shSc, nullBias, r.shDownOut, 0); e != nil {
 		return e
 	}
-	if e := r.qwen4Gemv(Ly.q4.shGate, q.mixed, 1, H, r.shGl); e != nil {
+	return r.qwen4Gemv(Ly.q4.shGate, r.q4.mixed, 1, r.hidden, r.shGl)
+}
+
+// qwen4SharedBeside issues the shared expert on the side queue: it waits there for everything r.stream has issued (the quantized
+// input, and the previous layer's combine, the last reader of the shared scratch), and marks evJoin when done; qwen4MoE waits on
+// evJoin before the combine. Every kernel is the same launch with the same arguments as on r.stream, so the output is bit-identical.
+func (r *cudaResident) qwen4SharedBeside(Ly *cudaLayer) error {
+	q := r.q4
+	if e := r.stream.Record(q.evFork); e != nil {
 		return e
 	}
-	return r.launch(r.fSharedCombine, g1cfg(H, 256), Arg(q.sub), Arg(r.shDownOut), Arg(r.shGl), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(0)))
+	if e := q.side.Wait(q.evFork); e != nil {
+		return e
+	}
+	main := r.stream
+	r.stream = q.side
+	e := r.qwen4Shared(Ly)
+	r.stream = main
+	if e != nil {
+		return e
+	}
+	return q.side.Record(q.evJoin)
+}
+
+// qwen4SideStream makes the side queue and its two events when GOINFER_QWEN4_SIDE_STREAM asks and graphs do not (a capture records
+// one stream's launches); otherwise the shared expert stays on r.stream.
+func (r *cudaResident) qwen4SideStream() error {
+	q := r.q4
+	if os.Getenv("GOINFER_QWEN4_SIDE_STREAM") == "" || r.graphs {
+		return nil
+	}
+	var e error
+	q.side = r.dev.NewCommandQueue()
+	if q.evFork, e = r.dev.NewEvent(); e != nil {
+		return e
+	}
+	if q.evJoin, e = r.dev.NewEvent(); e != nil {
+		return e
+	}
+	q.sideOn = true
+	return nil
 }
 
 // qwen4ExpertsBatched reports whether qwen4MoE runs the routed experts in one launch a stage (qwen4ExpertSlots): the slot kernels loaded,
