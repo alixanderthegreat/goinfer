@@ -1017,8 +1017,7 @@ func TestQwen4SideStream_matchesOneStream(t *testing.T) {
 			host := qwen4GraphsHost(t, fx.name, fx.micro)
 			var want, wantPF qwen4SplitTrace
 			t.Run("one stream", func(t *testing.T) {
-				qwen4OneStream = true
-				defer func() { qwen4OneStream = false }()
+				testgate.SetForTest(t, &qwen4OneStream, true)
 				run, parts, done := qwen4GraphsBuild(t, host, nil, false)
 				defer done()
 				want = qwen4SplitRun(t, host, fx.eos, run)
