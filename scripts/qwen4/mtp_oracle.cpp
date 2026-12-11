@@ -1,7 +1,10 @@
-// mtp_oracle: llama.cpp's Qwen4 MTP head (qwen4exp graph_mtp) on given token ids, as JSON, the reference for goinfer's head.
+// mtp_oracle: llama.cpp's Qwen4 MTP head (qwen4exp graph_mtp) on given token ids, as JSON; pin_mtp_golden.py runs it.
+// Read at llama.cpp 7d7f02875 (common/speculative.cpp's draft-mtp driver).
 //
-// Usage: mtp_oracle MODEL.gguf ID...
-// Build against a llama.cpp checkout's CPU build (scripts/qwen4/mtp_oracle.sh does both).
+// Usage: mtp-oracle MODEL.gguf ID...
+// Build, against a CPU build of the checkout (cmake -B build -DGGML_CUDA=OFF && cmake --build build), with L=$LLAMACPP_DIR:
+//   g++ -O2 -std=c++17 scripts/qwen4/mtp_oracle.cpp -I$L/include -I$L/common -I$L/src -I$L/ggml/include \
+//       -L$L/build/bin -Wl,-rpath,$L/build/bin -lllama-common -lllama -lggml -lggml-base -o mtp-oracle
 //
 // It decodes the ids on the target context (every position's logits and hc-wide residual, h_nextn), then runs the head's catch-up
 // decode on an MTP context as common/speculative.cpp's draft-mtp driver does: entry k is token ids[k] at position k paired with the
@@ -11,7 +14,7 @@
 // Output: {"n_vocab", "n_embd_out", "target_logits": [k][v], "target_h": [k][j], "mtp_logits": [k][v], "mtp_h": [k][j]}.
 #include "common.h"
 #include "llama.h"
-#include "llama-ext.h" // src/, which mtp_oracle.sh adds to the include path
+#include "llama-ext.h" // src/
 
 #include <cstdio>
 #include <cstdlib>

@@ -14,7 +14,7 @@ import (
 
 const qwen4MTPDir = "testdata/qwen4_moe-mtp-tiny"
 
-// qwen4MTPGolden is llama.cpp's qwen4exp on the MTP micro checkpoint (scripts/qwen4/mtp_oracle.cpp): per position k, the
+// qwen4MTPGolden is llama.cpp's qwen4exp on the MTP micro checkpoint (scripts/qwen4/pin_mtp_golden.py): per position k, the
 // target's logits and hc-wide residual, and the head's step on token k at k paired with the target's residual at k-1.
 type qwen4MTPGolden struct {
 	InputIDs     []int       `json:"input_ids"`
