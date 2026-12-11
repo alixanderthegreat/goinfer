@@ -835,9 +835,13 @@ func (p *prefillPass) deepstackAdd(l int) error {
 	return nil
 }
 
-// captureTaps downloads the residual of all M rows for each block-drafter tap at layer l.
+// captureTaps downloads the residual of all M rows for each block-drafter tap at layer l: hidden wide, or on a Qwen4-MoE load its
+// hc streams (q4.hyper), the residual its MTP head reads.
 func (p *prefillPass) captureTaps(l int) error {
 	r, M, hidden, xB := p.r, p.M, p.hidden, p.xB
+	if r.q4 != nil {
+		hidden, xB = r.q4.p.hc*hidden, p.q4.hyper
+	}
 	// Batched hidden-state capture (block drafter): the per-token seam (capVec) syncs and downloads once per tap per token.
 	// Here the residual for all M rows is already in xB, so one download per tap covers the whole block.
 	if len(r.capBTaps) > 0 {

@@ -9,6 +9,7 @@ import (
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/launchgeom"
+	"github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 	"github.com/townsendmerino/goinfer/internal/runtime/moecache"
@@ -128,8 +129,12 @@ func (r *cudaResident) qwen4PassDecline(startPos, tail int, blocks [][2]int, mro
 		why = "every row's hidden state outside a split range's handoff"
 	case tail != tailLastLogits && tail != tailKVOnly && tail != tailResidualAll && tail != tailAllLogits && tail != tailAllArgmax:
 		why = "a tail other than the last row's logits or every row's"
-	case len(r.capBTaps) > 0 || len(r.hidCapTaps) > 0 || r.layerCap:
-		why = "a hidden-state capture"
+	case len(r.hidCapTaps) > 0 || r.layerCap:
+		why = "a per-layer hidden-state capture"
+	case slices.ContainsFunc(r.capBTaps, func(t int) bool { return t != resident.TapInput && t != len(r.layers)-1 }):
+		// A layer's last injection waits for the next layer's first launch, so only the input and the load's last layer, whose
+		// streams are whole when the pass ends them, are taps (the MTP head reads the last).
+		why = "a block-drafter tap inside the load's layers"
 	}
 	if why != "" {
 		return fmt.Errorf("cuda prefill: Qwen4-MoE: %s runs sequentially: %w", why, errPrefillDeclined)
