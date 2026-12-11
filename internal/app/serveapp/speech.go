@@ -181,7 +181,7 @@ func (s *server) speechFor(name string) (*speechModel, bool) {
 
 // transcriptionPolicy is OpenAI's default decode policy (the Whisper reference's): the temperature ladder, the three thresholds, and conditioning on the earlier text.
 func transcriptionPolicy(temperature float64) whisper.TranscribeOptions {
-	o := whisper.TranscribeOptions{ConditionOnPrev: true}
+	o := whisper.TranscribeOptions{ConditionOnPrev: true, SkipSilence: true}
 	one := func(v float64) *float64 { return &v }
 	o.CompressionRatioThreshold, o.LogprobThreshold, o.NoSpeechThreshold = one(2.4), one(-1.0), one(0.6)
 	if temperature > 0 {
