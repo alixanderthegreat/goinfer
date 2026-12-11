@@ -765,7 +765,6 @@ func (s *buildState) bindFamilyState(r *cudaResident) error {
 		if e := r.loadQwen4Kernels(s.q4P); e != nil {
 			return e
 		}
-		r.q4.mtp = s.headOf != nil // an MTP head's block (cudaQwen4MTP) takes projected streams, not an embedding row
 	}
 	if r.isMLA {
 		mlamod, me := r.compileKV(r.kvPTX(mlaPTX, mlaKV16PTX))

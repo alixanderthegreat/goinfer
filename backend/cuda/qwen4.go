@@ -38,6 +38,7 @@ type qwen4Params struct {
 	eps                   float64
 	invFreq               []float64 // the rotation's inverse frequencies, for the indexer's double-precision rotation
 	final                 hostQwen4HC
+	mtp                   bool // an MTP head's block (cudaQwen4MTP): its first layer takes the streams the step projects (qwen4StreamsIn)
 }
 
 // hostQwen4HC is one hyper-connection mixer's planned weights: the per-stream norm [hc*H], the low-rank down [lowrank, hc*H] and up
@@ -144,7 +145,6 @@ type qwen4Resident struct {
 	maxBlocks, maxSplits, entCap           int
 	sms                                    int
 
-	mtp   bool  // an MTP head's block (cudaQwen4MTP): its first layer takes the streams the step projects (qwen4StreamsIn)
 	tok   int   // the token whose row was uploaded last
 	ids   []int // the sequence's token ids by position, for the n-gram hashes
 	ngram qwen4NgramState
@@ -248,7 +248,7 @@ func buildQwen4Params(s *buildState) (*qwen4Params, error) {
 		ngram: q4.NgramSize, perNgram: q4.HeadsPerNgram,
 		pleEmbed: q4.PLEEmbedDim, pleK: q4.PLEConvKernelSize,
 		eos: q4.EOSTokenID, sigmoidGate: q4.OutputGateSigmoid,
-		eps: float64(bv.NormEps()), invFreq: inv, final: final,
+		eps: float64(bv.NormEps()), invFreq: inv, final: final, mtp: s.headOf != nil,
 	}, nil
 }
 
@@ -776,7 +776,7 @@ func (r *cudaResident) qwen4History(pos int) error {
 
 // qwen4StreamsIn reports whether this build's first layer takes the four streams rather than an embedding row: a later layer-split
 // range, which takes the range before's (uploadStreams), or an MTP head's block, whose step projects them (cudaQwen4MTP).
-func (r *cudaResident) qwen4StreamsIn() bool { return r.part.lo > 0 || r.q4.mtp }
+func (r *cudaResident) qwen4StreamsIn() bool { return r.part.lo > 0 || r.q4.p.mtp }
 
 // qwen4Replicate fills the four streams from the embedding row in r.x: the model's first layer, on the range that holds it.
 func (r *cudaResident) qwen4Replicate() error {
