@@ -98,6 +98,19 @@ func (r *cudaResident) PrefillChunkRows() int { return r.prefillPassRows() }
 // exact kernels while the pass before it ran the fused ones (attnFusedMinRows).
 func (r *cudaResident) PrefillTailMinRows() int { return attnFusedMinRows }
 
+// qwen4OfferMinRows is the shortest Qwen4-MoE suffix a pass prefills faster than decode steps do. Measured on Qwen4-35B-A3B over two
+// cards (goinfer #159): 2 rows 18.7 ms against 19.8, 3 rows 20.9 against 28.8, 6 rows 26.9 against 55.5.
+const qwen4OfferMinRows = 2
+
+// prefillOfferMinRows (decoder.ResidentCaps.OfferMinRows) is the shortest suffix worth a pass; 0, the decoder's default, for a family
+// nobody has measured. A short Qwen4-MoE pass gives decode's bits (TestQwen4PrefillLastN_matchesSequential).
+func (r *cudaResident) prefillOfferMinRows() int {
+	if r.q4 != nil {
+		return qwen4OfferMinRows
+	}
+	return 0
+}
+
 // prefillScratchSeenForTest, when set (tests only), is told the byte size of each scratch buffer prefillCore asks for, before the
 // allocator's rounding, so a test can hold PrefillScratchBytes to the pass.
 var prefillScratchSeenForTest func(bytes int64)

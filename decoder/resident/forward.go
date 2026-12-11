@@ -107,7 +107,7 @@ type ExpertCacheStats struct {
 // positions, and its routing between its prefill lanes depends on the whole prompt's length, not the suffix's. Then a
 // reused prompt (resident_reuse.go) can hand the batched path a suffix of any length and get the cold run's bits.
 //
-// Without it residentPrefillSeed offers only suffixes of 8 tokens or more: a 1-token suffix would run its last
+// Without it residentPrefillSeed offers only suffixes of Caps.OfferMinRows tokens or more (8 by default): a 1-token suffix would run its last
 // position through decode, which is not bit-identical to the batched pass the cold run used.
 // Found on Metal: docs/code-notes/decoder.md#PrefillTailExact.
 type PrefillTailExact interface {
@@ -135,6 +135,9 @@ type Caps struct {
 	// TailMinRows is the fewest rows a prefill's last pass may have to run the kernels of the pass before it (CUDA: the fused
 	// attention's floor); every loop that cuts a prompt into passes takes the larger of it and prefillTailMin.
 	TailMinRows int
+	// OfferMinRows is the fewest rows worth a batched prefill pass on this resident: a shorter suffix is decoded token by token. 0
+	// means the decoder's default (prefillOfferMin). A resident that reports fewer holds its short pass to decode's bits.
+	OfferMinRows int
 	// Quant is the precision the weights run at, when the decoder cannot infer it from the backend and the load quant (Metal runs
 	// some int8 models natively and re-quantizes others to int4); "" means residentQuantLabel applies.
 	Quant string

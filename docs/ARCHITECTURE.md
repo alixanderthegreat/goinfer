@@ -265,9 +265,9 @@ whereas decode accumulates in f64. This has two consequences:
 To get the exact path back, use `--cpu-exact-prefill` (CPU only) or `--exact-prefill` (every
 backend). Speculative verify always uses the exact path.
 
-**On a resident backend.** `residentPrefillSeed` hands a suffix of 8 or more tokens to the backend's
-batched prefill (`ResidentPrefillSubsystem.PrefillLast`) when no adapter is bound. A shorter suffix runs token by
-token. Each backend's floor for its fast prefill kernels is in §3.
+**On a resident backend.** `residentPrefillSeed` hands a suffix of 8 or more tokens (or the resident's own
+minimum, `ResidentCaps.OfferMinRows`: 2 for Qwen4-MoE on CUDA) to the backend's batched prefill
+(`ResidentPrefillSubsystem.PrefillLast`) when no adapter is bound. A shorter suffix runs token by token. Each backend's floor for its fast prefill kernels is in §3.
 
 `Model.PrefillPath()` states at load which path this model will take, and why. serve prints it in
 its banner, so a slow path is visible before the first request rather than discovered under load.

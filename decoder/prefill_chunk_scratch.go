@@ -1,5 +1,16 @@
 package decoder
 
+// prefillOfferMin is the fewest rows offered to a resident's batched prefill when it reports no minimum of its own.
+const prefillOfferMin = 8
+
+// prefillOfferMinRows is the shortest suffix offered to the resident's batched prefill.
+func (m *Model) prefillOfferMinRows() int {
+	if n := residentCapsOf(m.resident).OfferMinRows; n > 0 {
+		return n
+	}
+	return prefillOfferMin
+}
+
 // prefillTailMinRows is the shortest final pass the resident takes: its own figure when it reports one above the default.
 func (m *Model) prefillTailMinRows() int {
 	return max(prefillTailMin, residentCapsOf(m.resident).TailMinRows)

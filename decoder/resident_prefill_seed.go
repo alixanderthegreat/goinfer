@@ -139,11 +139,12 @@ func (m *Model) residentPrefillSeedMarked(ctx context.Context, prompt []int, fro
 		mk = nil
 	}
 	suffix := prompt[from:]
-	// Offer the batched path suffixes of 8 tokens or more (a shorter one is cheaper token by token) -- and, when
+	// Offer the batched path suffixes of prefillOfferMinRows or more (a shorter one is cheaper token by token) -- and, when
 	// the backend's short continuation is exact (PrefillTailExact), any suffix of a prompt the cold run would have
 	// offered whole, so a reused prompt takes the cold run's route and returns its bits.
-	offer := len(suffix) >= 8
-	if !offer && from > 0 && len(prompt) >= 8 && m.resPrefill().PrefillTailExact() {
+	offerMin := m.prefillOfferMinRows()
+	offer := len(suffix) >= offerMin
+	if !offer && from > 0 && len(prompt) >= offerMin && m.resPrefill().PrefillTailExact() {
 		offer = true
 	}
 	if m.knobs.get(knobBatchedPrefill) != "0" && offer && !hasAdapter {

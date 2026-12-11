@@ -801,6 +801,9 @@ func TestQwen4PrefillLastN_matchesSequential(t *testing.T) {
 		t.Run(fx.name, func(t *testing.T) {
 			m, r := loadQwen4Fixture(t, fx.name, fx.micro)
 			_, _, _, _, _, _, vocab := m.Dims()
+			if got := r.ResidentCaps().OfferMinRows; got != qwen4OfferMinRows {
+				t.Errorf("ResidentCaps().OfferMinRows = %d, want %d: the decoder keeps its default for a short suffix", got, qwen4OfferMinRows)
+			}
 			var err error
 			const prompt, after = 23, 4
 			embs := make([][]float32, prompt+8+after)
@@ -980,6 +983,43 @@ func (v splitVerifier) VerifyLastNLogits(e [][]float32, pos int) ([][]float32, e
 	return v.s.VerifyLastNLogits(e, pos)
 }
 
+// qwen4ShortSuffixMatchesDecode: a suffix of 2 to 7 rows prefilled in one pass over a split gives the logits decode steps give, bit for
+// bit, and so does the token after it.
+func qwen4ShortSuffixMatchesDecode(t *testing.T, host *decoder.Model, sr *splitResident) {
+	t.Helper()
+	_, _, _, _, _, _, vocab := host.Dims()
+	const prompt = 19
+	embs := make([][]float32, prompt+8)
+	for i := range embs {
+		embs[i] = host.EmbedResidentForTest((i*131 + 7) % vocab)
+	}
+	decode := func(from, to int) (l []float32) {
+		for i := from; i < to; i++ {
+			var err error
+			if l, err = sr.Forward(embs[i], i); err != nil {
+				t.Fatalf("decode[%d]: %v", i, err)
+			}
+		}
+		return slices.Clone(l)
+	}
+	for _, k := range []int{2, 3, 7} {
+		want := decode(0, prompt+k)
+		wantNext := decode(prompt+k, prompt+k+1)
+		decode(0, prompt)
+		got, err := sr.PrefillLast(context.Background(), embs[prompt:prompt+k], prompt)
+		if err != nil {
+			t.Fatalf("a %d-row suffix: %v", k, err)
+		}
+		if d := firstDiffF32(got, want); d >= 0 {
+			t.Errorf("a %d-row suffix: logit %d is %v, decode's %v", k, d, got[d], want[d])
+		}
+		next := decode(prompt+k, prompt+k+1)
+		if d := firstDiffF32(next, wantNext); d >= 0 {
+			t.Errorf("the token after a %d-row suffix: logit %d is %v, want %v", k, d, next[d], wantNext[d])
+		}
+	}
+}
+
 // TestQwen4SplitVerify_partialAcceptMatchesDecode is TestQwen4Verify_partialAcceptMatchesDecode through layer splits on one card:
 // every range keeps its own arena, and the kept rows fold in each. A split with a range of attention layers alone (no DeltaNet, so
 // no arena for its indexer tail) reports no recurrent verify and refuses one. The plants, set in every range, must still be caught.
@@ -1037,6 +1077,10 @@ func TestQwen4SplitVerify_partialAcceptMatchesDecode(t *testing.T) {
 					if !sub.RecurrentSpecAvailable() {
 						t.Fatal("the split reports no recurrent verify")
 					}
+					if got := sub.ResidentCaps().OfferMinRows; got != qwen4OfferMinRows {
+						t.Errorf("the split's OfferMinRows = %d, want %d", got, qwen4OfferMinRows)
+					}
+					qwen4ShortSuffixMatchesDecode(t, host, sr)
 					if err := sub.PrepareRecurrentSpec(decoder.RecurrentSpecMaxRows); err != nil {
 						t.Fatalf("PrepareRecurrentSpec: %v", err)
 					}
