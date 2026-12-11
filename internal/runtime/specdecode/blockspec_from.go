@@ -40,8 +40,7 @@ func (d *PrefillDraft) Fuse(n int) {
 		return
 	}
 	capt := d.Env.Host.BatchedCapture()
-	d.failed = len(capt) == 0 || slices.ContainsFunc(capt, func(c []float32) bool { return len(c) < n*d.Env.HiddenDim }) ||
-		fuseCaptures(d.Env.Ctx, d.Env.RD, d.Env.HiddenDim, capt, n) != nil
+	d.failed = len(capt) == 0 || fuseCaptures(d.Env.Ctx, d.Env.RD, capt, n, n) != nil
 }
 
 // Disarm drops the taps.
@@ -171,7 +170,7 @@ func RunBlockSpecFrom(env BlockSpecEnv, prompt []int, last []float32) (out []int
 			return out, rounds, pos, false, nil
 		}
 		pos += rows
-		if e := fuseCaptures(env.Ctx, rd, env.HiddenDim, capt, rows); e != nil {
+		if e := fuseCaptures(env.Ctx, rd, capt, len(vin), rows); e != nil {
 			return out, rounds, pos, false, e
 		}
 		if stop {
