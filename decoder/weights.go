@@ -231,7 +231,7 @@ func buildWeightsFromSafetensors(cfg *Config, arch *darch.Architecture, s *archp
 	if o.lora != nil {
 		lm = o.lora
 	}
-	return wbuild.BuildWeightsFromSafetensorsTo(cfg, arch, s, st, o.quant, o.embedInt4, o.needCanonical, o.skipRow4, lm, nil, "", o.abort, wbuildHooks(o.seams).WithAMD64Row4(o.amd64Row4))
+	return wbuild.BuildWeightsFromSafetensorsTo(cfg, arch, s, st, o.quant, o.embedInt4, o.needCanonical, o.skipRow4, lm, nil, "", o.abort, wbuildHooks(o.seams).WithAMD64Row4(o.amd64Row4).WithMTP(o.loadMTP))
 }
 
 // weightLoadOpts is how loadWeights and buildWeightsFromSafetensors build a checkpoint's weights: the quantization,
@@ -241,7 +241,7 @@ type weightLoadOpts struct {
 	quant                                         quantMode
 	embedInt4, needCanonical, skipRow4, amd64Row4 bool
 	nativeExperts                                 bool // Options.NativeExperts
-	loadMTP                                       bool // keep a GGUF's NextN/MTP draft head (GOINFER_MTP)
+	loadMTP                                       bool // keep a checkpoint's MTP draft head (GOINFER_MTP): a GGUF's NextN head, a Qwen4-MoE safetensors' mtp.*
 	q4kOut                                        bool // record a q4k load's DeltaNet out_proj Q4_K blocks (GOINFER_CUDA_Q4K_NATIVE_SSM_OUT)
 	lora                                          *loraAdapter
 	abort                                         <-chan struct{}

@@ -149,6 +149,7 @@ var censusExcluded = map[string]string{
 	"qwen3_5-tiny-normw":     "qwen3_5-tiny with a random final-norm weight and every other tensor identical (a frozen fixture, D2). The final norm is MODEL-level state, which this per-layer census does not reflect over; its per-layer fields are exactly qwen3_5-tiny's, which is on the list.",
 	"qwen4_moe-tiny":         "the qwen4_moe micro checkpoint, saved in a layout the loader does not read (decoder qwen4MicroLayoutGap); qwen4-moe-tiny, on the list, has the family's fields.",
 	"qwen4_moe-vl-tiny":      "qwen4_moe-tiny's text model under a vision tower, saved in the same layout the loader does not read; qwen4-moe-tiny, on the list, has the family's fields.",
+	"qwen4_moe-mtp-tiny":     "qwen4_moe-tiny with an MTP head (mtp.*, which no LayerWeights holds), saved in the same layout the loader does not read; qwen4-moe-tiny, on the list, has the family's fields.",
 	"qwen3moe-tiny-k3":       "same qwen3_moe field set qwen3moe-tiny already covers — it differs only in num_experts_per_tok (3 vs 2), needed because float addition of exactly 2 terms is exactly commutative, so a k=2 fixture cannot catch an accumulation-order regression. Its job is cuda/moe_expert_major_test.go's bit-identity gate, not this census.",
 
 	// The Linux box's nine local drops (549 MB to 17 GB), recorded as decisions rather than re-reported every run. Two

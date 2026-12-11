@@ -93,54 +93,62 @@ func buildQwen4Weights(cfg *config.Config, arch *darch.Architecture, st *safeten
 
 	expInter := arch.MoE.IntermediateDim
 	sharedInter := arch.MoE.SharedIntermediateDim
-	for i := range cfg.NumLayers {
-		l := &w.Layers[i]
-		ql := &archparts.Qwen4LayerWeights{}
+	// loadBlock loads decoder block i's tensors under tn: the MTP block passes i = NumLayers, which no layer_types entry names,
+	// so it loads as full attention, and no PLE.
+	loadBlock := func(i int, tn func(int, string) string, l *darch.LayerWeights, ql *archparts.Qwen4LayerWeights) error {
+		var err error
 		if ql.AttnHC, err = loadHC(tn(i, "attn_hyper_connection."), true); err != nil {
-			return nil, err
+			return err
 		}
 		if ql.MLPHC, err = loadHC(tn(i, "mlp_hyper_connection."), true); err != nil {
-			return nil, err
+			return err
 		}
 		// Sequence mixer: GDN (linear_attention) or QSA gated attention (full/indexed attention).
 		if err := loadQwen35Attn(i, l, arch, hd, tn, mkQ, f32, quant, needCanonical, skipRow4, h); err != nil {
-			return nil, err
+			return err
 		}
 		if !arch.IsLinearLayer(i) {
 			idx := &archparts.Qwen4QSAIndexerWeights{}
 			idxOut := (q4.IndexerNHeads + q4.IndexerKVHeads) * q4.IndexerHeadDim
 			if idx.IndexQKProj, err = mkQ(tn(i, "self_attn.indexer.index_qk_proj.weight"), idxOut, hd); err != nil {
-				return nil, err
+				return err
 			}
 			if idx.QLayerNorm, err = f32(tn(i, "self_attn.indexer.q_layernorm.weight"), q4.IndexerHeadDim); err != nil {
-				return nil, err
+				return err
 			}
 			if idx.KLayerNorm, err = f32(tn(i, "self_attn.indexer.k_layernorm.weight"), q4.IndexerHeadDim); err != nil {
-				return nil, err
+				return err
 			}
 			ql.Indexer = idx
 		}
 		// SparseMoE: router + fused stacked experts + sigmoid-gated shared expert.
 		if l.Router, err = mkF32(tn(i, "mlp.gate.weight"), arch.MoE.NumExperts, hd); err != nil {
-			return nil, err
+			return err
 		}
 		if l.Experts, err = LoadFusedExperts(st, tn(i, "mlp.experts.gate_up_proj"), tn(i, "mlp.experts.down_proj"),
 			arch.MoE.NumExperts, expInter, hd, quant, needCanonical, skipRow4, sink, h); err != nil {
-			return nil, err
+			return err
 		}
 		if sharedInter > 0 {
 			if l.SharedExpert.Gate, err = mkQ(tn(i, "mlp.shared_expert.gate_proj.weight"), sharedInter, hd); err != nil {
-				return nil, err
+				return err
 			}
 			if l.SharedExpert.Up, err = mkQ(tn(i, "mlp.shared_expert.up_proj.weight"), sharedInter, hd); err != nil {
-				return nil, err
+				return err
 			}
 			if l.SharedExpert.Down, err = mkQ(tn(i, "mlp.shared_expert.down_proj.weight"), hd, sharedInter); err != nil {
-				return nil, err
+				return err
 			}
 			if l.SharedGate, err = mkF32(tn(i, "mlp.shared_expert_gate.weight"), 1, hd); err != nil {
-				return nil, err
+				return err
 			}
+		}
+		return nil
+	}
+	for i := range cfg.NumLayers {
+		ql := &archparts.Qwen4LayerWeights{}
+		if err := loadBlock(i, tn, &w.Layers[i], ql); err != nil {
+			return nil, err
 		}
 		// Optional PLE layer (ple_layer_ids is 1-indexed).
 		if q4.PLEIndexOf(i) >= 0 {
@@ -155,6 +163,30 @@ func buildQwen4Weights(cfg *config.Config, arch *darch.Architecture, st *safeten
 		// size, and all of it is garbage now. Collected only when the heap doubles (GOGC), it would hold the process at about
 		// twice the finished weights by the last layer; collected here, the next layer reuses it and the peak is the weights
 		// plus one layer's widening. The live heap is mostly pointer-free weight bytes, so a collection costs little.
+		runtime.GC()
+	}
+	if h != nil && h.LoadMTP && have["mtp.fc_embedding.weight"] {
+		m := &darch.Qwen4MTPWeights{}
+		mtn := func(_ int, suf string) string { return "mtp.layers.0." + suf }
+		if err := loadBlock(cfg.NumLayers, mtn, &m.Layer, &m.Block); err != nil {
+			return nil, fmt.Errorf("decoder(qwen4_moe): the MTP head: %w", err)
+		}
+		if m.FCEmbed, err = mkQ("mtp.fc_embedding.weight", hd, hd); err != nil {
+			return nil, err
+		}
+		if m.FCHidden, err = mkQ("mtp.fc_hidden.weight", hd, hd); err != nil {
+			return nil, err
+		}
+		if m.ENorm, err = f32("mtp.pre_fc_norm_embedding.weight", hd); err != nil {
+			return nil, err
+		}
+		if m.HNorm, err = f32("mtp.pre_fc_norm_hidden.weight", hcDim); err != nil {
+			return nil, err
+		}
+		if m.HeadMixer, err = loadHC("mtp.hyper_connection_mixer.", false); err != nil {
+			return nil, err
+		}
+		arch.Qwen4MTP = m
 		runtime.GC()
 	}
 	arch.Qwen4Head = head
