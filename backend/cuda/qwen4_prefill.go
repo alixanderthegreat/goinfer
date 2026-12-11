@@ -456,11 +456,11 @@ func (p *prefillPass) qwen4Inputs() error {
 		return fmt.Errorf("cuda qwen4: a pass at position %d after a history of %d tokens", p.startPos, len(q.ids))
 	}
 	w, what := H, "the hidden width"
-	if r.part.lo > 0 {
+	if r.qwen4StreamsIn() {
 		w, what = q.p.hc*H, "the four streams"
 	}
 	var streams []float32
-	if r.part.lo > 0 {
+	if r.qwen4StreamsIn() {
 		streams = make([]float32, 0, p.M*w)
 	}
 	if e := p.qwen4RopeBlocks(); e != nil {
@@ -498,7 +498,7 @@ func (p *prefillPass) stepQwen4(l int, Ly *cudaLayer, g *prefillLayerGeom) error
 	}
 	pend := qwen4PendNone
 	switch {
-	case l == 0 && r.part.lo == 0:
+	case l == 0 && !r.qwen4StreamsIn():
 		pend = qwen4PendRep
 	case b.injPending:
 		pend = qwen4PendInject

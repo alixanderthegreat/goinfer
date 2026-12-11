@@ -48,7 +48,7 @@ func (r *cudaResident) qwen4Steps(Ly *cudaLayer, l int) []qwen4Step {
 	var steps []qwen4Step
 	if l == 0 {
 		steps = append(steps, live("history", func(pos, _ int) error { return r.qwen4History(pos) }))
-		if r.part.lo == 0 {
+		if !r.qwen4StreamsIn() {
 			steps = append(steps, static("replicate", r.qwen4Replicate))
 		}
 	}
@@ -238,7 +238,7 @@ func (r *cudaResident) qwen4Replay(pos, ropePos int, head bool) error {
 // layer 0, the four streams and the id on a later one (rowPut).
 func (r *cudaResident) qwen4SelfTestRow() []float32 {
 	n := r.hidden + 1
-	if r.part.lo > 0 {
+	if r.qwen4StreamsIn() {
 		n = r.q4.handoffFloats(r.hidden)
 	}
 	row := make([]float32, n)

@@ -144,6 +144,7 @@ type qwen4Resident struct {
 	maxBlocks, maxSplits, entCap           int
 	sms                                    int
 
+	mtp   bool  // an MTP head's block (cudaQwen4MTP): its first layer takes the streams the step projects (qwen4StreamsIn)
 	tok   int   // the token whose row was uploaded last
 	ids   []int // the sequence's token ids by position, for the n-gram hashes
 	ngram qwen4NgramState
@@ -194,8 +195,6 @@ func buildQwen4Params(s *buildState) (*qwen4Params, error) {
 		return nil, fmt.Errorf("cuda qwen4: no Gated DeltaNet geometry")
 	case !isMoE || mo.NumExperts <= 0 || mo.TopK <= 0:
 		return nil, fmt.Errorf("cuda qwen4: the model has no MoE geometry")
-	case s.headOf != nil:
-		return nil, fmt.Errorf("cuda qwen4: an MTP head is not built")
 	case m.ActQuantGroup() == 32:
 		return nil, fmt.Errorf("cuda qwen4: per-32 activations are not built")
 	case m.Quant() == "bf16":
@@ -774,6 +773,10 @@ func (r *cudaResident) qwen4History(pos int) error {
 	q.ids = append(q.ids[:pos], q.tok)
 	return nil
 }
+
+// qwen4StreamsIn reports whether this build's first layer takes the four streams rather than an embedding row: a later layer-split
+// range, which takes the range before's (uploadStreams), or an MTP head's block, whose step projects them (cudaQwen4MTP).
+func (r *cudaResident) qwen4StreamsIn() bool { return r.part.lo > 0 || r.q4.mtp }
 
 // qwen4Replicate fills the four streams from the embedding row in r.x: the model's first layer, on the range that holds it.
 func (r *cudaResident) qwen4Replicate() error {
