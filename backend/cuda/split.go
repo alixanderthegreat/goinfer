@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -733,6 +734,7 @@ func (r *cudaResident) verifyResiduals(rows [][]float32, startPos int) ([][]floa
 	}
 	r.dnSpecOn = true
 	defer func() { r.dnSpecOn = false }()
+	a.pos[a.bank^1] = startPos // where this verify's rows sit, for their fold (a Qwen4-MoE ring and indexer tail)
 	out, err := r.ResidualAll(context.Background(), rows, startPos)
 	a.bank, a.avail, a.pend = a.bank^1, 0, 0
 	if err == nil {
@@ -753,6 +755,9 @@ func (s *splitResident) recurrent() bool {
 
 // VerifyLastNArgmax verifies drafted rows through every range and returns each row's argmax from the last.
 func (s *splitResident) VerifyLastNArgmax(embeddings [][]float32, startPos int) ([]int, error) {
+	if i := s.specUncovered(); i >= 0 {
+		return nil, fmt.Errorf("layer split: range %d holds Qwen4-MoE state and no DeltaNet layer, so no verify arena", i)
+	}
 	rows := embeddings
 	for i, p := range s.parts[:len(s.parts)-1] {
 		out, err := p.verifyResiduals(rows, startPos)
@@ -770,6 +775,9 @@ func (s *splitResident) VerifyLastNArgmax(embeddings [][]float32, startPos int) 
 
 // VerifyLastNLogits is VerifyLastNArgmax returning every row's logits from the last range (specdecode.LogitsVerifier).
 func (s *splitResident) VerifyLastNLogits(embeddings [][]float32, startPos int) ([][]float32, error) {
+	if i := s.specUncovered(); i >= 0 {
+		return nil, fmt.Errorf("layer split: range %d holds Qwen4-MoE state and no DeltaNet layer, so no verify arena", i)
+	}
 	rows := embeddings
 	for i, p := range s.parts[:len(s.parts)-1] {
 		out, err := p.verifyResiduals(rows, startPos)
@@ -836,8 +844,23 @@ func (s *splitResident) residualsBeforeLast(rows [][]float32, startPos int) ([][
 	return rows, nil
 }
 
-// RecurrentSpecAvailable: every recurrent range has the fold path (one without recurrent state needs none).
-func (r splitRuntimeSub) RecurrentSpecAvailable() bool { return r.s.recurrent() }
+// RecurrentSpecAvailable: every recurrent range has the fold path (one without recurrent state needs none), and no range holds
+// Qwen4-MoE state outside it (specUncovered).
+func (r splitRuntimeSub) RecurrentSpecAvailable() bool {
+	return r.s.recurrent() && r.s.specUncovered() < 0
+}
+
+// specUncovered is the first range a verify would write state into, or -1. A Qwen4-MoE range keeps its n-gram conv ring and
+// indexer tail in the arena (allocRecurrentSpec), which only a range with a DeltaNet layer gets: one of attention layers alone would
+// take every drafted row into them. (Such a range still loads the DeltaNet parameters, so dnet is no test.)
+func (s *splitResident) specUncovered() int {
+	for i, p := range s.parts {
+		if p.q4 != nil && !slices.ContainsFunc(p.layers, func(Ly cudaLayer) bool { return Ly.isDeltaNet() }) {
+			return i
+		}
+	}
+	return -1
+}
 
 // PrepareRecurrentSpec allocates every recurrent range's arena for verifies of up to rows rows.
 func (r splitRuntimeSub) PrepareRecurrentSpec(rows int) error {

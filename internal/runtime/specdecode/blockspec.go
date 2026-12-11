@@ -38,6 +38,9 @@ func RecurrentArenaBytes(a *darch.Architecture, rows int) int64 {
 		return 0
 	}
 	nDN := 0
+	if a.Qwen4 != nil {
+		return qwen4ArenaBytes(a, rows)
+	}
 	for l := range a.NumLayers {
 		for _, o := range a.LayerOps(l, false) {
 			switch {
@@ -55,6 +58,33 @@ func RecurrentArenaBytes(a *darch.Architecture, rows int) int64 {
 	keyDim, valueDim := g.NumKeyHeads*g.KeyHeadDim, g.NumValueHeads*g.ValueHeadDim
 	convDim := 2*keyDim + valueDim
 	floats := 2*int64(nDN)*int64(rows)*int64(2*convDim+2*keyDim+2*g.NumValueHeads) + int64(rows)*int64(valueDim)
+	const align = 2 << 20
+	return (floats*4 + align - 1) / align * align
+}
+
+// qwen4ArenaBytes is RecurrentArenaBytes for a Qwen4-MoE model, whose layers are one recurrent operation each: the DeltaNet layers'
+// rows as on Qwen3.5, and per bank each n-gram block's normed rows (streams·hidden) and each QSA layer's indexer keys (indexer head
+// dim), the arena the CUDA resident allocates (backend/cuda recurrent_spec.go).
+func qwen4ArenaBytes(a *darch.Architecture, rows int) int64 {
+	g, q := a.Qwen35, a.Qwen4
+	nDN, nPLE := 0, 0
+	for l := range a.NumLayers {
+		if a.IsLinearLayer(l) {
+			nDN++
+		}
+		if q.PLEIndexOf(l) >= 0 {
+			nPLE++
+		}
+	}
+	if nDN == 0 {
+		return 0
+	}
+	nQSA := a.NumLayers - nDN
+	keyDim, valueDim := g.NumKeyHeads*g.KeyHeadDim, g.NumValueHeads*g.ValueHeadDim
+	convDim := 2*keyDim + valueDim
+	r := int64(rows)
+	floats := 2*int64(nDN)*r*int64(2*convDim+2*keyDim+2*g.NumValueHeads) + r*int64(valueDim) +
+		2*int64(nPLE)*r*int64(q.HCCount*a.HiddenDim) + 2*int64(nQSA)*r*int64(q.IndexerHeadDim)
 	const align = 2 << 20
 	return (floats*4 + align - 1) / align * align
 }

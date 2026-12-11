@@ -819,6 +819,8 @@ var qwen4SplitDiffers = func() map[string]string {
 	} {
 		m[k] = "not wired through the split; unexamined (#146)"
 	}
+	m["Runtime.RecurrentSpecAvailable"] = "a range of attention layers alone has no verify arena for its indexer tail, so the split offers no " +
+		"verify while its last range, which has one, does (splitResident.specUncovered)"
 	return m
 }()
 

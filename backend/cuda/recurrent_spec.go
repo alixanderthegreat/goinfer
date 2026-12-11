@@ -32,7 +32,8 @@ type dnSpecArena struct {
 	ple [2]map[int]Buffer
 	// tail holds, on a Qwen4-MoE load, each QSA layer's indexer raw keys per bank (layer index → [rows × idxHD]): what the layer's tail
 	// takes for a kept row (qwen4FoldTail).
-	tail  [2]map[int]Buffer
+	tail [2]map[int]Buffer
+	// pos is where each bank's verify started: the position of its row 0, which a Qwen4-MoE fold writes from.
 	pos   [2]int
 	bank  int
 	avail int
@@ -240,6 +241,7 @@ func (r *cudaResident) verifyKept(embeddings [][]float32, startPos int, pass fun
 	}
 	r.dnSpecOn = r.dnSpecPlantForTest != dnSpecPlantVerifyWritesState
 	defer func() { r.dnSpecOn = false }()
+	a.pos[a.bank^1] = startPos // where this verify's rows sit, for their fold (a Qwen4-MoE ring and indexer tail)
 	err := pass()
 	a.bank, a.avail, a.pend = a.bank^1, 0, 0
 	if err == nil {
