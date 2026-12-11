@@ -1934,6 +1934,7 @@
       "internal/runtime/mem/probe",
       "internal/runtime/modelload",
       "internal/runtime/program",
+      "internal/runtime/qwen4",
       "internal/runtime/sampling",
       "internal/testassets",
       "internal/testgate",

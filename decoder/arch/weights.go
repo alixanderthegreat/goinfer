@@ -223,6 +223,32 @@ func (w *Weights) MTPModel() *Weights {
 	return &one
 }
 
+// Qwen4MTPModel is a Qwen4-MoE MTP head's block as a model of its own: one full-attention layer (Qwen4MTPWeights' Layer and
+// Block), the head's own mixer as its final mixer, no n-gram layer, and the target's embedding and LM head shared. Its first layer
+// takes the hc streams an MTP step projects, not a replicated embedding. It returns nil when w carries no Qwen4 MTP head.
+func (w *Weights) Qwen4MTPModel() *Weights {
+	m := w.Arch.Qwen4MTP
+	if m == nil {
+		return nil
+	}
+	a := *w.Arch
+	a.NumLayers = 1
+	a.LayerIsLinear = func(int) bool { return false }
+	q4 := *a.Qwen4
+	q4.PLELayerIDs = nil
+	a.Qwen4 = &q4
+	a.Qwen4Head = &archparts.Qwen4HeadWeights{FinalMixer: m.HeadMixer, Layers: []*archparts.Qwen4LayerWeights{&m.Block}}
+	a.Qwen4MTP = nil
+
+	one := *w
+	one.Arch = &a
+	one.Cfg.NumLayers = 1
+	one.Cfg.LayerTypes = []string{"full_attention"}
+	one.Layers = []LayerWeights{m.Layer}
+	one.MTP = nil
+	return &one
+}
+
 // MatmulWeights returns every quantizable matrix in the bundle (the projections,
 // the embedding, and the untied head if present); norms stay f32.
 func (w *Weights) MatmulWeights() []*linalg.WeightMat {

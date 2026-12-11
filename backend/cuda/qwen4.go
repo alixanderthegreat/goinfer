@@ -38,6 +38,7 @@ type qwen4Params struct {
 	eps                   float64
 	invFreq               []float64 // the rotation's inverse frequencies, for the indexer's double-precision rotation
 	final                 hostQwen4HC
+	mtp                   bool // an MTP head's block (cudaQwen4MTP): its first layer takes the streams the step projects (qwen4StreamsIn)
 }
 
 // hostQwen4HC is one hyper-connection mixer's planned weights: the per-stream norm [hc*H], the low-rank down [lowrank, hc*H] and up
@@ -194,8 +195,6 @@ func buildQwen4Params(s *buildState) (*qwen4Params, error) {
 		return nil, fmt.Errorf("cuda qwen4: no Gated DeltaNet geometry")
 	case !isMoE || mo.NumExperts <= 0 || mo.TopK <= 0:
 		return nil, fmt.Errorf("cuda qwen4: the model has no MoE geometry")
-	case s.headOf != nil:
-		return nil, fmt.Errorf("cuda qwen4: an MTP head is not built")
 	case m.ActQuantGroup() == 32:
 		return nil, fmt.Errorf("cuda qwen4: per-32 activations are not built")
 	case m.Quant() == "bf16":
@@ -249,7 +248,7 @@ func buildQwen4Params(s *buildState) (*qwen4Params, error) {
 		ngram: q4.NgramSize, perNgram: q4.HeadsPerNgram,
 		pleEmbed: q4.PLEEmbedDim, pleK: q4.PLEConvKernelSize,
 		eos: q4.EOSTokenID, sigmoidGate: q4.OutputGateSigmoid,
-		eps: float64(bv.NormEps()), invFreq: inv, final: final,
+		eps: float64(bv.NormEps()), invFreq: inv, final: final, mtp: s.headOf != nil,
 	}, nil
 }
 
@@ -774,6 +773,10 @@ func (r *cudaResident) qwen4History(pos int) error {
 	q.ids = append(q.ids[:pos], q.tok)
 	return nil
 }
+
+// qwen4StreamsIn reports whether this build's first layer takes the four streams rather than an embedding row: a later layer-split
+// range, which takes the range before's (uploadStreams), or an MTP head's block, whose step projects them (cudaQwen4MTP).
+func (r *cudaResident) qwen4StreamsIn() bool { return r.part.lo > 0 || r.q4.p.mtp }
 
 // qwen4Replicate fills the four streams from the embedding row in r.x: the model's first layer, on the range that holds it.
 func (r *cudaResident) qwen4Replicate() error {

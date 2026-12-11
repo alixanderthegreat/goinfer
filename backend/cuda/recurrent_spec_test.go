@@ -3,7 +3,9 @@
 package cuda
 
 import (
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -13,9 +15,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/townsendmerino/aikit/v2/linalg"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
 	dresident "github.com/townsendmerino/goinfer/decoder/resident"
+	"github.com/townsendmerino/goinfer/internal/runtime/qwen4"
 	"github.com/townsendmerino/goinfer/internal/testgate"
 )
 
@@ -1321,5 +1325,99 @@ func TestQwen4Capture_streamsMatchDecode(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestQwen4MTP_matchesCPU holds the Qwen4-MoE MTP head on the device (cudaQwen4MTP) to the CPU head (qwen4.RunMTP) on the MTP micro
+// fixture at int4, both fed the CPU trunk's residuals: token k at position k with the residual at k-1, over the micro golden's 48
+// ids. Each step's draft must match the CPU's, and its hc-wide residual (the next chained step's input) must track it.
+func TestQwen4MTP_matchesCPU(t *testing.T) {
+	src := "../../decoder/testdata/qwen4_moe-mtp-tiny"
+	if _, err := os.Stat(src + "/model.safetensors"); err != nil {
+		t.Skipf("no MTP fixture at %s: %v", src, err)
+	}
+	dir := t.TempDir()
+	if err := qwen4RelayoutMicroCUDA(src, dir); err != nil {
+		t.Fatal(err)
+	}
+	load := func(backend string) *decoder.Model {
+		m, err := decoder.Load(dir, decoder.Options{Backend: backend, Quant: "int4", ResidentContext: 512,
+			Knobs: &decoder.Knobs{"GOINFER_MTP": "1", "GOINFER_CUDA_FAST_PREFILL": "0"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { m.Close() })
+		return m
+	}
+	gm, cm := load("cuda"), load("cpu")
+	head, err := newCUDAQwen4MTP(gm.Weights(), mustResident(t, gm))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer head.Close()
+
+	var g struct {
+		InputIDs []int `json:"input_ids"`
+	}
+	f, err := os.Open(src + "/mtp_golden.json.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	zr, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewDecoder(zr).Decode(&g); err != nil {
+		t.Fatal(err)
+	}
+
+	w := cm.Weights()
+	H, hc := w.Arch.HiddenDim, w.Arch.Qwen4.HCCount
+	s := qwen4.NewState(w.Arch)
+	hs := make([][]float32, len(g.InputIDs))
+	row := make([]float32, H)
+	for k, id := range g.InputIDs {
+		if err := qwen4.RunToken(row, id, w, s); err != nil {
+			t.Fatal(err)
+		}
+		hs[k] = slices.Clone(s.FinalResidual())
+	}
+
+	ms := qwen4.NewMTPState(w.Arch)
+	hPrev, cOut, gOut := make([]float32, hc*H), make([]float32, hc*H), make([]float32, hc*H)
+	logits, emb := make([]float32, w.Arch.VocabSize), make([]float32, H)
+	var ws linalg.Workspace
+	agree, minCos := 0, 1.0
+	for k, id := range g.InputIDs {
+		clear(hPrev)
+		if k > 0 {
+			copy(hPrev, hs[k-1])
+		}
+		if err := qwen4.RunMTP(row, cOut, id, k, hPrev, w, ms); err != nil {
+			t.Fatal(err)
+		}
+		lm := &w.Embed
+		if w.LMHead.Rows() > 0 {
+			lm = &w.LMHead
+		}
+		lm.MatmulBTInto(&ws, row, logits, 1)
+		w.Embed.Row(id, emb)
+		got, err := head.step(id, emb, hPrev, k, true, gOut)
+		if err != nil {
+			t.Fatalf("step %d: %v", k, err)
+		}
+		if want := argmaxF32(logits); got == want {
+			agree++
+		} else {
+			t.Logf("step %d: device drafts %d, CPU %d: logits %.5f and %.5f", k, got, want, logits[got], logits[want])
+		}
+		minCos = min(minCos, cosine64(gOut, cOut))
+	}
+	t.Logf("%d steps: drafts agree with the CPU head on %d; residual cosine min %.5f", len(g.InputIDs), agree, minCos)
+	// The device quantizes the block's activations to int8 where the CPU does not, so a draft whose top two logits are close can
+	// flip; a wiring fault (a norm, a stream, the inject) scores far lower on both counts.
+	if agree < len(g.InputIDs)-2 || minCos < 0.99 {
+		t.Errorf("the device head drifts from the CPU head: %d of %d drafts agree, residual cosine min %.5f", agree, len(g.InputIDs), minCos)
 	}
 }
