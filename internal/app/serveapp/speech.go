@@ -159,7 +159,7 @@ func loadSpeech(spec modelSpec, cfg config) (*speechModel, error) {
 
 // attachWhisperDecoder attaches a Whisper decoder to backend's device when one is registered, returning a human-readable placement label.
 func attachWhisperDecoder(dec *whisper.Decoder, backend string, warn io.Writer) string {
-	ok, err := multimodal.UseWhisperDecoder(backend, dec)
+	ok, err := dec.UseDevice(backend)
 	if err != nil {
 		fmt.Fprintf(warn, "audio: the %s Whisper decoder declined (%v); the decoder runs on the CPU\n", backend, err)
 	}

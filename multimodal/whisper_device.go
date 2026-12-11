@@ -7,7 +7,6 @@ import (
 	"sync"
 
 	"github.com/townsendmerino/goinfer/internal/audio"
-	"github.com/townsendmerino/goinfer/internal/runtime/whisper"
 )
 
 // The Whisper-style audio encoder on a device. Whisper's transcriber and Voxtral's tower both run aikit's audio.WhisperEncoder, so one registration moves both: a
@@ -16,7 +15,6 @@ import (
 var (
 	whisperDevMu sync.Mutex
 	whisperDevs  = map[string]func(*audio.WhisperEncoder) (audio.WhisperDevice, error){}
-	whisperDecs  = map[string]func(*whisper.Decoder) (whisper.DecoderDevice, error){}
 )
 
 // RegisterWhisperDevice makes a device encoder available by name, from a backend module's init.
@@ -48,28 +46,4 @@ func UseWhisperDevice(name string, enc *audio.WhisperEncoder) (audio.WhisperDevi
 	}
 	enc.SetDevice(d)
 	return d, nil
-}
-
-// RegisterWhisperDecoder makes a device Whisper decoder available by name, from a backend module's init.
-func RegisterWhisperDecoder(name string, factory func(*whisper.Decoder) (whisper.DecoderDevice, error)) {
-	whisperDevMu.Lock()
-	defer whisperDevMu.Unlock()
-	whisperDecs[name] = factory
-}
-
-// UseWhisperDecoder builds the named device over a loaded decoder and sets it on dec, which closes it with itself. It reports false when the binary has no
-// decoder by that name; an error (the device declining: no memory, no kernel) also leaves dec on the CPU.
-func UseWhisperDecoder(name string, dec *whisper.Decoder) (bool, error) {
-	whisperDevMu.Lock()
-	f, ok := whisperDecs[name]
-	whisperDevMu.Unlock()
-	if !ok {
-		return false, nil
-	}
-	d, err := f(dec)
-	if err != nil {
-		return false, err
-	}
-	dec.SetDevice(d)
-	return true, nil
 }

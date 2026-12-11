@@ -48,7 +48,7 @@ func init() {
 		}
 		return t2, nil
 	})
-	multimodal.RegisterWhisperDecoder("cuda", func(dec *whisper.Decoder) (whisper.DecoderDevice, error) {
+	whisper.RegisterDevice("cuda", func(dec *whisper.Decoder) (whisper.DecoderDevice, error) {
 		return towers.NewWhisperDecoder(dec, towerPTX())
 	})
 	multimodal.RegisterGemma4Tower("cuda", func(enc *vision.Gemma4Encoder) (multimodal.Gemma4TowerAccelerator, error) {

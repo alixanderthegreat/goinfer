@@ -1,5 +1,7 @@
 package whisper
 
+import "sync"
+
 // DecoderDevice runs the decoder's layer stack and head on another device, from the weights the decoder exports. It holds one request's caches: Begin
 // starts the next request over them, so a decoder with a device steps one State at a time (a State that another has replaced returns an error).
 type DecoderDevice interface {
@@ -47,3 +49,32 @@ func (d *Decoder) Weights() DecoderWeights {
 // SetDevice moves every State started afterwards to dev (nil returns to the CPU). The decoder owns dev: Close closes it. A planted defect always runs on
 // the CPU: the defects are the CPU computation's.
 func (d *Decoder) SetDevice(dev DecoderDevice) { d.dev = dev }
+
+var (
+	devicesMu sync.Mutex
+	devices   = map[string]func(*Decoder) (DecoderDevice, error){}
+)
+
+// RegisterDevice makes a decoder device available by name, from a backend module's init.
+func RegisterDevice(name string, factory func(*Decoder) (DecoderDevice, error)) {
+	devicesMu.Lock()
+	defer devicesMu.Unlock()
+	devices[name] = factory
+}
+
+// UseDevice builds the named device over the loaded decoder and sets it. It reports false when the binary has no decoder device by that name; an error (the
+// device declining: no memory, no kernel) also leaves the decoder on the CPU.
+func (d *Decoder) UseDevice(name string) (bool, error) {
+	devicesMu.Lock()
+	f, ok := devices[name]
+	devicesMu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	dev, err := f(d)
+	if err != nil {
+		return false, err
+	}
+	d.SetDevice(dev)
+	return true, nil
+}
