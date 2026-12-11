@@ -137,3 +137,66 @@ func TestInt4Weighted_edges(t *testing.T) {
 }
 
 func abs32(x float32) float32 { return float32(math.Abs(float64(x))) }
+
+// int4Bytes streams rows x cols through h at int4 and returns the canonical codes and binary16 scales.
+func int4Bytes(t *testing.T, h *Hooks, rows, cols int, w []float32) ([]byte, []uint16) {
+	t.Helper()
+	wm, err := h.StreamQuantized(rows, cols, QuantInt4, func(r int, dst []float32) error {
+		copy(dst, w[r*cols:(r+1)*cols])
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, s, _, ok := wm.Int4F16()
+	if !ok {
+		t.Fatal("no canonical int4 bytes")
+	}
+	return q, s
+}
+
+// TestInt4Weighted_hooksCarryTheImportance: a Hooks named for a tensor the lookup knows streams the weighted bytes; a
+// name it does not know, a width it does not match, and the build's own Hooks (no tensor named: the logit tables)
+// stream the default bytes, exactly.
+func TestInt4Weighted_hooksCarryTheImportance(t *testing.T) {
+	rng := rand.New(rand.NewPCG(9, 10))
+	const rows, cols = 6, 128
+	w := testRow(rng, rows*cols, true)
+	imp := testImportance(rng, cols)
+	h := Hooks{Int4Importance: func(name string, c int) []float32 {
+		if name == "blk.0.attn_q.weight" && c == cols {
+			return imp
+		}
+		if name == "blk.0.wrong_width.weight" {
+			return imp[:cols-32]
+		}
+		return nil
+	}}
+	defQ, defS := int4Bytes(t, &Hooks{}, rows, cols, w)
+
+	// What the weighted quantizer gives, row by row.
+	g := cols / Int4GroupSize
+	wantQ, wantS := make([]byte, rows*cols/2), make([]uint16, rows*g)
+	sc := make([]float32, g)
+	for r := range rows {
+		QuantizeInt4RowWeighted(w[r*cols:(r+1)*cols], imp, cols, Int4GroupSize, wantQ[r*cols/2:(r+1)*cols/2], sc)
+		linalg.F32ToF16Slice(wantS[r*g:(r+1)*g], sc)
+	}
+	hn := h.withInt4Importance("blk.0.attn_q.weight", cols)
+	if q, s := int4Bytes(t, &hn, rows, cols, w); !bytes.Equal(q, wantQ) || !slices.Equal(s, wantS) {
+		t.Error("a known tensor did not stream the weighted bytes")
+	}
+	if bytes.Equal(wantQ, defQ) && slices.Equal(wantS, defS) {
+		t.Fatal("the weighted and default bytes are the same here, so this test shows nothing")
+	}
+	for name, hh := range map[string]Hooks{
+		"unknown name":     h.withInt4Importance("blk.0.ffn_down.weight", cols),
+		"wrong width":      h.withInt4Importance("blk.0.wrong_width.weight", cols),
+		"the build's own":  h,
+		"no lookup at all": (Hooks{}).withInt4Importance("blk.0.attn_q.weight", cols),
+	} {
+		if q, s := int4Bytes(t, &hh, rows, cols, w); !bytes.Equal(q, defQ) || !slices.Equal(s, defS) {
+			t.Errorf("%s: not the default bytes", name)
+		}
+	}
+}

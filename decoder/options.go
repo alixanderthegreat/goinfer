@@ -22,6 +22,11 @@ type Options struct {
 	// cannot be written (a read-only directory, a full disk) is refused, naming this field. A q4k .gguf takes its sidecar too,
 	// except under StreamWeights. A test binary loads directly, unless the test turns the default on.
 	DirectLoad bool
+	// Int4Imatrix names an importance matrix (llama.cpp's GGUF imatrix format) for an int4 load from a .gguf: each matrix the
+	// imatrix covers chooses its int4 group scales by importance-weighted error (wbuild.QuantizeInt4RowWeighted, #32) instead of
+	// max/7. MoE experts and the logit tables keep the default. It needs Quant "int4", a .gguf source and DirectLoad (a sidecar
+	// .giw's cache key does not carry the imatrix); anything else is refused. Empty: the default int4, byte for byte.
+	Int4Imatrix string
 	// KVPrecision selects the GPU residency KV cache precision: "" / "auto" (the default: f16 on CUDA for a family the f16 kernels cover and
 	// the gates cleared, otherwise what the backend always did: f32, or f16 on Metal), "f32" (bit-exact, on every backend), "f16" (lossy, twice
 	// the context) or "i8" (lossy, four times). Ignored off the residency path. See task-gpu-f16-kv.md / task-gpu-kv-i8.md and

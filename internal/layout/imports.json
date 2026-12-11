@@ -1353,6 +1353,7 @@
       "internal/runtime/giwcodec",
       "internal/runtime/giwkv",
       "internal/runtime/hybridattn",
+      "internal/runtime/imatrix",
       "internal/runtime/kvmgr",
       "internal/runtime/kvsnap",
       "internal/runtime/logs",

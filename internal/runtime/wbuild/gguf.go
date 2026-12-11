@@ -182,7 +182,8 @@ func BuildWeightsFromGGUF(cfg *config.Config, arch *darch.Architecture, g *embed
 		rowInto := func(r int, dst []float32) error { return ggufRowFiltered(&h, name, into, rowSrc(r), dst) }
 		// streamMat covers everything mat/permMat do not route to streamMatBatched (o_proj, down_proj, router, any other
 		// non-batched, non-embedding layer tensor), so skipRow4 applies here as in quantizeWMSkipRow4.
-		wm, err := h.StreamQuantizedLayer(out, in, mode, needCanonical, skipRow4, rowInto)
+		hn := h.withInt4Importance(name, in)
+		wm, err := hn.StreamQuantizedLayer(out, in, mode, needCanonical, skipRow4, rowInto)
 		if q4k && err == nil && sink == nil {
 			w.NoteKQuant(g, name, wm, in, rowSrc)
 		}
@@ -207,7 +208,8 @@ func BuildWeightsFromGGUF(cfg *config.Config, arch *darch.Architecture, g *embed
 			}
 			mode = QuantInt8I8
 		}
-		wm, err := h.StreamQuantizedBatchedProj(out, in, mode, needCanonical, skipRow4, func(r int, dst []float32) error {
+		hn := h.withInt4Importance(name, in)
+		wm, err := hn.StreamQuantizedBatchedProj(out, in, mode, needCanonical, skipRow4, func(r int, dst []float32) error {
 			return ggufRowFiltered(&h, name, into, rowSrc(r), dst)
 		})
 		if q4k && err == nil && sink == nil {
@@ -382,10 +384,11 @@ func BuildWeightsFromGGUF(cfg *config.Config, arch *darch.Architecture, g *embed
 		// isBatchedProjTensor naming convention (GGUF's own fused-tensor special case), so there is no needCanonical or
 		// repacked-only branch here.
 		var wm linalg.WeightMat
+		hn := h.withInt4Importance(name, in)
 		if skipRow4 {
-			wm, err = h.StreamQuantizedSkipRow4(rows, in, mode, rowInto)
+			wm, err = hn.StreamQuantizedSkipRow4(rows, in, mode, rowInto)
 		} else {
-			wm, err = h.StreamQuantized(rows, in, mode, rowInto)
+			wm, err = hn.StreamQuantized(rows, in, mode, rowInto)
 		}
 		if q4k && err == nil && sink == nil {
 			w.NoteKQuant(g, name, wm, in, rowSrc)

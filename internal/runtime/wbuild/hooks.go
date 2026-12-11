@@ -85,6 +85,29 @@ type Hooks struct {
 	SplitHalfBytes         *atomic.Int64
 	// LoadMTP keeps a checkpoint's NextN/MTP draft head (Weights.MTP) instead of skipping it. Direct loads only.
 	LoadMTP bool
+	// Int4Importance, when set, gives a weight's per-input-column importance (an imatrix's mean squared activation, cols
+	// long) by its GGUF tensor name, or nil for none. Int4 matrices streamed from a GGUF by name then choose their group
+	// scales by it (QuantizeInt4RowWeighted, #32); without it, or for a tensor it returns nil for, int4 is the default.
+	Int4Importance func(name string, cols int) []float32
+	// int4Imp is the importance of the tensor being streamed (withInt4Importance), nil outside one.
+	int4Imp []float32
+}
+
+// withInt4Importance is h for streaming the tensor name: its importance looked up once, for the int4 row loops.
+func (h Hooks) withInt4Importance(name string, cols int) Hooks {
+	h.int4Imp = nil
+	if h.Int4Importance != nil {
+		h.int4Imp = h.Int4Importance(name, cols)
+	}
+	return h
+}
+
+// int4ImportanceFor is the current tensor's importance if it is cols wide, else nil (the default quantizer).
+func (h *Hooks) int4ImportanceFor(cols int) []float32 {
+	if h == nil || len(h.int4Imp) != cols {
+		return nil
+	}
+	return h.int4Imp
 }
 
 // WithMTP is h with LoadMTP set to load.
