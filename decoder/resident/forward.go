@@ -136,7 +136,7 @@ type Caps struct {
 	// attention's floor); every loop that cuts a prompt into passes takes the larger of it and prefillTailMin.
 	TailMinRows int
 	// OfferMinRows is the fewest rows worth a batched prefill pass on this resident: a shorter suffix is decoded token by token. 0
-	// means the decoder's default (prefillOfferMin). A resident that reports fewer holds its short pass to decode's bits.
+	// means defaultOfferMinRows (BatchMinRows). A resident that reports fewer holds its short pass to decode's bits.
 	OfferMinRows int
 	// Quant is the precision the weights run at, when the decoder cannot infer it from the backend and the load quant (Metal runs
 	// some int8 models natively and re-quantizes others to int4); "" means residentQuantLabel applies.
@@ -146,4 +146,15 @@ type Caps struct {
 	// BatchGreedyDraw reports that StepBatch returns a Greedy draw row's argmax id (BatchDraw.Greedy) instead of its
 	// logits, so a greedy generation's batched token costs no logits readback.
 	BatchGreedyDraw bool
+}
+
+// defaultOfferMinRows is the fewest rows offered to the batched prefill of a resident that reports no minimum of its own.
+const defaultOfferMinRows = 8
+
+// BatchMinRows is the shortest suffix the decoder offers the resident's batched prefill.
+func (c Caps) BatchMinRows() int {
+	if c.OfferMinRows > 0 {
+		return c.OfferMinRows
+	}
+	return defaultOfferMinRows
 }

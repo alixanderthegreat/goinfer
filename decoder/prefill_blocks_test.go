@@ -152,7 +152,7 @@ func TestPrefillBlocks_cutsALongPromptIntoPasses(t *testing.T) {
 }
 
 // TestPrefillOfferMinRows: a reused prompt's short suffix takes the batched pass from the resident's own minimum, or from
-// prefillOfferMin when it reports none, and is decoded token by token below it. The logits are the same either way.
+// the default 8 when it reports none, and is decoded token by token below it. The logits are the same either way.
 func TestPrefillOfferMinRows(t *testing.T) {
 	const reused = 12
 	for _, c := range []struct {
