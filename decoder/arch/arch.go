@@ -196,6 +196,9 @@ type Architecture struct {
 	// hyper-connections, Gated DeltaNet + QSA block-sparse attention, SparseMoE, and optional PLE n-gram layers.
 	Qwen4     *archparts.Qwen4Params
 	Qwen4Head *archparts.Qwen4HeadWeights
+	// Qwen4MTP is a Qwen4-MoE checkpoint's MTP draft head, when the load asked for it (GOINFER_MTP) and the checkpoint carries
+	// one; nil otherwise. It is kept here rather than in Weights.MTP, whose readers expect the NextN head of the Qwen3.5 shape.
+	Qwen4MTP *Qwen4MTPWeights
 }
 
 // ApplyEmbedScaleNorm applies any embedding scale (EffectiveEmbedScale) and optional post-scale RMSNorm (EmbedNorm) to h.

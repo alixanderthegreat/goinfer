@@ -84,7 +84,8 @@ type Hooks struct {
 	SplitHalfRepacked      *atomic.Int64
 	SplitHalfSkipped       *atomic.Int64
 	SplitHalfBytes         *atomic.Int64
-	// LoadMTP keeps a checkpoint's NextN/MTP draft head (Weights.MTP) instead of skipping it. Direct loads only.
+	// LoadMTP keeps a checkpoint's NextN/MTP draft head (Weights.MTP; a Qwen4-MoE's in Architecture.Qwen4MTP) instead of
+	// skipping it. Direct loads only.
 	LoadMTP bool
 	// Q4KTiledOut records a q4k load's Q4_K DeltaNet out_proj blocks for the CUDA lane (GOINFER_CUDA_Q4K_NATIVE_SSM_OUT).
 	Q4KTiledOut bool

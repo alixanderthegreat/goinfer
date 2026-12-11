@@ -76,11 +76,43 @@ type layerState struct {
 func NewState(a *darch.Architecture) *State {
 	q4 := a.Qwen4
 	g := a.Qwen35
+	hcDim := q4.HCCount * a.HiddenDim
+	keyDim := g.KeyHeadDim * g.NumKeyHeads
+	convDim := 2*keyDim + g.ValueHeadDim*g.NumValueHeads
+	s := newScratch(a)
+	s.Layers = make([]layerState, a.NumLayers)
+	for l := range a.NumLayers {
+		ls := &s.Layers[l]
+		if a.IsLinearLayer(l) {
+			if g.ConvKernel > 1 {
+				ls.convBuf = make([]float32, (g.ConvKernel-1)*convDim)
+			}
+			ls.ssm = make([]float32, g.NumValueHeads*g.KeyHeadDim*g.ValueHeadDim)
+		} else {
+			ls.idxTail = make([]float32, q4.IndexerCompressRatio*q4.IndexerHeadDim)
+		}
+		if q4.PLEIndexOf(l) >= 0 {
+			ls.tokHist = make([]int, q4.NgramSize)
+			for i := range ls.tokHist {
+				ls.tokHist[i] = q4.EOSTokenID
+			}
+			histLen := (q4.PLEConvKernelSize - 1) * q4.NgramSize
+			if histLen > 0 {
+				ls.pleConvBuf = make([]float32, histLen*hcDim)
+			}
+		}
+	}
+	return s
+}
+
+// newScratch allocates a State's scratch buffers, with no layer state.
+func newScratch(a *darch.Architecture) *State {
+	q4 := a.Qwen4
+	g := a.Qwen35
 	hd := a.HiddenDim
 	hcDim := q4.HCCount * hd
 	s := &State{
 		eosTokenID: q4.EOSTokenID,
-		Layers:     make([]layerState, a.NumLayers),
 		hyper:      make([]float32, hcDim),
 		hcNorm:     make([]float32, hcDim),
 		hcDown:     make([]float32, q4.HCLowrank),
@@ -125,27 +157,6 @@ func NewState(a *darch.Architecture) *State {
 	s.qsaCtx = make([]float32, qDim)
 	s.qsaCos = make([]float32, max(a.HeadDim/2, 1))
 	s.qsaSin = make([]float32, max(a.HeadDim/2, 1))
-	for l := range a.NumLayers {
-		ls := &s.Layers[l]
-		if a.IsLinearLayer(l) {
-			if g.ConvKernel > 1 {
-				ls.convBuf = make([]float32, (g.ConvKernel-1)*convDim)
-			}
-			ls.ssm = make([]float32, g.NumValueHeads*g.KeyHeadDim*g.ValueHeadDim)
-		} else {
-			ls.idxTail = make([]float32, q4.IndexerCompressRatio*q4.IndexerHeadDim)
-		}
-		if q4.PLEIndexOf(l) >= 0 {
-			ls.tokHist = make([]int, q4.NgramSize)
-			for i := range ls.tokHist {
-				ls.tokHist[i] = q4.EOSTokenID
-			}
-			histLen := (q4.PLEConvKernelSize - 1) * q4.NgramSize
-			if histLen > 0 {
-				ls.pleConvBuf = make([]float32, histLen*hcDim)
-			}
-		}
-	}
 	return s
 }
 

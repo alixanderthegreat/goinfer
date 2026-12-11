@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
+	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 )
 
 // RopePos is a token's rope position as m-RoPE's (temporal, height, width) components; a text token's three are equal.
@@ -39,19 +40,7 @@ func RunLayer(l int, h []float32, id, pos int, rp RopePos, w *darch.Weights, s *
 			return err
 		}
 	}
-	// Attention / GDN sub-block with gated residual.
-	applyGatedResidual(&s.ws, s.mixed, s.hcInj, s.hyper, s.hcNorm, s.hcDown, s.hcUp, &ql.AttnHC, hcCount, hd, a.NormEps)
-	if a.IsLinearLayer(l) {
-		gdnForward(s, s.subOut, s.mixed, a, lw, ls)
-	} else {
-		qsaAttnForward(s, s.subOut, s.mixed, l, a, lw, ql.Indexer, ls, pos, rp)
-	}
-	injectResidual(s.hyper, s.subOut, s.hcInj, hcCount, hd)
-
-	// SparseMoE sub-block with gated residual.
-	applyGatedResidual(&s.ws, s.mixed, s.hcInj, s.hyper, s.hcNorm, s.hcDown, s.hcUp, &ql.MLPHC, hcCount, hd, a.NormEps)
-	moeForward(s, s.subOut, s.mixed, a, lw)
-	injectResidual(s.hyper, s.subOut, s.hcInj, hcCount, hd)
+	runBlock(l, pos, rp, a, ql, lw, ls, s)
 
 	if l == a.NumLayers-1 {
 		applyGatedResidual(&s.ws, h, nil, s.hyper, s.hcNorm, s.hcDown, s.hcUp, &head.FinalMixer, hcCount, hd, a.NormEps)
@@ -60,6 +49,23 @@ func RunLayer(l int, h []float32, id, pos int, rp RopePos, w *darch.Weights, s *
 		copy(h, s.hyper[:hd])
 	}
 	return nil
+}
+
+// runBlock runs decoder block l's two sub-blocks on s.hyper: the sequence mixer (GDN on a linear_attention layer, QSA
+// otherwise) and the SparseMoE, each behind its gated residual.
+func runBlock(l, pos int, rp RopePos, a *darch.Architecture, ql *archparts.Qwen4LayerWeights, lw *darch.LayerWeights, ls *layerState, s *State) {
+	hd, hcCount := a.HiddenDim, a.Qwen4.HCCount
+	applyGatedResidual(&s.ws, s.mixed, s.hcInj, s.hyper, s.hcNorm, s.hcDown, s.hcUp, &ql.AttnHC, hcCount, hd, a.NormEps)
+	if a.IsLinearLayer(l) {
+		gdnForward(s, s.subOut, s.mixed, a, lw, ls)
+	} else {
+		qsaAttnForward(s, s.subOut, s.mixed, l, a, lw, ql.Indexer, ls, pos, rp)
+	}
+	injectResidual(s.hyper, s.subOut, s.hcInj, hcCount, hd)
+
+	applyGatedResidual(&s.ws, s.mixed, s.hcInj, s.hyper, s.hcNorm, s.hcDown, s.hcUp, &ql.MLPHC, hcCount, hd, a.NormEps)
+	moeForward(s, s.subOut, s.mixed, a, lw)
+	injectResidual(s.hyper, s.subOut, s.hcInj, hcCount, hd)
 }
 
 // RunToken executes one full Qwen4-MoE forward pass for token id and writes the final

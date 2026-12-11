@@ -180,6 +180,23 @@ type MTPWeights struct {
 	ENorm, HNorm, HeadNorm []float32        // [HiddenDim] each
 }
 
+// Qwen4MTPWeights is a Qwen4-MoE MTP draft head (mtp.*): one QSA decoder block of the target's shape, with the target's
+// hyper-connection streams. A draft step takes a token's embedding e and the target's hc-wide residual h after its last layer
+// (before the final mixer), at the position before the token's:
+//
+//	stream s of the block's input = FCEmbed·(rms(e)·(1+ENorm)) + FCHidden·(rms(h_s)·(1+HNorm_s))
+//
+// then runs Block and Layer as a full-attention layer with its own K/V. Its hc-wide residual is the next chained step's h;
+// HeadMixer collapses it to the row the target's LM head reads. Every norm here is stored zero-centred, as the target's are.
+type Qwen4MTPWeights struct {
+	Layer             LayerWeights                        // the block's attention and MoE
+	Block             archparts.Qwen4LayerWeights         // its hyper-connections and QSA indexer
+	FCEmbed, FCHidden linalg.WeightMat                    // [HiddenDim, HiddenDim] each
+	ENorm             []float32                           // [HiddenDim]
+	HNorm             []float32                           // [HCCount*HiddenDim], one weight row per stream
+	HeadMixer         archparts.Qwen4GatedResidualWeights // the head's own final mixer (no inject)
+}
+
 // MTPModel is the MTP block as a model of its own: one full-attention layer, the target's embedding and LM head shared, and
 // HeadNorm as its final norm (in the architecture's convention, so stored-1 under RMSAddOne). A forward over it from the
 // eh_proj output (MTPWeights) is the draft step after the projection. It returns nil when w carries no MTP head.
