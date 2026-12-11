@@ -1223,7 +1223,7 @@ segment, as Whisper does. Fields: `model` (optional when one speech model is ser
 `temperature`. With `temperature` absent or 0 the request runs OpenAI's decode policy: the temperature ladder 0 to 1.0, a window falling back when its compression ratio is over 2.4 or its average log-probability under -1.0, a silent
 window skipped, each window conditioned on the earlier text. Whisper also writes text for silence that those thresholds let through, so the server skips a window whose audio holds no sound (no 90 ms louder
 than both -60 dBFS and 35 dB under the clip's loud parts) and keeps no text timed after the clip's end; a `temperature` above 0 is one attempt at that temperature. `verbose_json` carries each segment's `seek`, `start`, `end`, `text`, `tokens`, `temperature`,
-`avg_logprob`, `compression_ratio` and `no_speech_prob`. Not supported, and refused by name: `prompt`, `stream`, word-level `timestamp_granularities[]`. Sampling above temperature 0 draws from a seeded stream of this server's, not transformers';
+`avg_logprob`, `compression_ratio` and `no_speech_prob`. `prompt` is text the clip follows, its last 223 tokens at most for a released checkpoint: Whisper keeps its spellings and names. Not supported, and refused by name: `stream`, word-level `timestamp_granularities[]`. Sampling above temperature 0 draws from a seeded stream of this server's, not transformers';
 greedy decoding is what the checks compare. The request body is capped by `--max-body-bytes`, else 256 MiB; one transcription runs at a time per model.
 
 **Embeddings.** Point `--embed-model` at a [CodeRankEmbed](https://huggingface.co/nomic-ai/CodeRankEmbed)
