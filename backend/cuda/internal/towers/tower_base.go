@@ -30,6 +30,7 @@ type towerOps struct {
 
 	gemmHalf Pipeline // gemm_f16_tc80.cu's, when loadHalf found the device runs it: the projections whose weights are f16
 	attnHalf Pipeline // the same module's attention at head dim 64, taken once half is set
+	rowsHalf Pipeline // the same module's one-row projection over f16 weights, for the Whisper decoder
 	half     bool
 
 	zeroBias Buffer // zeros, as long as the widest bias-free projection: lets gemm run the register-blocked bias kernel at any M
@@ -224,7 +225,7 @@ func (t *towerOps) gemmBiasAdd(a, w, bias, resid, tmp Buffer, M, N, K int) {
 	t.addVec(resid, tmp, M*N)
 }
 
-// loadHalf binds the f16 tensor-core GEMM and attention and reports whether this device runs it (its PTX targets compute_80, which an older device's JIT refuses).
+// loadHalf binds the f16 module's kernels and reports whether this device runs it (its PTX targets compute_80, which an older device's JIT refuses).
 func (t *towerOps) loadHalf(ptx []byte) bool {
 	if len(ptx) == 0 {
 		return false
@@ -234,6 +235,9 @@ func (t *towerOps) loadHalf(ptx []byte) bool {
 		return false
 	}
 	if t.gemmHalf, err = t.dev.NewComputePipeline(lib, "gemm_f16f32_tc80"); err != nil {
+		return false
+	}
+	if t.rowsHalf, err = t.dev.NewComputePipeline(lib, "linear_f16_rows"); err != nil {
 		return false
 	}
 	t.attnHalf, err = t.dev.NewComputePipeline(lib, "attn_f16_hd64_tc80")

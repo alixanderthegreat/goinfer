@@ -14,7 +14,8 @@ import (
 )
 
 // The Whisper decoder on CUDA (whisper.DecoderDevice): the layer walk of whisper.State.Forward in float32 over the tower base, with the two one-row kernels of
-// whisper_decoder.cu. Nothing is quantized: it is held to the CPU decoder by its logits' cosine and by the tokens of a whole transcription, not by bits.
+// whisper_decoder.cu. When f16 holds every projection weight and the embedding exactly, and the device runs gemm_f16_tc80.cu, they are kept as f16: a step
+// computes the same bits from half the memory, and the cross keys and a long prompt run on the tensor cores. Nothing is quantized: it is held to the CPU decoder by its logits' cosine and by the tokens of a whole transcription, not by bits.
 
 // whisper_decoder.cu's shared-memory ceilings (WD_MAX_KEYS, WD_MAX_HD).
 const (
@@ -44,12 +45,25 @@ type WhisperDecoder struct {
 	// a step's registers, [MaxTarget] rows each, and one row of logits
 	x, h, qr, ctx, f, logits Buffer
 	nSrc                     int
+	half                     bool // the projections and the head are f16
 	mu                       sync.Mutex
 }
 
 // NewWhisperDecoder uploads the weights and allocates the caches.
 func NewWhisperDecoder(dec *whisper.Decoder, ptx PTX) (*WhisperDecoder, error) {
-	w := dec.Weights()
+	return whisperDecoderFrom(dec.Weights(), ptx)
+}
+
+func whisperDecHalfHolds(w whisper.DecoderWeights) bool {
+	for _, l := range w.Layers {
+		if !halfExact(l.QW, l.KW, l.VW, l.OW, l.CrossQW, l.CrossKW, l.CrossVW, l.CrossOW, l.FC1W, l.FC2W) {
+			return false
+		}
+	}
+	return halfExact(w.Embed)
+}
+
+func whisperDecoderFrom(w whisper.DecoderWeights, ptx PTX) (*WhisperDecoder, error) {
 	c := w.Cfg
 	if len(w.Layers) != c.Layers || len(w.Embed) != c.Vocab*c.D {
 		return nil, fmt.Errorf("cuda: Whisper decoder export: %d layers for %d, %d embedding values for %d x %d", len(w.Layers), c.Layers, len(w.Embed), c.Vocab, c.D)
@@ -82,8 +96,13 @@ func NewWhisperDecoder(dec *whisper.Decoder, ptx PTX) (*WhisperDecoder, error) {
 		}
 		D := c.D
 		buf := func(n int) Buffer { return gpu.NewBufferLenOfOn[float32](o.dev, mem.LineCompanion, n) }
+		t.half = whisperDecHalfHolds(w) && o.loadHalf(ptx.GemmF16TC80)
+		up := o.up
+		if t.half {
+			up = func(x []float32) Buffer { return gpu.NewBufferOfOn(o.dev, mem.LineCompanion, toHalf(x)) }
+		}
 		p := func(wt, b []float32, out, in int) gridProj {
-			return gridProj{w: o.up(wt), b: o.up(b), out: out, in: in}
+			return gridProj{w: up(wt), b: o.up(b), out: out, in: in, half: t.half}
 		}
 		for _, l := range w.Layers {
 			t.layers = append(t.layers, whisperDecLayer{
@@ -94,7 +113,7 @@ func NewWhisperDecoder(dec *whisper.Decoder, ptx PTX) (*WhisperDecoder, error) {
 				selfK: buf(c.MaxTarget * D), selfV: buf(c.MaxTarget * D), crossK: buf(c.MaxSource * D), crossV: buf(c.MaxSource * D),
 			})
 		}
-		t.lnW, t.lnB, t.head = o.up(w.LNW), o.up(w.LNB), o.up(w.Embed)
+		t.lnW, t.lnB, t.head = o.up(w.LNW), o.up(w.LNB), up(w.Embed)
 		t.x, t.h, t.qr, t.ctx = buf(c.MaxTarget*D), buf(c.MaxTarget*D), buf(c.MaxTarget*D), buf(c.MaxTarget*D)
 		t.f, t.logits = buf(c.MaxTarget*c.FFN), buf(c.Vocab)
 		return nil
@@ -110,7 +129,11 @@ func (t *WhisperDecoder) rowsLinear(a Buffer, w, b, out Buffer, m, N, K int) {
 	if b.Len() > 0 {
 		bias = Arg(b)
 	}
-	t.g.ops.launch(t.linear, LaunchConfig{GridX: uint32((N + 7) / 8), GridY: uint32(m), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+	k := t.linear
+	if t.half {
+		k = t.g.ops.rowsHalf
+	}
+	t.g.ops.launch(k, LaunchConfig{GridX: uint32((N + 7) / 8), GridY: uint32(m), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
 		Arg(a), Arg(w), bias, Arg(out), i32(int32(N)), i32(int32(K)))
 }
 

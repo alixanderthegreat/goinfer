@@ -140,6 +140,22 @@ __global__ void __launch_bounds__(256) gemm_f16f32_tc80(const __half* __restrict
     }
 }
 
+// linear_f16_rows: whisper_decoder.cu's whisper_linear over f16 weights, for a decode step's one row: out[m, N] = a[m, K] · w[N, K]ᵀ + bias. The weights
+// widen to f32 exactly and the sums run in the same order, so its output is whisper_linear's to the bit; it reads half the memory, which is what a step waits for.
+__global__ void __launch_bounds__(256) linear_f16_rows(const float* __restrict__ a, const __half* __restrict__ w, const float* __restrict__ bias,
+                                                        float* __restrict__ out, int N, int K) {
+    const int lane = threadIdx.x & 31, j = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (j >= N) return;
+    const float* ar = a + (long)blockIdx.y * K;
+    const __half* wr = w + (long)j * K;
+    float s = 0.f;
+    #pragma unroll 4
+    for (int c = lane; c < K; c += 32) s = __fmaf_rn(ar[c], __half2float(wr[c]), s);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, o));
+    if (lane == 0) out[(long)blockIdx.y * N + j] = bias ? __fadd_rn(s, bias[j]) : s;
+}
+
 // attn_f16_hd64_tc80: the towers' bidirectional attention, softmax(scale * q k^T) v, at head dim 64 on the tensor cores. It is tower_base.cu's
 // tower_attn_hd64 (same buffers, same online softmax in base 2, same planted defects) with q, k, v and the probabilities rounded to f16 and both products
 // summed in f32. One block is one head by 64 queries; each of its four warps has 16 of them against a tile of 64 keys. A thread's scores lie in registers as
