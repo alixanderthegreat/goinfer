@@ -348,6 +348,12 @@ func plainGreedy(t *testing.T, mc *decoder.Model, r *cudaResident, prompt []int,
 // the turn is plain's, bit for bit.
 func scriptedLoopFailures(t *testing.T, mc *decoder.Model, r *cudaResident, maxNew int) []string {
 	t.Helper()
+	return scriptedLoopFailuresTaps(t, mc, r, maxNew, []int{0})
+}
+
+// scriptedLoopFailuresTaps is scriptedLoopFailures with the loop's capture taps (nil: none; the scripted drafter reads no hidden state).
+func scriptedLoopFailuresTaps(t *testing.T, mc *decoder.Model, r *cudaResident, maxNew int, taps []int) []string {
+	t.Helper()
 	_, _, _, _, _, _, vocab := mc.Dims()
 	var fails []string
 	for pi, prompt := range [][]int{idsFor(12, 7, vocab), idsFor(33, 8, vocab)} {
@@ -355,7 +361,7 @@ func scriptedLoopFailures(t *testing.T, mc *decoder.Model, r *cudaResident, maxN
 		plainState := dnSnapshot(t, r)
 		for _, w := range []int{2, 4, 8, 16} {
 			d := &scriptedDrafter{oracle: want, promptLen: len(prompt), vocab: vocab, width: w}
-			s, err := mc.NewBlockSpecForTest(d, scriptedWeights{}, []int{0})
+			s, err := mc.NewBlockSpecForTest(d, scriptedWeights{}, taps)
 			if err != nil {
 				t.Fatalf("NewBlockSpecForTest: %v", err)
 			}
@@ -857,6 +863,12 @@ var qwen4Fixtures = []struct {
 // loadQwen4Fixture loads a tiny Qwen4-MoE fixture on CUDA (exact kernels), or skips when it is absent.
 func loadQwen4Fixture(t *testing.T, name string, micro bool) (*decoder.Model, *cudaResident) {
 	t.Helper()
+	return loadQwen4FixtureDrafter(t, name, micro, false)
+}
+
+// loadQwen4FixtureDrafter is loadQwen4Fixture with the load's Drafter option, which reserves the verify arena's price.
+func loadQwen4FixtureDrafter(t *testing.T, name string, micro, drafter bool) (*decoder.Model, *cudaResident) {
+	t.Helper()
 	src := "../../decoder/testdata/" + name
 	if _, err := os.Stat(src + "/model.safetensors"); err != nil {
 		t.Skipf("no qwen4_moe fixture at %s: %v", src, err)
@@ -872,12 +884,37 @@ func loadQwen4Fixture(t *testing.T, name string, micro bool) (*decoder.Model, *c
 		t.Fatal(err)
 	}
 	knobs := decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"}
-	m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 512, Knobs: &knobs})
+	m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 512, Knobs: &knobs, Drafter: drafter})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { m.Close() })
 	return m, mustResident(t, m)
+}
+
+// TestQwen4RecurrentSpec_arenaPriced: the decoder prices a Qwen4-MoE verify arena (specdecode.RecurrentArenaBytes, reserved with a
+// drafter) at what the resident allocates for it, DeltaNet rows, n-gram ring rows and indexer keys, to the 2 MiB the price rounds to.
+// A price of 0 keeps verify off at the decoder (specRollbackSafeVia).
+func TestQwen4RecurrentSpec_arenaPriced(t *testing.T) {
+	requireCUDADevice(t)
+	for _, fx := range qwen4Fixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			plain, _ := loadQwen4FixtureDrafter(t, fx.name, fx.micro, false)
+			base := plain.ExtraResidentBytes()
+			mc, r := loadQwen4FixtureDrafter(t, fx.name, fx.micro, true)
+			priced := mc.ExtraResidentBytes() - base
+			if priced == 0 {
+				t.Fatal("no verify arena priced: verify stays off at the decoder")
+			}
+			if err := r.PrepareRecurrentSpec(decoder.RecurrentSpecMaxRows); err != nil {
+				t.Fatalf("PrepareRecurrentSpec: %v", err)
+			}
+			const align = 2 << 20
+			if want := (r.RecurrentSpecBytes() + align - 1) / align * align; priced != want {
+				t.Errorf("the reserve grew by %d with a drafter; the arena holds %d bytes, %d rounded", priced, r.RecurrentSpecBytes(), want)
+			}
+		})
+	}
 }
 
 // TestQwen4Verify_partialAcceptMatchesDecode: a Qwen4-MoE verify (VerifyLastNLogits) of w drafted rows, of which the loop keeps n
@@ -915,8 +952,132 @@ func TestQwen4Verify_partialAcceptMatchesDecode(t *testing.T) {
 	}
 }
 
+// qwen4Verifier is what the partial-accept cases drive: a whole load (*cudaResident) or a layer split (splitVerifier).
+type qwen4Verifier interface {
+	DropFold()
+	Reset()
+	Forward(embedding []float32, pos int) ([]float32, error)
+	VerifyLastNLogits(embeddings [][]float32, startPos int) ([][]float32, error)
+	FoldVerified(n int) error
+	FlushFold() error
+}
+
+// splitVerifier is a layer split as a qwen4Verifier: the passes from the split, the fold from its runtime subsystem.
+type splitVerifier struct{ s *splitResident }
+
+func (v splitVerifier) DropFold()                                       { splitRuntimeSub{s: v.s}.DropFold() }
+func (v splitVerifier) Reset()                                          { v.s.Reset() }
+func (v splitVerifier) Forward(e []float32, pos int) ([]float32, error) { return v.s.Forward(e, pos) }
+func (v splitVerifier) FoldVerified(n int) error                        { return splitRuntimeSub{s: v.s}.FoldVerified(n) }
+func (v splitVerifier) FlushFold() error                                { return splitRuntimeSub{s: v.s}.FlushFold() }
+func (v splitVerifier) VerifyLastNLogits(e [][]float32, pos int) ([][]float32, error) {
+	return v.s.VerifyLastNLogits(e, pos)
+}
+
+// TestQwen4SplitVerify_partialAcceptMatchesDecode is TestQwen4Verify_partialAcceptMatchesDecode through layer splits on one card:
+// every range keeps its own arena, and the kept rows fold in each. A split with a range of attention layers alone (no DeltaNet, so
+// no arena for its indexer tail) reports no recurrent verify and refuses one. The plants, set in every range, must still be caught.
+func TestQwen4SplitVerify_partialAcceptMatchesDecode(t *testing.T) {
+	requireCUDADevice(t)
+	for _, fx := range []struct {
+		name            string
+		micro           bool
+		splits, refused [][]int
+	}{
+		{"qwen4-moe-tiny", false, [][]int{{2, 2}, {1, 3}}, [][]int{{3, 1}}},
+		{"qwen4_moe-tiny", true, [][]int{{4, 4}, {6, 2}, {3, 3, 2}}, nil},
+	} {
+		t.Run(fx.name, func(t *testing.T) {
+			src := "../../decoder/testdata/" + fx.name
+			if _, err := os.Stat(src + "/model.safetensors"); err != nil {
+				t.Skipf("no qwen4_moe fixture at %s: %v", src, err)
+			}
+			dir := t.TempDir()
+			var err error
+			if fx.micro {
+				err = qwen4RelayoutMicroCUDA(src, dir)
+			} else {
+				err = os.CopyFS(dir, os.DirFS(src))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			host, err := decoder.Load(dir, decoder.Options{Backend: "cpu", Quant: "int4", Knobs: &decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer host.Close()
+			build := func(t *testing.T, counts []int) *splitResident {
+				sr := &splitResident{}
+				t.Cleanup(func() { _ = sr.Close() })
+				lo := 0
+				for i, c := range counts {
+					p := layerPart{lo: lo, hi: lo + c, dev: 0, head: i == len(counts)-1}
+					lo += c
+					s := &buildState{m: host, part: p}
+					r, err := s.build(false, nil)
+					_ = s.kq.Close()
+					if err != nil {
+						t.Fatalf("range %d-%d: %v", p.lo, p.hi-1, err)
+					}
+					sr.parts = append(sr.parts, r)
+				}
+				return sr
+			}
+			for _, counts := range fx.splits {
+				t.Run(fmt.Sprint(counts), func(t *testing.T) {
+					sr := build(t, counts)
+					sub := splitRuntimeSub{s: sr}
+					if !sub.RecurrentSpecAvailable() {
+						t.Fatal("the split reports no recurrent verify")
+					}
+					if err := sub.PrepareRecurrentSpec(decoder.RecurrentSpecMaxRows); err != nil {
+						t.Fatalf("PrepareRecurrentSpec: %v", err)
+					}
+					if fails := qwen4PartialAcceptFailures(t, host, splitVerifier{sr}); len(fails) > 0 {
+						for _, f := range fails {
+							t.Error(f)
+						}
+					}
+					for _, p := range []struct {
+						name  string
+						plant int
+					}{{"fold-skips-conv", dnSpecPlantFoldSkipsConv}, {"verify-writes-state", dnSpecPlantVerifyWritesState},
+						{"verify-writes-ring", dnSpecPlantVerifyWritesRing}, {"verify-writes-tail", dnSpecPlantVerifyWritesTail}} {
+						for _, r := range sr.parts {
+							r.dnSpecPlantForTest = p.plant
+						}
+						fails := qwen4PartialAcceptFailures(t, host, splitVerifier{sr})
+						for _, r := range sr.parts {
+							r.dnSpecPlantForTest = 0
+						}
+						if len(fails) == 0 {
+							t.Errorf("plant %s passed through the split", p.name)
+						}
+					}
+				})
+			}
+			for _, counts := range fx.refused {
+				t.Run(fmt.Sprint(counts)+"-refused", func(t *testing.T) {
+					sr := build(t, counts)
+					if (splitRuntimeSub{s: sr}).RecurrentSpecAvailable() {
+						t.Error("a split with an attention-only Qwen4 range reports a recurrent verify")
+					}
+					emb := [][]float32{host.EmbedResidentForTest(1), host.EmbedResidentForTest(2)}
+					if _, err := sr.VerifyLastNLogits(emb, 4); err == nil {
+						t.Error("VerifyLastNLogits ran on a split with an attention-only Qwen4 range")
+					}
+					if _, err := sr.VerifyLastNArgmax(emb, 4); err == nil {
+						t.Error("VerifyLastNArgmax ran on a split with an attention-only Qwen4 range")
+					}
+				})
+			}
+		})
+	}
+}
+
 // qwen4PartialAcceptFailures runs the partial-accept cases on one model and returns every failure.
-func qwen4PartialAcceptFailures(t *testing.T, m *decoder.Model, r *cudaResident) []string {
+func qwen4PartialAcceptFailures(t *testing.T, m *decoder.Model, r qwen4Verifier) []string {
 	t.Helper()
 	_, _, _, _, _, _, vocab := m.Dims()
 	const prompt, after = 21, 3
@@ -1026,4 +1187,37 @@ func firstDiffF32(a, b []float32) int {
 		}
 	}
 	return -1
+}
+
+// TestQwen4RecurrentSpec_scriptedLoop is G1b on the tiny Qwen4-MoE models: the decoder's block-speculation loop, with a drafter that
+// proposes greedy's own continuation and corrupts one draft a round on a schedule (every accepted count occurs), generates plain
+// greedy's tokens at widths 2 to 16. Each of the verify's plants must fail it. The loop runs without capture taps: what a Qwen4
+// drafter reads of the target's hidden state is the MTP head's (#160), and a Qwen4 pass declines a capture until then.
+func TestQwen4RecurrentSpec_scriptedLoop(t *testing.T) {
+	requireCUDADevice(t)
+	for _, fx := range qwen4Fixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			mc, r := loadQwen4Fixture(t, fx.name, fx.micro)
+			if err := r.PrepareRecurrentSpec(decoder.RecurrentSpecMaxRows); err != nil {
+				t.Fatalf("PrepareRecurrentSpec: %v", err)
+			}
+			const maxNew = 40
+			if fails := scriptedLoopFailuresTaps(t, mc, r, maxNew, nil); len(fails) > 0 {
+				t.Fatalf("%d failures; first: %s", len(fails), fails[0])
+			}
+			for _, p := range []struct {
+				name  string
+				plant int
+			}{{"fold-skips-conv", dnSpecPlantFoldSkipsConv}, {"verify-writes-state", dnSpecPlantVerifyWritesState},
+				{"verify-writes-ring", dnSpecPlantVerifyWritesRing}, {"verify-writes-tail", dnSpecPlantVerifyWritesTail}} {
+				var fails []string
+				withSpecPlant(r, p.plant, func() { fails = scriptedLoopFailuresTaps(t, mc, r, maxNew, nil) })
+				if len(fails) == 0 {
+					t.Errorf("plant %s passed: the loop test cannot see it", p.name)
+				} else {
+					t.Logf("plant %s caught [expected]: %d failures; first: %s", p.name, len(fails), fails[0])
+				}
+			}
+		})
+	}
 }

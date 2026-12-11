@@ -700,7 +700,6 @@ func (p *prefillPass) qwen4PLERows(l int, pw *qwen4PLE) error {
 			i32(hcH), i32(pp.pleK), i32(pp.ngram), i32(p.startPos), i32(M)); e != nil {
 			return e
 		}
-		a.pos[a.bank^1] = p.startPos
 		return r.copyF32(pleGNorm, a.ple[a.bank^1][l], M*hcH)
 	}
 	return r.launch(q.rows.pleConv, g1cfg(hcH, 256), Arg(pleGNorm), Arg(b.pleGated), Arg(pw.conv), Arg(pw.ring), Arg(b.hyper), i32(hcH),
