@@ -34,6 +34,7 @@ type PTX struct {
 	AttnFusedVit   []byte
 	AttnImgPrefill []byte
 	AudioEncoder   []byte
+	WhisperDecoder []byte
 	GeluQuant      []byte
 	GemvW8Batched  []byte
 	LayernormQuant []byte

@@ -134,6 +134,12 @@ var moeRowsPTX []byte
 //go:embed testdata/audio_encoder.ptx
 var audioEncoderPTX []byte
 
+// whisperDecoderPTX: whisper_linear and whisper_attn, the Whisper decoder's projections and attention at a decode step's one query row. See
+// cuda/whisper_decoder.cu.
+//
+//go:embed testdata/whisper_decoder.ptx
+var whisperDecoderPTX []byte
+
 // topkPTX: topk_compact / topk_finish / topk_z, the device-side bounded top-K the sampled-decode fast path reads instead of the full logits row.
 // Built at the ambient NVRTC (12.9.86). See cuda/topk.cu.
 //

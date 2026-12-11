@@ -9,6 +9,7 @@ import (
 
 	"github.com/townsendmerino/goinfer/internal/audio"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
+	"github.com/townsendmerino/goinfer/internal/runtime/whisper"
 	"github.com/townsendmerino/goinfer/multimodal"
 )
 
@@ -107,4 +108,16 @@ func AttachWhisperDevice(enc *audio.WhisperEncoder, backend string, warn io.Writ
 		return d, backend + " (" + p.Placement() + ")"
 	}
 	return d, backend
+}
+
+// AttachWhisperDecoder attaches a Whisper decoder to backend's device when one is registered, returning a human-readable placement label.
+func AttachWhisperDecoder(dec *whisper.Decoder, backend string, warn io.Writer) string {
+	ok, err := multimodal.UseWhisperDecoder(backend, dec)
+	if err != nil {
+		fmt.Fprintf(warn, "audio: the %s Whisper decoder declined (%v); the decoder runs on the CPU\n", backend, err)
+	}
+	if !ok {
+		return "CPU"
+	}
+	return backend
 }
