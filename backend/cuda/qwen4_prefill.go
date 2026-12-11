@@ -10,6 +10,7 @@ import (
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/launchgeom"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
+	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 	"github.com/townsendmerino/goinfer/internal/runtime/moecache"
 )
 
@@ -120,8 +121,8 @@ func (r *cudaResident) qwen4PassDecline(startPos, tail int, blocks [][2]int, mro
 		why = "a pass with no m-RoPE table after an image turn's rows"
 	case tail == tailResidualAll && (!r.part.split() || r.q4.final.norm != (Buffer{})):
 		why = "every row's hidden state outside a split range's handoff"
-	case tail != tailLastLogits && tail != tailKVOnly && tail != tailResidualAll:
-		why = "a tail other than the last row's logits"
+	case tail != tailLastLogits && tail != tailKVOnly && tail != tailResidualAll && tail != tailAllLogits && tail != tailAllArgmax:
+		why = "a tail other than the last row's logits or every row's"
 	case len(r.capBTaps) > 0 || len(r.hidCapTaps) > 0 || r.layerCap:
 		why = "a hidden-state capture"
 	}
@@ -1038,6 +1039,51 @@ func (p *prefillPass) qwen4TailLastRow() error {
 		return e
 	}
 	p.outs[M-1] = slices.Clone(r.logitsHost)
+	return r.launchErr
+}
+
+// qwen4TailAllRows ends a tailAllLogits or tailAllArgmax pass on a Qwen4-MoE model (PrefillLastN, PrefillLastNArgmax: a
+// speculative verify): each row's streams into the decode state and decode's own head, as qwen4TailLastRow does for the last, so every
+// row's logits are the bits a decode step at its position gives. The argmax form keeps the rows' logits on the device and takes one
+// argmax_rows over them; the logits form reads each row back. A verify is at most a few rows: one head a row reads the LM head M times,
+// which a batched final mixer and head may replace once a profile says it matters.
+func (p *prefillPass) qwen4TailAllRows(argmax bool) error {
+	r, M := p.r, p.M
+	q := r.q4
+	hcH := q.p.hc * p.hidden
+	if argmax {
+		defer r.onLine(mem.LineScratch)()
+		r.growLogitsB(M)
+	} else {
+		p.outs = make([][]float32, M)
+	}
+	for m := range M {
+		if e := r.copyF32(p.q4.hyper.At(m*hcH*4), q.hyper, hcH); e != nil {
+			return e
+		}
+		if e := r.familyHead(); e != nil {
+			return e
+		}
+		if argmax {
+			if e := r.copyF32(r.logits, r.logitsB.At(m*r.vocab*4), r.vocab); e != nil {
+				return e
+			}
+			continue
+		}
+		if e := r.stream.Sync(); e != nil {
+			return e
+		}
+		if e := gpu.ReadToHost(r.logits, r.logitsPinned); e != nil {
+			return e
+		}
+		p.outs[m] = slices.Clone(r.logitsHost)
+	}
+	if argmax {
+		p.ids = make([]int, M)
+		if e := r.argmaxRows(r.logitsB, r.logitsBIdx, M, p.ids); e != nil {
+			return e
+		}
+	}
 	return r.launchErr
 }
 
