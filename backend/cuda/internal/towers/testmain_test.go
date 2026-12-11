@@ -33,6 +33,7 @@ func testPTX() PTX {
 			AttnFusedVit:   must("attn_fused_vit.ptx"),
 			AttnImgPrefill: must("attn_img_prefill.ptx"),
 			AudioEncoder:   must("audio_encoder.ptx"),
+			WhisperDecoder: must("whisper_decoder.ptx"),
 			GeluQuant:      must("gelu_quant.ptx"),
 			GemvW8Batched:  must("gemv_w8a8_batched.ptx"),
 			LayernormQuant: must("layernorm_quant.ptx"),

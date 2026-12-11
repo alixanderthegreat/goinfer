@@ -1193,6 +1193,7 @@
       "internal/runtime/program",
       "internal/runtime/residency",
       "internal/runtime/sampling",
+      "internal/runtime/whisper",
       "internal/vision",
       "multimodal"
     ],
@@ -1220,6 +1221,7 @@
       "backend/cuda/internal/wpack",
       "internal/audio",
       "internal/runtime/mem",
+      "internal/runtime/whisper",
       "internal/vision"
     ],
     "backend/metal": [
