@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/townsendmerino/goinfer/internal/app/serveapp/towerfit"
 	"github.com/townsendmerino/goinfer/internal/audio"
 	"github.com/townsendmerino/goinfer/internal/runtime/whisper"
 	"github.com/townsendmerino/goinfer/multimodal"
@@ -152,10 +151,22 @@ func loadSpeech(spec modelSpec, cfg config) (*speechModel, error) {
 		}
 	}
 	_, encOn := attachWhisperDevice(tr.Enc, cfg.towerBackend(), os.Stderr)
-	decOn := towerfit.AttachWhisperDecoder(tr.Dec, cfg.towerBackend(), os.Stderr)
+	decOn := attachWhisperDecoder(tr.Dec, cfg.towerBackend(), os.Stderr)
 	fmt.Fprintf(os.Stderr, "loaded Whisper %q (%d mels, d_model %d, %d+%d layers, %d languages; float32, encoder on %s, decoder on %s; POST /v1/audio/transcriptions) in %s\n",
 		name, tr.Mels, tr.Dec.Cfg.D, tr.Enc.Cfg.Layers, tr.Dec.Cfg.Layers, len(tr.Gen.LangToID), encOn, decOn, time.Since(t0).Round(time.Millisecond))
 	return &speechModel{name: name, dir: spec.path, eng: tr}, nil
+}
+
+// attachWhisperDecoder attaches a Whisper decoder to backend's device when one is registered, returning a human-readable placement label.
+func attachWhisperDecoder(dec *whisper.Decoder, backend string, warn io.Writer) string {
+	ok, err := multimodal.UseWhisperDecoder(backend, dec)
+	if err != nil {
+		fmt.Fprintf(warn, "audio: the %s Whisper decoder declined (%v); the decoder runs on the CPU\n", backend, err)
+	}
+	if !ok {
+		return "CPU"
+	}
+	return backend
 }
 
 // speechByName is an exact lookup under the read lock.

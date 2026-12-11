@@ -1,6 +1,6 @@
 //go:build realckpt
 
-package whisper
+package whisper_test
 
 import (
 	"os"
@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/townsendmerino/goinfer/internal/audio"
+	"github.com/townsendmerino/goinfer/internal/runtime/whisper"
 	"github.com/townsendmerino/goinfer/multimodal"
 )
 
@@ -26,7 +27,7 @@ func TestDecoderSpeed_record(t *testing.T) {
 		home, _ := os.UserHomeDir()
 		dir = filepath.Join(home, "models", "whisper-small")
 	}
-	tr, err := LoadTranscriber(dir)
+	tr, err := whisper.LoadTranscriber(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +39,7 @@ func TestDecoderSpeed_record(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	feats, _, err := audio.WhisperFeatures(samples[:min(len(samples), MaxSamples)], tr.Mels)
+	feats, _, err := audio.WhisperFeatures(samples[:min(len(samples), whisper.MaxSamples)], tr.Mels)
 	if err != nil {
 		t.Fatal(err)
 	}
