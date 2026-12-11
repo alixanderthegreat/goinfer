@@ -27,6 +27,13 @@ type dnSpecArena struct {
 	rows  int
 	slots [2]map[int]dnPrefillBufs // bank → layer index → that layer's slices (mix, conv, qn, kn, headP)
 	core  Buffer                   // FlushFold's recurrence output, [rows × valueDim]: read by nothing
+	// ple holds, on a Qwen4-MoE load, each n-gram block's normed rows per bank (layer index → [rows × streams·H]): what the block's conv
+	// ring takes for a kept row (qwen4FoldRing). pos is the first position of the verify that wrote each bank.
+	ple [2]map[int]Buffer
+	// tail holds, on a Qwen4-MoE load, each QSA layer's indexer raw keys per bank (layer index → [rows × idxHD]): what the layer's tail
+	// takes for a kept row (qwen4FoldTail).
+	tail  [2]map[int]Buffer
+	pos   [2]int
 	bank  int
 	avail int
 	pend  int
@@ -35,6 +42,8 @@ type dnSpecArena struct {
 const (
 	dnSpecPlantFoldSkipsConv     = iota + 1 // the fold replays the scan but leaves the conv window where it was
 	dnSpecPlantVerifyWritesState            // the verify commits every row, and the fold does nothing
+	dnSpecPlantVerifyWritesRing             // a Qwen4-MoE verify writes every row into the n-gram conv ring, as prefill does
+	dnSpecPlantVerifyWritesTail             // a Qwen4-MoE verify writes the indexer tail as prefill does
 )
 
 // recurrentSpecFloats is the f32 count one bank keeps per row and DeltaNet layer: conv input and output (convDim each), normed q
@@ -74,12 +83,26 @@ func (r *cudaResident) allocRecurrentSpec(rows int) error {
 		return fmt.Errorf("a Mamba-2 layer: the fold path covers Gated DeltaNet only")
 	case r.ink != nil:
 		return fmt.Errorf("an Inkling 2 layer: the fold path covers Gated DeltaNet only")
-	case r.q4 != nil:
-		return fmt.Errorf("a Qwen4-MoE layer: the fold path covers Gated DeltaNet only")
 	case dp.hk > 128 || dp.hv > 128:
 		return fmt.Errorf("head dims %d/%d past the scan twins' 128", dp.hk, dp.hv)
 	case r.dnConvRowsSpec == (Pipeline{}) || r.dnRuleRowsSpec == (Pipeline{}) || r.dnRuleRows128Spec == (Pipeline{}):
 		return fmt.Errorf("the verify kernels did not load")
+	case r.q4 != nil && (r.q4.rows == nil || r.q4.rows.pleConvSpec == (Pipeline{})):
+		return fmt.Errorf("the Qwen4-MoE n-gram conv's verify kernel did not load")
+	}
+	var pleLayers, qsaLayers []int
+	pleFloats, tailFloats := 0, 0
+	if r.q4 != nil {
+		pleFloats, tailFloats = rows*r.q4.p.hc*r.hidden, rows*r.q4.p.idxHD
+		for l := range r.layers {
+			q := r.layers[l].q4
+			if q != nil && q.ple != nil {
+				pleLayers = append(pleLayers, l)
+			}
+			if q != nil && !q.linear {
+				qsaLayers = append(qsaLayers, l)
+			}
+		}
 	}
 	var dnLayers []int
 	for l := range r.layers {
@@ -88,7 +111,7 @@ func (r *cudaResident) allocRecurrentSpec(rows int) error {
 		}
 	}
 	per := rows * recurrentSpecFloats(dp)
-	total := 2*len(dnLayers)*per + rows*dp.valueDim
+	total := 2*len(dnLayers)*per + rows*dp.valueDim + 2*len(pleLayers)*pleFloats + 2*len(qsaLayers)*tailFloats
 	a := &dnSpecArena{rows: rows}
 	err := r.do(func() (err error) {
 		defer func() {
@@ -123,6 +146,19 @@ func (r *cudaResident) allocRecurrentSpec(rows int) error {
 		}
 	}
 	a.core = take(rows * dp.valueDim)
+	for bank := range a.ple {
+		a.ple[bank] = make(map[int]Buffer, len(pleLayers))
+		for _, l := range pleLayers {
+			// A Sub, not take's At: qwen4FoldRing addresses rows within the slot (At on an At-slice is from the allocation's base).
+			a.ple[bank][l] = a.buf.Sub(off*4, pleFloats*4, pleFloats)
+			off += pleFloats
+		}
+		a.tail[bank] = make(map[int]Buffer, len(qsaLayers))
+		for _, l := range qsaLayers {
+			a.tail[bank][l] = a.buf.Sub(off*4, tailFloats*4, tailFloats)
+			off += tailFloats
+		}
+	}
 	r.dnSpec = a
 	logs.Infof("cuda: speculative recurrent rows: %.1f MiB on the device (%d rows x %d DeltaNet layers)",
 		mib(a.bytes), rows, len(dnLayers))
@@ -250,6 +286,16 @@ func (r *cudaResident) FlushFold() error {
 		r.launchErr = nil
 		for l := range r.layers {
 			Ly := &r.layers[l]
+			if q := Ly.q4; q != nil && q.ple != nil {
+				if e := r.qwen4FoldRing(l, q.ple, a.bank, n); e != nil {
+					return e
+				}
+			}
+			if q := Ly.q4; q != nil && !q.linear {
+				if e := r.qwen4FoldTail(l, q, a.bank, n); e != nil {
+					return e
+				}
+			}
 			if !Ly.isDeltaNet() {
 				continue
 			}

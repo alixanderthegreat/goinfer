@@ -299,6 +299,31 @@ __global__ void q4_ple_conv_rows(const float* __restrict__ gnorm, const float* _
     }
 }
 
+// q4_ple_conv_rows_spec: q4_ple_conv_rows in a speculative verify (recurrent_spec.go, goinfer #158). It reads the ring for positions
+// before startPos and the pass's own earlier rows from gnorm (what q4_ple_conv_rows would have stored in the ring, the same bits), and
+// never writes the ring: the rows the loop keeps are written at the fold (qwen4FoldRing), so a rejected row cannot overwrite a position
+// the next pass reads.
+__global__ void q4_ple_conv_rows_spec(const float* __restrict__ gnorm, const float* __restrict__ gated, const float* __restrict__ convW,
+                                      const float* __restrict__ ring, float* __restrict__ hyper, int n, int K, int dil, int startPos, int M) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n) return;
+    const int histLen = (K - 1) * dil;
+    for (int m = 0; m < M; m++) {
+        const int pos = startPos + m;
+        const long o = (long)m * n + c;
+        float acc = __fmul_rn(convW[c * K + K - 1], gnorm[o]);
+        for (int k = 0; k < K - 1; k++) {
+            const int lag = (K - 1 - k) * dil;
+            if (pos >= lag) {
+                const int src = pos - lag;
+                const float h = src >= startPos ? gnorm[(long)(src - startPos) * n + c] : ring[(long)(src % histLen) * n + c];
+                acc = __fadd_rn(acc, __fmul_rn(convW[c * K + k], h));
+            }
+        }
+        hyper[o] = __fadd_rn(hyper[o], __fadd_rn(gated[o], q4r_silu(acc)));
+    }
+}
+
 // q4_gemm_f32_rows: grid (ceil(N/Q4G_TN), ceil(M/Q4G_TM)), Q4G_THREADS threads. dst[m*N + n] = Σ_k W[n*K + k] * a[m*K + k] for the
 // block's weight rows n and activation rows m, each summed as gemv_f32_f32 sums it at 256 threads.
 __global__ void __launch_bounds__(Q4G_THREADS) q4_gemm_f32_rows(const float* __restrict__ W, const float* __restrict__ a, int N, int K, int M,
