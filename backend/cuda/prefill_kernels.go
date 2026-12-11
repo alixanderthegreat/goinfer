@@ -51,17 +51,7 @@ func fastPrefillEnabled(v string) (attn, gemm bool) {
 // runs on. They are sized to M and reused; a wider block releases the old ones and reallocates.
 func (r *cudaResident) batchedHeadArgmax(xB, aqB, aScB, xFB Buffer, M int, out *[]int) error {
 	defer r.onLine(mem.LineScratch)()
-	if M > r.logitsBCap {
-		// Release before growing: abandoning the old buffer to the device ledger would strand each shorter prompt's M x vocab
-		// logits.
-		if r.logitsBCap > 0 {
-			r.dev.ReleaseBuf(r.logitsB)
-			r.dev.ReleaseBuf(r.logitsBIdx)
-		}
-		r.logitsB = r.af(M * r.vocab)
-		r.logitsBIdx = r.ai(M)
-		r.logitsBCap = M
-	}
+	r.growLogitsB(M)
 	// ONE head GEMV for all M rows: the weights are read once instead of M times.
 	if e := r.headGemv(xB, aqB, aScB, xFB, M); e != nil {
 		return e
@@ -74,6 +64,21 @@ func (r *cudaResident) batchedHeadArgmax(xB, aqB, aScB, xFB Buffer, M int, out *
 	}
 	*out = ids
 	return r.launchErr
+}
+
+// growLogitsB makes r.logitsB hold M rows of logits and r.logitsBIdx M ids, on the caller's memory line.
+func (r *cudaResident) growLogitsB(M int) {
+	if M > r.logitsBCap {
+		// Release before growing: abandoning the old buffer to the device ledger would strand each shorter prompt's M x vocab
+		// logits.
+		if r.logitsBCap > 0 {
+			r.dev.ReleaseBuf(r.logitsB)
+			r.dev.ReleaseBuf(r.logitsBIdx)
+		}
+		r.logitsB = r.af(M * r.vocab)
+		r.logitsBIdx = r.ai(M)
+		r.logitsBCap = M
+	}
 }
 
 // batchedHeadFull is prefillCore's batched head for tailAllLogits, where every row's FULL logits are needed

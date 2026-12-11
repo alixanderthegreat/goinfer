@@ -880,11 +880,17 @@ func (p *prefillPass) tailResidualAll() error {
 
 // tailAllArgmax ends a tailAllArgmax pass: the batched head's argmax of every row (batchedHeadArgmax).
 func (p *prefillPass) tailAllArgmax() error {
+	if p.r.q4 != nil {
+		return p.qwen4TailAllRows(true)
+	}
 	return p.r.batchedHeadArgmax(p.xB, p.aqB, p.aScB, p.xFB, p.M, &p.ids)
 }
 
 // tailAllLogits ends a tailAllLogits pass: the logits of every row whose logits are read.
 func (p *prefillPass) tailAllLogits() error {
+	if p.r.q4 != nil {
+		return p.qwen4TailAllRows(false)
+	}
 	r, M, rows, xB, aqB, aScB := p.r, p.M, p.rows, p.xB, p.aqB, p.aScB
 	// Every row whose logits are read needs the head (PrefillLastN, speculative verify, a step's rows; not a ragged step's
 	// prefill chunk but its final pass's last row, raggedChunk.headFrom): batch it, ONE norm+quant+GEMV over those rows,

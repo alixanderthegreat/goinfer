@@ -10,6 +10,7 @@ import (
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/launchgeom"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
+	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 	"github.com/townsendmerino/goinfer/internal/runtime/moecache"
 )
 
@@ -29,6 +30,8 @@ import (
 type qwen4RowKernels struct {
 	pre, groupNorm, mix, gnormSig, pleGate, pleConv, gemm, sgemm, sgemmWide, gather, route, fold Pipeline
 	scoresWide, attnMMA                                                                          Pipeline
+	// pleConvSpec is q4_ple_conv_rows' verify twin (zero when it did not load, which keeps the verify arena off this load).
+	pleConvSpec Pipeline
 	// grouped32 and grouped64 are gemm_w4a8_tc80's grouped tiles, every routed expert's rows in one launch (sm_80 and newer; zero
 	// elsewhere, where the routed experts keep the exact grouped kernels).
 	grouped32, grouped64 Pipeline
@@ -53,6 +56,9 @@ func (r *cudaResident) loadQwen4RowKernels(qmod Library) *qwen4RowKernels {
 		if *f.dst, err = r.dev.NewComputePipeline(mod, f.name); err != nil {
 			return nil
 		}
+	}
+	if p, e := r.dev.NewComputePipeline(mod, "q4_ple_conv_rows_spec"); e == nil {
+		k.pleConvSpec = p
 	}
 	if p, e := r.dev.NewComputePipeline(qmod, "qsa_idx_scores_wide"); e == nil {
 		k.scoresWide = p
@@ -120,8 +126,8 @@ func (r *cudaResident) qwen4PassDecline(startPos, tail int, blocks [][2]int, mro
 		why = "a pass with no m-RoPE table after an image turn's rows"
 	case tail == tailResidualAll && (!r.part.split() || r.q4.final.norm != (Buffer{})):
 		why = "every row's hidden state outside a split range's handoff"
-	case tail != tailLastLogits && tail != tailKVOnly && tail != tailResidualAll:
-		why = "a tail other than the last row's logits"
+	case tail != tailLastLogits && tail != tailKVOnly && tail != tailResidualAll && tail != tailAllLogits && tail != tailAllArgmax:
+		why = "a tail other than the last row's logits or every row's"
 	case len(r.capBTaps) > 0 || len(r.hidCapTaps) > 0 || r.layerCap:
 		why = "a hidden-state capture"
 	}
@@ -498,7 +504,7 @@ func (p *prefillPass) stepQwen4(l int, Ly *cudaLayer, g *prefillLayerGeom) error
 			if e := p.qwen4PreRows(pend, nil); e != nil {
 				return e
 			}
-			return p.qwen4PLERows(ql.ple)
+			return p.qwen4PLERows(l, ql.ple)
 		}); e != nil {
 			return e
 		}
@@ -509,7 +515,7 @@ func (p *prefillPass) stepQwen4(l int, Ly *cudaLayer, g *prefillLayerGeom) error
 	}
 	var e error
 	if ql.linear {
-		e = p.qwen4DeltaNetRows(Ly, timed)
+		e = p.qwen4DeltaNetRows(l, Ly, timed)
 	} else {
 		e = p.qwen4QSARows(l, Ly, g)
 	}
@@ -647,7 +653,7 @@ func (p *prefillPass) qwen4MixRows(hc *qwen4HC, pend qwen4Pend, dst Buffer) erro
 
 // qwen4PLERows is the n-gram block over the pass's rows (qwen4PLE): every row's table rows gathered on the host and uploaded once,
 // then the projections, norms and gate batched, and the dilated conv walking the rows in order.
-func (p *prefillPass) qwen4PLERows(pw *qwen4PLE) error {
+func (p *prefillPass) qwen4PLERows(l int, pw *qwen4PLE) error {
 	r, M, b := p.r, p.M, &p.q4
 	q := r.q4
 	pp, H := q.p, p.hidden
@@ -683,14 +689,60 @@ func (p *prefillPass) qwen4PLERows(pw *qwen4PLE) error {
 	if e := r.qwen4NormRows(b.pleGated, pw.normConv, pleGNorm, pp.hc, M); e != nil {
 		return e
 	}
+	if r.dnSpecOn && r.dnSpecPlantForTest != dnSpecPlantVerifyWritesRing {
+		// A speculative verify: the previous verify's kept rows into the ring first, then the twin, which reads the ring and this
+		// pass's rows and writes nothing; this pass's rows wait in the arena for FoldVerified.
+		a := r.dnSpec
+		if e := r.qwen4FoldRing(l, pw, a.bank, a.pend); e != nil {
+			return e
+		}
+		if e := r.launch(q.rows.pleConvSpec, g1cfg(hcH, 256), Arg(pleGNorm), Arg(b.pleGated), Arg(pw.conv), Arg(pw.ring), Arg(b.hyper),
+			i32(hcH), i32(pp.pleK), i32(pp.ngram), i32(p.startPos), i32(M)); e != nil {
+			return e
+		}
+		a.pos[a.bank^1] = p.startPos
+		return r.copyF32(pleGNorm, a.ple[a.bank^1][l], M*hcH)
+	}
 	return r.launch(q.rows.pleConv, g1cfg(hcH, 256), Arg(pleGNorm), Arg(b.pleGated), Arg(pw.conv), Arg(pw.ring), Arg(b.hyper), i32(hcH),
 		i32(pp.pleK), i32(pp.ngram), i32(p.startPos), i32(M))
 }
 
+// qwen4FoldTail writes the first n rows a verify kept in bank into QSA layer l's indexer tail at their positions (a.pos[bank] on), in
+// position order, so a later position of the same slot wins: what qsa_idx_tail would have stored for them.
+func (r *cudaResident) qwen4FoldTail(l int, ql *qwen4Layer, bank, n int) error {
+	a, pp := r.dnSpec, r.q4.p
+	for i := range n {
+		pos := a.pos[bank] + i
+		if e := r.copyF32(a.tail[bank][l].At(i*pp.idxHD*4), ql.tail.At((pos%pp.cr)*pp.idxHD*4), pp.idxHD); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+// qwen4FoldRing writes the first n rows a verify kept in bank into layer l's n-gram conv ring at their positions (a.pos[bank] on): what
+// q4_ple_conv_rows would have stored for them.
+func (r *cudaResident) qwen4FoldRing(l int, pw *qwen4PLE, bank, n int) error {
+	a, pp := r.dnSpec, r.q4.p
+	hist, hcH := (pp.pleK-1)*pp.ngram, pp.hc*r.hidden
+	if n == 0 || hist == 0 {
+		return nil
+	}
+	for i := range n {
+		pos := a.pos[bank] + i
+		if e := r.copyF32(a.ple[bank][l].At(i*hcH*4), pw.ring.At((pos%hist)*hcH*4), hcH); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
 // qwen4DeltaNetRows is qwen4DeltaNet over the pass's rows: the projections batched, the recurrence through deltaNetRecurRows, the
-// gated output norm and the output projection into sub.
-func (p *prefillPass) qwen4DeltaNetRows(Ly *cudaLayer, timed func(profCat, func() error) error) error {
-	r, M, b, dnB := p.r, p.M, &p.q4, p.dnB
+// gated output norm and the output projection into sub. In a speculative verify (recurrent_spec.go) layer l's row inputs go to the
+// arena's bank (specBufs) and the scan twins fold the previous verify's committed rows first (specPending), as stepDeltaNet does.
+func (p *prefillPass) qwen4DeltaNetRows(l int, Ly *cudaLayer, timed func(profCat, func() error) error) error {
+	r, M, b := p.r, p.M, &p.q4
+	dnB := r.specBufs(l, p.dnB)
 	dp := r.dnet
 	if e := timed(gemvCat, func() error {
 		if e := r.qwen4QuantRows(b.mixed, p.hidden, M, p.aqB, p.aScB); e != nil {
@@ -709,7 +761,8 @@ func (p *prefillPass) qwen4DeltaNetRows(Ly *cudaLayer, timed func(profCat, func(
 		return e
 	}
 	t := r.profTic()
-	if e := r.deltaNetRecurRows(Ly, M, dnB, dnPrefillBufs{}, 0); e != nil {
+	pend, pM := r.specPending(l)
+	if e := r.deltaNetRecurRows(Ly, M, dnB, pend, pM); e != nil {
 		return e
 	}
 	gn, sh := r.dnGNormRows, uint32(128*4)
@@ -763,7 +816,7 @@ func (p *prefillPass) qwen4QSARows(l int, Ly *cudaLayer, g *prefillLayerGeom) er
 	if e := p.qwen4Gemm(Ly.q4.idxQK, b.mixed, (pp.idxNH+1)*pp.idxHD, p.hidden, M, b.idxOut); e != nil {
 		return e
 	}
-	if e := p.qwen4IndexerRows(Ly); e != nil {
+	if e := p.qwen4IndexerRows(l, Ly); e != nil {
 		return e
 	}
 	if e := p.qwen4AttnRows(l, Ly); e != nil {
@@ -782,11 +835,21 @@ func (p *prefillPass) qwen4QSARows(l int, Ly *cudaLayer, g *prefillLayerGeom) er
 }
 
 // qwen4IndexerRows is qwen4Indexer over the pass's rows: every row's query, the blocks the pass completes compressed into the
-// layer's keys, the unfinished block's raw keys into its tail, each row's block scores and its selection.
-func (p *prefillPass) qwen4IndexerRows(Ly *cudaLayer) error {
+// layer's keys, the unfinished block's raw keys into its tail, each row's block scores and its selection. In a speculative verify the
+// tail is left as it was: the previous verify's kept rows go into it first (qwen4FoldTail), and this pass's raw keys go to the arena
+// for FoldVerified, since a rejected row's slot is one an accepted position of the same block still needs. A block the verify completes
+// with a rejected row leaves a key no selection reads: a row scores only the blocks before its own, and decode compresses the block
+// again when it completes it.
+func (p *prefillPass) qwen4IndexerRows(l int, Ly *cudaLayer) error {
 	r, M, b, s := p.r, p.M, &p.q4, p.startPos
 	q, ql := r.q4, Ly.q4
 	pp := q.p
+	spec := r.dnSpecOn && r.dnSpecPlantForTest != dnSpecPlantVerifyWritesTail
+	if spec {
+		if e := r.qwen4FoldTail(l, ql, r.dnSpec.bank, r.dnSpec.pend); e != nil {
+			return e
+		}
+	}
 	ldqk := (pp.idxNH + 1) * pp.idxHD
 	nBlk := (s + M) / pp.cr
 	ldS, W := max(nBlk, 1), launchgeom.QSASelWords(nBlk)
@@ -806,7 +869,14 @@ func (p *prefillPass) qwen4IndexerRows(Ly *cudaLayer) error {
 			return e
 		}
 	}
-	if row0 := max(bEnd*pp.cr-s, 0); row0 < M {
+	if spec {
+		// Every row's raw key into the arena, row m at row m (its "block" the arena's width, from position 0).
+		a := r.dnSpec
+		if e := r.launch(q.pIdxTail, LaunchConfig{GridX: uint32(M), GridY: 1, GridZ: 1, BlockX: uint32(pp.idxHD), BlockY: 1, BlockZ: 1},
+			Arg(b.idxOut), i32(ldqk), i32(pp.idxNH*pp.idxHD), i32(pp.idxHD), i32(a.rows), i32(0), i32(0), Arg(a.tail[a.bank^1][l])); e != nil {
+			return e
+		}
+	} else if row0 := max(bEnd*pp.cr-s, 0); row0 < M {
 		if e := r.launch(q.pIdxTail, LaunchConfig{GridX: uint32(M - row0), GridY: 1, GridZ: 1, BlockX: uint32(pp.idxHD), BlockY: 1, BlockZ: 1},
 			Arg(b.idxOut), i32(ldqk), i32(pp.idxNH*pp.idxHD), i32(pp.idxHD), i32(pp.cr), i32(s), i32(row0), Arg(ql.tail)); e != nil {
 			return e
@@ -1038,6 +1108,51 @@ func (p *prefillPass) qwen4TailLastRow() error {
 		return e
 	}
 	p.outs[M-1] = slices.Clone(r.logitsHost)
+	return r.launchErr
+}
+
+// qwen4TailAllRows ends a tailAllLogits or tailAllArgmax pass on a Qwen4-MoE model (PrefillLastN, PrefillLastNArgmax: a
+// speculative verify): each row's streams into the decode state and decode's own head, as qwen4TailLastRow does for the last, so every
+// row's logits are the bits a decode step at its position gives. The argmax form keeps the rows' logits on the device and takes one
+// argmax_rows over them; the logits form reads each row back. A verify is at most a few rows: one head a row reads the LM head M times,
+// which a batched final mixer and head may replace once a profile says it matters.
+func (p *prefillPass) qwen4TailAllRows(argmax bool) error {
+	r, M := p.r, p.M
+	q := r.q4
+	hcH := q.p.hc * p.hidden
+	if argmax {
+		defer r.onLine(mem.LineScratch)()
+		r.growLogitsB(M)
+	} else {
+		p.outs = make([][]float32, M)
+	}
+	for m := range M {
+		if e := r.copyF32(p.q4.hyper.At(m*hcH*4), q.hyper, hcH); e != nil {
+			return e
+		}
+		if e := r.familyHead(); e != nil {
+			return e
+		}
+		if argmax {
+			if e := r.copyF32(r.logits, r.logitsB.At(m*r.vocab*4), r.vocab); e != nil {
+				return e
+			}
+			continue
+		}
+		if e := r.stream.Sync(); e != nil {
+			return e
+		}
+		if e := gpu.ReadToHost(r.logits, r.logitsPinned); e != nil {
+			return e
+		}
+		p.outs[m] = slices.Clone(r.logitsHost)
+	}
+	if argmax {
+		p.ids = make([]int, M)
+		if e := r.argmaxRows(r.logitsB, r.logitsBIdx, M, p.ids); e != nil {
+			return e
+		}
+	}
 	return r.launchErr
 }
 
