@@ -48,7 +48,7 @@ func (d *mtpDrafter) KeepContext(ids []int) {
 			return
 		}
 	}
-	kv, err := d.h.r.SnapshotKV(0, end)
+	kv, err := d.r.SnapshotKV(0, end)
 	if err != nil {
 		return
 	}
@@ -75,7 +75,7 @@ func (d *mtpDrafter) RestoreContext(prompt []int, end int) bool {
 		if len(s.ids) != end || !slices.Equal(s.ids, prompt[:end]) {
 			continue
 		}
-		if d.h.r.RestoreKV(s.kv, 0, end) != nil {
+		if d.r.RestoreKV(s.kv, 0, end) != nil {
 			return false
 		}
 		d.ctxLen = end

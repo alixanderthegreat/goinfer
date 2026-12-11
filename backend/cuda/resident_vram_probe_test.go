@@ -1981,7 +1981,7 @@ func TestMTPContextSnapshot_restoresAfterAnotherFill(t *testing.T) {
 		t.Fatalf("prompts of %d and %d tokens are too short for a %d-row block", len(seqA), len(seqB), mtpCtxSnapRows)
 	}
 	step := func() (int, []float32) {
-		next := make([]float32, d.h.r.hidden)
+		next := make([]float32, d.r.hidden)
 		id, err := d.h.step(eng.EmbedN([]int{seqA[end]}), d.hiddenAt(end-1), end, next)
 		if err != nil {
 			t.Fatal(err)
