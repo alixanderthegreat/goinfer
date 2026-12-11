@@ -104,6 +104,11 @@ demo/chat/dist/
 # the CUDA QSA kernel tests run on a fresh checkout instead of skipping.
 !decoder/testdata/qwen4_moe-tiny/
 !decoder/testdata/qwen4_moe-tiny/model.safetensors
+# EXCEPTION: decoder/testdata/qwen4_moe-mtp-tiny (1.1 MB, bf16) is qwen4_moe-tiny with an MTP head, the checkpoint
+# scripts/qwen4/pin_mtp.py writes, with llama.cpp's output for it (mtp_golden.json.gz) beside it; committed so the MTP head's
+# parity test runs on a fresh checkout instead of skipping.
+!decoder/testdata/qwen4_moe-mtp-tiny/
+!decoder/testdata/qwen4_moe-mtp-tiny/model.safetensors
 # EXCEPTION: decoder/testdata/qwen4_moe-vl-tiny (1.1 MB, bf16) is the qwen4_moe-vl reference checkpoint scripts/qwen4/pin_micro_vision.py
 # writes (pin_micro.py's text model under a two-block tower), with its golden beside it; it has the same defect as the two above —
 # its config files were tracked and its model.safetensors was not, so every TestQwen4VL test failed on a fresh checkout with
