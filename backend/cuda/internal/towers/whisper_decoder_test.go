@@ -226,3 +226,80 @@ func TestWhisperAttn_matchesHostLoop(t *testing.T) {
 		}
 	}
 }
+
+// TestWhisperDecoder_halfSameBits: weights f16 holds make the decoder keep them as f16 by itself, and steps that run one row a block give the f32 decoder's
+// logits to the bit. The cross keys of a long source and a wide prompt go through the f16 GEMM, which rounds its activations: those
+// may move the logits by three times what the f32 decoder's move when its own inputs change by f16's rounding step.
+func TestWhisperDecoder_halfSameBits(t *testing.T) {
+	dec, err := whisper.Load(tinyWhisperDir)
+	if err != nil {
+		t.Skipf("no tiny Whisper fixture: %v", err)
+	}
+	defer dec.Close()
+	halfTestOps(t)
+	w := dec.Weights()
+	if whisperDecHalfHolds(w) {
+		t.Fatal("f16 is said to hold the fixture's f32 weights exactly")
+	}
+	w.Embed = halfRounded(w.Embed)
+	w.Layers = slices.Clone(w.Layers)
+	for i := range w.Layers {
+		l := &w.Layers[i]
+		for _, p := range []*[]float32{&l.QW, &l.KW, &l.VW, &l.OW, &l.CrossQW, &l.CrossKW, &l.CrossVW, &l.CrossOW, &l.FC1W, &l.FC2W} {
+			*p = halfRounded(*p)
+		}
+	}
+	f32only := testPTX()
+	f32only.GemmF16TC80 = nil
+	var devs []*WhisperDecoder
+	for i, ptx := range []PTX{f32only, testPTX()} {
+		d, err := whisperDecoderFrom(w, ptx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		if d.half != (i == 1) {
+			t.Fatalf("decoder %d: f16 weights %v", i, d.half)
+		}
+		devs = append(devs, d)
+	}
+	D := w.Cfg.D
+	for _, c := range []struct {
+		nSrc  int
+		steps []int
+		exact bool
+	}{{9, []int{3, 1, 1, whisperDecGEMMRows - 1, 1}, true}, {w.Cfg.MaxSource, []int{3, 1, whisperDecGEMMRows, 1}, false}} {
+		var out [3][][]float32 // f32, f16, and f32 on nudged inputs
+		for i, d := range []*WhisperDecoder{devs[0], devs[1], devs[0]} {
+			in := func(n int, seed int64) []float32 {
+				x := randEnc(n, seed)
+				for j := range x {
+					if i == 2 {
+						x[j] *= 1 + float32((j*7919)%3-1)/2048
+					}
+				}
+				return x
+			}
+			if err := d.Begin(in(c.nSrc*D, 5)); err != nil {
+				t.Fatal(err)
+			}
+			pos := 0
+			for _, m := range c.steps {
+				l, err := d.Forward(in(m*D, int64(100+pos)), pos, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out[i] = append(out[i], l)
+				pos += m
+			}
+		}
+		worst, nudged := whisperMaxDiff(out[1], out[0]), whisperMaxDiff(out[2], out[0])
+		t.Logf("%d source positions: the logits differ by up to %.2g, on nudged inputs by %.2g", c.nSrc, worst, nudged)
+		if c.exact && worst != 0 {
+			t.Errorf("%d source positions: the f16 decoder's logits differ from the f32 one's by up to %g, want the same bits", c.nSrc, worst)
+		}
+		if worst > 3*nudged {
+			t.Errorf("%d source positions: the logits differ by up to %g, over three times the %g a nudged input moves them", c.nSrc, worst, nudged)
+		}
+	}
+}

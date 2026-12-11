@@ -196,17 +196,25 @@ func toHalf(x []float32) []uint16 {
 // halfHolds reports whether f16 holds every projection weight exactly: each comes back with its own bits.
 func halfHolds(layers []audio.WhisperLayerWeights) bool {
 	for _, l := range layers {
-		for _, w := range [][]float32{l.QW, l.KW, l.VW, l.OW, l.FC1W, l.FC2W} {
-			back := make([]float32, len(w))
-			linalg.F16ToF32Slice(back, toHalf(w))
-			for i, v := range w {
-				if math.Float32bits(v) != math.Float32bits(back[i]) {
-					return false
-				}
-			}
+		if !halfExact(l.QW, l.KW, l.VW, l.OW, l.FC1W, l.FC2W) {
+			return false
 		}
 	}
 	return len(layers) > 0
+}
+
+// halfExact reports whether f16 holds every value of ws exactly.
+func halfExact(ws ...[]float32) bool {
+	for _, w := range ws {
+		back := make([]float32, len(w))
+		linalg.F16ToF32Slice(back, toHalf(w))
+		for i, v := range w {
+			if math.Float32bits(v) != math.Float32bits(back[i]) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // gelu is the encoder's activation: the exact kernel, or the tanh form under the planted defect.
