@@ -41,6 +41,7 @@ type prefillPass struct {
 
 	// scratch is every buffer the pass allocated, released when it ends (release), however it ends.
 	scratch []Buffer
+	kept    keptScratch // a short pass's scratch, held between passes
 
 	xB, aqB, aScB       Buffer
 	xFB                 Buffer // W16A32: the normed f32 input rows [M, hidden] (w16NormRows)
@@ -76,7 +77,7 @@ func (p *prefillPass) reset(r *cudaResident, ctx context.Context, embeddings [][
 	scratch, ds := p.scratch[:0], p.dsBufs[:0]
 	*p = prefillPass{r: r, ctx: ctx, embeddings: embeddings, startPos: startPos, tail: tail, blocks: blocks, mropePos: mropePos,
 		rows: rows, M: len(embeddings), img: img, maxQDim: maxQDim, maxKvDim: maxKvDim, hidden: hidden, inter: inter,
-		scratch: scratch, dsBufs: ds}
+		scratch: scratch, dsBufs: ds, kept: p.kept}
 }
 
 // release frees the pass's scratch and drops every reference the pass held, so a finished pass keeps no buffer or row alive.
@@ -87,7 +88,8 @@ func (p *prefillPass) release() {
 	clear(p.scratch)
 	clear(p.dsBufs)
 	scratch, ds := p.scratch[:0], p.dsBufs[:0]
-	*p = prefillPass{scratch: scratch, dsBufs: ds}
+	p.kept.need = max(p.kept.need, p.kept.used)
+	*p = prefillPass{scratch: scratch, dsBufs: ds, kept: p.kept}
 }
 
 // af and ai allocate M-sized scratch of n float32s or int32s, at least one element: a pure-MoE family (qwen3_5_moe's
@@ -99,6 +101,9 @@ func (p *prefillPass) af(n int) Buffer {
 	if prefillScratchSeenForTest != nil {
 		prefillScratchSeenForTest(int64(max(n, 1)) * 4)
 	}
+	if b, ok := p.takeKept(n); ok {
+		return b
+	}
 	b := p.r.af(max(n, 1))
 	p.scratch = append(p.scratch, b)
 	return b
@@ -107,6 +112,9 @@ func (p *prefillPass) af(n int) Buffer {
 func (p *prefillPass) ai(n int) Buffer {
 	if prefillScratchSeenForTest != nil {
 		prefillScratchSeenForTest(int64(max(n, 1)) * 4)
+	}
+	if b, ok := p.takeKept(n); ok {
+		return b
 	}
 	b := p.r.ai(max(n, 1))
 	p.scratch = append(p.scratch, b)
@@ -118,6 +126,7 @@ func (p *prefillPass) ai(n int) Buffer {
 // the sandwich temp.
 func (p *prefillPass) allocScratch() error {
 	r, M, hidden, inter, maxQDim, maxKvDim := p.r, p.M, p.hidden, p.inter, p.maxQDim, p.maxKvDim
+	p.openKept()
 	p.xB = p.af(M * hidden)
 	p.aqB, p.aScB = p.ai(M*hidden/4), p.af(M*r.actScaleLen(hidden))
 	p.qBb, p.kBb, p.vBb = p.af(M*maxQDim), p.af(M*maxKvDim), p.af(M*maxKvDim)

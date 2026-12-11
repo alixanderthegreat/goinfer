@@ -863,6 +863,73 @@ func TestQwen4PrefillLastN_matchesSequential(t *testing.T) {
 	}
 }
 
+// TestQwen4PassScratch_kept: once one short pass has run, the next ones allocate and free nothing, a longer pass gives the block back,
+// and a short pass over the kept block, dirty from other passes, returns the logits decode returns.
+func TestQwen4PassScratch_kept(t *testing.T) {
+	requireCUDADevice(t)
+	m, r := loadQwen4Fixture(t, "qwen4-moe-tiny", false)
+	_, _, _, _, _, _, vocab := m.Dims()
+	const prompt, long = 20, keptScratchRows + 4
+	embs := make([][]float32, 200)
+	for i := range embs {
+		embs[i] = m.EmbedResidentForTest((i*131 + 7) % vocab)
+	}
+	allocs, frees := 0, 0
+	testgate.SetForTest(t, &gpu.TraceForTest, func(ev gpu.TraceEvent) {
+		switch ev.Op {
+		case gpu.TraceAlloc:
+			allocs++
+		case gpu.TraceFree:
+			frees++
+		}
+	})
+	pos := 0
+	pass := func(n int) []float32 {
+		t.Helper()
+		allocs, frees = 0, 0
+		l, err := r.PrefillLast(t.Context(), embs[pos:pos+n], pos)
+		if err != nil {
+			t.Fatalf("a pass of %d rows at %d: %v", n, pos, err)
+		}
+		pos += n
+		return slices.Clone(l)
+	}
+	pass(prompt)
+	if r.pass.kept.size != 0 {
+		t.Fatal("a long pass left a kept block")
+	}
+	pass(keptScratchRows) // learns the size
+	pass(keptScratchRows) // allocates the block
+	if allocs != 1 || frees != 0 || r.pass.kept.size == 0 {
+		t.Fatalf("the second short pass made %d allocations and %d frees, holding %d bytes; want the block alone", allocs, frees, r.pass.kept.size)
+	}
+	for _, n := range []int{2, 3, 1, keptScratchRows} {
+		if pass(n); allocs != 0 || frees != 0 {
+			t.Errorf("a pass of %d rows with the block held made %d allocations and %d frees", n, allocs, frees)
+		}
+	}
+	got, end := pass(3), pos
+	pass(long)
+	if r.pass.kept.size != 0 || frees != allocs+1 {
+		t.Errorf("a pass of %d rows made %d allocations and %d frees and holds %d kept bytes; want the block freed too", long, allocs, frees, r.pass.kept.size)
+	}
+	if pass(2); allocs != 1 || frees != 0 {
+		t.Errorf("the first short pass after a long one made %d allocations and %d frees, want the block alone", allocs, frees)
+	}
+	r.Reset()
+	var want []float32
+	for i := range end {
+		l, err := r.Forward(embs[i], i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = l
+	}
+	if d := firstDiffF32(got, want); d >= 0 {
+		t.Errorf("a short pass over the kept block: logit %d is %v, decode's %v", d, got[d], want[d])
+	}
+}
+
 // qwen4Fixtures are the tiny Qwen4-MoE checkpoints: micro ones are relaid out for CUDA first.
 var qwen4Fixtures = []struct {
 	name  string

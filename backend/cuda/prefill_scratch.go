@@ -111,6 +111,58 @@ func (r *cudaResident) prefillOfferMinRows() int {
 	return 0
 }
 
+// keptScratchRows is the most rows of a pass that takes its scratch from the kept block: a speculative verify's
+// (decoder.RecurrentSpecMaxRows) or a short continuation's.
+const keptScratchRows = 8
+
+// keptScratch is one device block that short Qwen4-MoE passes cut their scratch from. Such a pass asks for about 60 buffers, and
+// allocating and freeing them one by one took about 0.8 ms of a 2.4 ms pass over four layers (goinfer #160). A longer pass releases the
+// block before it allocates, so the two are never held together and the context margin, which reserves a longer pass's scratch,
+// covers the block as well.
+type keptScratch struct {
+	buf  Buffer
+	size int // buf's bytes; 0: none held
+	used int // bytes this pass has asked for, those that did not fit included
+	need int // the most any short pass has asked for, remembered while no block is held
+}
+
+// keptScratchAlign keeps each cut on its own device cache lines, as an allocation of its own would be.
+const keptScratchAlign = 256
+
+// openKept readies the block for this pass: a short one's grown to the most a short pass has asked for, with a quarter to spare (the
+// indexer's buffers grow with the position), a longer one's released.
+func (p *prefillPass) openKept() {
+	k := &p.kept
+	k.used = 0
+	short := p.keepsScratch()
+	if k.size > 0 && (!short || k.need > k.size) {
+		p.r.dev.ReleaseBuf(k.buf)
+		k.buf, k.size = Buffer{}, 0
+	}
+	if short && k.size == 0 && k.need > 0 {
+		floats := (k.need + k.need/4) / 4
+		k.buf = p.r.af(floats)
+		k.size = floats * 4
+	}
+}
+
+// keepsScratch reports whether this pass is short enough for the kept block, on the family it was measured on.
+func (p *prefillPass) keepsScratch() bool { return p.r.q4 != nil && p.M <= keptScratchRows }
+
+// takeKept cuts a buffer of n 4-byte elements (at least one) from the kept block, or reports that this pass does not use it or it has no room.
+func (p *prefillPass) takeKept(n int) (Buffer, bool) {
+	if !p.keepsScratch() {
+		return Buffer{}, false
+	}
+	k, at := &p.kept, p.kept.used
+	n = max(n, 1)
+	k.used += (n*4 + keptScratchAlign - 1) / keptScratchAlign * keptScratchAlign
+	if k.used > k.size {
+		return Buffer{}, false
+	}
+	return k.buf.Sub(at, n*4, n), true
+}
+
 // prefillScratchSeenForTest, when set (tests only), is told the byte size of each scratch buffer prefillCore asks for, before the
 // allocator's rounding, so a test can hold PrefillScratchBytes to the pass.
 var prefillScratchSeenForTest func(bytes int64)
