@@ -337,6 +337,12 @@ var gemvBF16RowsPTX []byte
 //go:embed testdata/gemm_bf16_tc80.ptx
 var gemmBF16TC80PTX []byte
 
+// gemmF16TC80PTX: gemm_f16f32_tc80 and attn_f16_hd64_tc80, the towers' projection and attention in f16, for the Whisper encoder of a checkpoint that f16 holds exactly.
+// compute_80 PTX: an older device fails to load it and the tower keeps its f32 weights and GEMM. See cuda/gemm_f16_tc80.cu.
+//
+//go:embed testdata/gemm_f16_tc80.ptx
+var gemmF16TC80PTX []byte
+
 // fusedQKVPTX: the fused QKV super-kernel: rmsnorm+quant folded into the Q/K/V GEMV by redundant per-block recompute, removing
 // a GridX:1 glue kernel and 3 launches.
 //
