@@ -216,6 +216,7 @@ func seedCuts(env *BlockSpecEnv, prompt []int) error {
 		if err := fuseCaptures(env.Ctx, env.RD, env.Host.BatchedCapture(), len(seg), len(seg)); err != nil {
 			return err
 		}
+		keepHead(env.RD, prompt[:c.Q]) // the target keeps its state here, so a restore of it finds the drafter's
 		c.At(c.Q)
 		env.ReuseFrom = c.Q
 	}

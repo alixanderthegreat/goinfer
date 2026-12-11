@@ -340,7 +340,7 @@
   {
     "name": "mtp-depth",
     "group": "Speculative decoding",
-    "summary": "Draft with the model's own multi-token-prediction head (a checkpoint's NextN/MTP block, as Qwen3.5 and Qwen3.8 carry), this many tokens per verify: block speculation with no separate drafter checkpoint, on the path `--drafter` takes, for greedy and sampled requests. 0 (the default) is off. Needs a resident GPU backend and a checkpoint with the head; refused beside `--drafter`."
+    "summary": "Draft with the model's own multi-token-prediction head (a checkpoint's NextN/MTP block, as Qwen3.5, Qwen3.8 and Qwen4-MoE carry), this many tokens per verify: block speculation with no separate drafter checkpoint, on the path `--drafter` takes, for greedy and sampled requests. 0 (the default) is off. Needs a resident GPU backend and a checkpoint with the head; refused beside `--drafter`."
   },
   {
    "name": "addr",

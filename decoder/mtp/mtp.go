@@ -10,7 +10,8 @@ import (
 	"github.com/townsendmerino/goinfer/decoder/resident"
 )
 
-// Drafter offers a checkpoint's own NextN/MTP draft head (darch.Weights.MTP, loaded when the load asks for it) to the
+// Drafter offers a checkpoint's own NextN/MTP draft head (darch.Weights.MTP, or a Qwen4-MoE's darch.Architecture.Qwen4MTP, loaded when
+// the load asks for it) to the
 // block-drafting loop as a block drafter. A backend that recognizes it attaches the head and drafts autoregressively: each round
 // chains Depth steps from the round's first token, each step pairing the previous hidden state with the embedding of the token
 // it follows (darch.MTPWeights), and the target verifies them in one batched pass of Depth+1 rows.
@@ -27,7 +28,7 @@ var _ resident.BlockDrafterWeights = (*Drafter)(nil)
 
 // NewDrafter wraps w's MTP head for depth drafts per round. It refuses weights loaded without a head.
 func NewDrafter(w *darch.Weights, depth int) (*Drafter, error) {
-	if w == nil || w.MTP == nil {
+	if w == nil || w.MTP == nil && w.Arch.Qwen4MTP == nil {
 		return nil, errors.New("mtp: the model was loaded without an MTP head (GOINFER_MTP)")
 	}
 	if depth < 1 {
@@ -51,7 +52,12 @@ func (d *Drafter) DrafterGeometry() resident.DrafterGeometry {
 
 func (d *Drafter) DrafterFC() *linalg.WeightMat { return nil }
 func (d *Drafter) DrafterHiddenNorm() []float32 { return nil }
-func (d *Drafter) DrafterFinalNorm() []float32  { return d.W.MTP.HeadNorm }
+func (d *Drafter) DrafterFinalNorm() []float32 {
+	if d.W.MTP == nil {
+		return nil // a Qwen4-MoE head ends in its mixer, with no norm
+	}
+	return d.W.MTP.HeadNorm
+}
 func (d *Drafter) DrafterLayer(int) resident.DrafterLayerWeights {
 	return resident.DrafterLayerWeights{}
 }

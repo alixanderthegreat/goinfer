@@ -18,6 +18,7 @@ import (
 	"github.com/townsendmerino/aikit/v2/linalg"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/decoder/mtp"
 	dresident "github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/runtime/qwen4"
 	"github.com/townsendmerino/goinfer/internal/testgate"
@@ -1196,8 +1197,8 @@ func firstDiffF32(a, b []float32) int {
 
 // TestQwen4RecurrentSpec_scriptedLoop is G1b on the tiny Qwen4-MoE models: the decoder's block-speculation loop, with a drafter that
 // proposes greedy's own continuation and corrupts one draft a round on a schedule (every accepted count occurs), generates plain
-// greedy's tokens at widths 2 to 16. Each of the verify's plants must fail it. The loop runs without capture taps: what a Qwen4
-// drafter reads of the target's hidden state is the MTP head's (#160), and a Qwen4 pass declines a capture until then.
+// greedy's tokens at widths 2 to 16. Each of the verify's plants must fail it. The loop runs without capture taps, which the
+// scripted drafter does not read; TestQwen4MTP_matchesGreedy arms them.
 func TestQwen4RecurrentSpec_scriptedLoop(t *testing.T) {
 	requireCUDADevice(t)
 	for _, fx := range qwen4Fixtures {
@@ -1332,23 +1333,9 @@ func TestQwen4Capture_streamsMatchDecode(t *testing.T) {
 // fixture at int4, both fed the CPU trunk's residuals: token k at position k with the residual at k-1, over the micro golden's 48
 // ids. Each step's draft must match the CPU's, and its hc-wide residual (the next chained step's input) must track it.
 func TestQwen4MTP_matchesCPU(t *testing.T) {
-	src := "../../decoder/testdata/qwen4_moe-mtp-tiny"
-	if _, err := os.Stat(src + "/model.safetensors"); err != nil {
-		t.Skipf("no MTP fixture at %s: %v", src, err)
-	}
-	dir := t.TempDir()
-	if err := qwen4RelayoutMicroCUDA(src, dir); err != nil {
-		t.Fatal(err)
-	}
-	load := func(backend string) *decoder.Model {
-		m, err := decoder.Load(dir, decoder.Options{Backend: backend, Quant: "int4", ResidentContext: 512,
-			Knobs: &decoder.Knobs{"GOINFER_MTP": "1", "GOINFER_CUDA_FAST_PREFILL": "0"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { m.Close() })
-		return m
-	}
+	const src = qwen4MTPFixture
+	dir := qwen4MTPDir(t)
+	load := func(backend string) *decoder.Model { return loadQwen4MTP(t, dir, backend) }
 	gm, cm := load("cuda"), load("cpu")
 	head, err := newCUDAQwen4MTP(gm.Weights(), mustResident(t, gm))
 	if err != nil {
@@ -1403,7 +1390,7 @@ func TestQwen4MTP_matchesCPU(t *testing.T) {
 		}
 		lm.MatmulBTInto(&ws, row, logits, 1)
 		w.Embed.Row(id, emb)
-		got, err := head.step(id, emb, hPrev, k, true, gOut)
+		got, err := head.step(emb, hPrev, k, gOut)
 		if err != nil {
 			t.Fatalf("step %d: %v", k, err)
 		}
@@ -1419,5 +1406,304 @@ func TestQwen4MTP_matchesCPU(t *testing.T) {
 	// flip; a wiring fault (a norm, a stream, the inject) scores far lower on both counts.
 	if agree < len(g.InputIDs)-2 || minCos < 0.99 {
 		t.Errorf("the device head drifts from the CPU head: %d of %d drafts agree, residual cosine min %.5f", agree, len(g.InputIDs), minCos)
+	}
+}
+
+const qwen4MTPFixture = "../../decoder/testdata/qwen4_moe-mtp-tiny"
+
+// qwen4MTPDir is the Qwen4-MoE MTP micro fixture as a checkpoint directory.
+func qwen4MTPDir(t *testing.T) string {
+	t.Helper()
+	requireCUDADevice(t)
+	if _, err := os.Stat(qwen4MTPFixture + "/model.safetensors"); err != nil {
+		t.Skipf("no MTP fixture at %s: %v", qwen4MTPFixture, err)
+	}
+	dir := t.TempDir()
+	if err := qwen4RelayoutMicroCUDA(qwen4MTPFixture, dir); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// loadQwen4MTP loads dir with its MTP head at int4, on the exact prefill kernels.
+func loadQwen4MTP(t *testing.T, dir, backend string) *decoder.Model {
+	t.Helper()
+	m, err := decoder.Load(dir, decoder.Options{Backend: backend, Quant: "int4", ResidentContext: 512,
+		Knobs: &decoder.Knobs{"GOINFER_MTP": "1", "GOINFER_CUDA_FAST_PREFILL": "0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	return m
+}
+
+// TestQwen4MTP_matchesGreedy drafts with the Qwen4-MoE MTP head through the block-drafting loop and holds every turn to plain greedy
+// decoding, token for token: prompts the head's fill steps and prompts it batches, then a conversation that goes on from its own
+// reply. The micro head's drafts rarely land, so the guard ends drafting within a turn; the rounds before it are the head's.
+func TestQwen4MTP_matchesGreedy(t *testing.T) {
+	mc := loadQwen4MTP(t, qwen4MTPDir(t), "cuda")
+	r := mustResident(t, mc)
+	_, _, _, _, _, _, vocab := mc.Dims()
+	for _, depth := range []int{1, 3, 7} {
+		d, err := mtp.NewDrafter(mc.Weights(), depth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bs, err := mc.NewBlockSpec(d, d.Taps())
+		if err != nil {
+			t.Fatalf("depth %d: attach the MTP head: %v", depth, err)
+		}
+		const maxNew = 40
+		var rounds, verified, committed int
+		onRound := func(width, n int) { rounds, verified, committed = rounds+1, verified+width, committed+n }
+		var prompts [][]int
+		for i, plen := range []int{2, 7, 33, 66, 130, 200} {
+			prompts = append(prompts, idsFor(plen, 11+i, vocab))
+		}
+		for i := 0; i < len(prompts); i++ {
+			prompt := prompts[i]
+			want, _ := plainGreedy(t, mc, r, prompt, maxNew)
+			got, _, err := bs.Generate(prompt, decoder.BlockSpecOptions{VerifyWidth: depth + 1, MaxTokens: maxNew, OnRound: onRound})
+			if err != nil {
+				t.Fatalf("depth %d, prompt %d: speculative: %v", depth, i, err)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("depth %d, prompt %d (%d tokens): MTP output differs from greedy at token %d\n  greedy %v\n  mtp    %v",
+					depth, i, len(prompt), firstDiff(want, got), want, got)
+			}
+			if i == 5 { // the next turn of this conversation
+				prompts = append(prompts, append(append(slices.Clone(prompt), got...), idsFor(9, 77, vocab)...))
+			}
+		}
+		t.Logf("depth %d: %d speculative rounds verified %d rows and committed %d (%d drafts accepted)", depth, rounds, verified, committed, committed-rounds)
+		if rounds < len(prompts) {
+			t.Errorf("depth %d: %d speculative rounds over %d turns: the head did not draft", depth, rounds, len(prompts))
+		}
+	}
+}
+
+// qwen4HeadRows is the rows the block-drafting loop would hand a Qwen4-MoE MTP drafter for ids: each token's embedding and the hc-wide
+// residual after the target's last layer.
+func qwen4HeadRows(t *testing.T, mc *decoder.Model, r *cudaResident, taps, ids []int) [][]float32 {
+	t.Helper()
+	if err := r.SetBatchedCapture(taps); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.SetBatchedCapture(nil) }()
+	if err := r.resetFamilyState(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.PrefillLast(context.Background(), embsOf(mc, ids), 0); err != nil {
+		t.Fatal(err)
+	}
+	return captureRows(r.BatchedCapture(), len(ids))
+}
+
+// captureRows joins a capture's taps row by row, as specdecode's fuseCaptures does.
+func captureRows(capt [][]float32, n int) [][]float32 {
+	rows := make([][]float32, n)
+	for _, tp := range capt {
+		w := len(tp) / n
+		for i := range rows {
+			rows[i] = append(rows[i], tp[i*w:(i+1)*w]...)
+		}
+	}
+	return rows
+}
+
+// TestQwen4MTP_headState holds the head's state to the one plain steps write, read as the draft and residual of a further step, bit for
+// bit: after a batched fill, after a draft chain that runs past the indexer's unfinished block, and after a context kept and restored
+// over another prompt's. A chain that is not rewound must fail it.
+func TestQwen4MTP_headState(t *testing.T) {
+	mc := loadQwen4MTP(t, qwen4MTPDir(t), "cuda")
+	r := mustResident(t, mc)
+	_, _, _, _, _, _, vocab := mc.Dims()
+	src, err := mtp.NewDrafter(mc.Weights(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := attachMTPTo(r, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, n := d.h.(*cudaQwen4MTP), r.hidden
+	rows := qwen4HeadRows(t, mc, r, src.Taps(), idsFor(150, 5, vocab))
+	other := qwen4HeadRows(t, mc, r, src.Taps(), idsFor(150, 6, vocab))
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// next is the step at p on the state as it stands.
+	next := func(p int) (int, []float32) {
+		t.Helper()
+		out := make([]float32, d.hidW)
+		id, err := h.step(rows[p][:n], rows[p-1][n:], p, out)
+		must(err)
+		return id, out
+	}
+	// stepped fills [0, p) a step at a time.
+	stepped := func(p int) {
+		t.Helper()
+		prev := d.first
+		for i, f := range rows[:p] {
+			must(h.stepKV(f[:n], prev, i))
+			prev = f[n:]
+		}
+	}
+	same := func(what string, p int, id int, out []float32) bool {
+		gotID, got := next(p)
+		d := firstDiffF32(got, out)
+		if gotID != id || d >= 0 {
+			t.Logf("%s, at %d: draft %d, steps %d; first residual float to differ %d", what, p, gotID, id, d)
+			return false
+		}
+		return true
+	}
+	for _, p := range []int{5, 8, 63, 67, 130} {
+		stepped(p)
+		id, out := next(p)
+
+		d.TruncateContext(0)
+		must(d.ExtendContext(other))
+		d.TruncateContext(0)
+		must(d.ExtendContext(rows[:p]))
+		if !same("batched fill", p, id, out) {
+			t.Errorf("after a batched fill of %d rows the head's state is not the steps'", p)
+		}
+	}
+
+	// Every p is 2 past a block of 4: the chain's third step writes the next block's first key over the one p's block still needs. A
+	// lost key shows only where the indexer ranks that block near its budget, so the plant is held to the sweep, not to each p.
+	const depth = 4
+	caught := 0
+	for p := 14; p < 140; p += 4 {
+		for _, plant := range []bool{false, true} {
+			stepped(p + 2)
+			id, out := next(p + 2)
+			d.TruncateContext(0)
+			must(d.ExtendContext(rows[:p]))
+			if plant { // the chain without hold and rewind
+				hid := rows[p-1][n:]
+				for k := range depth {
+					res := make([]float32, d.hidW)
+					_, err := h.step(other[k][:n], hid, p+k, res)
+					must(err)
+					hid = res
+				}
+			} else {
+				block := make([][]float32, depth+1)
+				for i := range block {
+					block[i] = other[p]
+				}
+				_, err := d.DraftBlock(block)
+				must(err)
+			}
+			must(d.ExtendContext(rows[p : p+2]))
+			switch ok := same(fmt.Sprintf("after a chain (plant %v)", plant), p+2, id, out); {
+			case !plant && !ok:
+				t.Errorf("after a chain from %d past a block's end the head's state is not the steps'", p)
+			case plant && !ok:
+				caught++
+			}
+		}
+	}
+	if caught == 0 {
+		t.Error("a chain that is not rewound passed at every position: the test cannot see it")
+	}
+	t.Logf("a chain that is not rewound fails at %d of 32 positions [expected]", caught)
+
+	const end = 2 * mtpCtxSnapRows
+	ids, otherIDs := idsFor(150, 5, vocab), idsFor(150, 6, vocab)
+	stepped(end)
+	id, out := next(end)
+	d.TruncateContext(0)
+	must(d.ExtendContext(rows[:end]))
+	d.KeepContext(ids[:end])
+	if len(d.ctxSnaps) != 1 {
+		t.Fatalf("KeepContext kept %d contexts, want 1", len(d.ctxSnaps))
+	}
+	d.TruncateContext(0)
+	must(d.ExtendContext(other))
+	if d.RestoreContext(otherIDs, end) {
+		t.Error("RestoreContext restored a context of other tokens")
+	}
+	if !d.RestoreContext(ids, end) {
+		t.Fatal("RestoreContext did not restore the kept context")
+	}
+	if !same("restored", end, id, out) {
+		t.Error("the restored head's state is not the steps'")
+	}
+}
+
+// TestQwen4MTP_splitDraftsMatchWhole holds the head beside a layer split's last range to the head beside the whole model: the prompt's
+// rows captured from the two ranges, and the drafts chained from them, are equal.
+func TestQwen4MTP_splitDraftsMatchWhole(t *testing.T) {
+	host := loadQwen4MTP(t, qwen4MTPDir(t), "cpu")
+	_, _, _, _, _, _, vocab := host.Dims()
+	src, err := mtp.NewDrafter(host.Weights(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := idsFor(70, 5, vocab)
+	build := func(counts []int) *splitResident {
+		sr, lo := &splitResident{}, 0
+		t.Cleanup(func() { _ = sr.Close() })
+		for i, c := range counts {
+			s := &buildState{m: host, part: layerPart{lo: lo, hi: lo + c, dev: 0, head: i == len(counts)-1}}
+			r, err := s.build(false, nil)
+			_ = s.kq.Close()
+			if err != nil {
+				t.Fatalf("range %d-%d: %v", lo, lo+c-1, err)
+			}
+			sr.parts, lo = append(sr.parts, r), lo+c
+		}
+		return sr
+	}
+	run := func(counts []int) ([][]float32, []int) {
+		t.Helper()
+		sr := build(counts)
+		d, err := sr.AttachBlockDrafter(src)
+		if err != nil {
+			t.Fatalf("split %v: attach: %v", counts, err)
+		}
+		if err := sr.SetBatchedCapture(src.Taps()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sr.PrefillLast(context.Background(), embsOf(host, ids), 0); err != nil {
+			t.Fatal(err)
+		}
+		rows := captureRows(sr.BatchedCapture(), len(ids))
+		fused, err := d.FuseContext(rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.ExtendContext(fused); err != nil {
+			t.Fatal(err)
+		}
+		block := make([][]float32, 4)
+		for i := range block {
+			block[i] = embsOf(host, []int{9})[0]
+		}
+		trunk, err := d.DraftBlock(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drafts, err := d.DraftTokens(trunk[1:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows, drafts
+	}
+	wantRows, want := run([]int{8})
+	gotRows, got := run([]int{5, 3})
+	for i := range wantRows {
+		if d := firstDiffF32(gotRows[i], wantRows[i]); d >= 0 {
+			t.Fatalf("row %d's capture differs at float %d", i, d)
+		}
+	}
+	if len(want) != 3 || !slices.Equal(got, want) {
+		t.Errorf("the split's head drafts %v, the whole model's %v", got, want)
 	}
 }

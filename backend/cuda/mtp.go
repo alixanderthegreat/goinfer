@@ -265,21 +265,44 @@ var errMTPRowsUnbatched = errors.New("cuda mtp: the batched kernels do not serve
 // pair the next row with its predecessor.
 const mtpHist = 64
 
-// mtpDrafter drives cudaMTP from the block-drafting loop (specdecode.RunBlockSpec). The loop's capture (mtp.Drafter.Taps)
+// mtpHead is a checkpoint's MTP head on the device, as mtpDrafter drives it: cudaMTP, or cudaQwen4MTP for a Qwen4-MoE checkpoint. A
+// step at pos pairs the embedding of the token there with the hidden state at pos-1, and writes its own, the next chained step's, to
+// next when that is not nil. hold and rewind bracket a chain of n steps from pos whose positions the next rows write again.
+type mtpHead interface {
+	step(emb, hid []float32, pos int, next []float32) (int, error)
+	stepKV(emb, hid []float32, pos int) error
+	extendRows(embs, hids [][]float32, pos int) error
+	hold(pos, n int) error
+	rewind() error
+	Close() error
+}
+
+var _ mtpHead = (*cudaMTP)(nil)
+
+// hold and rewind keep nothing: the head's only state is K/V by position, which the next rows overwrite.
+func (h *cudaMTP) hold(int, int) error { return nil }
+func (h *cudaMTP) rewind() error       { return nil }
+
+// mtpDrafter drives an mtpHead from the block-drafting loop (specdecode.RunBlockSpec). The loop's capture (mtp.Drafter.Taps)
 // hands it every row the target commits as [input embedding ‖ residual after the last layer]: FuseContext applies the target's
-// final norm to the residual, and ExtendContext pairs each row's embedding with the previous row's hidden state and runs one step
-// at the row's position, filling the head's K/V as the target's grows. A round chains its drafts from the last row's hidden state
-// and the round's first token (DraftBlock); DraftTokens hands them back. A chain writes the head's K/V past the committed rows,
-// and the rows the target then commits overwrite those positions.
+// final norm to the residual (a Qwen4-MoE head takes the hc-wide residual as it is), and ExtendContext pairs each row's embedding
+// with the previous row's hidden state and runs one step at the row's position, filling the head's K/V as the target's grows. A
+// round chains its drafts from the last row's hidden state and the round's first token (DraftBlock); DraftTokens hands them back. A
+// chain writes the head's K/V past the committed rows, and the rows the target then commits overwrite those positions.
 type mtpDrafter struct {
-	h   *cudaMTP
+	h   mtpHead
+	r   *cudaResident // the head's block
 	src *mtp.Drafter
 
-	targetNorm []float32 // the target's final norm, as the architecture stores it
+	hidW       int       // a hidden state's floats: the hidden width, or a Qwen4-MoE head's hc streams of it
+	targetNorm []float32 // the target's final norm, as the architecture stores it; nil when the head takes the residual as it is
 	addOne     bool
+	eps        float64
+	// first is the hidden state paired with a row that has no predecessor: a Qwen4-MoE head's zeros. nil: such a row writes nothing.
+	first []float32
 
 	ctxLen  int
-	hist    [mtpHist][]float32 // the target's final-normed hidden state at position histPos[i], i = position % mtpHist
+	hist    [mtpHist][]float32 // the target's hidden state (FuseContext's) at position histPos[i], i = position % mtpHist
 	histPos [mtpHist]int
 	drafted []int
 	// ctxSnaps are the head's kept contexts, newest first (mtp_ctxsnap.go).
@@ -290,32 +313,47 @@ var _ decoder.ResidentBlockDrafter = (*mtpDrafter)(nil)
 
 // attachMTP builds src's head beside target, the resident holding the target's LM head.
 func attachMTP(src *mtp.Drafter, target *cudaResident) (*mtpDrafter, error) {
-	h, err := newCUDAMTP(src.W, target)
-	if err != nil {
-		return nil, err
+	w := src.W
+	d := &mtpDrafter{src: src, hidW: w.Arch.HiddenDim, targetNorm: w.FinalNorm, addOne: w.Arch.RMSAddOne, eps: w.Arch.NormEps}
+	if w.Arch.Qwen4MTP != nil {
+		h, err := newCUDAQwen4MTP(w, target)
+		if err != nil {
+			return nil, err
+		}
+		d.h, d.r, d.hidW, d.targetNorm = h, h.r, h.hc*w.Arch.HiddenDim, nil
+		d.first = make([]float32, d.hidW)
+	} else {
+		h, err := newCUDAMTP(w, target)
+		if err != nil {
+			return nil, err
+		}
+		d.h, d.r = h, h.r
 	}
-	d := &mtpDrafter{h: h, src: src, targetNorm: src.W.FinalNorm, addOne: src.W.Arch.RMSAddOne}
 	for i := range d.histPos {
 		d.histPos[i] = -1
 	}
 	return d, nil
 }
 
-// FuseContext turns captured rows, [input embedding ‖ residual], into [input embedding ‖ final-normed hidden].
+// FuseContext turns captured rows, [input embedding ‖ residual], into [input embedding ‖ hidden state].
 func (d *mtpDrafter) FuseContext(rows [][]float32) ([][]float32, error) {
-	n := d.h.r.hidden
+	n := d.r.hidden
 	off := float32(0)
 	if d.addOne {
 		off = 1
 	}
 	out := make([][]float32, len(rows))
 	for i, row := range rows {
-		if len(row) != 2*n {
-			return nil, fmt.Errorf("cuda mtp: a captured row of %d floats, want %d (the input and last-layer taps, mtp.Drafter.Taps)", len(row), 2*n)
+		if len(row) != n+d.hidW {
+			return nil, fmt.Errorf("cuda mtp: a captured row of %d floats, want %d (the input and last-layer taps, mtp.Drafter.Taps)", len(row), n+d.hidW)
 		}
-		f := make([]float32, 2*n)
+		if d.targetNorm == nil {
+			out[i] = row
+			continue
+		}
+		f := make([]float32, n+d.hidW)
 		copy(f[:n], row[:n])
-		rmsScaledOff(f[n:], row[n:], d.targetNorm, off, d.h.eps)
+		rmsScaledOff(f[n:], row[n:], d.targetNorm, off, d.eps)
 		out[i] = f
 	}
 	return out, nil
@@ -326,11 +364,14 @@ const mtpBatchRows = 4
 
 // ExtendContext appends fused rows at the context's end: each writes the head's K/V at its position, from its embedding and the
 // previous position's hidden state, and keeps its own hidden state for the next. A row whose predecessor the drafter no longer
-// holds (the very first) writes nothing.
+// holds (the very first) pairs with d.first, or writes nothing when the head has none.
 func (d *mtpDrafter) ExtendContext(fused [][]float32) error {
-	n := d.h.r.hidden
+	n := d.r.hidden
 	p0 := d.ctxLen
 	prev := d.hiddenAt(p0 - 1)
+	if prev == nil {
+		prev = d.first
+	}
 	var embs, hids [][]float32
 	from := p0 // the first position the rows write
 	for i, f := range fused {
@@ -364,7 +405,7 @@ func (d *mtpDrafter) ExtendContext(fused [][]float32) error {
 	return nil
 }
 
-// hiddenAt is the target's final-normed hidden state at position p, or nil when the drafter no longer holds it.
+// hiddenAt is the target's hidden state at position p, or nil when the drafter no longer holds it.
 func (d *mtpDrafter) hiddenAt(p int) []float32 {
 	if p < 0 || p >= d.ctxLen || d.histPos[p%mtpHist] != p {
 		return nil
@@ -379,15 +420,20 @@ func (d *mtpDrafter) TruncateContext(n int) { d.ctxLen = min(d.ctxLen, max(n, 0)
 // DraftBlock chains len(blockIn)-1 drafts from the round's first token (blockIn[0], at the context's end) and the hidden state
 // before it; the block's other rows are the loop's mask rows, which the head does not read. It drafts nothing when it no longer
 // holds that hidden state (a rollback past mtpHist), and the round verifies its first token alone.
-func (d *mtpDrafter) DraftBlock(blockIn [][]float32) ([][]float32, error) {
+func (d *mtpDrafter) DraftBlock(blockIn [][]float32) (_ [][]float32, err error) {
 	d.drafted = d.drafted[:0]
-	n := d.h.r.hidden
+	n := d.r.hidden
 	p := d.ctxLen
 	hid := d.hiddenAt(p - 1)
 	if hid == nil || len(blockIn) < 2 {
 		return make([][]float32, len(blockIn)), nil
 	}
-	emb, bufs := blockIn[0], [2][]float32{make([]float32, n), make([]float32, n)}
+	if err := d.h.hold(p, len(blockIn)-1); err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, d.h.rewind()) }()
+	// A Qwen4-MoE target's row carries its token id after the embedding; the head takes the embedding.
+	emb, bufs := blockIn[0][:n], [2][]float32{make([]float32, d.hidW), make([]float32, d.hidW)}
 	e := make([]float32, n)
 	for k := 0; k < len(blockIn)-1; k++ {
 		next := bufs[k%2]
