@@ -675,7 +675,7 @@ func (r *cudaResident) ResidentCaps() resident.Caps {
 		ContextCap:       r.ContextCap(),
 		HasFastPrefill:   true,
 		FastPrefillFloor: r.FastPrefillFloor(),
-		TailMinRows:      r.PrefillTailMinRows(),
+		TailMinRows:      r.PrefillTailMinRows(), OfferMinRows: r.prefillOfferMinRows(),
 	}
 }
 

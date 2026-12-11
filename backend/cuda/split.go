@@ -705,7 +705,7 @@ type splitRuntimeSub struct {
 
 // ResidentCaps reports the smallest range's context cap: a position every range can hold.
 func (r splitRuntimeSub) ResidentCaps() decoder.ResidentCaps {
-	return decoder.ResidentCaps{ContextCap: r.s.ContextCap()}
+	return decoder.ResidentCaps{ContextCap: r.s.ContextCap(), OfferMinRows: r.s.parts[0].prefillOfferMinRows()}
 }
 
 // =============================================================================

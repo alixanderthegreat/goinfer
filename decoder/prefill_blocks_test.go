@@ -18,6 +18,7 @@ type blockFake struct {
 	block     int
 	perRow    int64
 	tailExact bool
+	offerMin  int // ResidentCaps.OfferMinRows
 	floor     int
 	calls     [][2]int // startPos and rows of every PrefillLast, in order
 	declineAt int      // the 1-based PrefillLast call that declines; 0: none
@@ -64,6 +65,7 @@ func (f *blockFake) PrefillTailExact() bool             { return f.tailExact }
 func (f *blockFake) ResidentCaps() ResidentCaps {
 	c := f.mc3Fake.ResidentCaps()
 	c.HasKernelFloor, c.KernelFloor = true, f.floor
+	c.OfferMinRows = f.offerMin
 	return c
 }
 
@@ -144,6 +146,45 @@ func TestPrefillBlocks_cutsALongPromptIntoPasses(t *testing.T) {
 				if last := i == len(rf.calls)-1; len(rf.calls) > 1 && last && (call[1] < prefillTailMin || call[1] > c.block+prefillTailMin-1) {
 					t.Errorf("the last pass has %d rows, outside [%d, %d]", call[1], prefillTailMin, c.block+prefillTailMin-1)
 				}
+			}
+		})
+	}
+}
+
+// TestPrefillOfferMinRows: a reused prompt's short suffix takes the batched pass from the resident's own minimum, or from
+// the default 8 when it reports none, and is decoded token by token below it. The logits are the same either way.
+func TestPrefillOfferMinRows(t *testing.T) {
+	const reused = 12
+	for _, c := range []struct {
+		offerMin, suffix int
+		batched          bool
+	}{
+		{0, 7, false}, {0, 8, true}, // the default
+		{2, 1, false}, {2, 2, true}, {2, 7, true},
+		{5, 4, false}, {5, 5, true},
+	} {
+		t.Run(fmt.Sprintf("min %d suffix %d", c.offerMin, c.suffix), func(t *testing.T) {
+			m, rf := loadWithBlockFake(t, func(f *blockFake) { f.tailExact, f.offerMin = false, c.offerMin })
+			prompt := blockPrompt(m, reused+c.suffix)
+			want, err := m.residentPrefillSeed(context.Background(), prompt, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = slices.Clone(want)
+			rf.calls = nil
+			got, err := m.residentPrefillSeed(context.Background(), prompt, reused, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls [][2]int
+			if c.batched {
+				calls = [][2]int{{reused, c.suffix}}
+			}
+			if !slices.Equal(rf.calls, calls) {
+				t.Errorf("PrefillLast calls (startPos, rows) = %v, want %v", rf.calls, calls)
+			}
+			if !slices.Equal(got, want) {
+				t.Error("the suffix's logits differ from the whole prompt's")
 			}
 		})
 	}
