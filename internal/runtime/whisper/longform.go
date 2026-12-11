@@ -112,6 +112,7 @@ type TranscribeOptions struct {
 	LogprobThreshold          *float64
 	NoSpeechThreshold         *float64 // needs LogprobThreshold: a window is skipped when both its logprob is under that and its no-speech probability above this
 	ConditionOnPrev           bool
+	Prompt                    []int  // text before the clip, as PromptTokens gives it: transformers' prompt_ids, "first-segment", without <|startofprev|>
 	SkipSilence               bool   // skip a window whose audio holds no sound, and keep no text timed after the clip's end (silence.go): not transformers'
 	Seed                      uint64 // the sampling stream of an attempt above temperature 0
 }
@@ -206,6 +207,15 @@ func (t *Transcriber) TranscribeWithContext(ctx context.Context, samples []float
 	res := &LongResult{}
 	var init []int
 	doCond := o.ConditionOnPrev
+	// the text a window may be preceded by: the caller's prompt, then the segments so far. The prompt is a segment like the others, so it leaves as they push it out.
+	var earlier []Segment
+	if len(o.Prompt) > 0 {
+		if prevSOT < 0 {
+			return nil, fmt.Errorf("whisper: this checkpoint names no <|startofprev|>: it takes no prompt")
+		}
+		earlier = []Segment{{Tokens: o.Prompt}}
+	}
+	given := earlier
 	for seek := 0; seek < T; {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -226,8 +236,12 @@ func (t *Transcriber) TranscribeWithContext(ctx context.Context, samples []float
 			}
 		}
 		prompt, sotAt := init, 0
-		if doCond && len(res.Segments) > 0 && prevSOT >= 0 {
-			prompt, sotAt = d.conditionedPrompt(res.Segments, init, prevSOT, tsBegin)
+		before := earlier
+		if !doCond {
+			before = given // without the earlier windows' text the caller's still goes first, as in transformers
+		}
+		if len(before) > 0 && prevSOT >= 0 {
+			prompt, sotAt = d.conditionedPrompt(before, init, prevSOT, tsBegin)
 		}
 		info := WindowInfo{Seek: seek, PromptLen: len(prompt)}
 		var kept attempt
@@ -285,6 +299,7 @@ func (t *Transcriber) TranscribeWithContext(ctx context.Context, samples []float
 		seek += adv
 		segs = sound.within(segs)
 		res.Segments = append(res.Segments, segs...)
+		earlier = append(earlier, segs...)
 		for _, s := range segs {
 			res.Tokens = append(res.Tokens, s.Tokens...)
 		}

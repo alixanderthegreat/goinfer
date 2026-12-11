@@ -27,6 +27,7 @@ type speechEngine interface {
 	TranscribeWith(samples []float32, o whisper.TranscribeOptions) (*whisper.LongResult, error)
 	Text(ids []int) string
 	HasLanguage(code string) bool
+	PromptTokens(text string) ([]int, error)
 }
 
 // speechEngineContext is the optional form of speechEngine that stops when the request's context ends.
@@ -239,11 +240,9 @@ func (s *server) handleTranscriptions(w http.ResponseWriter, r *http.Request) {
 		}
 		return ""
 	}
-	for _, f := range []string{"prompt", "stream"} {
-		if val(f) != "" && val(f) != "false" {
-			writeErr(w, http.StatusBadRequest, fmt.Sprintf("%s is not supported by this server", f))
-			return
-		}
+	if v := val("stream"); v != "" && v != "false" {
+		writeErr(w, http.StatusBadRequest, "stream is not supported by this server")
+		return
 	}
 	for _, g := range append(form.Value["timestamp_granularities[]"], form.Value["timestamp_granularities"]...) {
 		if g != "segment" {
@@ -286,6 +285,11 @@ func (s *server) handleTranscriptions(w http.ResponseWriter, r *http.Request) {
 		}
 		temperature = v
 	}
+	prompt, err := sm.eng.PromptTokens(val("prompt"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "prompt: "+err.Error())
+		return
+	}
 	files := form.File["file"]
 	if len(files) == 0 {
 		writeErr(w, http.StatusBadRequest, "file is required")
@@ -322,7 +326,7 @@ func (s *server) handleTranscriptions(w http.ResponseWriter, r *http.Request) {
 	}
 	samples := wav.Decode()
 	opts := transcriptionPolicy(temperature)
-	opts.Language, opts.Task, opts.Seed = language, "transcribe", uint64(time.Now().UnixNano())
+	opts.Language, opts.Task, opts.Seed, opts.Prompt = language, "transcribe", uint64(time.Now().UnixNano()), prompt
 	res, err := sm.transcribe(r.Context(), samples, opts)
 	switch {
 	case err == nil:
