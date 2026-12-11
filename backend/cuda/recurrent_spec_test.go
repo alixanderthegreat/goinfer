@@ -15,6 +15,7 @@ import (
 
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/decoder"
+	dresident "github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/testgate"
 )
 
@@ -1216,6 +1217,107 @@ func TestQwen4RecurrentSpec_scriptedLoop(t *testing.T) {
 					t.Errorf("plant %s passed: the loop test cannot see it", p.name)
 				} else {
 					t.Logf("plant %s caught [expected]: %d failures; first: %s", p.name, len(fails), fails[0])
+				}
+			}
+		})
+	}
+}
+
+// TestQwen4Capture_streamsMatchDecode: a Qwen4-MoE batched pass under 16 rows (the exact kernels) with block-drafter taps armed hands
+// over, at the last layer, each row's hc streams before the final mixer, bit-equal to what one-token decode leaves in its streams
+// at that position (what the MTP head reads), and at the input tap each row's embedding. Arming the taps leaves every logit as it
+// was; a tap inside the layers, whose streams wait for the next layer's injection, declines the pass.
+func TestQwen4Capture_streamsMatchDecode(t *testing.T) {
+	requireCUDADevice(t)
+	for _, fx := range qwen4Fixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			m, r := loadQwen4Fixture(t, fx.name, fx.micro)
+			_, _, _, _, _, _, vocab := m.Dims()
+			emb := func(id int) []float32 { return m.EmbedResidentForTest(id % vocab) }
+			const prompt, rows = 21, 8
+			ids := make([]int, prompt+rows)
+			for i := range ids {
+				ids[i] = i*131 + 7
+			}
+			hcH := r.q4.p.hc * r.hidden
+			streams := func() []float32 {
+				h := make([]float32, hcH)
+				if err := r.do(func() error {
+					if e := r.stream.Sync(); e != nil {
+						return e
+					}
+					return gpu.Download(r.q4.hyper.Sub(0, hcH*4, hcH), h)
+				}); err != nil {
+					t.Fatalf("streams: %v", err)
+				}
+				return h
+			}
+			decodeTo := func(n int) {
+				r.Reset()
+				for i := range n {
+					if _, err := r.Forward(emb(ids[i]), i); err != nil {
+						t.Fatalf("decode[%d]: %v", i, err)
+					}
+				}
+			}
+			decodeTo(prompt)
+			var want []float32
+			for i := prompt; i < prompt+rows; i++ {
+				if _, err := r.Forward(emb(ids[i]), i); err != nil {
+					t.Fatalf("decode[%d]: %v", i, err)
+				}
+				want = append(want, streams()...)
+			}
+			embs := make([][]float32, rows)
+			for i := range embs {
+				embs[i] = emb(ids[prompt+i])
+			}
+			pass := func(taps []int) ([][]float32, [][]float32) {
+				t.Helper()
+				decodeTo(prompt)
+				if err := r.SetBatchedCapture(taps); err != nil {
+					t.Fatalf("SetBatchedCapture(%v): %v", taps, err)
+				}
+				defer func() { _ = r.SetBatchedCapture(nil) }()
+				logits, err := r.PrefillLastN(embs, prompt)
+				if err != nil {
+					t.Fatalf("PrefillLastN with taps %v: %v", taps, err)
+				}
+				return logits, r.BatchedCapture()
+			}
+			plain, _ := pass(nil)
+			last := len(r.layers) - 1
+			decodeTo(prompt)
+			if err := r.SetBatchedCapture([]int{dresident.TapInput, 1, last}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.PrefillLastN(embs, prompt); !errors.Is(err, errPrefillDeclined) {
+				t.Errorf("a middle-layer tap: PrefillLastN returned %v, want the decline", err)
+			}
+			_ = r.SetBatchedCapture(nil)
+			for _, taps := range [][]int{{dresident.TapInput, last}, {last}} {
+				logits, capt := pass(taps)
+				for i := range logits {
+					if d := firstDiffF32(logits[i], plain[i]); d >= 0 {
+						t.Errorf("taps %v: row %d logit %d is %v, %v unarmed", taps, i, d, logits[i][d], plain[i][d])
+						break
+					}
+				}
+				if len(taps) == 2 {
+					var in []float32
+					for _, e := range embs {
+						in = append(in, e[:r.hidden]...)
+					}
+					if d := firstDiffF32(capt[0], in); d >= 0 {
+						t.Errorf("taps %v: the input tap differs from the embedding rows at float %d", taps, d)
+					}
+				}
+				got := capt[len(capt)-1]
+				if len(got) != rows*hcH {
+					t.Fatalf("taps %v: the last-layer tap holds %d floats, want %d rows of %d", taps, len(got), rows, hcH)
+				}
+				if d := firstDiffF32(got, want); d >= 0 {
+					t.Errorf("taps %v: the last-layer tap's row %d stream float %d is %v, decode %v", taps, d/hcH, d%hcH, got[d], want[d])
 				}
 			}
 		})

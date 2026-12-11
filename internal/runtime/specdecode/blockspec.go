@@ -213,7 +213,7 @@ func seedCuts(env *BlockSpecEnv, prompt []int) error {
 		if _, err := env.SeedAnchor(embs, env.ReuseFrom); err != nil {
 			return err
 		}
-		if err := fuseCaptures(env.Ctx, env.RD, env.HiddenDim, env.Host.BatchedCapture(), len(seg)); err != nil {
+		if err := fuseCaptures(env.Ctx, env.RD, env.Host.BatchedCapture(), len(seg), len(seg)); err != nil {
 			return err
 		}
 		c.At(c.Q)
@@ -240,9 +240,18 @@ func ctxErr(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// fuseCaptures moves n captured rows into the drafter's context in batches of BlockSpecFuseRows, stopping between batches once ctx
-// ends.
-func fuseCaptures(ctx context.Context, rd resident.BlockDrafter, hidden int, capt [][]float32, n int) error {
+// fuseCaptures moves the first n of a pass's ran captured rows into the drafter's context in batches of BlockSpecFuseRows, stopping
+// between batches once ctx ends. Each tap's row width is its length over ran: a tap need not be the hidden width (a Qwen4-MoE
+// target's last-layer tap is its hc streams).
+func fuseCaptures(ctx context.Context, rd resident.BlockDrafter, capt [][]float32, ran, n int) error {
+	widths, width := make([]int, len(capt)), 0
+	for t, tp := range capt {
+		if ran < n || ran < 1 || len(tp)%ran != 0 {
+			return fmt.Errorf("decoder: capture tap %d holds %d floats, not whole rows of a %d-row pass (fusing %d)", t, len(tp), ran, n)
+		}
+		widths[t] = len(tp) / ran
+		width += widths[t]
+	}
 	for lo := 0; lo < n; lo += BlockSpecFuseRows {
 		if err := ctxErr(ctx); err != nil {
 			return err
@@ -250,9 +259,9 @@ func fuseCaptures(ctx context.Context, rd resident.BlockDrafter, hidden int, cap
 		hi := min(lo+BlockSpecFuseRows, n)
 		cat := make([][]float32, 0, hi-lo)
 		for i := lo; i < hi; i++ {
-			row := make([]float32, 0, len(capt)*hidden)
-			for _, tp := range capt {
-				row = append(row, tp[i*hidden:(i+1)*hidden]...)
+			row := make([]float32, 0, width)
+			for t, tp := range capt {
+				row = append(row, tp[i*widths[t]:(i+1)*widths[t]]...)
 			}
 			cat = append(cat, row)
 		}
@@ -297,7 +306,7 @@ func RunBlockSpec(env BlockSpecEnv, prompt []int) (out []int, rounds int, pos in
 	if err != nil {
 		return nil, 0, 0, false, false, err
 	}
-	if err := fuseCaptures(env.Ctx, rd, env.HiddenDim, host.BatchedCapture(), len(suffix)); err != nil {
+	if err := fuseCaptures(env.Ctx, rd, host.BatchedCapture(), len(suffix), len(suffix)); err != nil {
 		return nil, 0, 0, false, false, err
 	}
 	keepHead(rd, prompt)
@@ -413,7 +422,7 @@ func RunBlockSpec(env BlockSpecEnv, prompt []int) (out []int, rounds int, pos in
 			return out, rounds, pos, seamOff, false, nil
 		}
 		pos += rows
-		if e := fuseCaptures(env.Ctx, rd, env.HiddenDim, capt, rows); e != nil {
+		if e := fuseCaptures(env.Ctx, rd, capt, len(vin), rows); e != nil {
 			return out, rounds, pos, seamOff, false, e
 		}
 		if stop {
@@ -453,7 +462,7 @@ func runBlockSpecSampled(env BlockSpecEnv, prompt []int) (out []int, rounds int,
 		if _, err := env.SeedAnchor(embs, env.ReuseFrom); err != nil {
 			return nil, 0, 0, false, false, err
 		}
-		if err := fuseCaptures(env.Ctx, rd, env.HiddenDim, host.BatchedCapture(), len(suffix)); err != nil {
+		if err := fuseCaptures(env.Ctx, rd, host.BatchedCapture(), len(suffix), len(suffix)); err != nil {
 			return nil, 0, 0, false, false, err
 		}
 		keepHead(rd, prompt)
@@ -522,7 +531,7 @@ func runBlockSpecSampled(env BlockSpecEnv, prompt []int) (out []int, rounds int,
 			return out, rounds, pos, false, false, nil
 		}
 		pos += rows
-		if e := fuseCaptures(env.Ctx, rd, env.HiddenDim, capt, rows); e != nil {
+		if e := fuseCaptures(env.Ctx, rd, capt, len(vin), rows); e != nil {
 			return out, rounds, pos, false, false, e
 		}
 		if stop {
@@ -550,7 +559,7 @@ func FinishBlockSpecTrailing(env BlockSpecEnv, prompt, out []int, pos int, seamO
 		var e error
 		if !seamOff {
 			if _, e = env.Host.PrefillLastNArgmax([][]float32{emb}, pos); e == nil {
-				e = fuseCaptures(env.Ctx, env.RD, env.HiddenDim, env.Host.BatchedCapture(), 1)
+				e = fuseCaptures(env.Ctx, env.RD, env.Host.BatchedCapture(), 1, 1)
 			}
 		} else if env.CanFastGreedy {
 			_, e = env.FastGreedy(emb, pos)
