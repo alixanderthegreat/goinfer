@@ -26,11 +26,12 @@ var (
 	endsWithToolResult = wirecore.EndsWithToolResult
 )
 
-func (s *server) handleChatTools(w http.ResponseWriter, r *http.Request, req chatReq) {
-	s.withModel(w, req.Model, func(lm *loadedModel) { s.serveChatToolsWith(w, r, req, lm) })
+func (s *server) handleChatTools(w http.ResponseWriter, r *http.Request, req chatReq, imgs []imageRef) {
+	s.withModel(w, req.Model, func(lm *loadedModel) { s.serveChatToolsWith(w, r, req, imgs, lm) })
 }
 
-func (s *server) serveChatToolsWith(w http.ResponseWriter, r *http.Request, req chatReq, lm *loadedModel) {
+// serveChatToolsWith runs one chat turn with tools declared, and with imgs, the images of its last message, when there are any.
+func (s *server) serveChatToolsWith(w http.ResponseWriter, r *http.Request, req chatReq, imgs []imageRef, lm *loadedModel) {
 	if lm.tmpl == nil || !lm.tmpl.SupportsTools() {
 		writeErr(w, http.StatusBadRequest, "this model has no tool-calling template")
 		return
@@ -38,6 +39,12 @@ func (s *server) serveChatToolsWith(w http.ResponseWriter, r *http.Request, req 
 	if err := checkToolCount(len(req.Tools)); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if len(imgs) > 0 {
+		if msg := lm.mediaRefusal(imgs); msg != "" {
+			writeErr(w, http.StatusBadRequest, msg)
+			return
+		}
 	}
 	if err := lm.promptTooLargeForContext(chatInputBytes(req.Messages) + toolSchemaBytes(req.Tools)); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -54,13 +61,26 @@ func (s *server) serveChatToolsWith(w http.ResponseWriter, r *http.Request, req 
 		return
 	}
 	tm, tc := lm.openAIToolTurn(ts, req.ToolChoice, tools, turns)
-	ns := requestNamespace(r)
-	enc, err := lm.encodePromptIn(tm, system, turns, tools, nil, ns)
-	if err != nil {
-		writeServerErr(w, "encode: "+err.Error())
-		return
+	var gr genRequest
+	var err error
+	if len(imgs) > 0 {
+		msgText, ordered := chatMediaText(req.Messages)
+		vi, verr := lm.visionPromptN(tm, system, turns, tools, imgs, ordered, msgText)
+		if verr != nil {
+			writeErr(w, http.StatusBadRequest, verr.Error())
+			return
+		}
+		gr, err = lm.prepare(req.Sampling, vi.IDs, false)
+		gr.media = &vi
+	} else {
+		ns := requestNamespace(r)
+		enc, eerr := lm.encodePromptIn(tm, system, turns, tools, nil, ns)
+		if eerr != nil {
+			writeServerErr(w, "encode: "+eerr.Error())
+			return
+		}
+		gr, err = lm.prepareTurn(req.Sampling, tm, system, turns, tools, enc, nil, ns)
 	}
-	gr, err := lm.prepareTurn(req.Sampling, tm, system, turns, tools, enc, nil, ns)
 	if err != nil {
 		writePrepareErr(w, err)
 		return
@@ -228,7 +248,7 @@ func constrainToolUnion(lm *loadedModel, gr *genRequest, mode string, tools []ch
 }
 
 func armLazy(lm *loadedModel, gr *genRequest, lazy *constrain.LazyMasker) {
-	if lm.spec || lm.blockSpec != nil {
+	if gr.media == nil && (lm.spec || lm.blockSpec != nil) { // an image turn's engine takes no lazy masker
 		gr.lazy = lazy
 		return
 	}

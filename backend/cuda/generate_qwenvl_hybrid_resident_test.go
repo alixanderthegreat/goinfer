@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/townsendmerino/aikit/v2/linalg"
@@ -979,6 +980,98 @@ func TestQwen4VL_splitMatchesWhole(t *testing.T) {
 				if !slices.EqualFunc(want[i], got[i], func(a, b float32) bool { return math.Float32bits(a) == math.Float32bits(b) }) {
 					t.Errorf("logit row %d (0 the prefill's, then decode) differs from the whole model's: cosine %.8f", i, logitCos(got[i], want[i]))
 				}
+			}
+		})
+	}
+}
+
+// TestQwen4VL_imageTurnResumesSnapshot: Qwen4-MoE keeps no recurrent checkpoint, but its host prefix snapshots carry its state, so a
+// conversation's image turn restores its text turn's snapshot and prefills from there, on one device and on a layer split. Its tokens
+// are those of the same prompt prefilled whole, and the text turn after it, which carries a note in the image's place, resumes too.
+func TestQwen4VL_imageTurnResumesSnapshot(t *testing.T) {
+	requireCUDADevice(t)
+	c := readQwen4VLCase(t)
+	dir := qwen4VLDir(t)
+	cfgPath := dir + "/config.json" // a snapshot needs a prompt of 2048 rows, more than the fixture's 512 positions
+	cfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Replace(string(cfg), `"max_position_embeddings": 512`, `"max_position_embeddings": 4096`, 1)
+	if long == string(cfg) {
+		t.Fatal("the fixture's config no longer says max_position_embeddings 512")
+	}
+	if err := os.WriteFile(cfgPath, []byte(long), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, arm := range []struct{ name, split string }{{"one device", ""}, {"split", "even"}} {
+		t.Run(arm.name, func(t *testing.T) {
+			knobs := decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0", "GOINFER_PREFILL_CHUNK": "256"}
+			if arm.split != "" {
+				knobs["GOINFER_CUDA_SPLIT"] = arm.split
+			}
+			m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4", RequireBackend: true, ResidentContext: 4096, Knobs: &knobs, KVHostBytes: 1 << 30})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			if _, ok := m.ResidentForwardForTest().(*splitResident); ok != (arm.split != "") {
+				t.Fatalf("GOINFER_CUDA_SPLIT=%q built %T", arm.split, m.ResidentForwardForTest())
+			}
+			text := func(seed, n int) []int {
+				ids := make([]int, n)
+				for i := range ids {
+					ids[i] = (seed+i*53)%200 + 2 // below the fixture's special and image ids
+				}
+				return ids
+			}
+			drain := func(toks <-chan int, g *decoder.Generation) []int {
+				t.Helper()
+				var out []int
+				for id := range toks {
+					out = append(out, id)
+				}
+				if err := g.Err(); err != nil {
+					t.Fatal(err)
+				}
+				return out
+			}
+			said := func(ns string, ids []int) *decoder.Generation {
+				t.Helper()
+				ctx := decoder.WithKVScope(t.Context(), decoder.KVScope{Keep: len(ids) - 4, Namespace: ns})
+				toks, g := m.Generate(ctx, ids, 8, decoder.SamplingParams{})
+				drain(toks, g)
+				return g
+			}
+			image := func(ns string, ids []int, pos int) ([]int, *decoder.Generation) {
+				t.Helper()
+				ctx := decoder.WithKVScope(t.Context(), decoder.KVScope{Namespace: ns})
+				toks, g := m.GenerateQwenVL(ctx, ids, pos, c.nImg, 1, func() ([]float32, error) { return c.feats, nil }, c.grid, 2, c.imgTok, 24, decoder.SamplingParams{})
+				out := drain(toks, g)
+				if !g.ImgPrefillResident {
+					t.Fatalf("%s: the image turn did not prefill on the resident (%s)", ns, g.ImgPrefillDecline)
+				}
+				return out, g
+			}
+
+			p1 := text(1, 2400)
+			said("chat", p1)
+			at := len(p1) - 4 + 60
+			p2 := slices.Concat(p1[:len(p1)-4], text(7, 60), slices.Repeat([]int{c.imgTok}, c.nImg), text(9, 120))
+			got, g := image("chat", p2, at)
+			if g.PrefillReused < 2048 || g.PrefillReused > at || g.KVSnapRestored != g.PrefillReused {
+				t.Errorf("the image turn reused %d rows (%d from a snapshot); want the text turn's snapshot, before the image at %d", g.PrefillReused, g.KVSnapRestored, at)
+			}
+			cold, gc := image("cold", p2, at)
+			if gc.PrefillReused != 0 {
+				t.Fatalf("the reference reused %d rows; it must prefill whole", gc.PrefillReused)
+			}
+			if len(got) == 0 || !slices.Equal(got, cold) {
+				t.Errorf("resumed %v, whole-prompt prefill %v", got, cold)
+			}
+			p3 := slices.Concat(p1[:len(p1)-4], text(7, 60), text(11, 20), text(9, 120), text(13, 40))
+			if g := said("chat", p3); g.PrefillReused < 2048 || g.PrefillReused > at {
+				t.Errorf("the text turn after the image reused %d rows, want the snapshot before row %d", g.PrefillReused, at)
 			}
 		})
 	}

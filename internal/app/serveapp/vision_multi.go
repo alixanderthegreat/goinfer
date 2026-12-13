@@ -10,7 +10,7 @@ import (
 	"github.com/townsendmerino/goinfer/internal/app/serveapp/towers"
 )
 
-func (lm *loadedModel) imagesPrompt(tm *chat.Template, system string, turns []chat.Turn, idx int, imgs []imageRef, ordered bool, msgText string, cache bool) (visionInput, error) {
+func (lm *loadedModel) imagesPrompt(tm *chat.Template, system string, turns []chat.Turn, tools []chat.Tool, idx int, imgs []imageRef, ordered bool, msgText string, cache bool) (visionInput, error) {
 	var wrapCache func(func() ([]float32, error), []byte) func() ([]float32, error)
 	if cache {
 		family := lm.towerFamily(false)
@@ -25,6 +25,7 @@ func (lm *loadedModel) imagesPrompt(tm *chat.Template, system string, turns []ch
 		TM:        tm,
 		System:    system,
 		Turns:     turns,
+		Tools:     tools,
 		Idx:       idx,
 		Imgs:      imgs,
 		Ordered:   ordered,
@@ -48,11 +49,14 @@ func (lm *loadedModel) cachedFeatures(tower func() ([]float32, error), raw []byt
 	return lm.visionFeatureCache().Wrap(raw, func() ([]float32, error) { return recoverDeviceTower(family, tower) })
 }
 
-func (lm *loadedModel) visionPromptN(tm *chat.Template, system string, turns []chat.Turn, imgs []imageRef, ordered bool, msgText string) (visionInput, error) {
+func (lm *loadedModel) visionPromptN(tm *chat.Template, system string, turns []chat.Turn, tools []chat.Tool, imgs []imageRef, ordered bool, msgText string) (visionInput, error) {
 	for _, img := range imgs {
 		if img.Audio && len(imgs) > 1 {
 			return visionInput{}, fmt.Errorf("an audio clip must be the only media in a request (got %d media parts); send several images, or one clip", len(imgs))
 		}
+	}
+	if len(tools) > 0 && (len(imgs) > 0 && imgs[0].Audio || lm.glmOcr() != nil) {
+		return visionInput{}, fmt.Errorf("tools are supported beside images on a chat model only, not beside audio or on an OCR model")
 	}
 	if len(imgs) == 1 && (imgs[0].Audio || lm.glmOcr() != nil || lm.tmpl == nil) {
 		return lm.visionPrompt(tm, system, turns, imgs[0])
@@ -67,7 +71,7 @@ func (lm *loadedModel) visionPromptN(tm *chat.Template, system string, turns []c
 	if idx < 0 {
 		return visionInput{}, fmt.Errorf("no user turn to attach the image to")
 	}
-	return lm.imagesPrompt(tm, system, turns, idx, imgs, ordered, msgText, true)
+	return lm.imagesPrompt(tm, system, turns, tools, idx, imgs, ordered, msgText, true)
 }
 
 func tooManyImages(n int) string {

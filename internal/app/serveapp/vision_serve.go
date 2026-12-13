@@ -79,12 +79,12 @@ func (lm *loadedModel) visionPromptUncached(tm *chat.Template, system string, tu
 		return lm.glmOcrVisionPrompt(g, tm, system, turns, idx, img)
 	}
 	if _, ok := lm.vision.(qwenGridTower); ok {
-		return lm.imagesPrompt(tm, system, turns, idx, []imageRef{img}, false, "", false)
+		return lm.imagesPrompt(tm, system, turns, nil, idx, []imageRef{img}, false, "", false)
 	}
 	if img.Audio {
 		return visionInput{}, fmt.Errorf("this model has no audio tower")
 	}
-	return lm.imagesPrompt(tm, system, turns, idx, []imageRef{img}, false, "", false)
+	return lm.imagesPrompt(tm, system, turns, nil, idx, []imageRef{img}, false, "", false)
 }
 
 func (lm *loadedModel) glmOcr() *glmVision {
@@ -141,22 +141,26 @@ func (lm *loadedModel) glmOcrVisionPrompt(g *glmVision, tm *chat.Template, syste
 	return visionInput{IDs: ids, Features: features, ImgHash: imgHash, ImgPos: imgPos, ImgLen: imgLen, Grid: grid, Qwen: true}, nil
 }
 
+// mediaRefusal is why this model cannot take a chat request's media, or "".
+func (lm *loadedModel) mediaRefusal(imgs []imageRef) string {
+	switch {
+	case imgs[0].Audio && !lm.audioCapable():
+		return "this model has no audio tower (audio input needs a Gemma 4 checkpoint with an audio_config, e.g. E2B or E4B)"
+	case !imgs[0].Audio && !lm.visionCapable():
+		return "this model has no vision tower (start with --vision <dir> to enable image input)"
+	case len(imgs) > maxImagesPerTurn:
+		return tooManyImages(len(imgs))
+	}
+	return ""
+}
+
 func (s *server) serveVisionChat(w http.ResponseWriter, r *http.Request, req chatReq, imgs []imageRef) {
 	s.withModel(w, req.Model, func(lm *loadedModel) { s.serveVisionChatWith(w, r, req, imgs, lm) })
 }
 
 func (s *server) serveVisionChatWith(w http.ResponseWriter, r *http.Request, req chatReq, imgs []imageRef, lm *loadedModel) {
-	if imgs[0].Audio {
-		if !lm.audioCapable() {
-			writeErr(w, http.StatusBadRequest, "this model has no audio tower (audio input needs a Gemma 4 checkpoint with an audio_config, e.g. E2B or E4B)")
-			return
-		}
-	} else if !lm.visionCapable() {
-		writeErr(w, http.StatusBadRequest, "this model has no vision tower (start with --vision <dir> to enable image input)")
-		return
-	}
-	if len(imgs) > maxImagesPerTurn {
-		writeErr(w, http.StatusBadRequest, tooManyImages(len(imgs)))
+	if msg := lm.mediaRefusal(imgs); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
 		return
 	}
 	if err := lm.promptTooLargeForContext(chatInputBytes(req.Messages)); err != nil {
@@ -178,7 +182,7 @@ func (s *server) serveVisionChatWith(w http.ResponseWriter, r *http.Request, req
 		tm = lm.constrainedTemplate(ts)
 	}
 	msgText, ordered := chatMediaText(req.Messages)
-	vi, err := lm.visionPromptN(tm, system, turns, imgs, ordered, msgText)
+	vi, err := lm.visionPromptN(tm, system, turns, nil, imgs, ordered, msgText)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -300,7 +304,7 @@ func (s *server) serveVisionMessages(w http.ResponseWriter, r *http.Request, req
 		tm = lm.constrainedTemplate(ts)
 	}
 	msgText, ordered := anthropicMediaText(req)
-	vi, err := lm.visionPromptN(tm, system, turns, imgs, ordered, msgText)
+	vi, err := lm.visionPromptN(tm, system, turns, nil, imgs, ordered, msgText)
 	if err != nil {
 		writeAnthropicErr(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return

@@ -635,6 +635,14 @@ func (lm *loadedModel) drive(parent context.Context, gr genRequest, gens *stores
 	return turnResult{finish: finish, nComp: n, logprobs: rep.Logprobs, stopHit: stopHit, reused: reuseOf(rep), cancelReason: cr}, genErr(rep.Err)
 }
 
+// driveTurn is driveVL for a turn that carries media, drive for any other.
+func (lm *loadedModel) driveTurn(parent context.Context, gr genRequest, gens *stores.GenerationRegistry, js *jobs.Store, onText func(string)) (turnResult, error) {
+	if gr.media != nil {
+		return lm.driveVL(parent, gr, *gr.media, gens, js, onText)
+	}
+	return lm.drive(parent, gr, gens, js, onText)
+}
+
 // cancelledReason reports the admin-cancel reason for this generation's finish, or "" if it was not an admin cancel.
 // g is nil for an unregistered generation (gr.id == "" or gens == nil). Like streamTokens' "length" fallback, it
 // reads parent (not the stop-string-derived ctx) for the external-cancel signal, and a stop-string hit always wins:

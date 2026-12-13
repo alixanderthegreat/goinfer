@@ -104,6 +104,7 @@ type ImagesPromptArgs struct {
 	TM        *chat.Template
 	System    string
 	Turns     []chat.Turn
+	Tools     []chat.Tool // declared in the prompt when non-empty
 	Idx       int
 	Imgs      []media.ImageRef
 	Ordered   bool
@@ -134,7 +135,7 @@ func AssembleImagesPrompt(a ImagesPromptArgs) (VisionInput, error) {
 		ordered = false
 	}
 	a.Turns[a.Idx].Content = PlaceImageBlocks(a.Turns[a.Idx].Content, a.MsgText, ordered, a.Imgs, blocks)
-	segs, err := codec.ImagesSegments(a.TM, a.System, a.Turns, blocks)
+	segs, err := codec.ImagesSegments(a.TM, a.System, a.Turns, a.Tools, blocks)
 	if err != nil {
 		return VisionInput{}, fmt.Errorf("encode: %w", err)
 	}

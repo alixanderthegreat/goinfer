@@ -69,7 +69,7 @@ func (s *server) runToolTurn(ctx context.Context, lm *loadedModel, gr genRequest
 	}
 	var turn toolTurn
 	var gerr error
-	turn.turnResult, gerr = lm.drive(ctx, gr, s.gens, s.jobs, func(t string) {
+	turn.turnResult, gerr = lm.driveTurn(ctx, gr, s.gens, s.jobs, func(t string) {
 		sb.WriteString(t)
 		if prose == nil {
 			return

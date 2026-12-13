@@ -217,7 +217,7 @@ func (s *server) serveVisionResponses(w http.ResponseWriter, r *http.Request, lm
 	}
 	system, turns := messagesToTurns(messages)
 	msgText, ordered := chatMediaText(messages)
-	vi, err := lm.visionPromptN(tm, system, turns, imgs, ordered, msgText)
+	vi, err := lm.visionPromptN(tm, system, turns, nil, imgs, ordered, msgText)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
