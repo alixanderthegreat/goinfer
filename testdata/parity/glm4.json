@@ -1,0 +1,24 @@
+{
+  "uses": [
+    "core",
+    "loaders",
+    "quant"
+  ],
+  "own": [
+    "decoder/config/config_llama.go",
+    "decoder/glm4_exaone4_olmo2_test.go",
+    "internal/runtime/families/arch_glm4_exaone4_olmo2.go"
+  ],
+  "deps_hash": "sha256:994f74c38699e377173a064ec292b42847f42b296eb27ce49fb7550cda172d05",
+  "status": "validated",
+  "validated_at": "24f3f7604",
+  "date": "2026-12-08",
+  "reference": "transformers 5.15.0 bf16 (THUDM/GLM-4-9B-0414); tiny golden: refforward v0.22.0 f64, anchored to the transformers 5.15.0 float64 golden, re-derived under 5.16.1 (Glm4ForCausalLM, tiny random)",
+  "machine": "linux-amd64",
+  "method": "full-forward-oracle",
+  "metrics": {
+    "argmax_pct": 100.0,
+    "cosine_min": 0.999559,
+    "cosine_mean": 0.999918
+  }
+}

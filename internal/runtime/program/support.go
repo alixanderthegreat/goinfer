@@ -164,7 +164,7 @@ var Metal = &Support{
 	Kinds: []OpKind{OpNorm, OpProjQKV, OpQKNorm, OpRope, OpAttnTemp, OpAttention, OpOutGate, OpProjO, OpFFN, OpResidual, OpMLA, OpMamba2,
 		OpDeltaNet, OpShortConv, OpGatedAttn, OpGemma4Attn, OpGemma4MoE, OpPLE, OpLayerScale, OpInkling2},
 	FFN: map[FFNForm][]ActKind{
-		FfnGated:       {ActSiLU, ActGeluTanh},
+		FfnGated:       {ActSiLU, ActGeluTanh, ActGelu},
 		FfnNonGated:    {ActGeluTanh, ActSiLU, ActReLU2},
 		FfnMoE:         {ActSiLU, ActGeluTanh},
 		FfnGptOss:      {ActSiLU, ActGeluTanh},
@@ -174,9 +174,9 @@ var Metal = &Support{
 	Ropes:        []RopeKernel{RopeAtKernel},
 	PairwiseRope: true, OutGateSigmoid: true,
 	AttnWindow: true, AttnSoftcap: true, QKNormWhole: true,
-	SandwichNorm: true, PostOnlyNorm: true, ParallelBlock: true, LayerNorm: true, OutBias: true, LearnedPos: true,
+	SandwichNorm: true, PostOnlyNorm: true, ParallelBlock: true, LayerNorm: true, OutBias: true, LearnedPos: true, ResidualScale: true,
 	DeltaNegEigval: true, DeltaONormEps: true, // delta_gates' betaScale and the gated norm's own epsilon (uDnBetaScale, uDnONormEps)
-	RecurrentSlots: []OpKind{OpDeltaNet, OpMamba2}, // metal's useKVSlot binds each slot's own Gated-DeltaNet and Mamba-2 windows and states
+	RecurrentSlots: []OpKind{OpDeltaNet, OpMamba2, OpShortConv}, // metal's useKVSlot binds each slot's own Gated-DeltaNet and Mamba-2 windows and states, and short-conv windows
 }
 
 // MetalStep is the table of Metal's multi-sequence step (metal/batch.go, the batched multi-sequence decode): one layer shape, pre-norm
@@ -253,8 +253,8 @@ var CUDA = &Support{
 	Kinds: []OpKind{OpNorm, OpProjQKV, OpQKNorm, OpRope, OpAttnTemp, OpAttention, OpOutGate, OpProjO, OpFFN, OpResidual, OpMLA, OpMamba2,
 		OpDeltaNet, OpShortConv, OpGatedAttn, OpGemma4Attn, OpGemma4MoE, OpPLE, OpLayerScale, OpInkling2, OpQwen4},
 	FFN: map[FFNForm][]ActKind{
-		FfnGated:       {ActSiLU, ActGeluTanh},
-		FfnNonGated:    {ActReLU2},
+		FfnGated:       {ActSiLU, ActGeluTanh, ActGelu},
+		FfnNonGated:    {ActReLU2, ActGeluTanh},
 		FfnMoE:         {ActSiLU},
 		FfnGptOss:      {ActSiLU},
 		FfnGemma4Dense: {ActGeluTanh},
@@ -263,9 +263,9 @@ var CUDA = &Support{
 	Ropes:        []RopeKernel{RopeAtKernel},
 	PairwiseRope: true, OutGateSigmoid: true,
 	AttnWindow: true, AttnSoftcap: true, QKNormWhole: true,
-	SandwichNorm: true, PostOnlyNorm: true, ParallelBlock: true, LayerNorm: true, OutBias: true,
+	SandwichNorm: true, PostOnlyNorm: true, ParallelBlock: true, LayerNorm: true, OutBias: true, LearnedPos: true, ResidualScale: true,
 	DeltaNegEigval: true, DeltaONormEps: true,
-	RecurrentSlots: []OpKind{OpDeltaNet, OpMamba2}, // UseKVSlot binds each slot's own Gated-DeltaNet and Mamba-2 window and state
+	RecurrentSlots: []OpKind{OpDeltaNet, OpMamba2, OpShortConv}, // UseKVSlot binds each slot's own Gated-DeltaNet and Mamba-2 window and state, and short-conv window
 }
 
 // CUDAStep is the table of CUDA's multi-sequence step (cuda/batchstep.go, the batched multi-sequence decode): what its rows run through

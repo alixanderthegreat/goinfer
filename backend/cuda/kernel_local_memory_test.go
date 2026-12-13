@@ -189,7 +189,8 @@ func TestKernelLocalMemoryCensus(t *testing.T) {
 	// This is the enumerated form, not a sample: every entry point with non-zero local memory is
 	// listed, so a regeneration that gives any kernel per-thread scratch trips the gate even if
 	// the rest are untouched. LOCAL_SIZE_BYTES is read from the compiled shipped artifact, so it
-	// tracks the PTX rather than the source. moe_route is absent: its scratch is shared memory.
+	// tracks the PTX rather than the source. moe_route and moe_route_rows are absent: their
+	// scratch is shared memory.
 	pinned := map[string]int{
 		"rope_kv":         32,
 		"rope_kv_batched": 32,

@@ -14,13 +14,20 @@ import (
 // list and see which buffers follow it.
 var stateSpecsOf = residentModel.StateSpecs
 
-// recurrentFloats is one recurrent layer's conv window and state, in floats, as the list gives them.
+// recurrentFloats is one recurrent layer's conv window and state, in floats, as the list gives them; state is 0 for a short-conv layer.
 type recurrentFloats struct{ win, state int }
 
-// recurrentFloatsOf reads layer l's window and state from stateSpecsOf. Gated-DeltaNet and Mamba-2 both keep exactly those two; a
-// Qwen4-MoE linear layer keeps them first, and its n-gram block's ring after them (qwen4.go allocates that one).
-func recurrentFloatsOf(m residentModel, l int) (recurrentFloats, error) {
+// recurrentFloatsOf reads layer l's window and state from stateSpecsOf. Gated-DeltaNet and Mamba-2 keep exactly those two; a
+// Qwen4-MoE linear layer keeps them first, and its n-gram block's ring after them (qwen4.go allocates that one); a short
+// convolution (windowOnly) keeps the window alone. Any other list is an error.
+func recurrentFloatsOf(m residentModel, l int, windowOnly bool) (recurrentFloats, error) {
 	specs := stateSpecsOf(m, l)
+	if windowOnly {
+		if len(specs) != 1 || specs[0].Name != "window" {
+			return recurrentFloats{}, fmt.Errorf("cuda: layer %d's recurrent state is %v, and the short convolution holds a window", l, specs)
+		}
+		return recurrentFloats{win: specs[0].Floats}, nil
+	}
 	extra := len(specs) == 3 && specs[2].Name == "ple-ring" && m.BackendView().Weights().Arch.Qwen4 != nil
 	if len(specs) != 2 && !extra || specs[0].Name != "window" || specs[1].Name != "state" {
 		return recurrentFloats{}, fmt.Errorf("cuda: layer %d's recurrent state is %v, and the block holds a window and a state", l, specs)
@@ -36,7 +43,7 @@ func (r *cudaResident) readRecurrentFloats(m residentModel) error {
 		if !r.layers[l].isRecurrent() {
 			continue
 		}
-		rf, err := recurrentFloatsOf(m, r.ml(l))
+		rf, err := recurrentFloatsOf(m, r.ml(l), r.layers[l].mixer == decoder.MixerShortConv)
 		if err != nil {
 			return err
 		}
@@ -56,25 +63,34 @@ func zeroFloats() func(n int) []float32 {
 	}
 }
 
-// recurrentPair is one KV slot's copy of a recurrent layer's two compounding buffers: the conv window and the matrix or SSM state.
+// recurrentPair is one KV slot's copy of a recurrent layer's compounding buffers: the conv window and the matrix or SSM state. A
+// short-conv layer's state is the zero Buffer; every copy of a pair skips a buffer of no length.
 type recurrentPair struct{ win, state Buffer }
 
-func (L *cudaLayer) isRecurrent() bool { return L.isDeltaNet() || L.mixer == decoder.MixerMamba }
+func (L *cudaLayer) isRecurrent() bool {
+	return L.isDeltaNet() || L.mixer == decoder.MixerMamba || L.mixer == decoder.MixerShortConv
+}
 
 // recurrentLive is the pair the layer's launches read now: the bound slot's.
 func (L *cudaLayer) recurrentLive() recurrentPair {
-	if L.isDeltaNet() {
+	switch {
+	case L.isDeltaNet():
 		return recurrentPair{L.dnWin, L.dnState}
+	case L.mixer == decoder.MixerShortConv:
+		return recurrentPair{win: L.sconv.win}
 	}
 	return recurrentPair{L.mbWin, L.mbSSM}
 }
 
 func (L *cudaLayer) bindRecurrent(p recurrentPair) {
-	if L.isDeltaNet() {
+	switch {
+	case L.isDeltaNet():
 		L.dnWin, L.dnState = p.win, p.state
-		return
+	case L.mixer == decoder.MixerShortConv:
+		L.sconv.win = p.win
+	default:
+		L.mbWin, L.mbSSM = p.win, p.state
 	}
-	L.mbWin, L.mbSSM = p.win, p.state
 }
 
 // recurrentOf is KV slot s's pair, bound or not.
@@ -94,6 +110,9 @@ func (r *cudaResident) resetEverySlotForTest() error {
 	for l := range r.layers {
 		for _, p := range r.layers[l].recSlots {
 			for _, b := range []Buffer{p.win, p.state} {
+				if b.Len() == 0 {
+					continue
+				}
 				if e := gpu.Upload(b, make([]float32, b.Len())); e != nil {
 					return e
 				}
@@ -126,7 +145,9 @@ func (r *cudaResident) allocRecurrentSlots(slots int) {
 			if recurrentSlotAllocFailForTest {
 				panic(allocFailureForTest())
 			}
-			L.recSlots[len(L.recSlots)-1].state = r.up32(make([]float32, state))
+			if state > 0 {
+				L.recSlots[len(L.recSlots)-1].state = r.up32(make([]float32, state))
+			}
 		}
 	}
 }

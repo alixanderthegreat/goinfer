@@ -17,11 +17,11 @@
     "internal/runtime/qwen4/state.go",
     "internal/runtime/wbuild/weights_qwen4.go"
   ],
-  "deps_hash": "sha256:d1455098d9ed2c7b2ae3499d3f12ae3f8e710e29482d6e15447e5d46d39acffc",
+  "deps_hash": "sha256:81d52ab2b7d7107151b5d0cc6dbe4a024aece71bdea394055f0a1487ed8f01ce",
   "status": "experimental",
   "validated_at": "68e430f68",
   "date": "2026-12-07",
-  "reference": "transformers Qwen4MoeForCausalLM float32 (tiny synthetic fixture)",
+  "reference": "refforward v0.24.0 f64, anchored to the float32 golden from transformers main modeling_qwen4_moe.py and compared in float64 with a run of that code (Qwen4MoeForCausalLM, tiny random)",
   "machine": "darwin-arm64",
   "method": "tiny-golden",
   "metrics": {

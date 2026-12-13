@@ -12,11 +12,9 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/townsendmerino/aikit/v2/linalg"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/fitdecide"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/launchgeom"
-	"github.com/townsendmerino/goinfer/backend/cuda/internal/wpack"
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
@@ -139,6 +137,7 @@ type cudaLayer struct {
 	q, k, v, o, g, u, d cudaWQ
 	qb, kb, vb          Buffer // QKV bias (absent ⇒ none)
 	ob                  Buffer // attention output-projection bias (GPT-2 c_proj, gpt-oss o_proj); absent ⇒ none
+	ub, db              Buffer // non-gated MLP up/down biases (GPT-2 / StarCoder2 / GPTBigCode); absent ⇒ none
 	hasOBias            bool
 	qNorm, kNorm        Buffer // per-head QK-norm weights (absent ⇒ arch has none)
 	window              int32  // sliding-window span for THIS layer; 0 = full causal
@@ -166,8 +165,9 @@ type cudaLayer struct {
 	kvSrc    int
 	// vNorm: scale-less v_norm on this layer's V before it is stored. HF and the CPU apply it on EVERY Gemma 4 layer
 	// that owns its K/V, K=V or not. Implies kEqV or a real v_proj.
-	vNorm             bool
-	preNorm, postNorm Buffer
+	vNorm                     bool
+	preNorm, postNorm         Buffer
+	preNormBias, postNormBias Buffer // LayerNorm biases (absent ⇒ zero bias)
 	// Gemma sandwich norms (absent unless NormSandwich4): applied to the SUBLAYER OUTPUT before
 	// the residual add, not to a GEMV input.
 	postAttnNorm, postMLPNorm Buffer
@@ -515,11 +515,11 @@ func (r *cudaResident) upW(h hostW) cudaWQ {
 	w := cudaWQ{kind: h.kind, W: r.upu32(h.wpk), N: h.N, K: h.K}
 	switch h.kind {
 	case "int4":
-		w.ws16 = r.upu16(h.ws16)
+		w.ws16 = r.upu16(scaleU16(h.ws16, h.scale))
 	case "q4k":
 		// scales and minimums live inside the super-blocks
 	default:
-		w.ws = r.up32(h.ws)
+		w.ws = r.up32(scaleF32(h.ws, h.scale))
 	}
 	return w
 }
@@ -888,6 +888,11 @@ func (r *cudaResident) Close() error {
 		return nil
 	}
 	r.reqCh <- func() error {
+		_ = r.drainCPUCopies() // copies may still read the page-locked stacks freed below
+		if r.cpu.sum != nil {
+			_ = r.cpu.sum.Close()
+			r.cpu.sum = nil
+		}
 		// Page-locked host memory must be freed before the context (its free reaches the
 		// context's executor), so it goes first and out of the device ledger.
 		if r.logitsPinned != nil {
@@ -1241,7 +1246,7 @@ func (r *cudaResident) launchToken(emb []float32, pos, ropePos int, head bool) e
 		// row (what every other model passes) would silently read the previous token's inputs: refuse by length, here, for every entry point.
 		return fmt.Errorf("cuda: Gemma 4 E-model embedding row has %d floats, want %d (hidden %d + %d layers x PLE width %d)", len(emb), r.embLen, r.hidden, r.nLayers, r.pleP)
 	}
-	return r.launchRow(r.rowPut(emb), pos, ropePos, head)
+	return r.launchRow(r.rowPut(emb, pos), pos, ropePos, head)
 }
 
 // launchRow is launchToken with the token's input row written into r.x by put, queued on r.stream before the layers: an upload
@@ -1292,8 +1297,8 @@ func (r *cudaResident) launchRow(put func() error, pos, ropePos int, head bool) 
 
 // uploadEmb copies the token's embedding row into r.x as a copy on r.stream: stream order puts it after every launch queued before it
 // (the previous token's, which read r.x) and before every launch after it, with no device synchronization around it.
-func (r *cudaResident) uploadEmb(emb []float32) error {
-	return gpu.UploadPageableAsync(r.stream, r.x, r.applyInkling2EmbedNorm(r.q4.takeID(emb, r.hidden)))
+func (r *cudaResident) uploadEmb(emb []float32, pos int) error {
+	return gpu.UploadPageableAsync(r.stream, r.x, r.applyLearnedPos(r.applyInkling2EmbedNorm(r.q4.takeID(emb, r.hidden)), pos))
 }
 
 // step returns full logits — the general contract (sampler / constrained decode / logprobs).
@@ -1336,71 +1341,6 @@ func (r *cudaResident) ForwardArgmax(embedding []float32, pos int) (int, error) 
 		return e
 	})
 	return id, err
-}
-
-// --- host-side weight packing (CPU; runs before any CUDA) ---
-
-type hostW struct {
-	kind string
-	wpk  []uint32
-	ws   []float32 // int8 row scales
-	ws16 []uint16  // int4 group scales (f16)
-	N, K int
-
-	// A planned weight (planWeight) has no packed data: src is the weight, packed at upload (streamW), and nWpk, nWs, nWs16 are the element counts of
-	// the three device buffers upW allocates for it.
-	src              *linalg.WeightMat
-	nWpk, nWs, nWs16 int
-	// A planned row source (planRows) has no src: readRows widens a block of its rows into the staging block at upload.
-	readRows func(r0, n int, dst []float32) error
-
-	// A planned native Q5_K or Q6_K weight (planKQuant) reads its rows from the file: row(r) is destination row r's blocks, and
-	// nBytes is the one device buffer's size, the file's bytes for the weight.
-	row       func(r int) []byte
-	nBytes    int
-	tiledCols bool // the source's columns are V-head tiled (cudaWQ.tiledCols)
-	// alt is the same weight's int8 plan, uploaded beside the native one only under kquantKeepInt8ForTest (KS-O1's A/B).
-	alt *hostW
-
-	// A planned expert stack (planWeightStack) names its member weights here, in row order, with src nil: only cacheWQ consumes it.
-	srcs []*linalg.WeightMat
-	// native marks a planned stack of GGUF native blocks (planNativeStack): nWpk counts the file's bytes in words, and outScale is the
-	// per-expert output scale table upNativeExperts uploads.
-	native   bool
-	outScale []float32
-}
-
-// packWeight quantizes/repacks a projection into the resident device layout, or errors
-// (so BuildResident can decline gracefully → staged fallback) for shapes it can't handle.
-func packWeight(w *linalg.WeightMat) (hostW, error) {
-	if _, err := planWeight(w); err != nil {
-		return hostW{}, err
-	}
-	p, err := wpack.Pack(w)
-	return hostWOf(p), err
-}
-
-// packWeightStack row-stacks several same-K weights into ONE packed buffer, so a routed expert
-// is selected by INDEXING a row range rather than by binding a different buffer per token
-// (gemv_w4a8_moe: wrow = idx[slot]*rowsPerExpert + row). Fixed launch geometry is what lets the
-// resident runner keep a static dispatch chain regardless of which experts a token picks.
-//
-// It composes packWeight rather than re-implementing the layout, so a stacked expert's bytes
-// are IDENTICAL to the same weight packed alone — the nibble permutation, group-scale f16
-// rounding and row order all come from the one packer. A second copy of that layout is how the
-// indexed reads would silently land on garbage: the GEMV cannot tell a mis-packed row from a
-// real one, it just returns a plausible wrong number.
-//
-// Every input must share kind and K: the kernel derives its stride from one Kwords/Kgroups, so
-// a ragged stack would read across row boundaries.
-func packWeightStack(ws ...*linalg.WeightMat) (hostW, error) {
-	p, err := wpack.PackStack(func(w *linalg.WeightMat) error { _, err := planWeight(w); return err }, ws...)
-	return hostWOf(p), err
-}
-
-// hostWOf is a packed weight as the resident holds it.
-func hostWOf(p wpack.Packed) hostW {
-	return hostW{kind: p.Kind, wpk: p.Wpk, ws: p.Ws, ws16: p.Ws16, N: p.N, K: p.K}
 }
 
 // SetHiddenCapture arms the resident hidden-state seam for the given target layer indices (layer OUTPUTS,

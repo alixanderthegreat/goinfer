@@ -176,6 +176,12 @@ func (s *buildState) admit() error {
 	mo, isMoE := bv.MoE()
 	nE, topK, moeInter, sharedInter := mo.NumExperts, mo.TopK, mo.IntermediateDim, mo.SharedIntermediateDim
 	moeSig, moeNorm, sharedUngated, moeScale := mo.RouterSigmoid, mo.NormTopKProb, mo.SharedUngated, mo.RoutedScale
+	if g, ok := bv.Granite(); ok && g.ResidMul != 0 && g.ResidMul != 1 {
+		if moeScale == 0 {
+			moeScale = 1
+		}
+		moeScale *= float64(g.ResidMul)
+	}
 	nGroup, topkGroup := mo.NGroup, mo.TopkGroup
 	// Gemma-4 enable_moe_block sets arch.MoE (so isMoE is true) but is NOT the generic MoE: it runs
 	// gemma4MoeMLP (parallel dense‖MoE + join), so it bypasses the generic-MoE admission checks below
@@ -241,13 +247,7 @@ func (s *buildState) admit() error {
 	dnConvK, dnHK, dnHV, dnNK, dnNV, dnAttnGate := dn.ConvKernel, dn.KeyHeadDim, dn.ValueHeadDim, dn.NumKeyHeads, dn.NumValueHeads, dn.AttnGate
 	var dnetP *dnetParams
 	if dnetOK {
-		keyDim, valueDim := dnNK*dnHK, dnNV*dnHV
-		dnetP = &dnetParams{
-			convK: dnConvK, hk: dnHK, hv: dnHV, nk: dnNK, nv: dnNV, rep: dnNV / dnNK,
-			keyDim: keyDim, valueDim: valueDim, convDim: 2*keyDim + valueDim,
-			stateElems: dnNV * dnHV * dnHK,
-			qScale:     float32(1 / math.Sqrt(float64(dnHK))),
-		}
+		dnetP = dnetParamsOf(dnConvK, dnHK, dnHV, dnNK, dnNV)
 	}
 
 	// Mamba-2 hybrid geometry (Nemotron-H). A block of that family carries one operation (cudaMixerOf), and its non-gated MoE blocks are not built
@@ -328,6 +328,18 @@ func (s *buildState) admit() error {
 		}
 	}
 	return nil
+}
+
+// dnetParamsOf derives the Gated-DeltaNet widths the kernels stride by from the config's: the conv kernel, the key and value head
+// dims and their head counts.
+func dnetParamsOf(convK, hk, hv, nk, nv int) *dnetParams {
+	keyDim, valueDim := nk*hk, nv*hv
+	return &dnetParams{
+		convK: convK, hk: hk, hv: hv, nk: nk, nv: nv, rep: nv / nk,
+		keyDim: keyDim, valueDim: valueDim, convDim: 2*keyDim + valueDim,
+		stateElems: nv * hv * hk,
+		qScale:     float32(1 / math.Sqrt(float64(hk))),
+	}
 }
 
 // planLayers validates and host-plans every layer's weights and the head, declining what CUDA cannot hold, and leaves s.hls and
@@ -428,6 +440,8 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 		qkNorm: shape.QKNorm, qkNormWhole: qkNormWhole, rmsAddOne: bv.RMSAddOne(),
 		act: int32(bv.GatedAct()), sandwich: sandwich, postOnly: postOnly,
 		layerNorm: layerNorm, parallelBlock: parallelBlock, logitScale: logitScale, actG32: actG32, floatActState: floatActState{w16: s.w16},
+		mambaState: mambaState{mamba: mambaP, learnedPos: shape.LearnedPos && s.part.lo == 0, // a later range's row already holds the position
+			posEmbed: bv.PosEmbed()},
 		moe: isMoE, nE: nE, topK: topK, moeInter: moeInter,
 		moeScale: float32(moeScale), nGroup: nGroup, topkGroup: topkGroup, sharedInter: sharedInter,
 		gemma4Moe: isG4MoE, gemma4Dense: isGemma4, g4cap: os.Getenv("GOINFER_G4_CAPTURE") != "",
@@ -439,7 +453,6 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 		giwExperts: m.MoEExpertsUnpinned() && s.inkP != nil, giwOffset: m.MmapByteOffset,
 		cacheProf: os.Getenv("GOINFER_MOE_CACHE_PROF") != "",
 		dnet:      dnetP,
-		mamba:     mambaP,
 		isMLA:     mlaOK, mlaRank: kvLoRA, mlaLatDim: kvLoRA + qkRope,
 		mlaQKHead: qkNope + qkRope, mlaQKNope: qkNope, mlaQKRope: qkRope,
 		mlaVHead: vHead, mlaQLoRA: qLoRA, mlaInterleave: interleave,
@@ -741,9 +754,10 @@ func (s *buildState) bindFamilyState(r *cudaResident) error {
 		r.dnAttnGate = pl
 	}
 	needHeadGate := slices.ContainsFunc(s.hls, func(h hlayer) bool { return h.attnGate.N == s.nH })
-	if s.sconvP != nil || needHeadGate {
+	needGeluErf := r.act == int32(program.ActGelu)
+	if s.sconvP != nil || needHeadGate || needGeluErf {
 		r.sconv = s.sconvP
-		if err := r.loadShortConvKernels(s.sconvP, needHeadGate); err != nil {
+		if err := r.loadShortConvKernels(s.sconvP, needHeadGate, needGeluErf); err != nil {
 			return err
 		}
 	}
@@ -753,6 +767,10 @@ func (s *buildState) bindFamilyState(r *cudaResident) error {
 			needNonGated = needNonGated || hls[l].mixer == decoder.MixerNone
 		}
 		if e := r.loadMambaKernels(mambaP, needNonGated); e != nil {
+			return e
+		}
+	} else if slices.ContainsFunc(hls, func(h hlayer) bool { return h.ffn && !h.isMoE && h.g.N == 0 && h.u.N > 0 }) {
+		if e := r.loadNonGatedKernel(); e != nil {
 			return e
 		}
 	}
@@ -826,17 +844,33 @@ func (s *buildState) uploadLayers(r *cudaResident) error {
 		r.lmW = r.upW(hlm)
 	}
 	r.closeWeightArena() // the final norm is not in the walk that sized it
+	r.uploadNoRotation()
 	if r.q4 != nil {
 		// Qwen4-MoE has no final norm: its final mixer feeds the head.
 		s.uploadQwen4Final(r)
 	} else {
 		r.finalNorm = r.up32(hFinal)
+		if len(s.w.FinalNormBias) > 0 {
+			r.finalNormBias = r.up32(s.w.FinalNormBias)
+		}
 	}
 	if r.ink != nil {
 		r.ink.outputResQuery = r.up32(r.ink.params.outputResQuery)
 	}
 	endWeights()
 	return nil
+}
+
+// uploadNoRotation uploads the zero inverse frequencies a post-RoPE QK-norm family's batched passes store K under again, after the
+// norm (memprice.CUDADerivedTableBytes prices them on the dense line).
+func (r *cudaResident) uploadNoRotation() {
+	hd, need := 0, false
+	for l := range r.layers {
+		hd, need = max(hd, r.layers[l].hd), need || r.layers[l].qkNormPostRoPE()
+	}
+	if need {
+		r.noRotation = r.up32(make([]float32, hd))
+	}
 }
 
 // uploadLayer uploads layer l's planned weights and per-layer state into a cudaLayer, sets its attention geometry
@@ -876,11 +910,17 @@ func (s *buildState) uploadLayer(r *cudaResident, l int) error {
 		// error), but Olmo Hybrid's DeltaNet layers reach NormPre2 through NormPlacementLinear and carry a real one, required
 		// non-empty above.
 		L.preNorm = r.up32(h.preNorm)
+		if len(h.preNormBias) > 0 {
+			L.preNormBias = r.up32(h.preNormBias)
+		}
 	}
 	if h.ffn && h.mixer != decoder.MixerNone && ((!r.postOnly && !r.parallelBlock) || h.mixer == decoder.MixerDeltaNet) {
 		// parallelBlock (Cohere/Command-R) has no pre-MLP norm tensor (h.postNorm is 0-length, the same Alloc(0) hazard);
 		// segBFFN reuses segA's r.aq/r.aSc as the MLP input (see Model.ParallelBlockResident).
 		L.postNorm = r.up32(h.postNorm)
+		if len(h.postNormBias) > 0 {
+			L.postNormBias = r.up32(h.postNormBias)
+		}
 	}
 	if h.mixer == decoder.MixerDeltaNet {
 		// Gated-DeltaNet mixer layer: no q/k/v/o, rope table or KV cache. It has two persistent state buffers instead, zeroed at
@@ -900,12 +940,11 @@ func (s *buildState) uploadLayer(r *cudaResident, l int) error {
 		L.dnWin = r.upOn(mem.LineState, make([]float32, r.recFloats[l].win))
 		L.dnState = r.upOn(mem.LineState, make([]float32, r.recFloats[l].state))
 	} else if h.mixer == decoder.MixerShortConv {
-		winElems := max((s.sconvP.convK-1)*s.sconvP.convDim, 1)
 		L.sconv = &cudaShortConv{
 			in:    r.upW(h.sconv.in),
 			out:   r.upW(h.sconv.out),
 			convW: r.up32(h.sconv.convW),
-			win:   r.upOn(mem.LineState, make([]float32, winElems)),
+			win:   r.upOn(mem.LineState, make([]float32, r.recFloats[l].win)),
 		}
 	} else if h.mixer == decoder.MixerMamba {
 		// Nemotron-H Mamba-2 block: the two int8 projections, the small tables, and the conv window and SSM state, zeroed at build and by resetState.
@@ -932,6 +971,9 @@ func (s *buildState) uploadLayer(r *cudaResident, l int) error {
 		L.invF = r.up32(h.invFreq)
 		L.mscale = float32(m.BackendView().Layer(s.ml(l)).RopeMscale())
 	} else {
+		if g, ok := bv.Granite(); ok && g.ResidMul != 0 && g.ResidMul != 1 {
+			h.o.scale = float32(g.ResidMul)
+		}
 		L.q, L.o = r.upW(h.q), r.upW(h.o)
 		if bv.Layer(s.ml(l)).KVSrc() == s.ml(l) {
 			L.k = r.upW(h.k) // a KV-shared layer has no k_proj; v below (K=V layers have none)
@@ -949,8 +991,11 @@ func (s *buildState) uploadLayer(r *cudaResident, l int) error {
 	} else if !h.isMoE && h.ffn {
 		// A routed layer has no dense FFN to upload: its hostW's are empty, and
 		// Alloc(0) is an error rather than a harmless no-op.
-		L.g, L.u, L.d = r.upW(h.g), r.upW(h.u), r.upW(h.d)
-		L.ffnI = L.g.N
+		if h.g.N > 0 {
+			L.g = r.upW(h.g)
+		}
+		L.u, L.d = r.upW(h.u), r.upW(h.d)
+		L.ffnI = L.u.N
 		if g4OneFFNWidthForTest && l > 0 {
 			L.ffnI = r.layers[0].ffnI
 		}
@@ -974,6 +1019,12 @@ func (s *buildState) uploadLayer(r *cudaResident, l int) error {
 	}
 	if h.hasOBias && h.mixer != decoder.MixerDeltaNet && h.mixer != decoder.MixerShortConv {
 		L.ob, L.hasOBias = r.up32(h.ob), true
+	}
+	if len(h.ub) > 0 {
+		L.ub = r.up32(h.ub)
+	}
+	if len(h.db) > 0 {
+		L.db = r.up32(h.db)
 	}
 	if r.qkNorm && h.mixer != decoder.MixerDeltaNet && h.mixer != decoder.MixerShortConv && h.mixer != decoder.MixerMLA {
 		L.qNorm = r.up32(h.qNorm)
@@ -1385,105 +1436,6 @@ func (s *buildState) grantSlots(r *cudaResident) error {
 	}
 	return nil
 }
-
-// selectFusion fixes the build's dispatch flags from the uploaded layers: whether the fused QKV and per-32 paths run, whether decode
-// replays captured graphs, whether the expert DMA overlaps compute, and whether the batched prefill has steps on every layer. A
-// decline here returns before the width choice, and the caller closes r. It runs after the setup job, which has already released the
-// packing blocks.
-func (s *buildState) selectFusion(r *cudaResident) error {
-	H, postOnly, parallelBlock, hls := s.H, s.postOnly, s.parallelBlock, s.hls
-	// The fused path needs int4 projections on the layers it runs on (layerFusable). Anything else falls back to the unfused
-	// chain, which handles mixed quant correctly.
-	r.fuseQKV = true
-	for l := range hls {
-		h := &hls[l]
-		// fused_rms_qkv writes Q at head width, and a gated-Q projection (Qwen3.5's full attention) carries the output gate in the same
-		// rows: its unfused chain splits the two. A Qwen3.5 target never reaches here fusable (its DeltaNet layers are not); a model of
-		// full-attention layers alone, its MTP block (mtp.go), does.
-		if h.qGate || !layerFusable(
-			h.q.kind == "int4" && h.k.kind == "int4" && h.v.kind == "int4",
-			h.isMoE,
-			h.g.kind == "int4" && h.u.kind == "int4" && h.d.kind == "int4") {
-			r.fuseQKV = false
-			break
-		}
-	}
-	if r.knobValue("GOINFER_CUDA_NO_FUSE") != "" {
-		r.fuseQKV = false
-	}
-	if postOnly {
-		// fQKV bakes a real pre-norm weight into its rmsnorm+quant dispatch, and a postOnly arch has none (Ly.preNorm is never
-		// uploaded), so it takes the unfused segA chain, which quantizes the raw residual.
-		r.fuseQKV = false
-	}
-	if parallelBlock {
-		// fQKV goes straight from x to Q/K/V and never materializes the normed, quantized activation that segBFFN's MLP branch
-		// reuses as its own input (FeatParallelBlock: segA's r.aq/r.aSc); the fused path has nowhere to hand it back.
-		r.fuseQKV = false
-	}
-	if r.isMLA || r.ink != nil || r.q4 != nil {
-		r.fuseQKV = false
-	}
-	if r.actG32 {
-		// fused_rms_qkv / fused_rms_gu quantize per vector internally.
-		r.fuseQKV = false
-		// Their per-32 twins (fused_rms_qkv_g32 / fused_rms_gu_g32) take any per-32 weight kind, per projection, with fuseQKV's
-		// structural exclusions (no pre-norm, parallel block, MLA, gated q, MoE layers). Size-gated (fusedG32MaxHidden): every
-		// block redoes the rmsnorm and per-32 quant, which grows with H while the launches saved matter less as the GEMVs grow.
-		// Fusion paid off at H=1536 and lost at 3072 and 3584.
-		r.fuseG32 = r.knobValue("GOINFER_CUDA_NO_FUSE") == "" && !postOnly && !parallelBlock && !r.isMLA &&
-			H <= fusedG32MaxHidden
-		for l := range hls {
-			h := &hls[l]
-			if h.isMoE || h.qGate || !g32Fusable(h.q.kind, h.k.kind, h.v.kind, h.g.kind, h.u.kind) {
-				r.fuseG32 = false
-				break
-			}
-		}
-	}
-	// CUDA graphs (GOINFER_CUDA_GRAPHS): capture each layer's static launch segments now that fuseQKV is final (segA/segB
-	// branch on it), so decode replays them instead of re-issuing the launches. Off, launchToken is unchanged. Incompatible
-	// with the g4cap diagnostic, which syncs inside a segment. admitGraphs gates it: replay is bit-exact only under
-	// EXCLUSIVE_PROCESS tenancy or MPS, so a shared-GPU box under DEFAULT declines to the live path
-	// (docs/cuda-graphs-investigation.md).
-	// A windowed layer's K/V pointer moves with its base, so a captured graph would replay a stale one: graphs decline under windowed KV.
-	r.graphs = os.Getenv("GOINFER_CUDA_GRAPHS") != "" && !r.g4cap && !r.isMLA && !r.kvWin && r.mamba == nil && r.ink == nil &&
-		!(r.dnet != nil && r.KVSlots() > 1) // a captured segment holds one slot's window and state
-	r.graphsSync = os.Getenv("GOINFER_CUDA_GRAPHS_SYNC") != "" // debug: serialize replays (bisect ordering hazards)
-	r.graphMask = os.Getenv("GOINFER_CUDA_GRAPHS_ONLY")        // debug: replay only these segments (A/B/C), rest live
-	if e := r.admitGraphs(); e != nil {
-		return decline(fmt.Errorf("cuda: %w", e))
-	}
-	// C′ compute/DMA overlap (see the overlap field). Not under graphs: a captured segB cannot record
-	// the router event mid-segment and a captured segC cannot wait per miss.
-	r.overlap = r.cacheExperts && !r.graphs && r.knobValue("GOINFER_MOE_DMA_OVERLAP") != "0"
-	if r.overlap {
-		if e := r.initOverlap(); e != nil {
-			return decline(fmt.Errorf("cuda: overlap: %w", e))
-		}
-	}
-	// A model the batched prefill's guards batch has steps on every layer; a layer without would send it to the sequential
-	// path with nothing said, so the build declines naming the layer.
-	if !prefillStepsBuildChecksOffForTest && r.prefillFlagsDecline() == nil {
-		for l := range r.layers {
-			if len(r.layers[l].prefillSteps) == 0 {
-				return decline(fmt.Errorf("cuda: layer %d: the batched prefill's guards admit the model and the program gives the layer no batched steps", l))
-			}
-		}
-	}
-	// KS-B8: the default pass width, from what the build left free.
-	if r.prefillReady {
-		if e := r.do(func() error { r.choosePrefillWidth(); return nil }); e != nil {
-			return decline(fmt.Errorf("cuda: prefill width: %w", e))
-		}
-	}
-	return nil
-}
-
-// vsumSplitForTest, when above 1, loads the flash-decode V-sum spike at build, splitting the decode V-sum into that many key
-// chunks. It is not bit-identical to the shipped single fold and refuses speculative decoding (DecodeVerifyDivergence), so
-// only tests set it.
-var vsumSplitForTest int
 
 // defaultMoECacheSlots returns the default C′ expert slot request when --moe-cache-slots is unset.
 // Native low-bit stacks request all nE and let allocSlots cap to free VRAM; other stacks keep 8*topK.

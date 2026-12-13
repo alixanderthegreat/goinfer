@@ -94,7 +94,7 @@ func packShortConvLayer(m residentModel, l, hidden int, p *shortConvParams) (hos
 	return h, nil
 }
 
-func (r *cudaResident) loadShortConvKernels(p *shortConvParams, needHeadGate bool) error {
+func (r *cudaResident) loadShortConvKernels(p *shortConvParams, needHeadGate, needGeluErf bool) error {
 	defer r.onLine(mem.LineScratch)()
 	mod, err := r.dev.CompileLibrary(shortConvPTX)
 	if err != nil {
@@ -113,6 +113,15 @@ func (r *cudaResident) loadShortConvKernels(p *shortConvParams, needHeadGate boo
 	if needHeadGate {
 		if r.dnAttnGateHead, err = r.dev.NewComputePipeline(mod, "delta_attn_gate_head"); err != nil {
 			return fmt.Errorf("cuda: shortconv kernel %q: %w", "delta_attn_gate_head", err)
+		}
+	}
+	if needGeluErf {
+		name := "glu_quant_erf"
+		if r.actG32 {
+			name = "glu_quant_g32_erf"
+		}
+		if r.fSw, err = r.dev.NewComputePipeline(mod, name); err != nil {
+			return fmt.Errorf("cuda: shortconv kernel %q: %w", name, err)
 		}
 	}
 	return nil
@@ -149,18 +158,18 @@ func (r *cudaResident) shortConvMixer(Ly *cudaLayer, l int) error {
 		gpu.ArgValue(int32(r.hidden)), gpu.ArgValue(int32(p.convDim/4)), gpu.ArgValue(int32(1)))
 }
 
+// resetShortConvState zeroes every short-conv layer's bound window, the whole of each buffer as the state list sized it.
 func (r *cudaResident) resetShortConvState() error {
 	if r.sconv == nil {
 		return nil
 	}
-	nWin := max((r.sconv.convK-1)*r.sconv.convDim, 1)
-	zero := make([]float32, nWin)
+	zero := zeroFloats()
 	for i := range r.layers {
 		L := &r.layers[i]
 		if L.mixer != decoder.MixerShortConv || L.sconv == nil {
 			continue
 		}
-		if e := gpu.Upload(L.sconv.win, zero); e != nil {
+		if e := gpu.Upload(L.sconv.win, zero(L.sconv.win.Len())); e != nil {
 			return e
 		}
 	}

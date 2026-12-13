@@ -42,6 +42,7 @@ type Flags struct {
 	MoECacheExperts    bool                // --moe-cache-experts
 	MoECacheExpertsSet bool                // --moe-cache-experts was given on the command line, not left at its default
 	MoEExpertsUnpinned bool                // --moe-experts-unpinned
+	MoECPUMisses       bool                // --moe-cpu-misses
 	MoECacheSlots      int                 // --moe-cache-slots
 	NativeExperts      bool                // --native-experts
 	NativeExpertsSet   bool                // --native-experts was given on the command line, not left at its default
@@ -92,6 +93,7 @@ func register(fs *flag.FlagSet, app App, goos string, ggufDirect bool) *Flags {
 	f.MoECacheExperts = boolDef("moe-cache-experts")
 	fs.Var(givenBool{&f.MoECacheExperts, &f.MoECacheExpertsSet}, "moe-cache-experts", use("moe-cache-experts"))
 	fs.BoolVar(&f.MoEExpertsUnpinned, "moe-experts-unpinned", boolDef("moe-experts-unpinned"), use("moe-experts-unpinned"))
+	fs.BoolVar(&f.MoECPUMisses, "moe-cpu-misses", boolDef("moe-cpu-misses"), use("moe-cpu-misses"))
 	fs.IntVar(&f.MoECacheSlots, "moe-cache-slots", intDef("moe-cache-slots"), use("moe-cache-slots"))
 	f.NativeExperts = boolDef("native-experts")
 	fs.Var(givenBool{&f.NativeExperts, &f.NativeExpertsSet}, "native-experts", use("native-experts"))
@@ -158,6 +160,8 @@ type ServeLoad struct {
 	KVShareOff    bool   // no request takes KV rows another conversation computed
 	KVHostBytes   int64  // the prefix-snapshot budget; 0 = off
 	KVDemote      bool   // keep a released conversation's rows under that budget
+	KVDiskBytes   int64  // local SSD spillover budget for evicted host prefix snapshots; 0 = off
+	KVDiskDir     string // directory for spilled KV snapshots; "" = os.TempDir()/goinfer-kvsnap
 	CPUBatch      int    // --cpu-batch: decoder.CPUBatchAuto, CPUBatchOn or CPUBatchOff
 	MTP           bool   // --mtp-depth above 0: keep the checkpoint's MTP head at load (GOINFER_MTP) to draft with
 }
@@ -186,6 +190,7 @@ func Resolve(f Flags, m Machine, ov Overrides) decoder.Options {
 		MoECacheExperts:        f.MoECacheExperts,
 		MoECacheExpertsDefault: !f.MoECacheExpertsSet,
 		MoEExpertsUnpinned:     f.MoEExpertsUnpinned,
+		MoECPUMisses:           f.MoECPUMisses,
 		MoECacheSlots:          f.MoECacheSlots,
 		NativeExperts:          f.NativeExperts,
 		NativeExpertsDefault:   !f.NativeExpertsSet,
@@ -224,6 +229,8 @@ func Resolve(f Flags, m Machine, ov Overrides) decoder.Options {
 		o.KVShareOff = sv.KVShareOff
 		o.KVHostBytes = sv.KVHostBytes
 		o.KVDemote = sv.KVDemote
+		o.KVDiskBytes = sv.KVDiskBytes
+		o.KVDiskDir = sv.KVDiskDir
 		o.CPUBatchDecode = sv.CPUBatch
 		if sv.MTP {
 			(*o.Knobs)["GOINFER_MTP"] = "1" // Knobs is this call's own map (Flags.Knobs), so nothing shared is written
@@ -333,8 +340,8 @@ func (f *Flags) Knobs() *decoder.Knobs {
 	return &k
 }
 
-// CPUKV is the CPU KV cache precision: serve's deprecated --kv-quant when given, else --kv mapped onto the CPU cache: f16 and
-// i8 select those caches, and auto (the default) and f32 the f32 reference. auto moves to f16 only after the gates read.
+// CPUKV is the CPU KV cache precision: serve's deprecated --kv-quant when given, else --kv mapped onto the CPU cache: f32, f16
+// and i8 select those caches, and auto (the default) is passed on for the decoder to resolve per family (decoder.ResolveKV).
 // (Both Options fields remain; only the command line unified.)
 func CPUKV(kvQuant, kv string) string {
 	if kvQuant != "" {

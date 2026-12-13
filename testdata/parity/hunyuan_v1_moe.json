@@ -1,0 +1,26 @@
+{
+  "uses": [
+    "core",
+    "loaders",
+    "quant",
+    "moe"
+  ],
+  "own": [
+    "decoder/wave9_moe_test.go",
+    "internal/runtime/families/arch_hunyuan_rope.go",
+    "internal/runtime/families/arch_modern_dense_wave4.go",
+    "internal/runtime/families/arch_wave9_moe.go"
+  ],
+  "deps_hash": "sha256:c8d6c794d750b06beefa14bb1e1cbc8dc9e7f4e7973a45e6f7cd67c53d07b482",
+  "status": "experimental",
+  "validated_at": "76417e573",
+  "date": "2026-12-11",
+  "reference": "refforward v0.25.0 f64, anchored to the transformers 5.16.1 float64 golden (HunYuanMoEV1ForCausalLM, tiny random, released rope_scaling)",
+  "machine": "darwin-arm64",
+  "method": "tiny-golden",
+  "metrics": {
+    "argmax_pct": 100.0,
+    "cosine_min": 1.0,
+    "cosine_mean": 1.0
+  }
+}

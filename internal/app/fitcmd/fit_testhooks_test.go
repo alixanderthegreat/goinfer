@@ -3,10 +3,13 @@
 package fitcmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/decoder/fit"
 	"github.com/townsendmerino/goinfer/internal/runtime/modelload"
+	"github.com/townsendmerino/goinfer/internal/testassets"
 )
 
 // TestSourceFor_opensWhatTheLoadOpens: fit plans each backend on what a load on that backend opens. The quant is the load's own
@@ -29,7 +33,7 @@ func TestSourceFor_opensWhatTheLoadOpens(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, be := range []string{"cpu", "cuda", "metal", "webgpu"} {
-		s, err := sourceFor(src, "int4", "", be)
+		s, err := sourceFor(src, "int4", "", be, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -46,7 +50,7 @@ func TestSourceFor_opensWhatTheLoadOpens(t *testing.T) {
 	if err := decoder.TranscodeGIW(context.Background(), src, sidecar, "q4k", false, decoder.GIWTargetForBackend("metal")); err != nil {
 		t.Fatal(err)
 	}
-	s, err := sourceFor(src, "q4k", "q4k", "metal")
+	s, err := sourceFor(src, "q4k", "q4k", "metal", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +79,7 @@ func TestPlanFor_metalPricesASourceAsItsSidecarRoute(t *testing.T) {
 	}
 	plan := func(t *testing.T, path string) (fit.Plan, string) {
 		t.Helper()
-		s, err := sourceFor(path, "int4", "int4", "metal")
+		s, err := sourceFor(path, "int4", "int4", "metal", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -160,5 +164,181 @@ func TestPlanFor_metalPricesASourceAsItsSidecarRoute(t *testing.T) {
 					after.DenseBytes, after.ExpertBytesFull, after.HostCopyBytes, after.NeedBytes())
 			}
 		})
+	}
+}
+
+// cpuLineOf is the cpu backend's line of a fit report and the lines indented under it.
+func cpuLineOf(report string) string {
+	var out []string
+	for l := range strings.SplitSeq(report, "\n") {
+		switch {
+		case strings.HasPrefix(l, "cpu "):
+			out = append(out, l)
+		case len(out) > 0 && strings.HasPrefix(l, "        "):
+			out = append(out, l)
+		case len(out) > 0:
+			return strings.Join(out, "\n")
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// TestRun_cpuLineIsTheLoadTheDefaultMakes: for a .gguf with no sidecar built, fit's cpu line is the load a default
+// `--model` makes (through the sidecar it builds first), so the two agree where that load goes on and where it is refused,
+// and fit writes no sidecar to say so. With -direct-load the line is the direct build instead, which agrees with the load
+// -direct-load makes, with or without a sidecar already built. At 512 MiB available the two routes differ on the tiny fixture: the sidecar load's guard leaves no
+// room for KV and scratch, and the direct build's guard prices a few megabytes against its share.
+func TestRun_cpuLineIsTheLoadTheDefaultMakes(t *testing.T) {
+	if !decoder.DefaultToSidecar(false) {
+		t.Skip("the sidecar default is darwin and linux only")
+	}
+	run := func(args ...string) (code int, cpu string) {
+		out := captureStdout(t, func() { code = Run(args) })
+		return code, cpuLineOf(out)
+	}
+	const viaSidecar = "priced as the cpu sidecar its load builds first"
+	for _, c := range []struct {
+		avail int64
+		loads bool
+	}{{8 << 30, true}, {512 << 20, false}} {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "moe.gguf")
+		if err := testassets.WriteMoETinyGGUF(src); err != nil {
+			t.Fatal(err)
+		}
+		restore := decoder.SetHostRAMAvailableForTest(c.avail)
+
+		code, cpu := run(src)
+		if !strings.Contains(cpu, viaSidecar) {
+			t.Errorf("%d available: the cpu line does not price the sidecar load a default --model makes:\n%s", c.avail, cpu)
+		}
+		if refused := code != 0 || strings.Contains(cpu, "NOT PLANNED"); refused == c.loads {
+			t.Errorf("%d available: fit exits %d with\n%s\nwant a load that goes on: %v", c.avail, code, cpu, c.loads)
+		}
+		if m, _ := filepath.Glob(filepath.Join(dir, "*.giw*")); len(m) > 0 {
+			t.Errorf("%d available: fit wrote %v", c.avail, m)
+		}
+
+		direct, dcpu := run(src, "-direct-load")
+		if direct != 0 || strings.Contains(dcpu, viaSidecar) || !strings.Contains(dcpu, "RESIDENT") {
+			t.Errorf("%d available: fit -direct-load exits %d with\n%s\nwant the direct build, which fits", c.avail, direct, dcpu)
+		}
+
+		opts := decoder.Options{Backend: "cpu", Quant: "int4"}
+		res, err := modelload.Load(context.Background(), modelload.Request{Spec: src, Opts: opts, DirectLoad: true})
+		if err != nil {
+			t.Errorf("%d available: the -direct-load load is refused (%v) where fit -direct-load says\n%s", c.avail, err, dcpu)
+		} else {
+			res.Model.Close()
+		}
+		res, err = modelload.Load(context.Background(), modelload.Request{Spec: src, Opts: opts})
+		if err == nil {
+			res.Model.Close()
+		}
+		if (err == nil) != c.loads {
+			t.Errorf("%d available: the default load returns %v, want it to go on: %v", c.avail, err, c.loads)
+		}
+		if (err == nil) != (code == 0) {
+			t.Errorf("%d available: fit exits %d and the default load returns %v: they disagree. fit's cpu line:\n%s", c.avail, code, err, cpu)
+		}
+		if err != nil && !strings.Contains(cpu, strings.TrimPrefix(err.Error(), "load model ("+src+"): ")) {
+			t.Errorf("%d available: fit's refusal is not the load's.\nfit:  %s\nload: %v", c.avail, cpu, err)
+		}
+		if c.loads { // the default load above built the sidecar
+			if _, cpu := run(src); !strings.Contains(cpu, "read through its sidecar") {
+				t.Errorf("%d available: with its sidecar built, fit's cpu line does not read through it:\n%s", c.avail, cpu)
+			}
+			direct, dcpu := run(src, "-direct-load")
+			if direct != 0 || strings.Contains(dcpu, "sidecar") || !strings.Contains(dcpu, "RESIDENT") {
+				t.Errorf("%d available: with a sidecar built, fit -direct-load exits %d with\n%s\nwant the direct build, which -direct-load loads whatever sidecar exists",
+					c.avail, direct, dcpu)
+			}
+		}
+		restore()
+	}
+}
+
+// The report's first line says the context it plans at is fit's own default when -ctx was not given.
+func TestRun_headerSaysTheContextIsFitsDefault(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "moe.gguf")
+	if err := testassets.WriteMoETinyGGUF(src); err != nil {
+		t.Fatal(err)
+	}
+	head := func(args ...string) string {
+		out := captureStdout(t, func() { Run(args) })
+		first, _, _ := strings.Cut(out, "\n")
+		return first
+	}
+	if h := head(src); !strings.Contains(h, "ctx=16384 (fit's default") {
+		t.Errorf("header %q does not say 16384 is fit's default", h)
+	}
+	if h := head(src, "-ctx", "64"); !strings.Contains(h, "ctx=64 (pinned") || strings.Contains(h, "default") {
+		t.Errorf("header %q for a pinned -ctx", h)
+	}
+}
+
+// setGGUFUint32 overwrites, in the .gguf at path, the value of the uint32 metadata key.
+func setGGUFUint32(t *testing.T, path, key string, v uint32) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagged := append([]byte(key), 4, 0, 0, 0) // the key, then the uint32 type tag
+	i := bytes.Index(b, tagged)
+	if i < 0 {
+		t.Fatalf("%s has no uint32 key %s", path, key)
+	}
+	binary.LittleEndian.PutUint32(b[i+len(tagged):], v)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A .gguf whose header cannot be priced is not planned on the cpu line: fit names the reason and exits 1, as the load of
+// the file fails, and neither writes a sidecar. Cut inside its metadata; cut inside its tensor data with the metadata
+// whole; and whole, with a dimension outside the bounds the transcode checks (ggufconfig.ValidateDims).
+func TestRun_cpuLineOfAGGUFThatDoesNotReadIsNotPlanned(t *testing.T) {
+	if !decoder.DefaultToSidecar(false) {
+		t.Skip("the sidecar default is darwin and linux only")
+	}
+	cut := func(keep func(size int64) int64) func(*testing.T, string) {
+		return func(t *testing.T, src string) {
+			fi, err := os.Stat(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(src, keep(fi.Size())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, c := range []struct {
+		name, reason string
+		spoil        func(*testing.T, string)
+	}{
+		{"cut in its metadata", "truncated", cut(func(int64) int64 { return 600 })},
+		{"cut in its tensor data", "tensor", cut(func(size int64) int64 { return size / 2 })},
+		{"head_count_kv out of range", "head_count_kv", func(t *testing.T, src string) {
+			setGGUFUint32(t, src, "glm4moe.attention.head_count_kv", 1<<20)
+		}},
+	} {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "spoiled.gguf")
+		if err := testassets.WriteMoETinyGGUF(src); err != nil {
+			t.Fatal(err)
+		}
+		c.spoil(t, src)
+		var code int
+		cpu := cpuLineOf(captureStdout(t, func() { code = Run([]string{src}) }))
+		if code != 1 || !strings.Contains(cpu, "NOT PLANNED") || strings.Contains(cpu, "fits") || !strings.Contains(cpu, c.reason) {
+			t.Errorf("%s: fit exits %d with\n%s\nwant NOT PLANNED naming %q, and exit 1", c.name, code, cpu, c.reason)
+		}
+		if _, err := modelload.Load(context.Background(), modelload.Request{Spec: src, Opts: decoder.Options{Backend: "cpu", Quant: "int4"}}); err == nil {
+			t.Errorf("%s: the load succeeded", c.name)
+		}
+		if m, _ := filepath.Glob(filepath.Join(dir, "*.giw*")); len(m) > 0 {
+			t.Errorf("%s: fit and the failed load left %v", c.name, m)
+		}
 	}
 }

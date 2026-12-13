@@ -249,11 +249,17 @@ func (s *buildState) bindPrefillKernels(r *cudaResident, bv decoder.BackendModel
 				if e8 != nil || e9 != nil {
 					r.bMoeRows, r.bGluRows = Pipeline{}, Pipeline{}
 				}
+				// The batched router. Optional: without both, expert-major routes row by row.
+				r.bRouterRows, e8 = r.dev.NewComputePipeline(rmod, "gemv_f32_a8_rows")
+				r.bRouteRows, e9 = r.dev.NewComputePipeline(rmod, "moe_route_rows")
+				if e8 != nil || e9 != nil {
+					r.bRouterRows, r.bRouteRows = Pipeline{}, Pipeline{}
+				}
 			}
 			if lnmod, e6 := r.dev.CompileLibrary(layernormQuantPTX); e6 == nil {
 				load(&r.bLN, lnmod, "layernorm_quant_batched")
 			}
-			r.prefillReady = ok
+			r.prefillReady = ok && r.act != int32(decoder.ActGelu)
 		}
 	}
 	// Gemma 3 image-block prefill attention (decoder.ResidentPrefillSubsystem): own module, prefill_batched.ptx untouched. A

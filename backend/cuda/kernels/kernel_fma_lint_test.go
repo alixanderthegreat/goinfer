@@ -83,6 +83,7 @@ func TestKernelFMALint(t *testing.T) {
 		"ss += (double)",                                   // qk-norm double reduction — identical expression in both kernels
 		"= vm[", "= v[", "= km[", "vc[o", "kc[o", "cache[", // stores with int index
 		"+ 2 * wi", "qDim + 2 * kvDim", // int2 pointer arithmetic (gemv_w4a8_rn/_batched) and an integer row bound (fused_qkv)
+		"= mr_w4a8_row(W + wrow", // row pointers passed to the shared row body (moe_rows.cu)
 	}
 	violations := 0
 	for _, fn := range files {

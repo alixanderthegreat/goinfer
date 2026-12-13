@@ -138,12 +138,13 @@ func (r *cudaResident) deltaNetRecur(Ly *cudaLayer) error {
 		gpu.ArgValue(int32(dp.rep)), gpu.ArgValue(int32(2 * dp.keyDim))}
 	var ruleErr error
 	if r.dnRuleSmemOK(dp.hk, dp.hv) {
-		rule := r.dnRuleSmem
+		cfg := LaunchConfig{GridX: uint32(dp.valueDim / dnRuleSmemRows), GridY: 1, GridZ: 1,
+			BlockX: dnRuleSmemRows, BlockY: 1, BlockZ: 1, SharedMemBytes: uint32(dnRuleSmemBytes(dp.hk))}
 		if r.dnRuleSmem4 != (Pipeline{}) && dp.hk%4 == 0 {
-			rule = r.dnRuleSmem4
+			ruleErr = r.launch(r.dnRuleSmem4, cfg, ruleArgs...)
+		} else {
+			ruleErr = r.launch(r.dnRuleSmem, cfg, ruleArgs...)
 		}
-		ruleErr = r.launch(rule, LaunchConfig{GridX: uint32(dp.valueDim / dnRuleSmemRows), GridY: 1, GridZ: 1,
-			BlockX: dnRuleSmemRows, BlockY: 1, BlockZ: 1, SharedMemBytes: uint32(dnRuleSmemBytes(dp.hk))}, ruleArgs...)
 	} else {
 		ruleErr = r.launch(r.dnRule, g1cfg(dp.valueDim, 128), ruleArgs...)
 	}

@@ -45,6 +45,11 @@ type Options struct {
 	// the copy's host memory (about 12 GiB on Gemma 4 26B) is not held, at a measured decode cost of 0.82x at short context and 0.75x at long
 	// (docs/measurements/mem10-2026-11/ab-registration.md). Off by default; the fit guard names it when the pinned copy is what does not fit.
 	MoEExpertsUnpinned bool
+	// MoECPUMisses makes a CUDA expert cache (MoECacheExperts) compute on the host CPU the routed experts that miss its slots, while their
+	// copies into the cache run behind, instead of waiting for those copies. It takes CPU cores and host memory bandwidth. The CPU rounds its
+	// sums differently from the card and which side computes an expert depends on what the cache holds, so tokens can differ from the card's own
+	// and between two runs (docs/measurements/moe-cpu-misses-2026-12/README.md). Off by default; int4 SiLU experts only.
+	MoECPUMisses bool
 	// FlashDecodeSoftcap lets a model with an attention softcap (Gemma 2) take CUDA's flash-decode lane, in its capped variant, for decode and
 	// verify rows past the lane's key floor. Off by default: such a model decodes on the exact split-KV lane, and the flash-decode lane's
 	// outputs differ from it; whether it becomes the default is the owner's call (docs/measurements/op1o2-fa-softcap-2026-11/README.md). No
@@ -64,8 +69,8 @@ type Options struct {
 	// at VRAM cost. Only meaningful with MoECacheExperts.
 	MoECacheSlots int
 	// KVQuant selects the CPU KV cache storage precision: "" / "f32" (default, bit-exact, the reference), "f16" (each stored row
-	// rounded to binary16, half the bytes; the generic loop, Architecture.kvF16OK, else f32) or "i8" (per-(position,
-	// KV-head) symmetric int8, 4x smaller; declined where Architecture.kvInt8OK says no). The lossy two are opt-in.
+	// rounded to binary16, half the bytes; the generic loop, Architecture.kvF16OK, else f32), "i8" (per-(position, KV-head)
+	// symmetric int8, 4x smaller; declined where Architecture.kvInt8OK says no) or "auto" (f16 where kvF16OK, else f32).
 	KVQuant string
 	// StreamWeights enables on-demand weight residency (idea #2): for an mmap-backed.
 	// giw MoE model, expert weights are paged out of the mapping under a RAM budget
@@ -194,6 +199,13 @@ type Options struct {
 	// nothing is held while no snapshot is. Pinned memory is allocated when a snapshot is taken and freed when it is dropped.
 	// serve sets it from -kv-host-bytes.
 	KVHostBytes int64
+	// KVDiskBytes is the local SSD spillover budget in bytes for prefix snapshots evicted from KVHostBytes.
+	// 0 turns disk spillover off. When positive and the resident implements KVSnapshotSpiller, evicted host
+	// snapshots are written to KVDiskDir and promoted back into host memory on a later prefix hit.
+	KVDiskBytes int64 `json:",omitempty"`
+	// KVDiskDir is the directory for spilled prefix snapshot files when KVDiskBytes > 0.
+	// Empty uses a subdirectory under os.TempDir.
+	KVDiskDir string `json:",omitempty"`
 	// KVDemote keeps a released idle conversation's rows in host memory under the KVHostBytes budget, for a resident that implements
 	// KVDemoterAvailable, and brings them back when it returns (docs/measurements/kv7-demote-2026-11/README.md). The copy waits on the
 	// request taking the blocks, so it is off until a timed reading says otherwise. serve sets it when -kv-host-bytes names a budget. KVShareOff
@@ -240,6 +252,8 @@ type Options struct {
 	seams *loadSeams
 	// attnSoftcapOff drops the attention-score softcap, CPU and resident alike (SetAttnSoftcapOffForTest).
 	attnSoftcapOff bool
+	// moeSlowFloor, when positive, replaces the working-set floor this load's MoE refusal reads (SetMoESlowFloorForTest).
+	moeSlowFloor float64
 }
 
 // Validate checks the stringly-typed knobs against their allowed values, so an
