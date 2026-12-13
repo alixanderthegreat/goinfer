@@ -19,7 +19,8 @@ import (
 // reads one row from each of its hash heads: rows a page apart, so on a cold page cache a prompt's rows are a page fault each,
 // taken one at a time on the thread that gathers them. A prompt's prefill therefore asks the kernel for its rows ahead of the
 // passes (qwen4Prefetch: MADV_WILLNEED, which queues the reads and returns), and a pass gathers its rows on qwen4GatherWorkers
-// goroutines. Neither changes a value: the rows are the table's, read by the gather as before.
+// goroutines. A decode step asks for its one token's rows together before reading them (qwen4NgramRows). None of it changes a value:
+// the rows are the table's, read by the gather as before.
 
 // qwen4GatherWorkers is how many goroutines a pass's gather of mapped n-gram rows takes (qwen4GatherRows).
 const qwen4GatherWorkers = 8
@@ -80,7 +81,7 @@ func qwen4GatherRows(dst []float32, ids []int, start, M int, p *qwen4Params, w *
 	E := p.pleEmbed
 	if serial || len(w.DiskShards) == 0 || M < 2*qwen4GatherWorkers {
 		for m := range M {
-			if e := qwen4NgramRows(dst[m*E:(m+1)*E], ids, start+m, p, w); e != nil {
+			if e := qwen4NgramRows(dst[m*E:(m+1)*E], ids, start+m, p, w, nil); e != nil {
 				return e
 			}
 		}
@@ -92,7 +93,7 @@ func qwen4GatherRows(dst []float32, ids []int, start, M int, p *qwen4Params, w *
 	for k := range qwen4GatherWorkers {
 		wg.Go(func() {
 			for m := int(next.Add(1) - 1); m < M; m = int(next.Add(1) - 1) {
-				if e := qwen4NgramRows(dst[m*E:(m+1)*E], ids, start+m, p, w); e != nil {
+				if e := qwen4NgramRows(dst[m*E:(m+1)*E], ids, start+m, p, w, nil); e != nil {
 					errs[k] = e
 					return
 				}
@@ -168,6 +169,9 @@ func (r *cudaResident) qwen4Prefetch(rows [][]float32, startPos int) (stop func(
 
 // qwen4ShardBytes is each of w's shards' mapped bytes, or nil when a shard is not a 16-bit tensor viewed in place (Uint16s).
 func qwen4ShardBytes(w *archparts.Qwen4PLEWeights) [][]byte {
+	if len(w.DiskShards) == 0 {
+		return nil
+	}
 	out := make([][]byte, len(w.DiskShards))
 	for i := range w.DiskShards {
 		u, err := w.DiskShards[i].Tensor.Uint16s()
