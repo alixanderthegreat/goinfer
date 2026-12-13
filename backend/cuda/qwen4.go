@@ -5,6 +5,7 @@ package cuda
 import (
 	"fmt"
 	"math"
+	"os"
 
 	"github.com/townsendmerino/aikit/v2/linalg"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
@@ -118,6 +119,7 @@ type qwen4PLE struct {
 	conv, ring                   Buffer
 	ringFloats                   int
 	w                            *archparts.Qwen4PLEWeights
+	spans                        [][]byte  // qwen4ShardBytes(w): the mapped table's bytes, nil when it is in memory
 	host                         []float32 // the token's gathered n-gram rows, uploaded into qwen4Resident.pleEmb
 }
 
@@ -538,6 +540,7 @@ func (s *buildState) uploadQwen4Layer(r *cudaResident, l int, h *hlayer, L *cuda
 		}
 		ql.ple.ringFloats = (p.pleK - 1) * p.ngram * p.hc * s.H
 		ql.ple.host = make([]float32, p.pleEmbed)
+		ql.ple.spans = qwen4ShardBytes(ql.ple.w)
 		ql.ple.ring = r.upOn(mem.LineState, make([]float32, max(ql.ple.ringFloats, 1)))
 	}
 	L.isMoE = true
@@ -665,12 +668,19 @@ func (r *cudaResident) checkQwen4Walk(Ly *cudaLayer, ops []program.Op) error {
 }
 
 // qwen4NgramRows gathers the n-gram block's embedding rows for the token at pos into dst: each head's row of the table
-// (qwen4NgramRowIDs).
-func qwen4NgramRows(dst []float32, ids []int, pos int, p *qwen4Params, w *archparts.Qwen4PLEWeights) error {
+// (qwen4NgramRowIDs). With spans (qwen4ShardBytes of a mapped table) it asks the kernel for all of the rows before it reads the first,
+// so the ones not in memory are read from disk together and not one page fault after another.
+func qwen4NgramRows(dst []float32, ids []int, pos int, p *qwen4Params, w *archparts.Qwen4PLEWeights, spans [][]byte) error {
 	var buf [64]int64
 	rows, err := qwen4NgramRowIDs(buf[:0], ids, pos, p, w)
 	if err != nil {
 		return err
+	}
+	if len(spans) > 0 {
+		pg := os.Getpagesize()
+		for _, row := range rows {
+			qwen4WillNeed(spans, w, row, pg)
+		}
 	}
 	hd := w.HeadDim
 	for hi, row := range rows {
@@ -1270,7 +1280,11 @@ func (r *cudaResident) qwen4PLE(pw *qwen4PLE, pos int) error {
 	q := r.q4
 	p, H := q.p, r.hidden
 	hcH := p.hc * H
-	if e := qwen4NgramRows(pw.host, q.ids, pos, p, pw.w); e != nil {
+	spans := pw.spans
+	if q.ngram.serial {
+		spans = nil
+	}
+	if e := qwen4NgramRows(pw.host, q.ids, pos, p, pw.w, spans); e != nil {
 		return e
 	}
 	if e := gpu.UploadPageableAsync(r.stream, q.pleEmb, pw.host); e != nil {

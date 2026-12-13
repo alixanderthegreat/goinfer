@@ -1767,7 +1767,14 @@ func TestQwen4GatherRows_parallelIsSerial(t *testing.T) {
 		}
 	}
 	var buf [64]int64
+	one := make([]float32, p.pleEmbed)
 	for pos := start; pos < start+M; pos++ {
+		if err := qwen4NgramRows(one, ids, pos, p, w, spans); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(one, serial[(pos-start)*p.pleEmbed:(pos-start+1)*p.pleEmbed]) {
+			t.Fatalf("position %d: a decode step's rows, asked for ahead, differ from the serial gather's", pos)
+		}
 		rows, err := qwen4NgramRowIDs(buf[:0], ids, pos, p, w)
 		if err != nil {
 			t.Fatal(err)
