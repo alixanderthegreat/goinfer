@@ -157,9 +157,19 @@ func (r *cudaResident) launchGluSplitExpert(gu Buffer, inter int, outQ, outSc, o
 // when this runs.
 func (r *cudaResident) moeMLPPost(Ly *cudaLayer, x Buffer) error {
 	gu := 2 * r.moeInter
+	cpu := r.cpu.on && r.overlap
 	for j := 0; j < r.topK; j++ {
+		if cpu && r.cpu.mask[j] {
+			continue // the CPU computes it (addCPUExperts)
+		}
 		if e := r.waitMiss(j); e != nil {
 			return e
+		}
+		// idx[slot] names rank j's expert (or cache slot) and wgt[slot] weighs it. The CPU path sends no slot table: idx is
+		// the identity table at the rank's slot and slot is 0.
+		idx, wgt, slot := r.expIdx(), r.rWgt, j
+		if cpu {
+			idx, wgt, slot = r.cpu.ident.At(4*int(r.hostSlot[j])), r.rWgt.At(4*j), 0
 		}
 		// gate‖up for the routed expert, in ONE indexed GEMV: the stack interleaves each
 		// expert's gate and up rows (packWeightStack(g0,u0,g1,u1,...)), so one row range of
@@ -167,7 +177,7 @@ func (r *cudaResident) moeMLPPost(Ly *cudaLayer, x Buffer) error {
 		if e := r.launch(r.fMoEGemv, LaunchConfig{GridX: uint32((gu + 7) / 8), GridY: 1, GridZ: 1,
 			BlockX: 256, BlockY: 1, BlockZ: 1},
 			Arg(Ly.expGU.W), Arg(r.mq), Arg(Ly.expGU.ws16), Arg(r.mSc),
-			Arg(r.expIdx()), gpu.ArgValue(int32(j)), gpu.ArgValue(int32(gu)),
+			Arg(idx), gpu.ArgValue(int32(slot)), gpu.ArgValue(int32(gu)),
 			gpu.ArgValue(int32(gu)), gpu.ArgValue(int32(r.hidden/8)), gpu.ArgValue(int32(r.hidden/32)),
 			Arg(r.moeGU)); e != nil {
 			return e
@@ -193,17 +203,33 @@ func (r *cudaResident) moeMLPPost(Ly *cudaLayer, x Buffer) error {
 		} else if e := r.launch(r.fMoEWacc, LaunchConfig{GridX: uint32((r.hidden + 7) / 8), GridY: 1, GridZ: 1,
 			BlockX: 256, BlockY: 1, BlockZ: 1},
 			Arg(Ly.expDown.W), Arg(r.moeQ), Arg(Ly.expDown.ws16), Arg(r.moeSc),
-			Arg(r.expIdx()), Arg(r.rWgt), gpu.ArgValue(int32(j)), gpu.ArgValue(int32(r.hidden)),
+			Arg(idx), Arg(wgt), gpu.ArgValue(int32(slot)), gpu.ArgValue(int32(r.hidden)),
 			gpu.ArgValue(int32(r.hidden)), gpu.ArgValue(int32(r.moeInter/8)), gpu.ArgValue(int32(r.moeInter/32)),
 			Arg(x)); e != nil {
 			return e
+		}
+		if r.expertRecord != nil {
+			r.expertRecord(Ly.idx, j)
 		}
 	}
 	if r.cacheExperts {
 		r.profMark(&r.profSegC)
 	}
 	if Ly.walk.FFN.FFN.MoE.SharedIntermediateDim > 0 {
-		return r.sharedExpert(Ly, r.mq, r.mSc, x)
+		if e := r.sharedExpert(Ly, r.mq, r.mSc, x); e != nil {
+			return e
+		}
+	}
+	// After the shared expert, which gives the card work while the CPU finishes.
+	if cpu && r.cpu.started > 0 {
+		if e := r.addCPUExperts(x); e != nil {
+			return e
+		}
+		for j := 0; r.expertRecord != nil && j < r.topK; j++ {
+			if r.cpu.mask[j] {
+				r.expertRecord(Ly.idx, j)
+			}
+		}
 	}
 	return nil
 }
@@ -388,10 +414,17 @@ type moeState struct {
 	// It gates compiling fScaleVec, the dense per-layer-output-scalar kernel (segB's dense tail), which has nothing
 	// router-specific about it.
 	gemma4Dense                                             bool
-	sharedInter                                             int      // width of the always-on shared expert (0 ⇒ none)
-	bMoeFold                                                Pipeline // moe_fold_wacc (moe_fold.cu); zero when it did not load
-	bMoeRows, bGluRows                                      Pipeline // gemv_w4a8_moe_rows, glu_quant_rows (moe_rows.cu); zero when they did not load
-	moeRowsOff                                              bool     // test seam: run the expert-major path's per-pair launches (the A/B and identity reference)
+	sharedInter                                             int                    // width of the always-on shared expert (0 ⇒ none)
+	bMoeFold                                                Pipeline               // moe_fold_wacc (moe_fold.cu); zero when it did not load
+	bMoeRows, bGluRows                                      Pipeline               // gemv_w4a8_moe_rows, glu_quant_rows (moe_rows.cu); zero when they did not load
+	moeRowsOff                                              bool                   // test seam: run the expert-major path's per-pair launches (the A/B and identity reference)
+	bRouterRows, bRouteRows                                 Pipeline               // gemv_f32_a8_rows, moe_route_rows (moe_rows.cu); zero when they did not load
+	routeRowsOff                                            bool                   // test seam: route the expert-major path's rows one launch pair a row
+	prefillDMAOff                                           bool                   // test seam: the expert-major prefill uploads each miss and waits, as without the overlap resources
+	pfUse, pfLoad                                           []gpu.Event            // per cache slot: the last launch queued that reads it, and its queued copy (prefillDMAExpert)
+	pfUsed                                                  []bool                 // per cache slot: pfUse was recorded in this expert-major call
+	pfStage                                                 *gpu.HostBuffer[uint8] // pinned staging for the expert-major prefill's pageable expert copies (prefillDMACopy)
+	pfStageOff                                              int                    // bytes of pfStage queued since dmaQ last drained
 	fRoute, fRouterGemv, fMoEGemv, fMoEWacc, fSharedCombine Pipeline
 	fMoEWaccBias                                            Pipeline // gpt-oss: wacc + per-expert down bias
 	fRouterF32, fScaleWgt, fRmsNW, fScaleVec                Pipeline // gemma4 MoE (router_f32 module)

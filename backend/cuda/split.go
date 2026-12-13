@@ -114,12 +114,13 @@ func (r *cudaResident) forwardHiddenAt(input []float32, pos, ropePos int) ([]flo
 }
 
 // rowPut is the put launchRow takes for a token's input row: the embedding row into r.x (uploadEmb), or on a Qwen4-MoE range past
-// the first, the four streams and the token id the range before handed on (uploadStreams).
-func (r *cudaResident) rowPut(row []float32) func() error {
+// the first, the four streams and the token id the range before handed on (uploadStreams). pos is the row's position, which a
+// learned-position model's first range adds to it.
+func (r *cudaResident) rowPut(row []float32, pos int) func() error {
 	if r.q4 != nil && r.part.lo > 0 {
 		return func() error { return r.uploadStreams(row) }
 	}
-	return func() error { return r.uploadEmb(row) }
+	return func() error { return r.uploadEmb(row, pos) }
 }
 
 // rangeAttnWidths is sizeAttnScratch's widest softmax layer (the attention width, the KV width and the head dim) as this build's

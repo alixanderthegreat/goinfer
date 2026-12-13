@@ -1,12 +1,12 @@
 // Command hostmem prints this machine's memory as internal/mem/probe reads it, so every reader uses one number: the available
-// figure the fit guard decides loads by, or with -reclaimable the figure the timed runs' start checks (scripts/night.py,
-// scripts/bench_peer.py) and the void rule decide validity by.
+// figure the fit guard decides loads by, or with -reclaimable the figure the timed runs' start checks (`repotool night`,
+// `repotool bench-peer`) and the void rule decide validity by.
 //
 //	hostmem          available bytes
 //	hostmem -mb      available MiB, rounded down
 //	hostmem -reclaimable [-mb]  reclaimable bytes (MiB), what can be taken without compressing or swapping
 //	hostmem -v       the breakdown and the formula
-//	hostmem -pid N   process N's resident, internal, compressed and footprint bytes (task_info TASK_VM_INFO), one line
+//	hostmem -pid N   process N's resident, internal, compressed, footprint and peak footprint bytes (task_info TASK_VM_INFO), one line
 //	hostmem -oracle  the reading bracketed by the kernel's jetsam figure read before and after it, one line (B41 gate 1a)
 //
 // It exits 1 when this platform has no reading.
@@ -48,8 +48,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "hostmem: no task_info for pid %d\n", *pid)
 			os.Exit(1)
 		}
-		fmt.Printf("resident %d internal %d compressed %d compressed_peak %d phys_footprint %d\n", t.Resident, t.Internal, t.Compressed,
-			t.CompressedPeak, t.PhysFootprint)
+		fmt.Printf("resident %d internal %d compressed %d compressed_peak %d phys_footprint %d phys_footprint_peak %d\n", t.Resident,
+			t.Internal, t.Compressed, t.CompressedPeak, t.PhysFootprint, t.PhysFootprintPeak)
 		return
 	}
 	r, ok := probe.Read()

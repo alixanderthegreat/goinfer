@@ -18,7 +18,7 @@ type Host struct {
 	KV                **kvmgr.Slots
 	KVNS              *[]string
 	KVSnaps           **kvsnap.Store
-	CkptPrompt        *[]int
+	Ckpt              *SavedCheckpoint
 	DrafterSynced     *any
 	Arch              *darch.Architecture
 	BackendName       string
@@ -31,6 +31,8 @@ type Host struct {
 	AllowanceOverride int
 	InPlaceCapOff     bool
 	KVHostBytesOpt    int64
+	KVDiskBytesOpt    int64
+	KVDiskDirOpt      string
 	ReuseFloor        int
 	PrefillTailMin    int
 	Stderr            io.Writer

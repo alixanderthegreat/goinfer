@@ -317,6 +317,9 @@ type KVAcquired struct {
 	CkptRestored                 int
 	CkptDur                      time.Duration
 	CkptDeclined                 string
+	// CkptSeed is the logits kept beside the checkpoint an exact repeat of its prompt restored (Reuse == len(prompt)): they start
+	// decode in place of a prefill, and the generation saves no checkpoint. nil otherwise. The caller must not modify it.
+	CkptSeed []float32
 }
 
 // AcquireIn is residentAcquireSlot for a request under scope sc. When another slot's published blocks hold
@@ -339,8 +342,9 @@ func (h *Host) AcquireIn(prompt []int, imgs []ImageClaim, adapterID uint64, busy
 			h.CheckpointRestore(prompt, &acq) // before the manager records what the request skips
 		}
 		a.Acquired(a.Bound(), acq.Reuse, prompt)
-		if sc.ReadOnly {
+		if sc.ReadOnly || acq.CkptSeed != nil { // an exact repeat saves no checkpoint of its own: it keeps the one it restored
 			a.KeepCheckpoint(a.Bound())
+			a.MarkReadOnly(a.Bound())
 		}
 		h.KVSetNS(a.Bound(), sc.Namespace)
 	}
@@ -381,7 +385,7 @@ func (h *Host) AcquireSlotAll(prompt []int, imgs []ImageClaim, adapterID uint64,
 	if n <= 1 {
 		return KVAcquired{Reuse: h.BoundReuseLen(prompt, imgs, adapterID, sc.Namespace, CheckpointEnabled(sc)), Src: -1}
 	}
-	scores, lens, firsts, uses := make([]int, n), make([]int, n), make([]int, n), make([]uint64, n)
+	scores, lens, firsts, uses, ephem := make([]int, n), make([]int, n), make([]int, n), make([]uint64, n), make([]bool, n)
 	bound := a.Bound()
 	if bound >= len(busy) || !busy[bound] { // a busy slot is never picked, and its record is another generation's
 		scores[bound] = h.BoundReuseLen(prompt, imgs, adapterID, sc.Namespace, CheckpointEnabled(sc) && h.CheckpointHeld(bound)) // adopts the bound record first, and asks its window
@@ -390,7 +394,7 @@ func (h *Host) AcquireSlotAll(prompt []int, imgs []ImageClaim, adapterID uint64,
 		if i != bound {
 			scores[i] = h.ReuseLenOf(i, prompt, imgs, adapterID, sc.Namespace, CheckpointEnabled(sc) && h.CheckpointHeld(i))
 		}
-		lens[i], uses[i] = a.Len(i), a.Use(i)
+		lens[i], uses[i], ephem[i] = a.Len(i), a.Use(i), a.Ephemeral(i)
 		if a.KeepsFirst(i, prompt) {
 			firsts[i] = a.FirstPrompt(i)
 		}
@@ -398,7 +402,18 @@ func (h *Host) AcquireSlotAll(prompt []int, imgs []ImageClaim, adapterID uint64,
 	if h.AllowanceOverride > 0 {
 		firsts = nil
 	}
-	pick := kvmgr.PickSlotFor(scores, lens, firsts, uses, busy, h.KVRollbackAllowance())
+	pick := kvmgr.PickSlotEphemeral(scores, lens, firsts, uses, busy, ephem, h.KVRollbackAllowance())
+	if pick >= 0 && sc.ReadOnly && !ephem[pick] && scores[pick] > 0 {
+		if spare := kvmgr.PickSpareSlot(lens, uses, busy, ephem); spare >= 0 && spare != pick &&
+			h.resKV().KVCopierAvailable() && !sc.Off && !h.ShareOff && !h.ReuseDisabled && !h.hasRecurrentState() {
+			cm := h.KVClassMap()
+			hits := a.Hits(kvmgr.Request{Root: h.KVRootIn(adapterID, sc.Namespace), Tokens: prompt, Images: KVSpansOfClaims(imgs)}, cm.ColdClasses(len(prompt)))
+			_, hit, _ := KVChooseDonor(h.Resident, hits, cm, len(prompt), spare, 0)
+			if (h.Arch != nil && h.Arch.SlidingWindow > 0) || scores[pick]-hit < kvmgr.BlockRows {
+				pick = spare
+			}
+		}
+	}
 	if pick < 0 {
 		return KVAcquired{Slot: -1, Src: -1}
 	}
@@ -568,10 +583,10 @@ func (h *Host) CommitIDs(prompt, generated []int, newBlocks []ImageBlock, adapte
 		images = append(kept, KVSpansOfBlocks(newBlocks)...)
 	}
 	a.Commit(a.Bound(), h.KVRootIn(adapterID, h.KVNSOf(a.Bound())), ids, images, len(prompt), h.KVClassMap())
-	if c := *h.CkptPrompt; c != nil && len(c) <= len(prompt) && slices.Equal(c, prompt[:len(c)]) {
-		a.SetCheckpoint(a.Bound(), len(c)) // this generation saved the state at c, the end of this prompt or a cut inside it
+	if c := h.Ckpt.Prompt; c != nil && len(c) <= len(prompt) && slices.Equal(c, prompt[:len(c)]) {
+		a.SetCheckpoint(a.Bound(), len(c), h.Ckpt.Seed) // this generation saved the state at c, the end of this prompt or a cut inside it
 	}
-	(*h.CkptPrompt) = nil
+	*h.Ckpt = SavedCheckpoint{}
 }
 
 // PublishPrompt publishes the full blocks of prompt, which the generation in slot has just finished
@@ -591,7 +606,7 @@ func (h *Host) ForgetIDs() {
 	if h.DrafterSynced != nil {
 		*h.DrafterSynced = nil
 	} // any resident write invalidates a block drafter's own reuse too
-	(*h.CkptPrompt) = nil
+	*h.Ckpt = SavedCheckpoint{}
 	if *h.KV != nil {
 		(*h.KV).Forget((*h.KV).Bound())
 	}
@@ -606,11 +621,11 @@ func (h *Host) ForgetScratch() {
 	if n := h.SlotCount(); n > 1 {
 		a := h.KVSlots()
 		a.Resize(n)
-		lens, uses := make([]int, n), make([]uint64, n)
+		lens, uses, ephem := make([]int, n), make([]uint64, n), make([]bool, n)
 		for i := range n {
-			lens[i], uses[i] = a.Len(i), a.Use(i)
+			lens[i], uses[i], ephem[i] = a.Len(i), a.Use(i), a.Ephemeral(i)
 		}
-		if pick := PickResidentSlot(make([]int, n), lens, uses, nil); pick >= 0 && !h.ScratchSlotPlant {
+		if pick := kvmgr.PickSlotEphemeral(make([]int, n), lens, nil, uses, nil, ephem, kvmgr.BlockRows); pick >= 0 && !h.ScratchSlotPlant {
 			_ = h.Bind(pick) // on an error the resident keeps its binding, which the forget below makes cold
 		}
 	}

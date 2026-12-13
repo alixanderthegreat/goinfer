@@ -941,10 +941,11 @@ func TestKV8_verifyIsSequentialDecode(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						if ok, why := r.VerifyPath(); !ok {
-							t.Fatalf("ForwardN is not the batched pass here: %s", why)
+						// A recurrent model's state advances a token at a time, so its verify is the sequential loop.
+						if ok, why := r.VerifyPath(); ok == r.recurrent() {
+							t.Fatalf("ForwardN's batched pass is %v on a build whose recurrent state is %v: %s", ok, r.recurrent(), why)
 						}
-						if lane != "0" && r.faRowLaunches == 0 {
+						if lane != "0" && !r.recurrent() && r.faRowLaunches == 0 {
 							t.Fatalf("the multi-row verify lane did not run: the lane cell is vacuous")
 						}
 						return out

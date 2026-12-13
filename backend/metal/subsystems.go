@@ -73,6 +73,20 @@ func (s metalPrefillSub) PrefillAvailable() bool { return true }
 func (s metalPrefillSub) PrefillLast(ctx context.Context, embeddings [][]float32, startPos int) ([]float32, error) {
 	return s.a.PrefillLast(ctx, embeddings, startPos)
 }
+
+// PrefillMarkedAvailable is true only for a model whose snapshots carry recurrent state. The decoder cuts such a model's prefill at
+// every mark and snapshots between the segments, so no Metal pass has to call back. A model without recurrent state would also be
+// given marks inside a pass, which Metal does not have.
+func (s metalPrefillSub) PrefillMarkedAvailable() bool { return s.a.KVSnapshotRecurrent() }
+
+// PrefillMarkAlign is the cache's rows: one pass can hold a whole segment, so a cut needs only the final-pass minimum of rows
+// before it.
+func (s metalPrefillSub) PrefillMarkAlign() int { return s.a.ctxCap() }
+
+// PrefillLastMarked is PrefillLast and never calls at: a mark inside one pass is not at a pass boundary.
+func (s metalPrefillSub) PrefillLastMarked(ctx context.Context, embeddings [][]float32, startPos, _ int, _ func(int)) ([]float32, error) {
+	return s.a.PrefillLast(ctx, embeddings, startPos)
+}
 func (s metalPrefillSub) PrefillRowsAvailable() bool { return true }
 func (s metalPrefillSub) PrefillLastRows(ctx context.Context, n, startPos int, rows func(lo, hi int) [][]float32) ([]float32, error) {
 	return s.a.PrefillLastRows(ctx, n, startPos, rows)
@@ -130,6 +144,16 @@ func (s metalKVSub) KVCopierAvailable() bool             { return true }
 func (s metalKVSub) CopyKV(src, dst, start, end int) error {
 	return s.a.CopyKV(src, dst, start, end)
 }
+func (s metalKVSub) KVSnapshotterAvailable() bool { return true }
+func (s metalKVSub) SnapshotKV(slot, end int) (dresident.KVSnapshot, error) {
+	return s.a.SnapshotKV(slot, end)
+}
+func (s metalKVSub) RestoreKV(snap dresident.KVSnapshot, slot, end int) error {
+	return s.a.RestoreKV(snap, slot, end)
+}
+func (s metalKVSub) KVSnapshotBytes(end int) int64     { return s.a.KVSnapshotBytes(end) }
+func (s metalKVSub) KVSnapshotRollback() int           { return s.a.KVSnapshotRollback() }
+func (s metalKVSub) KVSnapshotRecurrent() bool         { return s.a.KVSnapshotRecurrent() }
 func (s metalKVSub) RecurrentCheckpointBytes() int64   { return s.a.RecurrentCheckpointBytes() }
 func (s metalKVSub) SaveRecurrentCheckpoint() error    { return s.a.SaveRecurrentCheckpoint() }
 func (s metalKVSub) RestoreRecurrentCheckpoint() error { return s.a.RestoreRecurrentCheckpoint() }

@@ -217,7 +217,15 @@ func (s *buildState) planLayerProjs(l int, hl *hlayer, lw *darch.LayerWeights, g
 			}
 		}
 		if lw.GProj.Rows() > 0 {
-			proj = append(proj, projEnt{&hl.attnGate, &lw.GProj})
+			gp := &lw.GProj
+			if gp.Kind() == "f32" {
+				qm, qerr := quantizeShortConvMatCUDA(gp)
+				if qerr != nil {
+					return decline(fmt.Errorf("layer %d g_proj: %w", l, qerr))
+				}
+				gp = &qm
+			}
+			proj = append(proj, projEnt{&hl.attnGate, gp})
 		}
 	}
 	if hl.g4moe {
@@ -239,11 +247,13 @@ func (s *buildState) planLayerProjs(l int, hl *hlayer, lw *darch.LayerWeights, g
 	} else if !hl.isMoE && hl.ffn && hl.mixer != decoder.MixerNone {
 		// A routed layer carries no dense FFN — GateProj/UpProj/DownProj are empty, and
 		// packing them would fail on a zero shape rather than mean anything.
-		proj = append(proj,
-			struct {
+		if lw.GateProj.Rows() > 0 {
+			proj = append(proj, struct {
 				dst *hostW
 				src *linalg.WeightMat
-			}{&hl.g, &lw.GateProj},
+			}{&hl.g, &lw.GateProj})
+		}
+		proj = append(proj,
 			struct {
 				dst *hostW
 				src *linalg.WeightMat
@@ -399,6 +409,8 @@ func (s *buildState) planLayerNorms(l int, hl *hlayer, lw *darch.LayerWeights) e
 	H, nH := s.H, s.nH
 	dnAttnGate, dnetOK, mambaP := s.dnAttnGate, s.dnetOK, s.mambaP
 	hl.preNorm, hl.postNorm = lw.PreAttnNorm, lw.PreMLPNorm
+	hl.preNormBias, hl.postNormBias = lw.PreAttnNormBias, lw.PreMLPNormBias
+	hl.ub, hl.db = lw.UpBias, lw.DownBias
 	if hl.mixer == decoder.MixerMamba || hl.mixer == decoder.MixerNone {
 		// A single-operation block: its one pre-norm and the weights packed above, no attention geometry, QK-norm or rope table.
 		if len(hl.preNorm) != H {
@@ -414,8 +426,8 @@ func (s *buildState) planLayerNorms(l int, hl *hlayer, lw *darch.LayerWeights) e
 	}
 	// Per-layer RoPE table (Gemma's local 10k vs global 1M base; Mellum's YaRN-on-global).
 	// Uniform-rope families hand back the same slice for every layer.
-	if mambaP != nil {
-		// Nemotron-H's attention is NoPE: an all-zero table makes rope_kv the identity rotation (cos 0 = 1, sin 0 = 0), as WebGPU's zeroed invFreq does.
+	if mambaP != nil || bv.LearnedPos() {
+		// Nemotron-H / GPT-2 / GPTBigCode attention is NoPE: an all-zero table makes rope_kv the identity rotation (cos 0 = 1, sin 0 = 0), as WebGPU's zeroed invFreq does.
 		hl.invFreq = make([]float32, bv.Layer(s.ml(l)).RotaryDim()/2)
 	} else if hl.mixer != decoder.MixerDeltaNet && hl.mixer != decoder.MixerShortConv {
 		hl.invFreq = bv.Layer(s.ml(l)).RopeInvFreq() // Gemma 4: real per-layer table, not the generic one

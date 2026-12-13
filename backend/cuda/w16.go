@@ -366,7 +366,7 @@ func (r *cudaResident) headLogits() error {
 		if e := r.qwen4Quant(r.x, r.hidden, r.aq, r.aSc); e != nil {
 			return e
 		}
-	} else if e := r.norm(r.x, r.finalNorm, r.aq, r.aSc); e != nil {
+	} else if e := r.normBias(r.x, r.finalNorm, r.finalNormBias, r.aq, r.aSc); e != nil {
 		return e
 	}
 	return r.doG(r.lmW, r.aq, r.aSc, ArgNull(), r.logits, 0)

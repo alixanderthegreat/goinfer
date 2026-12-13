@@ -57,7 +57,7 @@ type mambaLayer struct {
 // buildMamba returns the model's Mamba-2 geometry, or nil for a model with no Mamba layer. Granite-4.0-H declines: its
 // embedding and residual multipliers are not folded on Metal.
 func buildMamba(m residentModel) (*mambaParams, error) {
-	if _, ok := m.BackendView().Granite(); ok {
+	if g, ok := m.BackendView().Granite(); ok && g.NHeads > 0 {
 		return nil, fmt.Errorf("metal: Granite-4.0-H's embedding and residual multipliers are not folded on Metal; it runs on the CPU")
 	}
 	np, ok := m.BackendView().Nemotron()
@@ -214,14 +214,14 @@ func (r *resident) resetRecurrent() {
 	r.resetInkling2()
 }
 
-// resetRecurrentSlot zeroes KV slot s's recurrent state, DeltaNet's, Mamba-2's and Inkling 2's: the slot's own, or the layers' one pair on
-// a one-slot build. The executor must be stopped first.
+// resetRecurrentSlot zeroes KV slot s's recurrent state (DeltaNet, Mamba-2, short convolution and Inkling 2): the slot's own, or the
+// layers' one set on a one-slot build. The executor must be stopped first.
 func (r *resident) resetRecurrentSlot(s int) {
 	if r.ckptSlot == s {
 		r.ckptSlot = -1
 	}
 	r.resetDeltaNetSlot(s)
-	r.resetShortConv()
+	r.resetShortConvSlot(s)
 	r.resetInkling2()
 	if r.mamba == nil || mambaResetSkipForTest {
 		return

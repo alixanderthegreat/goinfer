@@ -123,7 +123,7 @@ func tsBuildScans() []tsScan {
 		{"decoder", "TestDecisionCensus", tsJoin(tsF(
 			"decoder/fitguard.go", "decoder/fitplan.go", "decoder/fitquery.go", "decoder/prefill_budget.go",
 			"decoder/weightbytes.go", "decoder/residentneed.go", "decoder/kvresolve.go", "decoder/kvpolicy.go",
-			"decoder/metal_fitctx.go", "decoder/memprobe.go", "testdata/machines/*.json", "testdata/census/*.txt.gz",
+			"decoder/metal_fitctx.go", "decoder/memprobe.go", "testdata/machines/*.json", "testdata/census/*/*.txt.gz", "testdata/census/*/_meta.txt",
 			"decoder/mm1_census_fixtures_test.go", "testdata/*tiny*", "decoder/testdata/*tiny*",
 			"decoder/selftestdata/*tiny*", "internal/vision/testdata/*tiny*",
 			"decoder/statebytes.go", "decoder/membufs.go", "decoder/program.go",
@@ -141,6 +141,7 @@ func tsBuildScans() []tsScan {
 		{"decoder", "TestParityManifest_coreClosed", tsJoin(tsNT("decoder", "internal/runtime/cpuengine"), tsF("testdata/parity/*.json"))},
 		{"decoder", "TestParityManifest_loadersClosed", tsJoin(tsNT("decoder", "decoder/quant", "decoder/config", "internal/runtime/families", "internal/runtime/wbuild"), tsF("testdata/parity/*.json"))},
 		{"decoder", "TestTextParity_hashedWithItsUsers", tsJoin(tsT("decoder"), tsF("testdata/parity/*.json"))},
+		{"decoder", "TestParityManifest_referenceNamesRefforward", tsF("decoder/parity_reference_test.go", "testdata/parity/*.json")},
 		{"decoder", "TestTranscode_writesViaTempThenRenames", tsF("decoder/sidecar.go", "internal/runtime/sidecar/sidecar.go")},
 		{"decoder", "TestTranscodeDir_writesViaTempThenRenames", tsF("decoder/sidecar.go", "internal/runtime/sidecar/sidecar.go")},
 		{"decoder", "TestStreamableFamilyClosures_onlyReadPerLayerTensors", tsF("decoder/gguf.go", "internal/runtime/wbuild/gguf.go", "internal/runtime/wbuild/gguf_build*.go")},
@@ -288,6 +289,7 @@ func tsBuildExtraScans() []tsScan {
 		tsScan{"internal/guard/prezerolint", "TestPreZero_noDeadZeroingBeforeOverwriteKernels", tsTreeNT},
 		tsScan{"internal/runtime/logs", "TestLibraryOutput_goesThroughLogs", tsTreeNT},
 		tsScan{"internal/guard/movedpaths", "TestNoMovedAikitPath", tsJoin(tsTreeGo, tsF("go.mod", "*/go.mod", "go.sum", "*/go.sum"))},
+		tsScan{"internal/guard/modzip", "TestModuleZip_shipsNoTestModels", tsF("*go.mod", "*.safetensors*", "*.gguf*", "*.bin")},
 		tsScan{"pull", "TestResolve_callsResolveOfflineBeforeCheckAccess", tsF("pull/resolve.go")},
 		tsScan{"apps/examples/structured", "TestUseFromGoDoc_codeIsFromExamples", tsF("apps/examples/*/main.go", "docs/use-from-go.md")},
 		tsScan{"internal/guard/gatehygiene", "TestServeRoutes_findsTheRealOnes", tsNT("internal/app/serveapp")},
@@ -362,6 +364,8 @@ func tsBuildExtraScans() []tsScan {
 		tsScan{"multimodal", "TestRaceSubset_runsInFullSomewhere", tsF(".github/workflows/ci.yml")},
 		tsScan{"internal/runtime/kvmgr", "TestOracle_runsInFullSomewhere", tsF(".github/workflows/ci.yml")},
 		tsScan{"cmd/repotool", "TestCUDADeviceSuite", tsF("internal/testgate/testgate.go")},
+		tsScan{"cmd/repotool", "TestBenchPeerGrade_reproducesNovemberRows", tsF(
+			"docs/measurements/peer-reanchor-2026-11-19/results/*.jsonl", "docs/measurements/peer-reanchor-2026-11-19/results/*/*.json")},
 		// cmd/lint
 		tsScan{"cmd/lint", "TestTargets_matchCI", tsF(".github/workflows/ci.yml")},
 		tsScan{"cmd/lint", "TestPinnedVersion", tsF(".github/actions/staticcheck/go.mod")},

@@ -152,7 +152,7 @@ func TestExpertStackPack_aDeclineAllocatesNothing(t *testing.T) {
 	}
 }
 
-// The build's abort poll reaches the stack packer, and a planned stack never reaches an upload that is not the cache.
+// The build's abort poll reaches the stack packer, and a planned stack whose kind has no streamed upload is an error.
 func TestExpertStackPack_abortAndMisuse(t *testing.T) {
 	ws := expertStackWeights(4, 32, 256)
 	plan, _ := planWeightStack(ws...)
@@ -166,8 +166,9 @@ func TestExpertStackPack_abortAndMisuse(t *testing.T) {
 	}
 	r2 := expertRig(t, 2)
 	r2.cacheExperts = false
-	r2.upExperts(plan)
-	if r2.setupErr == nil {
-		t.Errorf("a planned stack reached the uncached upload without an error")
+	bad := plan
+	bad.kind = "int8"
+	if r2.upExperts(bad); r2.setupErr == nil {
+		t.Errorf("a planned int8 stack, which has no streamed upload, reached one without an error")
 	}
 }

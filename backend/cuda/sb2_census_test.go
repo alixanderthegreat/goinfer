@@ -876,8 +876,15 @@ func TestBackendMemoryCensus_cuda_plant(t *testing.T) {
 	if red != len(clean) || len(diffs) == 0 {
 		t.Fatalf("planted margin: %d of %d lines refuse at the setup job's weights check, %d differ from the golden; want all %d", red, len(planted), len(diffs), len(clean))
 	}
-	if post == 0 {
-		t.Fatal("planted margin: no line was judged against the post-pool figure: the census's MoE figure is unexercised")
+	// Only a build that pays a router's pool is judged net of it (paysRouterPool: gpt-oss), and every such cell must have been.
+	paid := 0
+	for _, l := range clean {
+		if strings.Contains(l, "(profile-pool)") {
+			paid++
+		}
+	}
+	if post != paid {
+		t.Fatalf("planted margin: %d lines were judged against the post-pool figure, want the %d whose build pays the pool", post, paid)
 	}
 	t.Logf("planted margin: all %d lines refuse at the weights, %d of them against the post-pool figure", red, post)
 }
@@ -1238,6 +1245,18 @@ func walkDecode(t *testing.T, dir string, steps int) [][]float32 {
 	return out
 }
 
+// walkHasNoLegacy reports whether dir's CUDA resident has a short-conv or a Qwen4 layer, which legacyLayer cannot run.
+func walkHasNoLegacy(t *testing.T, dir string) bool {
+	t.Helper()
+	m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4"})
+	if err != nil {
+		return false
+	}
+	defer m.Close()
+	rf, ok := m.ResidentForwardForTest().(*cudaResident)
+	return ok && (rf.q4 != nil || slices.ContainsFunc(rf.layers, func(L cudaLayer) bool { return L.mixer == decoder.MixerShortConv }))
+}
+
 // walkNamedDeclines are the fixtures the walk's build declines by a registered, named outcome change, which the pre-walk build
 // accepted. It is empty: Olmo Hybrid, declined by OP4cu-c1 until program.CUDA claimed its DeltaNet's two settings, builds again.
 var walkNamedDeclines = map[string]bool{}
@@ -1248,6 +1267,10 @@ func walkEqualsLegacy(t *testing.T, report func(format string, args ...any), sto
 	const steps = 24
 	for _, dir := range walkFixtures(t) {
 		walk := walkDecode(t, dir, steps)
+		if walk != nil && walkHasNoLegacy(t, dir) {
+			t.Logf("NOT RUN: %s: the pre-walk loop has no short-conv or Qwen4 branch, so there is nothing to compare", filepath.Base(dir))
+			continue
+		}
 		var old [][]float32
 		func() { // the pre-walk loop, on a build that skips the walk's build checks, as the pre-walk build did
 			legacyLayerForTest = legacyLayer
@@ -1869,7 +1892,10 @@ func TestCUDAStep_tableEqualsTheFlagList(t *testing.T) {
 		}
 		built++
 		gptOss = gptOss || dir == gptOssTiny
-		excluded := r.moe || r.gemma4Moe || r.isMLA || r.recurrent()
+		// The step's table also excludes a short-conv mixer and a separate attention output gate, which the former flag list
+		// predates; the oracle names them beside it.
+		later := slices.ContainsFunc(r.layers, func(L cudaLayer) bool { return L.mixer == decoder.MixerShortConv || L.attnGate.N > 0 })
+		excluded := r.moe || r.gemma4Moe || r.isMLA || r.recurrent() || later
 		table := program.CUDAStep.Check(r.prog) == nil
 		if table == excluded {
 			t.Errorf("%s: the step's table admits %v, the former flag list excluded %v", filepath.Base(dir), table, excluded)
@@ -2117,6 +2143,10 @@ func TestPrefillWalk_plantsGoRed(t *testing.T) {
 		base := last()
 		for _, p := range plants {
 			if p.step != 0 && !slices.ContainsFunc(r.layers, func(L cudaLayer) bool { return slices.Contains(L.prefillSteps, p.step) }) {
+				continue
+			}
+			// The swap needs a layer of two steps: a Qwen4-MoE layer is one (pstepQwen4).
+			if p.kind == prefillPlantSwap && !slices.ContainsFunc(r.layers, func(L cudaLayer) bool { return len(L.prefillSteps) == 2 }) {
 				continue
 			}
 			applies[p.kind]++

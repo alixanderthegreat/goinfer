@@ -125,6 +125,7 @@ var ogLoadOnly = map[string]string{
 	"NativeExpertsDefault":         "resolved into NativeExperts at the top of Load (NativeExpertsFor) and cleared, so no path reads it",
 	"FlashDecodeHD96Default":       "tells the backend at load that FlashDecodeHD96 is the caller's default, which CUDA and Metal apply only at a context of at most 4096",
 	"attnSoftcapOff":               "a test seam applied in withResidency at load: it zeroes the arch's attention softcap before the CPU program and the resident are built; the paths run whatever was built",
+	"moeSlowFloor":                 "a test seam read when a paged or mapped MoE load is checked against the working-set floor, before its sidecar is built and at load",
 	"MoECacheExpertsDefault":       "tells the Metal build at load that MoECacheExperts is the caller's default, so a routed MoE that does not fit resident takes the expert cache; the paths run whatever was built",
 }
 
@@ -221,6 +222,16 @@ var ogGrid = map[string]map[ogPath]ogCell{
 	),
 	// The CUDA expert cache's slots uploaded from pageable pages (docs/measurements/mem10-2026-11/README.md, "MEM10 opt-in: `--moe-experts-unpinned`"): the same bytes, so
 	// every resident path is bit-identical to the pinned load on the paths it touches.
+	// The CUDA expert cache's misses computed on the host CPU (docs/measurements/moe-cpu-misses-2026-12/README.md): a decode option.
+	"MoECPUMisses": ogMerge(
+		ogCPUNA("a CUDA expert-cache option (with MoECacheExperts); the CPU's expert paging is StreamWeights"),
+		map[ogPath]ogCell{
+			pathResidentDecode:   ogTestedBy("TestMoECPUMisses_tinyMatchesTheCard"),
+			pathResidentPrefill:  ogNACell("a batched prefill takes the expert-major path, on the card; the per-row loop it replaces runs decode's own steps"),
+			pathSpecVerify:       ogNACell("verify rows take the batched pass, on the card; a recurrent family's verify loops over decode steps, which are the decode cell"),
+			pathSessionLifecycle: ogNACell("a session's prefix, KV and snapshot hold no expert bytes; copies in flight are drained before the slots are freed"),
+		},
+	),
 	"MoEExpertsUnpinned": ogMerge(
 		ogCPUNA("a CUDA expert-cache option (with MoECacheExperts); the CPU's expert paging is StreamWeights"),
 		map[ogPath]ogCell{
@@ -331,6 +342,24 @@ var ogGrid = map[string]map[ogPath]ogCell{
 			pathResidentDecode:   ogNACell("a snapshot is taken after the prefill, before the first decode step, and restored before the prefill; decode extends the slot's own rows"),
 			pathResidentPrefill:  ogTestedBy("TestKV7_optionKVHostBytes_resident"),
 			pathSpecVerify:       ogNACell("snapshots act as a request takes its slot and as its prefill ends, before any speculative step"),
+			pathSessionLifecycle: ogNACell("a session's own KV is the CPU path's; this is the resident slot's"),
+		},
+	),
+	"KVDiskBytes": ogMerge(
+		ogCPUNA("disk spillover holds evicted GPU resident snapshots; the CPU path keeps its own session LRU"),
+		map[ogPath]ogCell{
+			pathResidentDecode:   ogNACell("eviction to disk and promotion back happen between requests around prefill; decode extends the slot's own rows"),
+			pathResidentPrefill:  ogTestedBy("TestKV7_optionKVDiskBytes_resident"),
+			pathSpecVerify:       ogNACell("disk spillover acts during snapshot eviction and restore around prefill, before any speculative step"),
+			pathSessionLifecycle: ogNACell("a session's own KV is the CPU path's; this is the resident slot's"),
+		},
+	),
+	"KVDiskDir": ogMerge(
+		ogCPUNA("disk spillover holds evicted GPU resident snapshots; the CPU path keeps its own session LRU"),
+		map[ogPath]ogCell{
+			pathResidentDecode:   ogNACell("eviction to disk and promotion back happen between requests around prefill; decode extends the slot's own rows"),
+			pathResidentPrefill:  ogTestedBy("TestKV7_optionKVDiskBytes_resident"),
+			pathSpecVerify:       ogNACell("disk spillover acts during snapshot eviction and restore around prefill, before any speculative step"),
 			pathSessionLifecycle: ogNACell("a session's own KV is the CPU path's; this is the resident slot's"),
 		},
 	),

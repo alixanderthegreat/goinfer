@@ -150,7 +150,7 @@ func (t *Template) renderThinking(system string, turns []Turn) []Segment {
 	if t.name == "flint" || t.name == "qwen4" {
 		return t.render(system, turns)
 	}
-	segs := chatMLSegments(system, turns, r.Hist)
+	segs := chatMLSegments(system, turns, t.historyKind())
 	return append(segs[:len(segs):len(segs)], r.suffix(t.think)...)
 }
 

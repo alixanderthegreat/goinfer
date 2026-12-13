@@ -126,6 +126,11 @@
    "summary": "With `--moe-cache-experts` on CUDA, upload expert slots from pageable pages instead of a pinned host copy: a packed-experts file, or an Inkling 2 `.giw` sidecar's own mapping. About 12 GiB less host memory on Gemma 4 26B, slower by design (0.82x decode at short context, 0.75x at long). Off by default; named by the memory refusal when the copy does not fit."
   },
   {
+   "name": "moe-cpu-misses",
+   "group": "Memory and swap safety",
+   "summary": "With `--moe-cache-experts` on CUDA, compute the experts that miss the expert cache on the host CPU while their copies run behind, instead of waiting for them: faster decode where that wait dominates, at the cost of CPU cores. Tokens can differ from the card's own, and between two runs at temperature 0. int4 SiLU experts only. Off by default."
+  },
+  {
    "name": "native-experts",
    "group": "Memory and swap safety",
    "type": "bool",
@@ -171,7 +176,7 @@
   {
    "name": "kv",
    "group": "Backend, precision and context",
-   "summary": "KV cache precision. `auto` (the default) is f16 on Metal, and on CUDA for each family group whose quality gate cleared it (the rest stay f32 with the reason in the banner; the KV precision matrix names which), f32 elsewhere; `f32` is bit-exact; `f16` and `i8` are lossy and smaller (`f16` applies to GPU-resident models only). CUDA `i8`'s measured cost: the KV precision matrix.",
+   "summary": "KV cache precision. `auto` (the default) is f16 on Metal, on CUDA for each family group whose quality gate cleared it (the rest stay f32 with the reason in the banner) and on the CPU for the families that use the batched attention kernel; f32 elsewhere. The KV precision matrix names which families. `f32` is bit-exact; `f16` and `i8` are lossy and smaller. CUDA `i8`'s measured cost: the KV precision matrix.",
    "type": "auto | f32 | f16 | i8"
   },
   {
@@ -282,6 +287,16 @@
    "name": "kv-host-bytes",
    "group": "Sessions and KV cache",
    "summary": "Host memory for prefix snapshots on a GPU-resident model: after a cold first prefill of a long prompt its KV is copied to host memory, and a later request starting with the same ids restores it. `auto` (default) is a tenth of RAM, at most 8 GiB; `0` turns it off; or a byte count with an optional K, M or G. Held only while a snapshot is. Named: also keeps released rows (CUDA; experimental)."
+  },
+  {
+   "name": "kv-disk-bytes",
+   "group": "Sessions and KV cache",
+   "summary": "Local disk byte budget for spilling evicted host KV prefix snapshots on GPU-resident models (CUDA and Metal): `0` (default) turns spillover off; or a byte count with an optional K, M, G or T. Evicted snapshots spill to disk and promote back on a prefix hit."
+  },
+  {
+   "name": "kv-disk-dir",
+   "group": "Sessions and KV cache",
+   "summary": "Directory for spilled host KV prefix snapshots when `--kv-disk-bytes` is non-zero (default: temporary `goinfer-kvsnap` directory)."
   },
   {
    "name": "kv-share",
@@ -470,7 +485,7 @@
   {
    "name": "fast-alias",
    "group": "Other",
-   "summary": "A served model `N` is also reachable as `N-fast`: the same weights, chat template and KV slot, thinking off, and nothing else different. For the side requests an agent sends for its own bookkeeping (a session title): `connect` points Claude Code's small-model setting and opencode's `small_model` at it. On by default; `false` turns the alias off."
+   "summary": "A served model `N` is also reachable as `N-fast`: the same weights, chat template and KV slot, thinking off, and read-only for the KV cache. For an agent's side requests (a session title): `connect` points Claude Code's small-model setting and opencode's `small_model` at it. The header `X-Goinfer-KV-Read-Only: 1` makes any request read-only for the cache. On by default; `false` turns the alias off."
   },
   {
    "name": "ids-key-file",

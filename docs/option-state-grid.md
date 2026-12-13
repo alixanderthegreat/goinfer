@@ -31,11 +31,14 @@ Regenerate: `go test ./decoder -run OptionStateGrid -update`. Design record and 
 | `FlashDecodeHD96` | n/a | n/a | n/a | tested: `TestFlashDecodeHD96_laneCUDA` | n/a | tested: `TestFlashDecodeHD96_laneCUDA` | n/a |
 | `FlashDecodeSoftcap` | n/a | n/a | n/a | tested: `TestGemma2Softcap_lanesCUDA` | n/a | tested: `TestGemma2Softcap_lanesCUDA` | n/a |
 | `KVDemote` | n/a | n/a | n/a | n/a | tested: `TestKV7_demoteAndPromote` | n/a | n/a |
+| `KVDiskBytes` | n/a | n/a | n/a | n/a | tested: `TestKV7_optionKVDiskBytes_resident` | n/a | n/a |
+| `KVDiskDir` | n/a | n/a | n/a | n/a | tested: `TestKV7_optionKVDiskBytes_resident` | n/a | n/a |
 | `KVHostBytes` | n/a | n/a | n/a | n/a | tested: `TestKV7_optionKVHostBytes_resident` | n/a | n/a |
 | `KVPrecision` | n/a | n/a | n/a | tested: `TestOptionPathMetal_kvPrecision`; CUDA f16 tested: `TestKV16_everyAttentionPathStaysCloseToF32`; CUDA i8 tested: `TestKV8_G2exact_readersMatchTheCPUOnOneCache` | tested: `TestPrefill_int8KVOnThePass`; CUDA f16 tested: `TestKV16_everyAttentionPathStaysCloseToF32`; CUDA i8 tested: `TestKV8_G2exact_readersMatchTheCPUOnOneCache` | tested: `TestOptionPathMetal_kvPrecision`; CUDA i8 tested: `TestKV8_verifyIsSequentialDecode` | tested: `TestOptionPathMetal_kvPrecision`; CUDA f16 tested: `TestKV7_restoreFull`; CUDA i8 tested: `TestKV7_restoreFull` |
 | `KVQuant` | tested: `TestOptionPath_cpuBatchedPrefill` | tested: `TestOptionPath_cpuBatchedPrefill` | tested: `TestOptionPath_cpuBatchedDecode` | n/a | n/a | tested: `TestOptionPath_specVerify` | tested: `TestKVI8_snapshotRoundtrip` |
 | `KVShareOff` | n/a | n/a | n/a | n/a | tested: `TestKV2_optionKVShareOff_resident` | n/a | tested: `TestSessionLRU_sharesAPreamble` |
 | `Knobs` | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+| `MoECPUMisses` | n/a | n/a | n/a | tested: `TestMoECPUMisses_tinyMatchesTheCard` | n/a | n/a | n/a |
 | `MoECacheExperts` | n/a | n/a | n/a | tested: `TestMoECacheExperts_bitExactMetal` | tested: `TestMoECacheExperts_bitExactMetal` | tested: `TestMoECacheExperts_specAndSessionMetal` | tested: `TestMoECacheExperts_specAndSessionMetal` |
 | `MoECacheSlots` | n/a | n/a | n/a | tested: `TestMoECacheExperts_bitExactMetal` | tested: `TestMoECacheExperts_bitExactMetal` | tested: `TestMoECacheExperts_specAndSessionMetal` | tested: `TestMoECacheExperts_specAndSessionMetal` |
 | `MoEExpertsUnpinned` | n/a | n/a | n/a | tested: `TestMoEExpertsUnpinned_identityAndPricing` | tested: `TestMoEExpertsUnpinned_identityAndPricing` | tested: `TestMoEExpertsUnpinned_identityAndPricing` | n/a |
@@ -72,6 +75,14 @@ Regenerate: `go test ./decoder -run OptionStateGrid -update`. Design record and 
 - `KVDemote`: rows are promoted as a request takes its slot, before the prefill; decode extends the slot's own rows
 - `KVDemote`: promotion acts as a request takes its slot, before any speculative step
 - `KVDemote`: a session's own KV is the CPU path's; this is the resident slot's
+- `KVDiskBytes`: disk spillover holds evicted GPU resident snapshots; the CPU path keeps its own session LRU
+- `KVDiskBytes`: eviction to disk and promotion back happen between requests around prefill; decode extends the slot's own rows
+- `KVDiskBytes`: disk spillover acts during snapshot eviction and restore around prefill, before any speculative step
+- `KVDiskBytes`: a session's own KV is the CPU path's; this is the resident slot's
+- `KVDiskDir`: disk spillover holds evicted GPU resident snapshots; the CPU path keeps its own session LRU
+- `KVDiskDir`: eviction to disk and promotion back happen between requests around prefill; decode extends the slot's own rows
+- `KVDiskDir`: disk spillover acts during snapshot eviction and restore around prefill, before any speculative step
+- `KVDiskDir`: a session's own KV is the CPU path's; this is the resident slot's
 - `KVHostBytes`: snapshots hold a GPU resident's KV in host memory; the CPU path keeps its own session LRU
 - `KVHostBytes`: a snapshot is taken after the prefill, before the first decode step, and restored before the prefill; decode extends the slot's own rows
 - `KVHostBytes`: snapshots act as a request takes its slot and as its prefill ends, before any speculative step
@@ -82,6 +93,10 @@ Regenerate: `go test ./decoder -run OptionStateGrid -update`. Design record and 
 - `KVShareOff`: a copy happens once, as a request takes its slot and before its prompt is prefilled; decode extends the slot's own rows
 - `KVShareOff`: sharing acts as a request takes its slot, before any speculative step
 - `Knobs`: routes per-model operator knobs by name to the code that reads each (knobs.go); each knob is an environment read listed in testdata/env_reads.txt and owned there
+- `MoECPUMisses`: a CUDA expert-cache option (with MoECacheExperts); the CPU's expert paging is StreamWeights
+- `MoECPUMisses`: a batched prefill takes the expert-major path, on the card; the per-row loop it replaces runs decode's own steps
+- `MoECPUMisses`: verify rows take the batched pass, on the card; a recurrent family's verify loops over decode steps, which are the decode cell
+- `MoECPUMisses`: a session's prefix, KV and snapshot hold no expert bytes; copies in flight are drained before the slots are freed
 - `MoECacheExperts`: "CUDA and Metal residency; the CPU's expert paging is StreamWeights"
 - `MoECacheSlots`: "Only meaningful with MoECacheExperts", a residency option
 - `MoEExpertsUnpinned`: a CUDA expert-cache option (with MoECacheExperts); the CPU's expert paging is StreamWeights
@@ -132,6 +147,7 @@ Regenerate: `go test ./decoder -run OptionStateGrid -update`. Design record and 
 - `ResidentRecurrentStepDefault`: tells the backend at load that ResidentRecurrentStep is the caller's default, not a choice
 - `SidecarFor`: a planner's stand-in for the sidecar a load would build first: the weights in that sidecar's layout, the host copy as it maps them
 - `attnSoftcapOff`: a test seam applied in withResidency at load: it zeroes the arch's attention softcap before the CPU program and the resident are built; the paths run whatever was built
+- `moeSlowFloor`: a test seam read when a paged or mapped MoE load is checked against the working-set floor, before its sidecar is built and at load
 - `noSelfTest`: the resident self-test's own fixture loads; read by the self-test at load
 - `planResidency`: FitQuery's open of a .giw and PlanResidentLoad's open, which build no resident and are closed before they run anything
 - `seams`: test seams read while the weights are built and priced; a loaded model runs whatever was built
@@ -190,7 +206,7 @@ Every `KVCache` field belongs to one of these kinds, or is declared geometry, a 
 - DeltaNet state × session prefix reuse: follows the rewind; rewindForReuse goes cold
 - DeltaNet state × speculative rollback: specRollbackSafe refuses every model with recurrent state on a loop that rolls back with TruncateTo; BlockSpec on a resident whose fold path serves every recurrent layer (RecurrentSpecAvailable, SP2: Gated DeltaNet on CUDA) verifies without writing it and folds the committed rows in
 - DeltaNet state × publish: the state is not in any block: it stays live in the resident, which is why such a model has one slot (residentSlotCount)
-- DeltaNet state × share: a strict extension of the whole sequence continues from where the state stopped; a request that matches it only through its checkpoint restarts from there (lcCkptRestore); on a resident whose prefix snapshots carry the state (KVSnapshotterAvailable.KVSnapshotRecurrent: CUDA, Gated-DeltaNet and Mamba-2), a prompt that repeats a snapshot's exact prefix restores it and continues (B35, kvsnap.go); anything else is cold
+- DeltaNet state × share: a strict extension of the whole sequence continues from where the state stopped; a request that matches it only through its checkpoint restarts from there (lcCkptRestore); on a resident whose prefix snapshots carry the state (KVSnapshotterAvailable.KVSnapshotRecurrent: CUDA and Metal, Gated-DeltaNet, Mamba-2 and short-conv), a prompt that repeats a snapshot's exact prefix restores it and continues (B35, kvsnap.go); anything else is cold
 - DeltaNet state × evict: the resident re-zeroes it at position 0 of the prefill that follows; the sequence's checkpoint record goes with it
 - DeltaNet state × checkpoint save: the resident copies every recurrent layer's state and conv window at c, the end of the prompt (RecurrentCheckpointBytes); one that cannot copy every recurrent kind the model has keeps none
 - DeltaNet state × checkpoint restore: copied back whole at c, conv window included; the prefill continues from c
@@ -200,7 +216,7 @@ Every `KVCache` field belongs to one of these kinds, or is declared geometry, a 
 - short-conv window × session prefix reuse: follows the rewind; rewindForReuse goes cold
 - short-conv window × speculative rollback: specRollbackSafe refuses every model with recurrent state on a loop that rolls back with TruncateTo; BlockSpec on a resident whose fold path serves every recurrent layer (RecurrentSpecAvailable, SP2: Gated DeltaNet on CUDA) verifies without writing it and folds the committed rows in
 - short-conv window × publish: the state is not in any block: it stays live in the resident, which is why such a model has one slot (residentSlotCount)
-- short-conv window × share: a strict extension of the whole sequence continues from where the state stopped; a request that matches it only through its checkpoint restarts from there (lcCkptRestore); on a resident whose prefix snapshots carry the state (KVSnapshotterAvailable.KVSnapshotRecurrent: CUDA, Gated-DeltaNet and Mamba-2), a prompt that repeats a snapshot's exact prefix restores it and continues (B35, kvsnap.go); anything else is cold
+- short-conv window × share: a strict extension of the whole sequence continues from where the state stopped; a request that matches it only through its checkpoint restarts from there (lcCkptRestore); on a resident whose prefix snapshots carry the state (KVSnapshotterAvailable.KVSnapshotRecurrent: CUDA and Metal, Gated-DeltaNet, Mamba-2 and short-conv), a prompt that repeats a snapshot's exact prefix restores it and continues (B35, kvsnap.go); anything else is cold
 - short-conv window × evict: the resident re-zeroes it at position 0 of the prefill that follows; the sequence's checkpoint record goes with it
 - short-conv window × checkpoint save: the resident copies every recurrent layer's state and conv window at c, the end of the prompt (RecurrentCheckpointBytes); one that cannot copy every recurrent kind the model has keeps none
 - short-conv window × checkpoint restore: copied back whole at c, conv window included; the prefill continues from c
@@ -210,7 +226,7 @@ Every `KVCache` field belongs to one of these kinds, or is declared geometry, a 
 - Mamba-2 state × session prefix reuse: follows the rewind; rewindForReuse goes cold
 - Mamba-2 state × speculative rollback: specRollbackSafe refuses every model with recurrent state on a loop that rolls back with TruncateTo; BlockSpec on a resident whose fold path serves every recurrent layer (RecurrentSpecAvailable, SP2: Gated DeltaNet on CUDA) verifies without writing it and folds the committed rows in
 - Mamba-2 state × publish: the state is not in any block: it stays live in the resident, which is why such a model has one slot (residentSlotCount)
-- Mamba-2 state × share: a strict extension of the whole sequence continues from where the state stopped; a request that matches it only through its checkpoint restarts from there (lcCkptRestore); on a resident whose prefix snapshots carry the state (KVSnapshotterAvailable.KVSnapshotRecurrent: CUDA, Gated-DeltaNet and Mamba-2), a prompt that repeats a snapshot's exact prefix restores it and continues (B35, kvsnap.go); anything else is cold
+- Mamba-2 state × share: a strict extension of the whole sequence continues from where the state stopped; a request that matches it only through its checkpoint restarts from there (lcCkptRestore); on a resident whose prefix snapshots carry the state (KVSnapshotterAvailable.KVSnapshotRecurrent: CUDA and Metal, Gated-DeltaNet, Mamba-2 and short-conv), a prompt that repeats a snapshot's exact prefix restores it and continues (B35, kvsnap.go); anything else is cold
 - Mamba-2 state × evict: the resident re-zeroes it at position 0 of the prefill that follows; the sequence's checkpoint record goes with it
 - Mamba-2 state × checkpoint save: the resident copies every recurrent layer's state and conv window at c, the end of the prompt (RecurrentCheckpointBytes); one that cannot copy every recurrent kind the model has keeps none
 - Mamba-2 state × checkpoint restore: copied back whole at c, conv window included; the prefill continues from c
@@ -220,7 +236,7 @@ Every `KVCache` field belongs to one of these kinds, or is declared geometry, a 
 - KDA state × session prefix reuse: follows the rewind; rewindForReuse goes cold
 - KDA state × speculative rollback: specRollbackSafe refuses every model with recurrent state on a loop that rolls back with TruncateTo; BlockSpec on a resident whose fold path serves every recurrent layer (RecurrentSpecAvailable, SP2: Gated DeltaNet on CUDA) verifies without writing it and folds the committed rows in
 - KDA state × publish: the state is not in any block: it stays live in the resident, which is why such a model has one slot (residentSlotCount)
-- KDA state × share: a strict extension of the whole sequence continues from where the state stopped; a request that matches it only through its checkpoint restarts from there (lcCkptRestore); on a resident whose prefix snapshots carry the state (KVSnapshotterAvailable.KVSnapshotRecurrent: CUDA, Gated-DeltaNet and Mamba-2), a prompt that repeats a snapshot's exact prefix restores it and continues (B35, kvsnap.go); anything else is cold
+- KDA state × share: a strict extension of the whole sequence continues from where the state stopped; a request that matches it only through its checkpoint restarts from there (lcCkptRestore); on a resident whose prefix snapshots carry the state (KVSnapshotterAvailable.KVSnapshotRecurrent: CUDA and Metal, Gated-DeltaNet, Mamba-2 and short-conv), a prompt that repeats a snapshot's exact prefix restores it and continues (B35, kvsnap.go); anything else is cold
 - KDA state × evict: the resident re-zeroes it at position 0 of the prefill that follows; the sequence's checkpoint record goes with it
 - KDA state × checkpoint save: the resident copies every recurrent layer's state and conv window at c, the end of the prompt (RecurrentCheckpointBytes); one that cannot copy every recurrent kind the model has keeps none
 - KDA state × checkpoint restore: copied back whole at c, conv window included; the prefill continues from c
@@ -230,7 +246,7 @@ Every `KVCache` field belongs to one of these kinds, or is declared geometry, a 
 - Inkling 2 conv windows × session prefix reuse: follows the rewind; rewindForReuse goes cold
 - Inkling 2 conv windows × speculative rollback: specRollbackSafe refuses every model with recurrent state on a loop that rolls back with TruncateTo; BlockSpec on a resident whose fold path serves every recurrent layer (RecurrentSpecAvailable, SP2: Gated DeltaNet on CUDA) verifies without writing it and folds the committed rows in
 - Inkling 2 conv windows × publish: the state is not in any block: it stays live in the resident, which is why such a model has one slot (residentSlotCount)
-- Inkling 2 conv windows × share: a strict extension of the whole sequence continues from where the state stopped; a request that matches it only through its checkpoint restarts from there (lcCkptRestore); on a resident whose prefix snapshots carry the state (KVSnapshotterAvailable.KVSnapshotRecurrent: CUDA, Gated-DeltaNet and Mamba-2), a prompt that repeats a snapshot's exact prefix restores it and continues (B35, kvsnap.go); anything else is cold
+- Inkling 2 conv windows × share: a strict extension of the whole sequence continues from where the state stopped; a request that matches it only through its checkpoint restarts from there (lcCkptRestore); on a resident whose prefix snapshots carry the state (KVSnapshotterAvailable.KVSnapshotRecurrent: CUDA and Metal, Gated-DeltaNet, Mamba-2 and short-conv), a prompt that repeats a snapshot's exact prefix restores it and continues (B35, kvsnap.go); anything else is cold
 - Inkling 2 conv windows × evict: the resident re-zeroes it at position 0 of the prefill that follows; the sequence's checkpoint record goes with it
 - Inkling 2 conv windows × checkpoint save: the resident copies every recurrent layer's state and conv window at c, the end of the prompt (RecurrentCheckpointBytes); one that cannot copy every recurrent kind the model has keeps none
 - Inkling 2 conv windows × checkpoint restore: copied back whole at c, conv window included; the prefill continues from c
@@ -240,7 +256,7 @@ Every `KVCache` field belongs to one of these kinds, or is declared geometry, a 
 - Qwen4 state × session prefix reuse: follows the rewind; rewindForReuse goes cold
 - Qwen4 state × speculative rollback: specRollbackSafe refuses every model with recurrent state on a loop that rolls back with TruncateTo; BlockSpec on a resident whose fold path serves every recurrent layer (RecurrentSpecAvailable, SP2: Gated DeltaNet on CUDA) verifies without writing it and folds the committed rows in
 - Qwen4 state × publish: the state is not in any block: it stays live in the resident, which is why such a model has one slot (residentSlotCount)
-- Qwen4 state × share: a strict extension of the whole sequence continues from where the state stopped; a request that matches it only through its checkpoint restarts from there (lcCkptRestore); on a resident whose prefix snapshots carry the state (KVSnapshotterAvailable.KVSnapshotRecurrent: CUDA, Gated-DeltaNet and Mamba-2), a prompt that repeats a snapshot's exact prefix restores it and continues (B35, kvsnap.go); anything else is cold
+- Qwen4 state × share: a strict extension of the whole sequence continues from where the state stopped; a request that matches it only through its checkpoint restarts from there (lcCkptRestore); on a resident whose prefix snapshots carry the state (KVSnapshotterAvailable.KVSnapshotRecurrent: CUDA and Metal, Gated-DeltaNet, Mamba-2 and short-conv), a prompt that repeats a snapshot's exact prefix restores it and continues (B35, kvsnap.go); anything else is cold
 - Qwen4 state × evict: the resident re-zeroes it at position 0 of the prefill that follows; the sequence's checkpoint record goes with it
 - Qwen4 state × checkpoint save: the resident copies every recurrent layer's state and conv window at c, the end of the prompt (RecurrentCheckpointBytes); one that cannot copy every recurrent kind the model has keeps none
 - Qwen4 state × checkpoint restore: copied back whole at c, conv window included; the prefill continues from c

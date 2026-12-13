@@ -103,7 +103,7 @@ there rather than running as a silent zero. A family's specifics are fields, not
   - final softcap and logit scale;
   - Gemma 4's per-layer embeddings and per-layer geometry: head width, KV heads, KV sharing.
 
-**Sparse MoE is configuration too.** One `moeMLP` (`decoder/mlp.go`) handles the router, the
+**Sparse MoE is configuration too.** One `moeMLP` (`internal/runtime/cpuengine/mlp.go`) handles the router, the
 experts and the shared expert.
 
 - **Routing** goes through `routeExperts`. It scores with softmax or sigmoid, and supports an optional
@@ -136,18 +136,18 @@ Mixtral, Gemma 3 and 4, Phi, GPT-2, gpt-oss, GLM-4.5/4.6, Laguna and Flint.
 Olmo Hybrid (on Metal at int4 only; on WebGPU read only on the M1 Pro's adapter).
 - Cached per layer: K/V on the softmax layers, and a recurrent matrix state (`deltaState`) on the
   linear-attention layers.
-- Code: `decoder/forward_qwen35.go` and `decoder/deltanet.go`.
+- Code: `internal/runtime/cpuengine/forward_qwen35.go` and `decoder/deltanet.go`.
 
 **latent KV (MLA)** — DeepSeek-V2, DeepSeek-V3, Kimi K2 and Ling 3.0.
 - Cached per layer: one low-rank latent (`KVCache.mlaLatent`). Per-head K/V are rebuilt from it at
   each step, with RoPE on a separate slice.
-- Code: `decoder/forward_deepseek.go`. Ling 3.0 (`bailing_hybrid`) alternates MLA with Kimi Delta
-  Attention (`decoder/kda.go`, `kdaState`); its layer program is `decoder/arch/program.go:Architecture.LayerOps`.
+- Code: `internal/runtime/cpuengine/forward_deepseek.go`. Ling 3.0 (`bailing_hybrid`) alternates MLA with Kimi Delta
+  Attention (`internal/runtime/cpuengine/kda.go`, `kdaState`); its layer program is `decoder/arch/program.go:Architecture.LayerOps`.
 
 **Mamba-2 hybrid** — Granite-4.0-H (`granitemoehybrid`) and Nemotron-H (`nemotron_h`).
 - Cached per layer: K/V on the attention layers, and a conv window plus SSM state (`mamba2State`) on
   the Mamba layers.
-- Code: `decoder/forward_granite.go`, `decoder/forward_nemotron.go` and `decoder/mamba2.go`, which
+- Code: `decoder/forward_granite.go`, `internal/runtime/cpuengine/forward_nemotron.go` and `internal/runtime/cpuengine/mamba2.go`, which
   is a sequential scan.
 
 LFM2 is filed under softmax-GQA but carries a fifth kind of state: the rolling window of its gated
@@ -184,8 +184,8 @@ residents keep three kinds:
   prompt ends, before the reply (CUDA keeps one per slot where they fit; Metal keeps one). A request
   whose prompt matches the sequence only through the checkpoint restarts from it instead of from zero.
   A load whose memory plan cannot hold the copy keeps none.
-- **Host snapshots (CUDA, KV7's store, below).** A snapshot carries the state with its KV rows, for
-  Gated-DeltaNet and Mamba-2, so a snapshot restores to exactly the row it was taken at and no other.
+- **Host snapshots (CUDA and Metal, KV7's store, below).** A snapshot carries the state with its KV rows, for
+  Gated-DeltaNet, Mamba-2 and short-conv (LFM2/LFM3), so a snapshot restores to exactly the row it was taken at and no other.
   A recurrent model's prefill is cut at each snapshot point, rounded down to a 64-row block: the end
   of the prompt less its generation tail (`KVScope.Keep`), the start of its last message
   (`KVScope.MsgBoundary`) and the end of its system-and-tools preamble (`KVScope.Boundary`).
@@ -316,7 +316,7 @@ Speculation is refused where it could not be exact:
 - any other `LogitProcessor`;
 - configurations whose decode and verify would run different kernels (`SpecDecodeConflict`).
 
-A DSpark drafter (`decoder/dspark.go`) is in the tree with no caller. Two drafter heads were removed
+A DSpark drafter (`internal/runtime/blockdraft/dspark.go`) is in the tree with no caller. Two drafter heads were removed
 because they did not pay, and their records stay:
 - EAGLE-3 on 2026-09-24 (`be9aeea8`; `docs/spec/05-eagle3-head.md`);
 - the MTP head adapter on 2026-09-25 (`1869c724`; `docs/spec/09-mtp-heads.md`, whose Gate 1 section
@@ -334,9 +334,9 @@ Vision in, text out, and on serve only (`--vision`).
   `GenerateQwenVL` with m-RoPE positions, `GenerateGemma4VL`). The text decoder is unchanged.
 - **Qwen3-VL** loads as a text-only decoder, and a `mistral3` checkpoint's tower is ignored.
 - **Where towers run.** Each backend's resident towers are its own, registered through `vision.RegisterResident` and
-  `vision.RegisterQwenResident`: on CUDA, `backend/cuda/tower_base.go` with `vision_register.go`, `siglip_vision.go`,
-  `qwen25_vision.go`, `grid_vision.go` and `gemma4_vision.go`; on Metal, `backend/metal/vl_towers.go`, `grid_vision.go` and
-  `gemma4_vision.go`; SigLIP on WebGPU. aikit's own GPU towers are not imported. The other towers run on the CPU.
+  `vision.RegisterQwenResident`: on CUDA, `backend/cuda/vision_register.go` with `backend/cuda/internal/towers/` (`tower_base.go`, `siglip_vision.go`,
+  `qwen25_vision.go`, `grid_vision.go` and `gemma4_vision.go`); on Metal, `backend/metal/internal/towers/` (`vl_towers.go`, `grid_vision.go` and
+  `gemma4_vision.go`); SigLIP on WebGPU. aikit's own GPU towers are not imported. The other towers run on the CPU.
 - **Where the decode runs after the image.** Resident for Gemma 3, Qwen2.5-VL and Gemma 4 26B/31B (the CPU's
   image-block prefill is uploaded with `UploadKV`; CUDA also prefills the image resident), and for GLM-OCR on CUDA.
   **Not resident:** Qwen3.5+ (a recurrent family refuses every resident branch), Gemma 4 E2B/E4B, and GLM-OCR off CUDA.
@@ -414,7 +414,16 @@ references. `modelload.Load` runs these steps:
 1. It resolves a reference.
 2. It decides what to load. A `.gguf` becomes its sidecar `.giw` (below), unless the platform or
    `-direct-load` says otherwise — `--embed-int4` bakes into its own sidecar cache key rather than
-   forcing a direct load. `--stream-weights` always needs the `.giw`.
+   forcing a direct load. `--stream-weights` always needs the `.giw`. Where the sidecar has to be
+   built, the checks the `.giw` load makes run first on the `.gguf`'s header
+   (`decoder.PreflightSidecarLoad`: KV and scratch against available memory, and a CPU MoE's
+   working-set floor), so a load those checks refuse is refused before the file is written; a CPU
+   load whose mapped weights are larger than available memory says so and goes on. The header's
+   working-set rate is an upper bound of the one the load computes on the file, so a MoE close
+   under the floor can still be refused after the write, as can a GPU load that falls back to the
+   CPU, a safetensors directory (not checked first), and a load whose available memory falls
+   during the build. The build then runs under the swap guard (`swapguard.StartBuild`), and a trip
+   cancels it.
 3. It loads the tokenizer, from the `.giw`'s metadata half, the GGUF itself, or `tokenizer.json`.
 4. It calls `decoder.Load`. A direct `.gguf` build and a `.giw` load run under the swap guard
    (`internal/guard/swapguard`); a streamed load and a safetensors directory loaded directly do not. If swap
@@ -426,8 +435,11 @@ references. `modelload.Load` runs these steps:
 6. It refuses an explicit `--quant` that a prequantized `.giw` cannot honour (`CheckGiwQuantMatch`).
 
 A few loads stay outside it: the baked-in model, chat's `--draft` model, serve's `--embed-model` and
-`--drafter`, and `cmd/prequant`. `fit` resolves through `modelload` and then loads by itself,
-through a fresh sidecar that chat or serve already built, when one exists. It never transcodes.
+`--drafter`, and `cmd/prequant`. The baked-in load prints that the swap guard is not armed for it.
+`fit` resolves through `modelload` and then loads by itself,
+through a fresh sidecar that chat or serve already built, when one exists. It never transcodes: its
+cpu line for a `.gguf` with no sidecar is `decoder.PreflightSidecarLoad`'s answer, the load a
+default `--model` makes, and `fit -direct-load` prices the direct build instead.
 
 ### `.giw`: prequantized, mapped, aliased
 
@@ -540,7 +552,7 @@ A resident backend keeps its own cache on the device, laid out its own way: CUDA
 `--ctx` pins the resident context, and `--fit=off` keeps the flat 4096. A paged-MoE load keeps
 4096 on Metal, so that the expert cache gets the memory.
 
-**The KV manager** (`internal/runtime/kvmgr`, wired in `decoder/resident_reuse.go`) owns what the resident
+**The KV manager** (`internal/runtime/kvmgr`, wired in `internal/runtime/residency/reuse.go`) owns what the resident
 slots hold; the backends own the bytes. Per slot it keeps one sequence: its token ids, its image
 spans, the adapter and KV precision it was built under, and which kernel class wrote each row. It
 decides which slot a prompt takes and how many leading tokens it may skip (below, "Across the
@@ -579,22 +591,22 @@ backends").
   groups by row width and retention). Preamble blocks are shared by reference and copied on write, and one
   conversation can use the whole pool, so a single request's context is bounded by the pool, not by a slot. WebGPU keeps
   fixed slots.
-- **Host memory (KV7), CUDA only.** One budget, `--kv-host-bytes` (`decoder.Options.KVHostBytes`; by default a tenth of the
+- **Host memory (KV7), CUDA and Metal.** One budget, `--kv-host-bytes` (`decoder.Options.KVHostBytes`; by default a tenth of the
   machine's RAM, at most 8 GiB; the fit guard counts it), holds two things in host memory, each only while it is held:
   - *Prefix snapshots* (`decoder.kvSnapStore`): after a cold first prefill of 2,048 ids or more, the KV rows of the
     prompt's full blocks (and, for a recurrent model, its state at each snapshot point) are copied out, keyed like the
     index (namespace, model, adapter, KV precision). A later request that starts with the same ids restores them by device
     copy and prefills only the rest. They are prefill-class rows copied before any decode step, so the reply is the cold
     one. The least recently restored snapshot goes first, and a longer prompt of a held prefix replaces the shorter.
-  - *Host demotion* (`backend/cuda/kvdemote.go`, off unless `--kv-host-bytes` names a budget, experimental): when the pool
+  - *Host demotion* (CUDA only: `backend/cuda/kvdemote.go`, off unless `--kv-host-bytes` names a budget, experimental): when the pool
     takes the blocks of an idle conversation, its rows are copied to host memory first and brought back when it returns,
     bit-identical. It is per slot, not a block-granular host pool, and it is not done for windowed KV or a recurrent model.
 - **The sequence contract.** `kvmgr.SequenceState` is the live KV state of one sequence, in a CPU session or a resident slot:
   its tokens, root, image spans, kernel classes, whether it is recurrent and where its checkpoint is (`Checkpoint`), its
   floor, how much of a prefix is still physically servable (`ReusablePrefix`) and whether a cut-back is exact (`Truncate`).
   Prefix scoring, sharing and turn rewinding run on it, so CPU and resident KV share one set of rules.
-- **Not yet.** A disk tier and a block-granular host pool (the rest of KV7), and Metal's host memory: snapshots and
-  demotion are CUDA's. See [tasks/task-kv-architecture-2026-10.md](tasks/task-kv-architecture-2026-10.md).
+- **Not yet.** A disk tier and a block-granular host pool (the rest of KV7), and host demotion on Metal. The plan is in
+  the KV architecture task doc in the maintainer's notes.
 
 ### Fitting to the machine
 
@@ -651,7 +663,7 @@ of available RAM). A `.gguf` is transcoded to its sidecar first; a baked-in chat
 streamed and says so. Streaming is bit-exact, because a fault re-reads the same bytes; the cost is
 fault latency.
 
-**MoE expert paging** (`expertPager`, `decoder/moepaging.go`) touches only the experts the router
+**MoE expert paging** (`ExpertPager`, `internal/runtime/paging/moepaging.go`) touches only the experts the router
 picks. `--moe-pager` chooses between two modes:
 - **`mmap`**, the Linux default: one LRU spans every layer. It issues `madvise` WILLNEED as the
   router chooses and DONTNEED on eviction.
@@ -661,7 +673,7 @@ picks. `--moe-pager` chooses between two modes:
 A 35B-A3B runs in about 16–20 GB this way. A load whose predicted rate is under 2 tok/s is refused
 without `--accept-slow`.
 
-**Dense streaming** (`layerPager`, `decoder/layerpaging.go`) keeps a window of layers. It prefetches
+**Dense streaming** (`LayerPager`, `internal/runtime/paging/layerpaging.go`) keeps a window of layers. It prefetches
 one layer ahead and drops what is behind, while the embedding and head stay resident. Own-forward
 families are excluded.
 
@@ -1181,7 +1193,7 @@ Every import from one goinfer package to another, by repository-relative directo
 | `apps/examples/structured` | `chat`, `constrain`, `decoder`, `tokenizer` |  |
 | `apps/sdktest` |  | `server` |
 | `apps/site/cmd/build` | `site/internal/site` |  |
-| `backend/cuda` | `backend/cuda/internal/eg2cuda`, `backend/cuda/internal/fitdecide`, `backend/cuda/internal/gpudev`, `backend/cuda/internal/launchgeom`, `backend/cuda/internal/towers`, `backend/cuda/internal/wpack`, `decoder`, `decoder/arch`, `decoder/fit`, `decoder/mtp`, `decoder/resident`, `embeddinggemma2`, `internal/audio`, `internal/cost`, `internal/runtime/adapter`, `internal/runtime/archparts`, `internal/runtime/batchplan`, `internal/runtime/blockdraft`, `internal/runtime/hostrelease`, `internal/runtime/kvmgr`, `internal/runtime/logs`, `internal/runtime/mem`, `internal/runtime/moecache`, `internal/runtime/nativetab`, `internal/runtime/normact`, `internal/runtime/program`, `internal/runtime/residency`, `internal/runtime/sampling`, `internal/runtime/whisper`, `internal/vision`, `multimodal` | `chat`, `internal/app/fitcmd`, `internal/app/loadflags`, `internal/app/serveapp`, `internal/clef`, `internal/diag/sb2census`, `internal/diag/towerid`, `internal/fidelity`, `internal/guard/memgate`, `internal/runtime/cpuengine`, `internal/runtime/giw`, `internal/runtime/mem/probe`, `internal/runtime/modelload`, `internal/runtime/qwen4`, `internal/testassets`, `internal/testgate`, `internal/wrappedupload`, `tokenizer` |
+| `backend/cuda` | `backend/cuda/internal/eg2cuda`, `backend/cuda/internal/fitdecide`, `backend/cuda/internal/gpudev`, `backend/cuda/internal/launchgeom`, `backend/cuda/internal/towers`, `backend/cuda/internal/wpack`, `decoder`, `decoder/arch`, `decoder/fit`, `decoder/mtp`, `decoder/resident`, `embeddinggemma2`, `internal/audio`, `internal/cost`, `internal/runtime/adapter`, `internal/runtime/archparts`, `internal/runtime/batchplan`, `internal/runtime/blockdraft`, `internal/runtime/cpuengine`, `internal/runtime/hostrelease`, `internal/runtime/kvmgr`, `internal/runtime/logs`, `internal/runtime/mem`, `internal/runtime/moecache`, `internal/runtime/nativetab`, `internal/runtime/normact`, `internal/runtime/program`, `internal/runtime/residency`, `internal/runtime/sampling`, `internal/runtime/whisper`, `internal/vision`, `multimodal` | `chat`, `internal/app/fitcmd`, `internal/app/loadflags`, `internal/app/serveapp`, `internal/clef`, `internal/diag/sb2census`, `internal/diag/towerid`, `internal/fidelity`, `internal/guard/memgate`, `internal/runtime/giw`, `internal/runtime/mem/probe`, `internal/runtime/modelload`, `internal/runtime/qwen4`, `internal/testassets`, `internal/testgate`, `internal/wrappedupload`, `tokenizer` |
 | `backend/cuda/cmd/chat` | `backend/cuda`, `internal/app/chatapp` |  |
 | `backend/cuda/cmd/kl` | `backend/cuda`, `internal/app/klapp` |  |
 | `backend/cuda/cmd/serve` | `backend/cuda`, `internal/app/serveapp` |  |
@@ -1225,7 +1237,7 @@ Every import from one goinfer package to another, by repository-relative directo
 | `engine/enginetest` | `engine` |  |
 | `internal/app/chatapp` | `chat`, `constrain`, `decoder`, `internal/app/cliutil`, `internal/app/decidecmd`, `internal/app/fitcmd`, `internal/app/loadflags`, `internal/app/pullcmd`, `internal/batchio`, `internal/codec`, `internal/diag/hwreport`, `internal/runtime/giw`, `internal/runtime/modelload`, `internal/runtime/prequant`, `internal/vision`, `multimodal`, `pull`, `tokenizer` |  |
 | `internal/app/decidecmd` | `decoder`, `internal/app/loadflags`, `internal/decide`, `internal/runtime/modelload`, `internal/runtime/prequant` |  |
-| `internal/app/fitcmd` | `decoder`, `decoder/fit`, `internal/config`, `internal/runtime/mem`, `internal/runtime/modelload`, `internal/runtime/prequant`, `pull` | `internal/runtime/giw` |
+| `internal/app/fitcmd` | `decoder`, `decoder/fit`, `internal/config`, `internal/runtime/mem`, `internal/runtime/modelload`, `internal/runtime/prequant`, `pull` | `internal/runtime/giw`, `internal/testassets` |
 | `internal/app/klapp` | `decoder`, `internal/kld` | `internal/testpath` |
 | `internal/app/loadflags` | `decoder`, `internal/app/cliutil`, `internal/config` |  |
 | `internal/app/pullcmd` | `internal/config`, `internal/runtime/sidecar`, `pull` |  |
@@ -1264,6 +1276,7 @@ Every import from one goinfer package to another, by repository-relative directo
 | `internal/guard/gatequick` | `internal/guard/gatecore`, `internal/guard/gatehygiene`, `internal/guard/paritykey` | `internal/testgate`, `internal/testpath` |
 | `internal/guard/gaterelease` | `internal/guard/gatecore`, `internal/guard/gatehygiene`, `internal/guard/gatequick`, `internal/guard/paritykey` | `internal/testpath` |
 | `internal/guard/memgate` | `decoder`, `decoder/fit`, `internal/runtime/mem` | `internal/diag/sb2census` |
+| `internal/guard/modzip` |  | `internal/testpath` |
 | `internal/guard/servecheck` | `decoder`, `internal/diag/hwreport` |  |
 | `internal/guard/swapguard` | `decoder`, `internal/runtime/logs`, `internal/runtime/mem/probe` |  |
 | `internal/runtime/archparts` | `internal/runtime/hybridattn`, `internal/runtime/mamba2` |  |
@@ -1280,7 +1293,7 @@ Every import from one goinfer package to another, by repository-relative directo
 | `internal/runtime/loraload` | `decoder/arch`, `internal/runtime/archparts`, `internal/runtime/cpuengine`, `internal/runtime/wbuild` |  |
 | `internal/runtime/mamba2` | `internal/runtime/hybridattn` |  |
 | `internal/runtime/memprice` | `decoder/arch`, `internal/runtime/archparts`, `internal/runtime/kvmgr`, `internal/runtime/mem`, `internal/runtime/program`, `internal/runtime/rope` |  |
-| `internal/runtime/modelload` | `decoder`, `decoder/fit`, `internal/guard/swapguard`, `internal/runtime/giw`, `internal/runtime/logs`, `internal/runtime/mem`, `internal/runtime/prequant`, `pull`, `tokenizer` | `internal/testpath` |
+| `internal/runtime/modelload` | `decoder`, `decoder/fit`, `internal/guard/swapguard`, `internal/runtime/giw`, `internal/runtime/logs`, `internal/runtime/mem`, `internal/runtime/prequant`, `pull`, `tokenizer` | `internal/runtime/sidecar`, `internal/testassets`, `internal/testpath` |
 | `internal/runtime/paging` | `decoder/arch`, `internal/runtime/logs`, `internal/runtime/mem`, `internal/runtime/mem/probe` |  |
 | `internal/runtime/prequant` | `decoder` |  |
 | `internal/runtime/qwen4` | `decoder/arch`, `internal/runtime/archparts`, `internal/runtime/rope` |  |

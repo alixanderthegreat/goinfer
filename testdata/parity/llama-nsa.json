@@ -1,0 +1,25 @@
+{
+  "uses": [
+    "core",
+    "loaders",
+    "quant"
+  ],
+  "own": [
+    "decoder/config/config_llama.go",
+    "decoder/llama_nsa_test.go",
+    "internal/runtime/families/arch_llama_nsa.go",
+    "internal/runtime/cpuengine/nsa.go"
+  ],
+  "deps_hash": "sha256:3868be4a7c7efe0016564e8d657bcb747c29c1f87070ed9552dd3d4dd6d2867f",
+  "status": "experimental",
+  "validated_at": null,
+  "date": "2026-12-07",
+  "reference": "refforward v0.24.0 f64, anchored to the previous committed float64 golden (4e-15) and compared in float64 with a run of fla-org/native-sparse-attention ops/naive.py inside the zen-E/NSA-1B model class (LlamaNSAForCausalLM, tiny random); the released Triton kernel was not run",
+  "machine": "darwin-arm64",
+  "method": "tiny-golden",
+  "metrics": {
+    "argmax_pct": 100.0,
+    "cosine_min": 1.00000,
+    "cosine_mean": 1.00000
+  }
+}

@@ -25,7 +25,7 @@ SUPER, driver `595.91.07`, Nobara 44 / kernel 7.2.0, CUDA 13.2) against **Ollama
 deliberately withdrawn. **The nobara CUDA and x86 CPU peer rows were re-anchored again on 2026-11-19/20, after the driver moved to `595.112.07` (kernel 7.3.0)** ([`measurements/peer-reanchor-2026-11-19/README.md`](measurements/peer-reanchor-2026-11-19/README.md)). Mac CPU decode was last measured 2026-08-24 until the 2026-09-17 dense
 re-run below updated it (§ "Re-run 2026-09-17 — MacBook"); Mac Metal decode picked up two new
 cells (0.5B, phi3-mini) the same night and re-confirmed the existing 1.5B/7B anchor unchanged.
-**Peer prefill has a harness since 2026-09-01** (`scripts/bench_peer_prefill.py`): the CUDA and Metal time-to-first-token
+**Peer prefill has a harness since 2026-09-01** (now `go run ./cmd/repotool bench-peer-prefill`): the CUDA and Metal time-to-first-token
 rows in the table come from it. *(Until 2026-10-05 this sentence said peer prefill had no harness.)* **Not covered, and it
 says so in place:** the Mellum2 MoE prefill row is a Linux row from June the re-anchor never scoped; it is marked stale
 and sits in `legacy-benchmarks.md` §A. The SigLIP vision-prefill row was the same kind of stale
@@ -55,7 +55,7 @@ not re-anchored against a peer (no vision peer harness exists either).
 | **Apple Silicon Metal decode** | **Like for like, 2026-10-17/18 (§B11, depth 128): against Ollama, 0.5B / 1.5B / 7B, greedy 1.37× / 1.10× / 1.20×, the shared preset 1.19× / 1.02× / 1.17×, no truncation 1.50× / 1.15× / 1.22×; against mlx-lm's single-request path, 1.5B / 7B, greedy 0.67× / 0.74×, the preset 0.71× / 0.76×, no truncation 0.69× / 0.75×. There is no Metal phi3-mini reading (§B11).** *Earlier readings:* **the 2026-10-04 peer refresh after the Metal audit (main `a845af18`, same-session `bench_peer.py`, greedy): goinfer is ahead of Ollama 0.32.5 in all 12 cells: 0.5B 1.40× / 1.24× / 1.13×, 1.5B 1.11× / 1.07× / 1.05×, 7B 1.23× / 1.15× / 1.12× at depth 128 / 2048 / 3900. mlx-lm 0.31.3 (a different 4-bit quantisation) is ahead of goinfer: 1.5B 0.86× / 0.87× / 0.89×, 7B 0.84× / 0.79× / 0.77×.** The details are in this row's last update, below. phi3-mini's 0.94× is from 2026-09-17, before every Metal decode change since, and is stale: its 2026-10-06 re-run was void, because at int8int8 (the harness's Phi-3 default, per-32 activations) goinfer does not take Phi-3 onto Metal at all and decodes it on the CPU ([`measurements/peer-refresh-2026-10-06.md`](measurements/peer-refresh-2026-10-06.md)). *History, each superseded by the next update:* **Pre-registered re-run 2026-09-30 at `754f12d3` (cell g, PARTIAL): 0.5B @128 AHEAD 1.296× (188.8 vs 145.5 tok/s); the other eight cells were refused on load and are owed** ([`measurements/peer-sweep-2026-09-29.md`](measurements/peer-sweep-2026-09-29.md), MacBook results). Before it, the **pre-registered peer sweep 2026-09-25 (cell g, Ollama v0.32.5 at its defaults, 3 pairs per cell): AHEAD only at 0.5B, depth 128 (1.18×); BEHIND at every 2048 and 3900 cell — 0.75× / 0.70× / 0.71× at 2048 and 0.58× / 0.61× / 0.61× at 3900 (0.5B / 1.5B / 7B); 1.5B and 7B at depth 128 VOID** (an engine ended its reply under 95% of the tokens; raw 0.85× / 0.86×, ungraded). llama.cpp 0.3.0 reads the same way: ahead 1.09× at 0.5B @128, behind 0.54–0.70× at depth. Supersedes the short-context 0.86×/0.86×/1.08× and the depth-curve readings below (the 1.5B @3900 gap is unchanged at 0.61×, i.e. the 1.64× behind after `attention_fa`). phi3-mini's 0.94× (2026-09-17) is not re-measured; the Mac's `p3m` tag is the same weights, so that row stands. **Update, same day, after R17 shipped the block decode-attention kernel** (`7df881f5`, a same-session interleaved A/B, NOT the pre-registered sweep): at depth the new build is **1.18–1.41× the previous one** end to end. Against Ollama the **1.5B is 0.86× at 2048 and 0.87× at 3900** (was 0.70× / 0.61×) and the **7B is 0.81× at 3900** (was 0.61×). The depth-128 control ties new with old (0.98× / 1.00×). 7B @2048 against Ollama is not graded: Ollama read 20% below its own morning value. **Update 2026-09-26, after R18 shipped the rows-per-simdgroup decode GEMVs** (`8b04964a`, bit-identical; a same-session interleaved A/B, NOT the pre-registered sweep; Ollama v0.32.5, greedy, 3 runs × 8 × 64 tokens, idle-gated per cell): the new build is **1.12–1.14× the previous one on the 1.5B and 1.23–1.27× on the 7B**. Against Ollama the **1.5B is 0.99× / 0.97× / 0.96×** at 128 / 2048 / 3900 (the previous build 0.87× / 0.86× / 0.86×), and the **7B is AHEAD at every depth, 1.11× / 1.05× / 1.02×** (was 0.88× / 0.84× / 0.83×). **Update, same evening, after R18b** (`c5d7e310`, the rows kernels in MLX's masked half-staged form, bit-identical; the same protocol): **goinfer is AHEAD of Ollama in all six 1.5B and 7B cells**. The 1.5B reads **1.06× / 1.04× / 1.03×** at 128 / 2048 / 3900 and the 7B **1.19× / 1.11× / 1.06×**, 1.06–1.09× the R18 build. The 0.5B was not in these A/Bs: at 2048 and 3900 its latest reading is still the 09-25 sweep's 0.75× / 0.58× (it does not reach the block kernel; B-D01, `docs/audit-metal-2026-09-30.md`) | [`measurements/peer-claim-2026-09-25.md`](measurements/peer-claim-2026-09-25.md) cell g; depth curve §B3; R17 update: [`measurements/metal-decode-attn-r17-2026-09-25.md`](measurements/metal-decode-attn-r17-2026-09-25.md) "End to end against Ollama"; R18 update: [`measurements/metal-decode-gemv-r18-2026-09-26.md`](measurements/metal-decode-gemv-r18-2026-09-26.md) "End to end against Ollama"; R18b update: [`measurements/metal-decode-gemv-r18b-2026-09-26.md`](measurements/metal-decode-gemv-r18b-2026-09-26.md) "End to end against Ollama"; **Update 2026-10-02, T1.11 + T1.14 of the Metal audit** (main `71812d57` as shipped, same-session `bench_peer.py` sweep: MacBook Pro M1 Pro 16 GB, macOS 26.6.2, q4_k_m from `~/models`, greedy, 3 runs × 8 × 64 tokens, the darwin instant idle gate, no thermal warning, Ollama 0.32.5, mlx-lm 0.31.3 on mlx-community 4-bit): against Ollama the **0.5B is 1.14× / 0.80× / 0.57×** at 128 / 2048 / 3900 (it does not reach the block attention kernel), the **1.5B 1.06× / — / 1.03×** (2048 not quoted: Ollama spread 15% across runs) and the **7B 1.21× / 1.10× / 1.07×**. Against mlx-lm, a different quantisation: **1.5B 0.83× / 0.85× / 0.89×, 7B 0.83× / 0.83× / 0.74×**. Raw: [`measurements/metal-audit-2026-10/night-2026-10-02/peer-b.json`](measurements/metal-audit-2026-10/night-2026-10-02/peer-b.json); **Update 2026-10-05, the peer refresh after the Metal audit's phase 3** (main `a845af18` as shipped, a clean tree, with the serve chain, B-P01/B-P02, D-B04, E-P05/E-P02/E-P08 and native int8; same-session `bench_peer.py` sweep, the night of 2026-10-04 23:28–23:54 PDT: MacBook Pro M1 Pro 16 GB, macOS 26.6.2, q4_k_m from `~/models`, greedy and T = 1.0 untruncated, 3 runs × 8 × 64 tokens, the darwin instant idle gate, no thermal warning in any cell, Ollama 0.32.5, mlx-lm 0.31.3 on mlx-community 4-bit; every goinfer cell `metal-resident (int4)`): **goinfer is ahead of Ollama in all 12 cells**. The **0.5B is 1.40× / 1.24× / 1.13×** at 128 / 2048 / 3900 (was 1.14× / 0.80× / 0.57×: B-P01's block kernel now reaches it), the **1.5B 1.11× / 1.07× / 1.05×** and the **7B 1.23× / 1.15× / 1.12×**; at T = 1.0, depth 128, 1.42× / 1.11× / 1.24×. *Sampled with no top_k/top_p sent; each peer used its own defaults, so this is not like for like. Re-measured on 2026-10-17, like for like: §B11 ([`measurements/peer-notrunc-2026-10-17.md`](measurements/peer-notrunc-2026-10-17.md)).* goinfer reads 203.9 / 94.1 / 30.8 tok/s at depth 128 greedy. Against mlx-lm, a different quantisation: **1.5B 0.86× / 0.87× / 0.89×, 7B 0.84× / 0.79× / 0.77×** (0.88× / 0.82× at T = 1.0). *Sampled with no top_k/top_p sent; each peer used its own defaults, so this is not like for like. Re-measured on 2026-10-17, like for like: §B11 ([`measurements/peer-notrunc-2026-10-17.md`](measurements/peer-notrunc-2026-10-17.md)).* Raw: [`measurements/metal-audit-2026-10/night-2026-10-04c/peer-refresh.json`](measurements/metal-audit-2026-10/night-2026-10-04c/peer-refresh.json), tabulated in `peer-refresh-cells.txt` beside it; pre-registration: `docs/completed/task-metal-audit-2026-10.md`, "Peer refresh" |
 | **Cold start & footprint** | **goinfer alone** — first token in **0.48 s**, **77 MB** resident, model compiled *into* the binary | §A, Table 1 |
 | **Peer-independent** | pure Go, `CGO_ENABLED=0` (no libcuda/libnvrtc linked), **bit-identical** decode, HF logit-parity gate as a contract | Table 1 |
-| **goinfer does not have** | continuous batching as the native servers do it (a dense model's concurrent generations do batch their decode steps on Metal, CUDA and CPU since 2026-09-26/27, MC3; MoE, recurrent and hybrid families serve one generation at a time; `docs/server.md`) · GPU breadth · broad multimodal (images and audio in on some families, text out only: no image generation, speech output or video; [`multimodal.md`](multimodal.md)) · 49 architectures ʲ vs peers' dozens | Table 1 |
+| **goinfer does not have** | continuous batching as the native servers do it (a dense model's concurrent generations do batch their decode steps on Metal, CUDA and CPU since 2026-09-26/27, MC3; MoE, recurrent and hybrid families serve one generation at a time; `docs/server.md`) · GPU breadth · broad multimodal (images and audio in on some families, text out only: no image generation, speech output or video; [`multimodal.md`](multimodal.md)) · 68 architectures ʲ vs peers' dozens | Table 1 |
 
 **One-line reading:** goinfer is a single-request-first engine that trades breadth for a static binary,
 no native dependency, and a decode you can reproduce bit-for-bit. On GPU greedy decode it is ahead of Ollama in every
@@ -100,7 +100,7 @@ sweep: 10 of 12 CUDA cells level or ahead, and behind on Apple Silicon at depth.
 > carries multi-threaded CPU decode, a GPU backend, checkpoint formats beyond GGUF (safetensors,
 > GPTQ, AWQ), and compiling the model **into** the binary. No head-to-head numbers exist in either
 > direction; neither project has published any. It trades peak throughput and breadth (no continuous batching,
-> image and audio input on some families only, CPU-slow — 49 architectures ʲ) for a static binary that
+> image and audio input on some families only, CPU-slow — 68 architectures ʲ) for a static binary that
 > boots in ~0.5 s.
 
 > **Anchor stack for every CUDA row: driver `595.91.07`, Nobara 44 / kernel 7.2.0, CUDA 13.2, since
@@ -108,7 +108,7 @@ sweep: 10 of 12 CUDA cells level or ahead, and behind on Apple Silicon at depth.
 > rules forced a deliberate re-anchor of every Linux row; that work is **finished** (closed
 > 2026-08-31) and parity was re-established before any timing — `gate gpu` PASS at `a161bd6`,
 > 24/24 PTX byte-identical. The chronology, per-leg discharge notes and the retirements are in
-> [`legacy-benchmarks.md`](legacy-benchmarks.md). Re-measure with `scripts/bench_peer.py` (peer
+> [`legacy-benchmarks.md`](legacy-benchmarks.md). Re-measure with `go run ./cmd/repotool bench-peer` (peer
 > Ollama v0.32.5 at `~/ollama-0325`, both sides over HTTP, interleaved) — **not**
 > `bench_compare.sh`, which by its own design note never drives the peer.
 
@@ -138,7 +138,7 @@ A measurement enters a table **only if it satisfies all of**:
 
   On the SAME cell the two engines differ by up to **9 points** — goinfer at 1.0000 where Ollama
   reads 1.0909 — so a chunk-counted paired difference carries a residual in the peer's favour rather
-  than cancelling. `bench_peer.py` now takes each side's reported `usage` where the engine gives one
+  than cancelling. The peer harness (`go run ./cmd/repotool bench-peer`) now takes each side's reported `usage` where the engine gives one
   and records `tokens_per_chunk` per cell, so this is a checked number and not an assumption. **Read
   that column on every peer run.**
 
@@ -207,7 +207,7 @@ A measurement enters a table **only if it satisfies all of**:
   one expensive rather than merely wrong. See the withdrawn G15 in a private queue.
 
   **macOS qualifier, added 2026-09-17.** The rule above was written against the Linux rig, which
-  is headless and idles at load 0.00 — on that box, `BENCH_MAX_LOADAVG=1.0` (`scripts/bench_peer.py`'s
+  is headless and idles at load 0.00 — on that box, `BENCH_MAX_LOADAVG=1.0` (the peer harness's
   default) is trivially achievable and "idle" means what it says. The MacBook is not that box: a
   full desktop session (WindowServer, Dock, an IDE, this repo's own agent sessions) carries a
   nonzero floor that does not go away by closing windows — **measured 2026-09-17**, a "quiet as it
@@ -221,7 +221,7 @@ A measurement enters a table **only if it satisfies all of**:
   corruption and scope leakage, not about a loaded box, so the lesson does not transfer unmodified.
   **Mac rows therefore use `BENCH_MAX_LOADAVG=2.0`** (roughly 20% aggregate utilization on this
   10-core M1 Pro) instead of the Linux-implicit near-zero floor, and compensate with more
-  repetitions on the cells cheap enough to afford it (`BENCH_RUNS`, see `gen_params()`'s own
+  repetitions on the cells cheap enough to afford it (`BENCH_RUNS`, see `cmd/repotool/bench_peer_config.go:bpGenParams`'s own
   §B5/phi3-mini precedent for why the run count itself has to be recorded, not just raised) —
   **statistical averaging over environmental purity**, on the theory that discarding outliers from
   more samples finds the real number faster than gating harder ever will on a machine that will
@@ -244,7 +244,7 @@ caught one of its own early runs comparing a **Qwen1.5-1.8B q4** against the
 **Qwen2.5-1.5B** target (a 191 tok/s number) and discarded it. Same-checkpoint,
 same-quant, same-machine is the whole discipline.
 
-Reproduce a row with [`scripts/bench_peer.py`](../scripts/bench_peer.py), which drives both engines over
+Reproduce a row with `go run ./cmd/repotool bench-peer` ([`cmd/repotool/bench_peer_run.go`](../cmd/repotool/bench_peer_run.go)), the peer harness, which drives both engines over
 their own HTTP servers ([Reproduce it](#reproduce-it)). [`scripts/bench_compare.sh`](../scripts/bench_compare.sh) is for
 goinfer-against-goinfer work only: it drives no peer.
 
@@ -326,8 +326,8 @@ pinned versions, dated, thermal note, verified-idle box).
 
 - **2026-10-17: sampled configs send temperature, top_p and top_k to every arm.** Since goinfer `352fea05`, a request that
   omits a sampling field gets the model's recommended value where the checkpoint carries one (`docs/server.md`, "Sampling
-  defaults"); Ollama already applied its own (top_k 40, top_p 0.9). `scripts/bench_peer.py`'s sampled configs now send all
-  three to every arm, "off" values included (top_p 1.0, top_k 0), and `scripts/test_bench_peer_sampling.py` holds every
+  defaults"); Ollama already applied its own (top_k 40, top_p 0.9). The peer harness's sampled configs now send all
+  three to every arm, "off" values included (top_p 1.0, top_k 0), and `cmd/repotool/bench_peer_test.go:TestBenchPeer_SamplingAndQuant` holds every
   arm's payload to it.
   - **A sampled-config reading taken after `352fea05` and before this change is not comparable**, with peers or with
     goinfer before `352fea05`, for a model that carries recommended values: goinfer's arm took e.g. top_k 64 on a Gemma 4
@@ -434,7 +434,7 @@ absent — this pass read the engine and packaging, not the library surface.
 | GPU | ~ WebGPU (broad residency) + **cgo-free CUDA & Metal** (dense + MoE; `features.go`-gated) ⁱ | ✓ CUDA/Metal/Vulkan | ✓ CUDA/ROCm/Vulkan/Metal | ✓ CUDA/Metal | ✓ CUDA/TPU/+ | ✓ inherits llama.cpp | ✗ CPU only | ✗ no GPU backend ᵏ |
 | Continuous batching | ✗ | ✓ | ~ parallel slots via llama-server ᵇ | ✓ | ✓ PagedAttention | — | ✗ | — |
 | Multimodal (vision/audio) | ~ **vision in** (Gemma 3 VL + Qwen2.5-VL, pure-Go SigLIP/ViT → serve + agent; **31.3 s/image CPU** (SigLIP) — 2026-09-08 row, §A; `-tags gpu` webgpu resident figure (18.8 s) not re-measured at this row's date; no audio; **2026-10-02: five families now (Gemma 3, Gemma 4, Qwen2.5-VL, Qwen3.5+ dense, GLM-OCR), and a CUDA Gemma 3 tower is 4.1 s/image since 2026-09-21, `docs/multimodal.md` status**) | ✓ | ✓ | ✓ | ✓ | ~ (yzma VLMs; gollama —) | ✗ | — |
-| Model coverage | ~ **49 architectures** ʲ | ✓ dozens | ✓ broad | ✓ broad | ✓ 200+ | ✓ inherits llama.cpp | ✗ Llama-2 toy | ✓ inherits llama.cpp (GGUF only) ᵏ |
+| Model coverage | ~ **68 architectures** ʲ | ✓ dozens | ✓ broad | ✓ broad | ✓ 200+ | ✓ inherits llama.cpp | ✗ Llama-2 toy | ✓ inherits llama.cpp (GGUF only) ᵏ |
 | Multi-threaded CPU decode | ✓ | — | — | — | — | — | — | ✗ single-threaded ᵏ |
 
 **Reading it:** *no-native-dep pure-Go execution* is no longer goinfer's alone — `go-llama`
@@ -482,7 +482,7 @@ merged at load) · ⁱ `ARCHITECTURE.md` §3 + `docs/completed/gpu-assessment.md
 residency; cgo quarantined behind `-tags gpu`) + §B2/§B3 below (`cuda/`, `metal/`:
 driver-JIT / MSL, **CGO_ENABLED=0**, admission-gated by
 `decoder/features.go`) ·
-ʲ **49 architectures** (M-57, audit-2026-09-10.md: this footnote's own "13 keys, 11
+ʲ **68 architectures** (M-57, audit-2026-09-10.md: this footnote's own "13 keys, 11
 architectures" was stale) — `docs/capability-matrix.json`'s row count, generated from
 `decoder/registry.go` by `go test ./decoder -run CapabilityMatrix -update`; one row per family,
 `model_type` aliases (e.g. `gemma3_text`/`qwen3_5_moe_text`) grouped rather than counted twice.
@@ -2759,9 +2759,9 @@ Three cautions, since this is a storage-regime number and those rot in specific 
   exists — and record what moved from the package manager's own log (`dnf history info <id>`), not
   from memory. A stale row that still reads as current is the failure mode this page exists to
   prevent, and the window between "the stack moved" and "the numbers are back" is exactly where it
-  happens. Re-measure with `scripts/bench_peer.py`; `bench_compare.sh` does not drive the peer and
+  happens. Re-measure with `go run ./cmd/repotool bench-peer`; `bench_compare.sh` does not drive the peer and
   cannot produce a comparison.
-- **Re-measure the table with `scripts/bench_peer.py` at each tag.** A number more than one minor
+- **Re-measure the table with `go run ./cmd/repotool bench-peer` at each tag.** A number more than one minor
   version stale is re-measured or struck — never silently carried forward. (`bench_compare.sh` measures goinfer's own
   kernels in-process and cannot refresh a peer row.)
 - **Re-verify the capability matrix against peer release notes at each tag** (cheap —
@@ -2775,7 +2775,7 @@ Three cautions, since this is a storage-regime number and those rot in specific 
 
 ## Reproduce it
 
-**A row of the tables above** is reproduced with `scripts/bench_peer.py`. It drives goinfer and the peer each over their own
+**A row of the tables above** is reproduced with `go run ./cmd/repotool bench-peer`. It drives goinfer and the peer each over their own
 HTTP server (goinfer `/v1/chat/completions`, Ollama `/api/chat`), one cell at a time, interleaved, with a server restart
 between cells, sampling sent explicitly to both, and the machine's state stamped into the results file. It refuses a box
 that is not idle. Decode speed is timed client-side from the first streamed token, so prefill is excluded on both sides.
@@ -2784,14 +2784,28 @@ that is not idle. Decode speed is timed client-side from the first streamed toke
 # a cell: 0.5B and 1.5B on the CPU, goinfer against Ollama, depth 128, 3 runs
 GOINFER_SERVE_CPU=/path/to/serve-cpu OLLAMA_BIN=/path/to/ollama \
   BENCH_BACKENDS=cpu BENCH_DEPTHS=none BENCH_MODELS=0.5B,1.5B BENCH_ENGINES=goinfer,ollama BENCH_RUNS=3 \
-  python3 scripts/bench_peer.py results.json
+  go run ./cmd/repotool bench-peer results.json
 ```
 
-Its docstring lists every knob (`BENCH_BACKENDS`, `BENCH_MODELS`, `BENCH_ENGINES`, `BENCH_DEPTHS`, `BENCH_CTX`,
+Its configuration (`cmd/repotool/bench_peer_config.go:bpLoadConfig`) reads every knob (`BENCH_BACKENDS`, `BENCH_MODELS`, `BENCH_ENGINES`, `BENCH_DEPTHS`, `BENCH_CTX`,
 `BENCH_QUANT_OVERRIDE`, and one serve binary per backend). The checkpoints are read from local disk, never from the model
-archive, and the peer must load the same weights (`scripts/gguf_same_weights.py` compares them tensor by tensor). A worked
+archive, and the peer must load the same weights (`go run ./cmd/repotool gguf-same-weights` compares them tensor by tensor). A worked
 example with the binaries, the environment and a per-cell idle wait is
 [`docs/measurements/peer-claim-2026-09-25-mac/run-mac-cells.sh`](measurements/peer-claim-2026-09-25-mac/run-mac-cells.sh).
+
+**First token, peak memory and the grade.** `go run ./cmd/repotool bench-peer-prefill -backend cuda -models 1.5B -depths 512
+-engines goinfer,ollama,llamacpp out.json` times each engine to its first streamed token, a fresh server per engine and the
+same prompts, seed, context and sampling fields to each (`cmd/repotool/bench_peer_prefill.go:bppRunArm`). Both modes record
+each engine's peak memory in the cell's `mem` field (`cmd/repotool/bench_peer_mem.go:bpMemWatch`): on Linux the sum of `VmHWM`
+over the server's process tree, on macOS the tree's peak physical footprint, and on CUDA the peak of its per-process memory
+from `nvidia-smi`, sampled once a second. A reading that is not whole is recorded as an error with no figure: a process
+seen during the runs that exited before the last read, a failed device sample, or a server that never appeared on the card.
+A second Ollama release runs beside the current one as the engine `ollama_old` (`-ollama-old-bin`, `-ollama-old-models`).
+Both modes refuse a session whose record cannot give every engine's version and binary hash, and llama.cpp's build options
+(`cmd/repotool/bench_peer_ident.go:bpRequireIdentity`; `-allow-missing-identity` is for an untimed smoke cell), and flags go
+before the output path. `go run ./cmd/repotool bench-peer-grade <results dir>` grades the result files: one row for each
+goinfer cell against each peer, with the speed outcome and the memory label (`cmd/repotool/bench_peer_grade.go:bpgDecode`,
+`bpgFirstToken`).
 
 **goinfer against itself** (a before/after on one machine) can use `BENCH_ENGINES=goinfer,goinfer_old` with the same
 harness, or `scripts/bench_compare.sh`, which runs in-process Go benchmarks (`BenchmarkDecode`, `BenchmarkPrefillLong`,

@@ -82,7 +82,18 @@ var censusFixtures = []string{
 	"selftestdata/qwen35-tiny",
 	"selftestdata/qwen35vl-tiny",
 	"testdata/aion-instruct-tiny",
+	"testdata/arcee-tiny",
+	"testdata/dots1-tiny",
+	"testdata/ernie4-5-tiny",
+	"testdata/exaone4-tiny",
+	"testdata/glm1-tiny",
+	"testdata/glm4-tiny",
+	"testdata/gpt-bigcode-tiny",
 	"testdata/gptoss_tiny.gguf",
+	"testdata/granitemoe-tiny",
+	"testdata/helium-tiny",
+	"testdata/hunyuan-dense-tiny",
+	"testdata/hunyuan-moe-tiny",
 	"testdata/inkling2-loop-tiny/inkling2-loop-tiny.gguf",
 	"testdata/internlm2-tiny",
 	"testdata/internlm3-tiny",
@@ -91,6 +102,10 @@ var censusFixtures = []string{
 	"testdata/laguna-xs21-tiny",
 	"testdata/lfm3-tiny",
 	"testdata/olmicro-tiny",
+	"testdata/olmo-tiny",
+	"testdata/olmo2-tiny",
+	"testdata/olmoe-tiny",
+	"testdata/qwen1-tiny",
 	"testdata/qwen3_5-tiny",
 	"testdata/qwen3_5-tiny-normw",
 	"testdata/qwen3_5_moe-tiny",
@@ -98,7 +113,10 @@ var censusFixtures = []string{
 	"testdata/qwen4_moe-mtp-tiny",
 	"testdata/qwen4_moe-tiny",
 	"testdata/qwen4_moe-vl-tiny",
+	"testdata/seed-oss-tiny",
 	"testdata/spark2-5-tiny",
+	"testdata/stablelm-tiny",
+	"testdata/starcoder2-tiny",
 }
 
 // censusFixtureRoots are the directories, from this package, that hold the census's fixtures.
@@ -194,7 +212,7 @@ func committedCensusFixtures(t *testing.T) (fixtures []string, committed map[str
 
 // The census reads a declared list so that a box's extra fixtures cannot move it. A committed fixture left off the list would
 // leave the census quietly, and a listed one that is not committed, or not on disk here, would make this box's census differ from
-// CI's. scripts/touched_scans.py runs the census when a file under a fixture whose name has "tiny" in it changes, so every
+// CI's. repotool touched runs the census when a file under a fixture whose name has "tiny" in it changes, so every
 // fixture's does.
 func TestCensusFixtures_areTheCommittedOnes(t *testing.T) {
 	fixtures, committed := committedCensusFixtures(t)
@@ -211,7 +229,7 @@ func TestCensusFixtures_areTheCommittedOnes(t *testing.T) {
 	}
 	for _, p := range censusFixtures {
 		if !strings.Contains(path.Base(p), "tiny") {
-			t.Errorf("censusFixtures lists %s, whose name has no \"tiny\": touched_scans.py would not run the census when it changes", p)
+			t.Errorf("censusFixtures lists %s, whose name has no \"tiny\": repotool touched would not run the census when it changes", p)
 		}
 		for f := range committed { // a committed file of a directory fixture (its index, a weight) gone from disk changes what is read
 			if strings.HasPrefix(f, p+"/") {

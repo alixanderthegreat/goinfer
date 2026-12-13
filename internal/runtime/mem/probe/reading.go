@@ -2,7 +2,7 @@ package probe
 
 // Reading is one sample of the machine's memory, in bytes, in two figures for two uses. Available decides loads (the fit guard
 // reads it through Available). Reclaimable decides whether a timed run's machine state is valid: the start checks of
-// scripts/night.py and scripts/bench_peer.py and the void rule read it through cmd/hostmem -reclaimable
+// `repotool night`, `repotool bench-peer` and the void rule read it through cmd/hostmem -reclaimable
 // (docs/measurements/hostmem-available-2026-10/README.md). On macOS Available is the kernel's own free percentage (kern.memorystatus_level, the figure
 // memory_pressure prints, as Level) times physical memory, less PressureBuffer: it counts app memory as available, since the kernel
 // can compress it, so a load it admits may compress or swap other apps. Reclaimable is what the kernel can hand back without
@@ -22,9 +22,11 @@ type Reading struct {
 const PressureBuffer = 500 << 20
 
 // TaskVM is another process's memory as task_info(TASK_VM_INFO) reports it, in bytes. Compressed is its pages in the compressor, held
-// in memory or swapped to disk: macOS keeps no separate per-process disk-swap figure.
+// in memory or swapped to disk: macOS keeps no separate per-process disk-swap figure. PhysFootprintPeak is the largest
+// PhysFootprint the process has had since it started, so one late read gives a run's peak; it is 0 where the kernel's reply
+// stops short of it.
 type TaskVM struct {
-	Resident, Internal, Compressed, CompressedPeak, PhysFootprint int64
+	Resident, Internal, Compressed, CompressedPeak, PhysFootprint, PhysFootprintPeak int64
 }
 
 // ReadTask reads pid's TaskVM; ok is false where the platform has none or the query was refused.
