@@ -337,22 +337,20 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(imgs) > 0 {
-		// serveVisionChat neither renders nor parses tools, so a tools+image request would silently drop the tools:
-		// fail loudly instead.
-		if len(req.Tools) > 0 && toolChoiceMode(req.ToolChoice) != "none" {
-			writeErr(w, http.StatusBadRequest, "tools are not supported together with image inputs; send images or tools, not both")
-			return
-		}
 		// The vision stream has no logprobs field, so a stream:true request would silently drop them: the text route's rule (400).
 		if req.Stream && req.Sampling.Logprobs {
 			writeErr(w, http.StatusBadRequest, "logprobs is not supported together with stream:true")
+			return
+		}
+		if len(req.Tools) > 0 && toolChoiceMode(req.ToolChoice) != "none" {
+			s.handleChatTools(w, r, req, imgs)
 			return
 		}
 		s.serveVisionChat(w, r, req, imgs)
 		return
 	}
 	if len(req.Tools) > 0 && toolChoiceMode(req.ToolChoice) != "none" {
-		s.handleChatTools(w, r, req)
+		s.handleChatTools(w, r, req, nil)
 		return
 	}
 	s.withModel(w, req.Model, func(lm *loadedModel) { s.serveChatText(w, r, req, lm) })

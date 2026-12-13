@@ -303,9 +303,12 @@ func (h *Host) KVPreambleMark(slot int, prompt []int, from int, adapterID uint64
 // finds it: Keep, where the next turn parts from this prompt (KVBoundaryPlan's conditions on the prompt and Keep), less what keeps
 // the prompt's last pass at the final-pass minimum; unlike a snapshot, a checkpoint needs no whole block. A cut inside an image block
 // would hold half of it, which no next turn can restore (kvmgr's imagesAgreeThrough), so it moves to the block's start. With no cut
-// that fits after from, the checkpoint goes at the prompt's end.
+// that fits after from, the checkpoint goes at the prompt's end. A resident that keeps no checkpoint has no cut: the prompt's end.
 func (h *Host) CheckpointCut(prompt []int, from int, sc KVScope, imgs []ImageClaim) int {
 	n := len(prompt)
+	if h.RecurrentCheckpointer() == nil {
+		return n
+	}
 	align, _ := h.stepMarkAlign()
 	_, ok := h.KVBoundaryPlan(prompt, sc, 0)
 	q := min(sc.Keep, n-h.PrefillTailMin)

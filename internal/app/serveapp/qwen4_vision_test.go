@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
+	"github.com/townsendmerino/goinfer/chat"
 	"github.com/townsendmerino/goinfer/internal/app/loadflags"
 	"github.com/townsendmerino/goinfer/internal/app/serveapp/towers"
 	"github.com/townsendmerino/goinfer/internal/testassets"
@@ -174,5 +176,99 @@ func TestQwen4Vision_http(t *testing.T) {
 	}
 	if num(rImg, "usage", "output_tokens") == 0 {
 		t.Error("responses: the image turn generated nothing")
+	}
+}
+
+// TestQwen4Vision_toolsBesideAnImage: /v1/chat/completions takes tools beside an image. The prompt is the text turn's with the same
+// tools plus the image block, with the same ids before the image, so the turn can continue the conversation before it; and a forced
+// call comes back as tool_calls, written under the tool's grammar.
+func TestQwen4Vision_toolsBesideAnImage(t *testing.T) {
+	dir := qwen4VLCheckpoint(t)
+	cfgPath := filepath.Join(dir, "config.json") // a tool preamble is longer than the fixture's 512 positions at a token a character
+	cfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := bytes.Replace(cfg, []byte(`"max_position_embeddings": 512`), []byte(`"max_position_embeddings": 4096`), 1)
+	if bytes.Equal(long, cfg) {
+		t.Fatal("the fixture's config no longer says max_position_embeddings 512")
+	}
+	if err := os.WriteFile(cfgPath, long, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := newServer(config{models: modelFlag{{name: "q4v", path: dir}}, visionPath: dir, load: loadflags.Flags{Backend: "cpu"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	png, err := os.ReadFile(filepath.Join(qwen4VLFixture, "image.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := []any{map[string]any{"type": "function", "function": map[string]any{"name": "paint", "description": "Paint it.",
+		"parameters": map[string]any{"type": "object", "required": []string{"c"},
+			"properties": map[string]any{"c": map[string]any{"type": "string", "enum": []string{"red", "blue"}}}}}}}
+	type reply struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				ToolCalls []struct {
+					Function struct{ Name, Arguments string }
+				} `json:"tool_calls"`
+			}
+		}
+		Usage struct {
+			PromptTokens int `json:"prompt_tokens"`
+		}
+	}
+	post := func(withImage bool, extra map[string]any) reply {
+		t.Helper()
+		content := []any{map[string]any{"type": "text", "text": "What is this?"}}
+		if withImage {
+			content = append(content, map[string]any{"type": "image_url",
+				"image_url": map[string]any{"url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)}})
+		}
+		body := map[string]any{"model": "q4v", "max_tokens": 4, "temperature": 0, "messages": []any{map[string]any{"role": "user", "content": content}}}
+		for k, v := range extra {
+			body[k] = v
+		}
+		b, _ := json.Marshal(body)
+		w := httptest.NewRecorder()
+		srv.handleChat(w, httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(b)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("image %v: status %d: %s", withImage, w.Code, w.Body)
+		}
+		var out reply
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	const imageBlock = 12 + 2
+	text, img := post(false, map[string]any{"tools": tools}), post(true, map[string]any{"tools": tools})
+	if d := img.Usage.PromptTokens - text.Usage.PromptTokens; d != imageBlock {
+		t.Errorf("with tools, the image added %d prompt tokens, want %d", d, imageBlock)
+	}
+	if bare := post(true, nil); img.Usage.PromptTokens <= bare.Usage.PromptTokens+len("paint") {
+		t.Errorf("the image turn's prompt is %d tokens with tools, %d without: the tools were dropped", img.Usage.PromptTokens, bare.Usage.PromptTokens)
+	}
+	forced := post(true, map[string]any{"tools": tools, "max_tokens": 200,
+		"tool_choice": map[string]any{"type": "function", "function": map[string]any{"name": "paint"}}})
+	if c := forced.Choices[0]; c.FinishReason != "tool_calls" || len(c.Message.ToolCalls) != 1 || c.Message.ToolCalls[0].Function.Name != "paint" {
+		t.Errorf("a forced call beside an image gave %+v, want one call to paint", c)
+	}
+
+	lm := srv.models["q4v"]
+	decl := []chat.Tool{{Name: "paint", Description: "Paint it.", Parameters: json.RawMessage(`{"type":"object"}`)}}
+	turns := func() []chat.Turn { return []chat.Turn{{Role: "user", Content: "What is this?"}} }
+	enc, err := lm.encodePromptIn(lm.tmpl, "", turns(), decl, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vi, err := lm.visionPromptN(lm.tmpl, "", turns(), decl, []imageRef{{MediaType: "image/png", Data: png, At: len("What is this?")}}, true, "What is this?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := vi.ImgPos - 1; n <= 0 || n > len(enc.IDs) || !slices.Equal(vi.IDs[:n], enc.IDs[:n]) { // less <|vision_start|>
+		t.Errorf("the image turn's %d ids before the image are not the text turn's", n)
 	}
 }

@@ -36,9 +36,9 @@ func ImageSegments(tm *chat.Template, system string, turns []chat.Turn, block st
 	return multimodal.SpliceImageBlock(tm.RenderSegments(system, turns), block)
 }
 
-// ImagesSegments is ImageSegments for several blocks, in prompt order.
-func ImagesSegments(tm *chat.Template, system string, turns []chat.Turn, blocks []string) ([]chat.Segment, error) {
-	return multimodal.SpliceImageBlocks(tm.RenderSegments(system, turns), blocks)
+// ImagesSegments is ImageSegments for several blocks, in prompt order, with the tool declarations when tools is non-empty.
+func ImagesSegments(tm *chat.Template, system string, turns []chat.Turn, tools []chat.Tool, blocks []string) ([]chat.Segment, error) {
+	return multimodal.SpliceImageBlocks(Segments(tm, system, turns, tools), blocks)
 }
 
 // Encode is the token IDs of a rendered prompt.

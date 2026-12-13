@@ -135,7 +135,7 @@ func TestImageSegments(t *testing.T) {
 func TestImagesSegments(t *testing.T) {
 	tm := chat.ChatML()
 	turns := []chat.Turn{{Role: "user", Content: "<a> and <b>"}}
-	got, err := ImagesSegments(tm, "", turns, []string{"<a>", "<b>"})
+	got, err := ImagesSegments(tm, "", turns, nil, []string{"<a>", "<b>"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func TestImagesSegments(t *testing.T) {
 		{"a block not in the prompt", []string{"<a>", "<c>"}},
 		{"blocks out of prompt order", []string{"<b>", "<a>"}},
 	} {
-		if _, err := ImagesSegments(tm, "", turns, tc.blocks); err == nil {
+		if _, err := ImagesSegments(tm, "", turns, nil, tc.blocks); err == nil {
 			t.Errorf("%s: accepted", tc.name)
 		}
 	}

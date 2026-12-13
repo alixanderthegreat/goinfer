@@ -356,14 +356,14 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 			}
 		}
 
-		// A recurrent family with a checkpoint resumes from its slot (row 0 when cold), the tower run first for images past it
-		// (TowerAhead). A decline before the prefill leaves the whole-prompt prefill to try; a failed prefill goes to the CPU.
-		resumed := false
-		if !onRes && recurrent && m.resHost().RecurrentCheckpointer() != nil && (m.ResidentContextCap() <= 0 || len(ids) <= m.ResidentContextCap()) &&
+		// A recurrent family resumes from its slot, or from a snapshot of the text before the first image (row 0 when cold), the tower run
+		// first for images past it (TowerAhead). A decline before the prefill leaves the whole-prompt prefill; a failed one goes to the CPU.
+		resumed, ckpt := false, m.resHost().RecurrentCheckpointer() != nil
+		if !onRes && recurrent && (ckpt || m.resHost().KeepsRecurrentSnapshots()) && (m.ResidentContextCap() <= 0 || len(ids) <= m.ResidentContextCap()) &&
 			canStep(m.resident, stepBatch{Pass: passRows, In: inMRoPE, Emb: stepProbe, Recurrent: true}) &&
 			canStep(m.resident, stepBatch{Pass: passToken, In: inMRoPE, Emb: stepProbe}) && m.tryClaimResident() {
-			claims, scope := residentImageClaimsOf(spans), residency.ScopeWithCheckpoint(kvScopeOf(ctx), true)
-			peek := m.resHost().ReuseLenOf(m.resHost().KVSlots().Bound(), ids, claims, 0, scope.Namespace, true)
+			claims, scope := residentImageClaimsOf(spans), residency.ScopeWithCheckpoint(kvScopeOf(ctx), ckpt)
+			peek := m.resHost().ReuseLenOf(m.resHost().KVSlots().Bound(), ids, claims, 0, scope.Namespace, ckpt)
 			atomic.StoreInt32(&m.resBusy, 0)
 			feats, ok, terr := vlprep.TowerAhead(spans, peek, len(ids), m.w.Arch.HiddenDim, tower)
 			if terr != nil {
@@ -387,7 +387,7 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 				}
 				if ferr == nil {
 					onRes = true
-					g.ImgPrefillResident, g.PrefillReused, g.CheckpointRestored, g.CheckpointDeclined, g.PrefillSlot, g.PrefillMatch = true, acq.Reuse, acq.CkptRestored, acq.CkptDeclined, acq.SlotLen, acq.Match
+					g.ImgPrefillResident, g.PrefillReused, g.KVSnapRestored, g.CheckpointRestored, g.CheckpointDeclined, g.PrefillSlot, g.PrefillMatch = true, acq.Reuse, acq.SnapRows, acq.CkptRestored, acq.CkptDeclined, acq.SlotLen, acq.Match
 				} else {
 					g.ImgPrefillDecline = ferr.Error()
 					m.resHost().ForgetIDsIn(kvScopeOf(ctx))

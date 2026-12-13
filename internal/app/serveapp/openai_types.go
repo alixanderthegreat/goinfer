@@ -67,6 +67,7 @@ type genRequest struct {
 	namespace     string
 	fromModel     []string
 	callPostCheck bool
+	media         *visionInput // the turn's images, nil for a text turn
 	clock         *jobs.TurnClock
 }
 
