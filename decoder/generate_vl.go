@@ -356,8 +356,8 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 			}
 		}
 
-		// A recurrent family with a checkpoint, or with prefix snapshots that carry its state, resumes from its slot or from a
-		// snapshot of the text before the first image (row 0 when cold), the tower run first for images past it (TowerAhead). A decline before the prefill leaves the whole-prompt prefill to try; a failed prefill goes to the CPU.
+		// A recurrent family resumes from its slot, or from a snapshot of the text before the first image (row 0 when cold), the tower run
+		// first for images past it (TowerAhead). A decline before the prefill leaves the whole-prompt prefill; a failed one goes to the CPU.
 		resumed, ckpt := false, m.resHost().RecurrentCheckpointer() != nil
 		if !onRes && recurrent && (ckpt || m.resHost().KeepsRecurrentSnapshots()) && (m.ResidentContextCap() <= 0 || len(ids) <= m.ResidentContextCap()) &&
 			canStep(m.resident, stepBatch{Pass: passRows, In: inMRoPE, Emb: stepProbe, Recurrent: true}) &&
@@ -377,11 +377,7 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 				if ferr == nil { // the checkpoint goes where the next turn will find it (CheckpointCut)
 					resumed = true
 					vs.Arm(ids, acq.Reuse)
-					cut := len(ids)
-					if ckpt {
-						cut = m.resHost().CheckpointCut(ids, acq.Reuse, scope, claims)
-					}
-					logits, ferr = vlprep.PrefillCut(rows, acq.Reuse, cut, func(r [][]float32, pos int) ([]float32, error) {
+					logits, ferr = vlprep.PrefillCut(rows, acq.Reuse, m.resHost().CheckpointCut(ids, acq.Reuse, scope, claims), func(r [][]float32, pos int) ([]float32, error) {
 						sr, err := stepOn(m.resident, stepBatch{Pass: passRows, Ctx: ctx, In: inMRoPE, Emb: r, Pos: pos, MRoPE: mropePos[:pos+len(r)], Recurrent: true})
 						if err == nil {
 							vs.Fuse(len(r))
@@ -391,8 +387,7 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 				}
 				if ferr == nil {
 					onRes = true
-					g.ImgPrefillResident, g.PrefillReused, g.CheckpointRestored, g.CheckpointDeclined, g.PrefillSlot, g.PrefillMatch = true, acq.Reuse, acq.CkptRestored, acq.CkptDeclined, acq.SlotLen, acq.Match
-					g.KVSnapRestored, g.KVSnapRestore = acq.SnapRows, acq.SnapDur
+					g.ImgPrefillResident, g.PrefillReused, g.KVSnapRestored, g.CheckpointRestored, g.CheckpointDeclined, g.PrefillSlot, g.PrefillMatch = true, acq.Reuse, acq.SnapRows, acq.CkptRestored, acq.CkptDeclined, acq.SlotLen, acq.Match
 				} else {
 					g.ImgPrefillDecline = ferr.Error()
 					m.resHost().ForgetIDsIn(kvScopeOf(ctx))
