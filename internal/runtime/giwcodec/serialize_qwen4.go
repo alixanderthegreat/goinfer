@@ -48,7 +48,55 @@ func (r *Reader) readQwen4HC(hc *archparts.Qwen4GatedResidualWeights, withInject
 	}
 }
 
-func (w *Writer) writeQwen4Head(qh *archparts.Qwen4HeadWeights) {
+// writeNgramTable writes the n-gram table: its values when they are in memory, else (encSourceTable) the name, shape and
+// checksum of each row block, which stay in the source checkpoint, the directory dir beside the bundle. The released
+// checkpoints' table is tens of GB and pages from its file either way.
+func (w *Writer) writeNgramTable(p *archparts.Qwen4PLEWeights, dir string) {
+	if len(p.DiskShards) == 0 {
+		w.F32(p.NgramTable)
+		return
+	}
+	w.Raw([]byte{encSourceTable})
+	w.Str(dir)
+	w.U32(uint32(len(p.DiskShards)))
+	for i := range p.DiskShards {
+		sh, err := p.DiskShards[i].SourceShard(dir)
+		if err != nil {
+			if w.Err == nil {
+				w.Err = fmt.Errorf("decoder: n-gram table block %d: %w", i, err)
+			}
+			return
+		}
+		w.Str(sh.Name)
+		w.U32(uint32(sh.Rows))
+		w.U32(uint32(sh.Cols))
+		w.U32(sh.Sum)
+	}
+}
+
+// readNgramTable reads what writeNgramTable wrote.
+func (r *Reader) readNgramTable(p *archparts.Qwen4PLEWeights) {
+	enc := r.U8()
+	if enc == EncF32 {
+		p.NgramTable = r.F32Body()
+		return
+	}
+	if enc != encSourceTable {
+		r.unknownEncoding(enc)
+		return
+	}
+	dir := r.Str()
+	n := int(r.U32())
+	if r.Err != nil || !r.Need(16*n) { // a block is four words and its name
+		return
+	}
+	for range n {
+		p.SourceShards = append(p.SourceShards, archparts.Qwen4SourceShard{
+			Dir: dir, Name: r.Str(), Rows: int64(r.U32()), Cols: int(r.U32()), Sum: r.U32()})
+	}
+}
+
+func (w *Writer) writeQwen4Head(qh *archparts.Qwen4HeadWeights, dir string) {
 	if qh == nil {
 		w.U32(0)
 		return
@@ -85,7 +133,7 @@ func (w *Writer) writeQwen4Head(qh *archparts.Qwen4HeadWeights) {
 			w.writeI64Slice(ql.PLE.HeadOffsets)
 			w.U32(uint32(ql.PLE.HeadDim))
 			w.U32(uint32(ql.PLE.NgramRows))
-			w.F32(ql.PLE.NgramTable)
+			w.writeNgramTable(ql.PLE, dir)
 		} else {
 			w.U32(0)
 		}
@@ -131,8 +179,8 @@ func (r *Reader) readQwen4Head() *archparts.Qwen4HeadWeights {
 				HeadOffsets:      r.readI64Slice(),
 				HeadDim:          int(r.U32()),
 				NgramRows:        int(r.U32()),
-				NgramTable:       r.F32(),
 			}
+			r.readNgramTable(ple)
 			ql.PLE = ple
 		}
 		qh.Layers[i] = ql
@@ -221,9 +269,9 @@ func validateQwen4Head(arch *darch.Architecture) *SerializeError {
 	return nil
 }
 
-// validateQwen4NgramTable checks a bundle's in-memory n-gram table against what the forward reads from it: HeadDim
+// validateQwen4NgramTable checks a bundle's n-gram table, in memory or named in the source, against what the forward reads from it: HeadDim
 // columns, and every row the hash heads reach (the largest offset plus vocab size). A bundle without the table refuses here
-// by name rather than failing at the first token; qwen4TableRefusal keeps the writer from producing one.
+// by name rather than failing at the first token.
 func validateQwen4NgramTable(prefix string, p *archparts.Qwen4PLEWeights, q4 *archparts.Qwen4Params) *SerializeError {
 	heads := (q4.NgramSize - 1) * q4.HeadsPerNgram
 	if heads <= 0 || p.HeadDim != q4.PLEEmbedDim/heads || len(p.HeadOffsets) != heads || len(p.HeadVocabSizes) != heads {
@@ -237,30 +285,26 @@ func validateQwen4NgramTable(prefix string, p *archparts.Qwen4PLEWeights, q4 *ar
 		}
 		need = max(need, p.HeadOffsets[h]+p.HeadVocabSizes[h])
 	}
+	if len(p.SourceShards) > 0 {
+		var rows int64
+		for _, sh := range p.SourceShards {
+			if sh.Rows <= 0 || sh.Cols != p.HeadDim {
+				return &SerializeError{fmt.Sprintf("%s.NgramTable: source block %s is %dx%d, want %d columns", prefix, sh.Name, sh.Rows, sh.Cols, p.HeadDim)}
+			}
+			rows += sh.Rows
+		}
+		if rows != int64(p.NgramRows) || rows < need {
+			return &SerializeError{fmt.Sprintf("%s.NgramTable: %d rows in %d source blocks, the bundle says %d and the hash heads index %d",
+				prefix, rows, len(p.SourceShards), p.NgramRows, need)}
+		}
+		return nil
+	}
 	if len(p.NgramTable) == 0 {
-		return &SerializeError{fmt.Sprintf("%s.NgramTable: absent; the hash heads index %d rows. A .giw carries the n-gram table "+
-			"only in memory, so a bundle written from a disk-paged table has none: load the safetensors directory directly", prefix, need)}
+		return &SerializeError{fmt.Sprintf("%s.NgramTable: absent; the hash heads index %d rows", prefix, need)}
 	}
 	if int64(p.NgramRows) < need || len(p.NgramTable) != p.NgramRows*p.HeadDim {
 		return &SerializeError{fmt.Sprintf("%s.NgramTable: %d values for %d rows of %d, and the hash heads index %d rows",
 			prefix, len(p.NgramTable), p.NgramRows, p.HeadDim, need)}
-	}
-	return nil
-}
-
-// qwen4TableRefusal is why w's Qwen4-MoE n-gram table cannot go into a .giw, or nil. A table larger than the loader copies
-// into memory pages from the source safetensors (Qwen4PLEWeights.DiskShards); the bundle format has a field for an
-// in-memory table only, so writing one would drop the table without a word.
-func qwen4TableRefusal(arch *darch.Architecture) *SerializeError {
-	if arch == nil || arch.Qwen4Head == nil {
-		return nil
-	}
-	for i, ql := range arch.Qwen4Head.Layers {
-		if ql == nil || ql.PLE == nil || len(ql.PLE.DiskShards) == 0 {
-			continue
-		}
-		return &SerializeError{fmt.Sprintf("qwen4_moe layer %d: the n-gram table (%d rows in %d blocks) pages from the source "+
-			"safetensors, and a .giw carries only an in-memory table: load the safetensors directory directly", i, ql.PLE.NgramRows, len(ql.PLE.DiskShards))}
 	}
 	return nil
 }

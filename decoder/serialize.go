@@ -65,7 +65,11 @@ func SerializeWeightsToForTarget(out io.Writer, w *darch.Weights, id string, tar
 
 // LoadSerializedWeights reconstructs a *Weights from a SerializeWeights blob.
 func LoadSerializedWeights(data []byte) (*darch.Weights, error) {
-	return giwcodec.LoadSerializedWeights(data, false)
+	w, err := giwcodec.LoadSerializedWeights(data, false)
+	if err == nil && qwen4SourceTable(w) != nil {
+		return nil, &SerializeError{Reason: "the n-gram table is in the source checkpoint beside the .giw: load the file by its path"}
+	}
+	return w, err
 }
 
 func loadSerializedWeightsAbortable(data []byte, crcAlreadyVerified bool, beforeWalk func(*darch.Architecture), abort <-chan struct{}, seams *loadSeams) (*darch.Weights, error) {

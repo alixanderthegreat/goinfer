@@ -1,6 +1,10 @@
 package archparts
 
 import (
+	"encoding/binary"
+	"hash/crc32"
+	"math"
+
 	"github.com/townsendmerino/aikit/v2/linalg"
 	"github.com/townsendmerino/aikit/v2/safetensors"
 )
@@ -79,6 +83,36 @@ type Qwen4PLEWeights struct {
 	NgramRows        int              // total rows in NgramTable (when in-memory)
 	NgramTable       []float32        // [NgramRows * HeadDim] when small/in-memory; nil when disk-paged
 	DiskShards       []Qwen4NgramShard
+	SourceShards     []Qwen4SourceShard // a .giw's record of DiskShards, until the load opens them (decoder.openQwen4SourceTable)
+}
+
+// Qwen4SourceShard names one row block of an n-gram table that a .giw leaves in its source checkpoint: the tensor, its
+// shape, and Sum, a checksum of its first and last values, which tells the checkpoint the bundle was built from from another.
+type Qwen4SourceShard struct {
+	Dir  string // the checkpoint directory's base name; the directory sits beside the bundle
+	Name string
+	Rows int64
+	Cols int
+	Sum  uint32
+}
+
+// SourceShard is sh as a bundle records it.
+func (sh *Qwen4NgramShard) SourceShard(dir string) (Qwen4SourceShard, error) {
+	out := Qwen4SourceShard{Dir: dir, Name: sh.Tensor.Name, Rows: sh.Rows, Cols: sh.Cols}
+	n := sh.Tensor.Elements()
+	span := min(n, 1024)
+	for _, at := range []int{0, n - span} {
+		vals, err := sh.Tensor.SubF32(at, span)
+		if err != nil {
+			return out, err
+		}
+		var b [4]byte
+		for _, v := range vals {
+			binary.LittleEndian.PutUint32(b[:], math.Float32bits(v))
+			out.Sum = crc32.Update(out.Sum, crc32.IEEETable, b[:])
+		}
+	}
+	return out, nil
 }
 
 // Qwen4LayerWeights holds the Qwen4-specific weights for one decoder layer (hyper-connections,

@@ -198,12 +198,10 @@ func choice0(t *testing.T, resp map[string]any) (choice, msg map[string]any) {
 	return choice, msg
 }
 
-// Serving a Qwen4-MoE directory keeps its n-gram table. The released checkpoint's table is sharded and pages from the
-// safetensors files, which a .giw sidecar cannot carry: serve loads the directory directly, the table stays paged from the
-// source, and greedy replies equal those of the same weights with the table copied whole into memory. The load plan
-// serve's own config gives (the one /admin/fit reports) is the directory itself, not a sidecar: without the direct route
-// serve tries a .giw transcode first, and keeps the table only if that build fails.
-func TestServe_qwen4PagedTableLoadsDirect(t *testing.T) {
+// Serving a Qwen4-MoE directory through its .giw sidecar keeps its n-gram table. The released checkpoint's table is sharded and
+// pages from the safetensors files; the sidecar names its blocks and the load opens them in the directory, so the table stays
+// paged from the source and greedy replies equal those of the same weights with the table copied whole into memory.
+func TestServe_qwen4PagedTableThroughSidecar(t *testing.T) {
 	req := map[string]any{"model": "tiny", "max_tokens": 12, "temperature": 0, "chat_template_kwargs": map[string]any{"enable_thinking": false},
 		"messages": []any{map[string]any{"role": "user", "content": "hi there"}}}
 	reply := func(dir string) (string, *loadedModel, *server) {
@@ -219,18 +217,13 @@ func TestServe_qwen4PagedTableLoadsDirect(t *testing.T) {
 	c := srv.cfg
 	spec := modelSpec{path: dir}
 	plan, err := modelload.Plan(modelload.Request{Spec: dir, Opts: spec.options(&c), DirectLoad: c.load.DirectLoad, ExplicitQuant: spec.explicitQuant(&c)})
-	if err != nil || plan.LoadPath != dir || plan.Build != "" {
-		t.Errorf("serve's load plan for the Qwen4 directory: load %q, build %q (%v); want the directory itself and no .giw", plan.LoadPath, plan.Build, err)
+	if err != nil || !strings.HasPrefix(plan.LoadPath, dir+".") || !strings.HasSuffix(plan.LoadPath, ".giw") || plan.Build != "" {
+		t.Errorf("serve's load plan for the Qwen4 directory: load %q, build %q (%v); want the sidecar the first load built", plan.LoadPath, plan.Build, err)
 	}
 
 	ple := lm.model.Weights().Arch.Qwen4Head.Layers[1].PLE
 	if ple == nil || len(ple.DiskShards) != 4 || ple.NgramTable != nil {
 		t.Fatalf("the served n-gram table: %d paged blocks, %d values in memory; want the 4 blocks paged from the source", len(ple.DiskShards), len(ple.NgramTable))
-	}
-	for _, pat := range []string{filepath.Join(dir, "*.giw"), dir + "*.giw"} {
-		if m, _ := filepath.Glob(pat); len(m) > 0 {
-			t.Errorf("serve built a sidecar for the Qwen4 directory: %v", m)
-		}
 	}
 	if whole == "" || paged != whole {
 		t.Errorf("greedy reply with the paged table %q, with the table in memory %q; want equal and non-empty", paged, whole)

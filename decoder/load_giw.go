@@ -93,6 +93,11 @@ func loadGIW(dir string, opts Options, be Backend, beErr error, ctxFromCaller bo
 			return nil, fmt.Errorf("decoder: %s: %d int4 tensor(s) are stored row4-only (kind 5, a cpu-arm64 prequant target) but Backend %q needs canonical bytes — rebuild with `go run ./cmd/prequant -target <matching this backend>` (or delete the stream-weights cache so it rebuilds automatically)", dir, n, opts.Backend)
 		}
 	}
+	if terr := openQwen4SourceTable(dir, w); terr != nil {
+		_ = unmapGIW(data)
+		closeBackend(be)
+		return nil, terr
+	}
 	if beErr != nil {
 		logs.Warnf("%v", beErr)
 	}

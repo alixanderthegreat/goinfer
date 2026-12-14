@@ -197,6 +197,12 @@ func qwen4TinyLogits(t *testing.T, dir string) [][]float32 {
 		t.Fatalf("Load(%s): %v", dir, err)
 	}
 	defer m.Close()
+	return qwen4ModelLogits(t, m)
+}
+
+// qwen4ModelLogits is m's logits over a fixed prompt and six greedy tokens.
+func qwen4ModelLogits(t *testing.T, m *Model) [][]float32 {
+	t.Helper()
 	c := m.NewCache(0)
 	var all [][]float32
 	step := func(id int) {

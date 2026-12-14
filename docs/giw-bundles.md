@@ -105,6 +105,14 @@ A `.giw` is a cache of its source, so the format has **one version at a time**. 
   test-only writer switches, and a file in an old layout loaded at a real cost (scales copied to the heap) with
   nothing to say so. The `.giw-kv` session snapshots already work this way.
 
+### A table that stays in the source (Qwen4-MoE)
+
+A released Qwen4-MoE checkpoint's n-gram table is tens of GB, and a load reads a few rows of it a token from the mapped
+safetensors. A bundle of such a checkpoint does not copy it: encoding 13 records the checkpoint directory's name and, for
+each block of the table, its tensor name, shape and a checksum of its first and last values. **The directory must sit
+beside the bundle**, as it does for a sidecar, and must stay there. A load maps it and refuses, by name, a block that is
+missing, has another shape or holds other values. Such a bundle cannot be embedded or loaded from bytes.
+
 ### From v17: a new encoding needs no new version
 
 - **Every tensor record starts with its encoding.** A weight matrix starts with its kind byte (1 f32 copied, 10 f32 aliased, 2 int8, 3 and 5
