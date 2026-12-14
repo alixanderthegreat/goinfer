@@ -1009,9 +1009,13 @@ func TestQwen4Graphs_matchLive(t *testing.T) {
 	}
 }
 
-// TestQwen4SideStream_matchesOneStream holds the side stream (on unless a test sets qwen4OneStream, goinfer #150) to bit-identity: the shared
-// expert run beside the router and routed experts must give every decoded row exactly as on one stream, whole and split, and after a
-// batched prefill.
+// qwen4SideReps is how often the side-stream test repeats its decode: a missing join is a race, and one run in three caught the
+// DeltaNet's on the tiny fixtures, whose kernels are short.
+const qwen4SideReps = 12
+
+// TestQwen4SideStream_matchesOneStream holds the side stream (on unless a test sets qwen4OneStream, goinfer #150) to bit-identity: each
+// sublayer's branch run beside the other (qwen4Beside) must give every decoded row exactly as on one stream, whole and split, and after
+// a batched prefill.
 func TestQwen4SideStream_matchesOneStream(t *testing.T) {
 	requireCUDADevice(t)
 	for _, fx := range qwen4GraphsFixtures {
@@ -1037,8 +1041,10 @@ func TestQwen4SideStream_matchesOneStream(t *testing.T) {
 							t.Fatalf("range %d-%d: the side stream is off", p.part.lo, p.part.hi)
 						}
 					}
-					if d := qwen4TracesEqual(want, qwen4SplitRun(t, host, fx.eos, run)); d != "" {
-						t.Errorf("decode on the side stream: %s", d)
+					for rep := range qwen4SideReps {
+						if d := qwen4TracesEqual(want, qwen4SplitRun(t, host, fx.eos, run)); d != "" {
+							t.Fatalf("decode on the side stream, run %d: %s", rep, d)
+						}
 					}
 					prefill := parts[0].PrefillLast
 					if counts != nil {

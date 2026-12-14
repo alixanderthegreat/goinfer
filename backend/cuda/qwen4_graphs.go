@@ -55,20 +55,31 @@ func (r *cudaResident) qwen4Steps(Ly *cudaLayer, l int) []qwen4Step {
 	if ql.ple != nil {
 		steps = append(steps, live("ngram", func(pos, _ int) error { return r.qwen4PLE(ql.ple, pos) }))
 	}
-	steps = append(steps, static("mixer", func() error { return r.qwen4Mix(&ql.attn, r.q4.mixed) }))
+	steps = append(steps, static("mixer", func() error { return r.qwen4MixIn(&ql.attn) }))
 	if ql.linear {
 		steps = append(steps, static("deltanet", func() error { return r.qwen4DeltaNet(Ly) }))
 	} else {
+		// With the side stream on (never under graphs), qsa-core runs qsa-in's launches too, as one of its two branches.
 		steps = append(steps,
-			static("qsa-in", func() error { return r.qwen4QSAIn(Ly) }),
-			live("qsa-core", func(pos, ropePos int) error { return r.qwen4QSACore(Ly, l, pos, ropePos) }),
+			static("qsa-in", func() error {
+				if r.qwen4SideOn() {
+					return nil
+				}
+				return r.qwen4QSAIn(Ly)
+			}),
+			live("qsa-core", func(pos, ropePos int) error {
+				if r.qwen4SideOn() {
+					return r.qwen4QSABeside(Ly, l, pos, ropePos)
+				}
+				return r.qwen4QSACore(Ly, l, pos, ropePos)
+			}),
 			static("qsa-out", func() error { return r.qwen4QSAOut(Ly) }))
 	}
 	return append(steps, static("moe", func() error {
 		if e := r.qwen4Inject(); e != nil {
 			return e
 		}
-		if e := r.qwen4Mix(&ql.mlp, r.q4.mixed); e != nil {
+		if e := r.qwen4MixIn(&ql.mlp); e != nil {
 			return e
 		}
 		if e := r.qwen4MoE(Ly); e != nil {
