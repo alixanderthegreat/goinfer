@@ -93,6 +93,8 @@ const (
 	// EncF32 is a standalone f32 array's encoding byte, in the weight-matrix kinds' namespace (kind 1 is f32). Every
 	// tensor record starts with its encoding, and a reader refuses only an encoding it does not know (unknownEncoding).
 	EncF32 = 1
+	// encSourceTable is a Qwen4-MoE n-gram table left in the source checkpoint: its row blocks by name (writeNgramTable).
+	encSourceTable = 13
 	// KindF32 is an f32 weight matrix's kind: one aligned array of rows×cols values, aliased on load. No production F32() caller
 	// writes through one, and the mapping is read-only, so one that did would fault (TestGIW_f32WeightsAreMapped).
 	KindF32 = 10
@@ -230,9 +232,6 @@ func (wr *Writer) WriteHeadGlobals(w *darch.Weights, id string) error {
 	if wr.Arch == nil {
 		wr.Arch = w.Arch
 	}
-	if e := qwen4TableRefusal(wr.Arch); e != nil {
-		return e
-	}
 	cfgJSON, err := json.Marshal(w.Cfg)
 	if err != nil {
 		return fmt.Errorf("decoder: marshal config: %w", err)
@@ -292,7 +291,7 @@ func (wr *Writer) WriteHeadGlobals(w *darch.Weights, id string) error {
 		numLayers = wr.Arch.Inkling2.PhysLayers
 	}
 	if wr.Arch != nil && wr.Arch.Qwen4 != nil {
-		wr.writeQwen4Head(wr.Arch.Qwen4Head)
+		wr.writeQwen4Head(wr.Arch.Qwen4Head, id)
 	}
 
 	wr.U32(uint32(numLayers))
