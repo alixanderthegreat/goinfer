@@ -169,8 +169,9 @@ type qwen4Resident struct {
 	attnMMA bool
 	// graphs is the token under CUDA graphs (qwen4_graphs.go), captured at the build when GOINFER_CUDA_GRAPHS asked; nil otherwise.
 	graphs *qwen4Graphs
-	// side runs a MoE layer's shared expert beside its router and routed experts (qwen4MoE, goinfer #150): forked from r.stream at
-	// evFork once the input is quantized, joined back at evJoin before the combine reads it. On unless a test asks for one stream
+	// side runs one branch of each sublayer beside the other (qwen4Beside, goinfer #150): the shared expert beside the routed ones, the
+	// indexer beside the attention's projections, the DeltaNet's output gate beside its recurrence, and each mixer's inject gate.
+	// Forked from r.stream at evFork, joined back at evJoin. On unless a test asks for one stream
 	// (qwen4OneStream), and never under graphs.
 	side           Queue
 	evFork, evJoin gpu.Event
@@ -842,8 +843,8 @@ const qwen4ElemBlock = 64
 // qwen4MaxStreams is q4_hc_inject's Q4_MAX_STREAMS (qwen4.cu): the most streams whose gates one block keeps in shared memory.
 const qwen4MaxStreams = 32
 
-// qwen4Mix is a hyper-connection mixer's read of the streams (applyGatedResidual up to the sublayer): the per-stream norm into q.norm,
-// the low-rank mix into dst, and, for a mixer that injects, the per-stream inject logits into q.inj.
+// qwen4Mix is a hyper-connection mixer's read of the streams (applyGatedResidual up to the sublayer): the per-stream norm into q.norm
+// and the low-rank mix into dst. A mixer that injects also needs its inject logits (qwen4InjectGate) before qwen4Inject.
 func (r *cudaResident) qwen4Mix(hc *qwen4HC, dst Buffer) error {
 	q := r.q4
 	p, H := q.p, r.hidden
@@ -862,13 +863,28 @@ func (r *cudaResident) qwen4Mix(hc *qwen4HC, dst Buffer) error {
 	if e := r.qwen4MatGemv(hc.up, q.down, hcH, p.lowrank, q.up); e != nil {
 		return e
 	}
-	if e := r.launch(q.pMix, g1cfg(H, qwen4ElemBlock), Arg(q.up), Arg(q.norm), Arg(dst), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(p.hc)), gpu.ArgValue(invHC)); e != nil {
-		return e
-	}
+	return r.launch(q.pMix, g1cfg(H, qwen4ElemBlock), Arg(q.up), Arg(q.norm), Arg(dst), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(p.hc)), gpu.ArgValue(invHC))
+}
+
+// qwen4InjectGate is the per-stream inject logits of the mixer that ran last, from q.norm into q.inj. Only the sublayer's closing
+// qwen4Inject reads them, and nothing writes q.norm before the next mixer, so with the side stream on it runs there, beside the sublayer.
+func (r *cudaResident) qwen4InjectGate(hc *qwen4HC) error {
 	if !hc.hasInject {
 		return nil
 	}
-	return r.qwen4Gemv(hc.inject, q.norm, p.hc, hcH, q.inj)
+	q := r.q4
+	return r.qwen4Gemv(hc.inject, q.norm, q.p.hc, q.p.hc*r.hidden, q.inj)
+}
+
+// qwen4MixIn is a sublayer's mixer into q.mixed, with its inject gate unless the sublayer runs that on the side stream.
+func (r *cudaResident) qwen4MixIn(hc *qwen4HC) error {
+	if e := r.qwen4Mix(hc, r.q4.mixed); e != nil {
+		return e
+	}
+	if r.qwen4SideOn() {
+		return nil
+	}
+	return r.qwen4InjectGate(hc)
 }
 
 // qwen4MatGemv is dst[N] = m[N,K]·a[K] for a hyper-connection mix matrix: gemv_f32_f32 (qwen4Gemv) over an f32 one, gemv_w4f32 over an
@@ -916,23 +932,43 @@ func (r *cudaResident) qwen4Quant(src Buffer, n int, dq, dsc Buffer) error {
 }
 
 // qwen4DeltaNet is a linear layer's Gated DeltaNet on the mixed input q.mixed, its output projected into q.sub. The output norm is gated
-// by sigmoid(z) (output_gate_type "sigmoid") or silu(z).
+// by sigmoid(z) (output_gate_type "sigmoid") or silu(z). With the side stream on, z and the mixer's inject gate run there beside the
+// recurrence: z reads the quantized input alone and the output norm is its first reader. They fork after the qkv projection, which
+// reads as fast as the memory goes, so a second weight read beside it would only take turns with it.
 func (r *cudaResident) qwen4DeltaNet(Ly *cudaLayer) error {
 	q, dp := r.q4, r.dnet
 	nullBias := ArgNull()
 	if e := r.qwen4Quant(q.mixed, r.hidden, r.aq, r.aSc); e != nil {
 		return e
 	}
-	for _, pr := range []struct {
-		w   cudaWQ
-		dst Buffer
-	}{{Ly.dnQKV, r.dnMixed}, {Ly.dnB, r.dnBt}, {Ly.dnA, r.dnAt}, {Ly.dnZ, r.dnZOut}} {
-		if e := r.doG(pr.w, r.aq, r.aSc, nullBias, pr.dst, 0); e != nil {
+	if e := r.doG(Ly.dnQKV, r.aq, r.aSc, nullBias, r.dnMixed, 0); e != nil {
+		return e
+	}
+	z := func() error { return r.doG(Ly.dnZ, r.aq, r.aSc, nullBias, r.dnZOut, 0) }
+	side := r.qwen4SideOn()
+	if side {
+		if e := r.qwen4Beside(z, func() error { return r.qwen4InjectGate(&Ly.q4.attn) }); e != nil {
+			return e
+		}
+	}
+	if e := r.doG(Ly.dnB, r.aq, r.aSc, nullBias, r.dnBt, 0); e != nil {
+		return e
+	}
+	if e := r.doG(Ly.dnA, r.aq, r.aSc, nullBias, r.dnAt, 0); e != nil {
+		return e
+	}
+	if !side {
+		if e := z(); e != nil {
 			return e
 		}
 	}
 	if e := r.deltaNetRecur(Ly); e != nil {
 		return e
+	}
+	if side {
+		if e := r.qwen4Join(); e != nil {
+			return e
+		}
 	}
 	gn, sh := r.dnGNorm, uint32(128*4)
 	if q.p.sigmoidGate {
@@ -953,13 +989,50 @@ func (r *cudaResident) qwen4DeltaNet(Ly *cudaLayer) error {
 // the per-head (1+w) norms and the indexer's query projection (qwen4QSAIn); the partial rotation and the cache store, the indexer (its
 // query, the block's compressed key or the tail's raw one, the block scores and the top budget/cr blocks) and the sparse attention over
 // the chosen blocks and the tail (qwen4QSACore); the gate and the output projection (qwen4QSAOut). At or under the budget every block is
-// chosen, which is the dense attention. Only the core binds the position; CUDA graphs capture the other two.
+// chosen, which is the dense attention. Only the core binds the position; CUDA graphs capture the other two. With the side stream on,
+// qwen4QSABeside runs the first two steps as two branches instead.
 
-// qwen4QSAIn is a QSA layer's projections from q.mixed: q and its gate, k, v, the per-head norms, and the indexer's query and key
-// projection (which reads q.mixed alone, so it runs before the rotation and store, whose buffers it does not touch).
+// qwen4QSAIn is a QSA layer's projections from q.mixed: the attention's (qwen4QSAProj), then the indexer's query and key projection
+// (which reads q.mixed alone, so it runs before the rotation and store, whose buffers it does not touch).
 func (r *cudaResident) qwen4QSAIn(Ly *cudaLayer) error {
-	q, ql := r.q4, Ly.q4
-	p := q.p
+	if e := r.qwen4QSAProj(Ly); e != nil {
+		return e
+	}
+	return r.qwen4IdxProj(Ly)
+}
+
+// qwen4IdxProj is the indexer's query and key projection of q.mixed into q.idxOut.
+func (r *cudaResident) qwen4IdxProj(Ly *cudaLayer) error {
+	q, p := r.q4, r.q4.p
+	return r.qwen4Gemv(Ly.q4.idxQK, q.mixed, (p.idxNH+1)*p.idxHD, r.hidden, q.idxOut)
+}
+
+// qwen4QSABeside is qwen4QSAIn and qwen4QSACore with the side stream on: the whole indexer (its projection, query, keys, scores and
+// block choice) and the mixer's inject gate there, beside the attention's projections, rotation and cache store. Both branches read
+// q.mixed and write nothing the other touches; the attention over the chosen blocks is the first to need both, after the join.
+func (r *cudaResident) qwen4QSABeside(Ly *cudaLayer, l, pos, ropePos int) error {
+	if e := r.qwen4Beside(
+		func() error { return r.qwen4IdxProj(Ly) },
+		func() error { return r.qwen4Indexer(Ly, pos, ropePos) },
+		func() error { return r.qwen4InjectGate(&Ly.q4.attn) },
+	); e != nil {
+		return e
+	}
+	if e := r.qwen4QSAProj(Ly); e != nil {
+		return e
+	}
+	if e := r.decodeRopeStore(Ly, l, pos, ropePos, 1); e != nil {
+		return e
+	}
+	if e := r.qwen4Join(); e != nil {
+		return e
+	}
+	return r.qwen4SparseAttn(Ly, l, pos)
+}
+
+// qwen4QSAProj is the attention's projections of q.mixed: q and its gate, k, v and the per-head norms.
+func (r *cudaResident) qwen4QSAProj(Ly *cudaLayer) error {
+	q := r.q4
 	nullBias := ArgNull()
 	if e := r.qwen4Quant(q.mixed, r.hidden, r.aq, r.aSc); e != nil {
 		return e
@@ -976,12 +1049,9 @@ func (r *cudaResident) qwen4QSAIn(Ly *cudaLayer) error {
 	if e := r.doG(Ly.v, r.aq, r.aSc, nullBias, r.vB, 0); e != nil {
 		return e
 	}
-	if e := r.launch(r.fQKN, LaunchConfig{GridX: uint32(r.nH + Ly.nKV), GridY: 1, GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 128 * 8},
+	return r.launch(r.fQKN, LaunchConfig{GridX: uint32(r.nH + Ly.nKV), GridY: 1, GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 128 * 8},
 		Arg(r.qB), Arg(r.kB), Arg(Ly.qNorm), Arg(Ly.kNorm), gpu.ArgValue(int32(r.nH)), gpu.ArgValue(int32(Ly.nKV)), gpu.ArgValue(int32(Ly.hd)),
-		gpu.ArgValue(r.eps), gpu.ArgValue(int32(1))); e != nil {
-		return e
-	}
-	return r.qwen4Gemv(ql.idxQK, q.mixed, (p.idxNH+1)*p.idxHD, r.hidden, q.idxOut)
+		gpu.ArgValue(r.eps), gpu.ArgValue(int32(1)))
 }
 
 // qwen4QSACore is the part of a QSA layer that binds the position: the rotation and cache store, the indexer and the sparse attention
@@ -1062,10 +1132,7 @@ func (r *cudaResident) qwen4Indexer(Ly *cudaLayer, pos, ropePos int) error {
 			return e
 		}
 	}
-	if e := r.launch(q.pTopK, onecfg(launchgeom.QSAThreads, 0), Arg(q.scores), i32(pl.ldS), i32(pos), i32(p.cr), i32(pl.kBudget), i32(pl.W), Arg(q.sel)); e != nil {
-		return e
-	}
-	return r.qwen4TapBlocks(Ly.idx, pos, 1, q.sel, pl.W)
+	return r.launch(q.pTopK, onecfg(launchgeom.QSAThreads, 0), Arg(q.scores), i32(pl.ldS), i32(pos), i32(p.cr), i32(pl.kBudget), i32(pl.W), Arg(q.sel))
 }
 
 // qwen4IdxScores is the indexer's scores of M rows from startPos over their complete blocks (nBlk for the last): qsa_idx_scores_row, a
@@ -1091,6 +1158,9 @@ func (r *cudaResident) qwen4SparseAttn(Ly *cudaLayer, l, pos int) error {
 	p := q.p
 	pl := r.qwen4PlanAt(Ly, pos)
 	i32 := func(v int) KernelArg { return gpu.ArgValue(int32(v)) }
+	if e := r.qwen4TapBlocks(Ly.idx, pos, 1, q.sel, pl.W); e != nil {
+		return e
+	}
 	if e := r.launch(q.pUnion, onecfg(launchgeom.QSAThreads, 0), Arg(q.sel), i32(pl.W), i32(1), i32(pl.R), i32(pl.entCap), Arg(q.ent), Arg(q.emask),
 		Arg(q.ecount)); e != nil {
 		return e
@@ -1116,9 +1186,10 @@ func (r *cudaResident) qwen4MoE(Ly *cudaLayer) error {
 	if e := r.qwen4Quant(q.mixed, H, r.mq, r.mSc); e != nil {
 		return e
 	}
-	side := Ly.hasShared && q.sideOn && !r.graphs
+	side := r.qwen4SideOn()
 	if side {
-		if e := r.qwen4SharedBeside(Ly); e != nil {
+		// The shared expert waits on the quantized input, and on the previous layer's combine, the last reader of its scratch.
+		if e := r.qwen4Beside(func() error { return r.qwen4Shared(Ly) }, func() error { return r.qwen4InjectGate(&Ly.q4.mlp) }); e != nil {
 			return e
 		}
 	}
@@ -1140,23 +1211,26 @@ func (r *cudaResident) qwen4MoE(Ly *cudaLayer) error {
 	} else if e := r.qwen4ExpertLoop(Ly); e != nil {
 		return e
 	}
-	if !Ly.hasShared {
-		return nil
-	}
-	if !side {
-		if e := r.qwen4Shared(Ly); e != nil {
+	if side {
+		if e := r.qwen4Join(); e != nil {
 			return e
 		}
-	} else if e := r.stream.Wait(q.evJoin); e != nil {
+	} else if e := r.qwen4Shared(Ly); e != nil {
 		return e
+	}
+	if !Ly.hasShared {
+		return nil
 	}
 	return r.launch(r.fSharedCombine, g1cfg(H, 256), Arg(q.sub), Arg(r.shDownOut), Arg(r.shGl), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(0)))
 }
 
 // qwen4Shared is the layer's shared expert on r.stream: its SwiGLU MLP from mq/mSc into shDownOut and its gate from q.mixed into shGl,
 // which the combine reads. It writes only the shared scratch (shGUout, shQ, shSc, shScr, shDownOut, shGl), none of which the router
-// or the routed experts touch, so it may run beside them.
+// or the routed experts touch, so it may run beside them. A layer without one launches nothing.
 func (r *cudaResident) qwen4Shared(Ly *cudaLayer) error {
+	if !Ly.hasShared {
+		return nil
+	}
 	nullBias := ArgNull()
 	if e := r.doG(Ly.shGU, r.mq, r.mSc, nullBias, r.shGUout, 0); e != nil {
 		return e
@@ -1170,10 +1244,15 @@ func (r *cudaResident) qwen4Shared(Ly *cudaLayer) error {
 	return r.qwen4Gemv(Ly.q4.shGate, r.q4.mixed, 1, r.hidden, r.shGl)
 }
 
-// qwen4SharedBeside issues the shared expert on the side queue: it waits there for everything r.stream has issued (the quantized
-// input, and the previous layer's combine, the last reader of the shared scratch), and marks evJoin when done; qwen4MoE waits on
-// evJoin before the combine. Every kernel is the same launch with the same arguments as on r.stream, so the output is bit-identical.
-func (r *cudaResident) qwen4SharedBeside(Ly *cudaLayer) error {
+// qwen4SideOn reports whether a decoded row's sublayers run their independent branch on the side stream (qwen4Beside).
+func (r *cudaResident) qwen4SideOn() bool { return r.q4.sideOn && !r.graphs }
+
+// qwen4Beside issues work on the side queue, one branch of the sublayer, while the caller goes on with the other on r.stream. The side
+// queue first waits for everything r.stream has issued, and marks evJoin when done; the caller joins it (qwen4Join) before the first
+// launch that reads what work writes, or writes what it reads. Every sublayer joins before it ends, so one pair of events serves them
+// all and r.stream is after every side launch at the token's end. Each kernel is the same launch with the same arguments as on
+// r.stream, so the output is bit-identical.
+func (r *cudaResident) qwen4Beside(work ...func() error) error {
 	q := r.q4
 	if e := r.stream.Record(q.evFork); e != nil {
 		return e
@@ -1183,21 +1262,25 @@ func (r *cudaResident) qwen4SharedBeside(Ly *cudaLayer) error {
 	}
 	main := r.stream
 	r.stream = q.side
-	e := r.qwen4Shared(Ly)
-	r.stream = main
-	if e != nil {
-		return e
+	defer func() { r.stream = main }()
+	for _, f := range work {
+		if e := f(); e != nil {
+			return e
+		}
 	}
 	return q.side.Record(q.evJoin)
 }
 
-// qwen4OneStream keeps a MoE layer's shared expert on r.stream: a test's baseline for the side stream (docs/env-vars.md: a diagnostic is
+// qwen4Join makes every later launch on r.stream wait for the work the last qwen4Beside issued.
+func (r *cudaResident) qwen4Join() error { return r.stream.Wait(r.q4.evJoin) }
+
+// qwen4OneStream keeps every launch of a token on r.stream: a test's baseline for the side stream (docs/env-vars.md: a diagnostic is
 // a package variable a test sets, not an environment variable).
 var qwen4OneStream bool
 
 // qwen4SideStream makes the side queue and its two events, unless qwen4OneStream or graphs are on (a capture records one stream's
-// launches); then the shared expert stays on r.stream. Measured on Qwen4-35B-A3B over two cards: decode 10.7 -> 10.4 ms a
-// token greedy, 12.8 -> 11.9 sampled, at 10K tokens (goinfer #150).
+// launches); then everything stays on r.stream. The shared expert alone, measured on Qwen4-35B-A3B over two cards: decode 10.7 ->
+// 10.4 ms a token greedy, 12.8 -> 11.9 sampled, at 10K tokens (goinfer #150).
 func (r *cudaResident) qwen4SideStream() error {
 	q := r.q4
 	if qwen4OneStream || r.graphs {
