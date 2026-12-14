@@ -83,7 +83,7 @@ type Qwen4PLEWeights struct {
 	NgramRows        int              // total rows in NgramTable (when in-memory)
 	NgramTable       []float32        // [NgramRows * HeadDim] when small/in-memory; nil when disk-paged
 	DiskShards       []Qwen4NgramShard
-	SourceShards     []Qwen4SourceShard // a .giw's record of DiskShards, until the load opens them (decoder.openQwen4SourceTable)
+	SourceShards     []Qwen4SourceShard // a .giw's record of DiskShards, until the load opens them (wbuild.OpenQwen4SourceTable)
 }
 
 // Qwen4SourceShard names one row block of an n-gram table that a .giw leaves in its source checkpoint: the tensor, its

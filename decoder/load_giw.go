@@ -9,6 +9,7 @@ import (
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/giw"
 	"github.com/townsendmerino/goinfer/internal/runtime/logs"
+	"github.com/townsendmerino/goinfer/internal/runtime/wbuild"
 )
 
 // loadGIW is Load for a prequant bundle (.giw): the weights are already quantized and serialized, so
@@ -33,11 +34,14 @@ func loadGIW(dir string, opts Options, be Backend, beErr error, ctxFromCaller bo
 	if perr := protectGIWMapping(data); perr != nil {
 		logs.Warnf("decoder: minherit(VM_INHERIT_NONE) on the .giw mapping failed (%v) — a fork of this process may copy the whole mapping", perr)
 	}
-	weightsBlob, _, gerr := giw.Read(data)
-	if gerr != nil {
+	fail := func(err error) (*Model, error) {
 		_ = unmapGIW(data)
 		closeBackend(be)
-		return nil, fmt.Errorf("decoder: parse .giw bundle: %w", gerr)
+		return nil, err
+	}
+	weightsBlob, _, gerr := giw.Read(data)
+	if gerr != nil {
+		return fail(fmt.Errorf("decoder: parse .giw bundle: %w", gerr))
 	}
 	// The trailing CRC reads every byte of the mapping, which dominates the load of a large streamed .giw. It is a property of the
 	// file, so check it once per (size, mtime) and skip it on later loads (giwverify.go). The stat is taken before the load so a
@@ -50,12 +54,10 @@ func loadGIW(dir string, opts Options, be Backend, beErr error, ctxFromCaller bo
 	}, opts.LoadAbort, opts.seams)
 	afterWalk()
 	if lerr != nil {
-		_ = unmapGIW(data)
-		closeBackend(be)
 		if errors.Is(lerr, errCopiedF32Bundle) {
-			return nil, fmt.Errorf("%s: %w", filepath.Base(dir), lerr)
+			lerr = fmt.Errorf("%s: %w", filepath.Base(dir), lerr)
 		}
-		return nil, lerr
+		return fail(lerr)
 	}
 	if statErr == nil && !crcDone {
 		markGIWVerified(dir, gfi)
@@ -66,9 +68,7 @@ func loadGIW(dir string, opts Options, be Backend, beErr error, ctxFromCaller bo
 	// weights too). Not everything a .giw load allocates is file-backed: the paged MoE scale cache and the rest of the heap are
 	// anonymous, and nothing here prices them.
 	if pinnedCtx, gerr := guardGIWFit(&w.Cfg, opts); gerr != nil {
-		_ = unmapGIW(data)
-		closeBackend(be)
-		return nil, gerr
+		return fail(gerr)
 	} else if pinnedCtx > 0 {
 		opts.ResidentContext = pinnedCtx
 	}
@@ -88,15 +88,11 @@ func loadGIW(dir string, opts Options, be Backend, beErr error, ctxFromCaller bo
 	}
 	if wantsCanonicalInt4(giwBackend, be) {
 		if n := repackedOnlyInt4Count(w); n > 0 {
-			_ = unmapGIW(data)
-			closeBackend(be)
-			return nil, fmt.Errorf("decoder: %s: %d int4 tensor(s) are stored row4-only (kind 5, a cpu-arm64 prequant target) but Backend %q needs canonical bytes — rebuild with `go run ./cmd/prequant -target <matching this backend>` (or delete the stream-weights cache so it rebuilds automatically)", dir, n, opts.Backend)
+			return fail(fmt.Errorf("decoder: %s: %d int4 tensor(s) are stored row4-only (kind 5, a cpu-arm64 prequant target) but Backend %q needs canonical bytes — rebuild with `go run ./cmd/prequant -target <matching this backend>` (or delete the stream-weights cache so it rebuilds automatically)", dir, n, opts.Backend))
 		}
 	}
-	if terr := openQwen4SourceTable(dir, w); terr != nil {
-		_ = unmapGIW(data)
-		closeBackend(be)
-		return nil, terr
+	if terr := wbuild.OpenQwen4SourceTable(dir, w, openCheckpointMmap); terr != nil {
+		return fail(terr)
 	}
 	if beErr != nil {
 		logs.Warnf("%v", beErr)

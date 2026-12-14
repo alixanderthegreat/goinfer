@@ -1,12 +1,23 @@
-package decoder
+package wbuild
 
 import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/townsendmerino/aikit/v2/safetensors"
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
+	"github.com/townsendmerino/goinfer/internal/runtime/giwcodec"
 )
+
+// NoQwen4SourceTable refuses weights read from bytes whose n-gram table is in a checkpoint: there is no directory to find it
+// beside. It passes on any other load's result.
+func NoQwen4SourceTable(w *darch.Weights, err error) (*darch.Weights, error) {
+	if err == nil && qwen4SourceTable(w) != nil {
+		return nil, &giwcodec.SerializeError{Reason: "the n-gram table is in the source checkpoint beside the .giw: load the file by its path"}
+	}
+	return w, err
+}
 
 // qwen4SourceTable is the layer weights whose n-gram table a bundle left in its source checkpoint and no load has opened
 // yet, or nil.
@@ -23,21 +34,21 @@ func qwen4SourceTable(w *darch.Weights) []*archparts.Qwen4PLEWeights {
 	return out
 }
 
-// openQwen4SourceTable maps the checkpoint a bundle's n-gram table stayed in, the directory beside the bundle that it names, and
+// OpenQwen4SourceTable maps the checkpoint a bundle's n-gram table stayed in, the directory beside the bundle that it names, and
 // points the weights at the table's row blocks as a load of the directory does. The mapping is w.ST, which Model.Close
 // releases. A block that is missing, has another shape or holds other values is refused: the bundle's other weights are
-// another checkpoint's.
-func openQwen4SourceTable(bundle string, w *darch.Weights) error {
+// another checkpoint's. open maps a checkpoint directory.
+func OpenQwen4SourceTable(bundle string, w *darch.Weights, open func(dir string) (*safetensors.SafetensorsFile, error)) error {
 	ples := qwen4SourceTable(w)
 	if len(ples) == 0 {
 		return nil
 	}
 	name := ples[0].SourceShards[0].Dir
 	if name != filepath.Base(name) || name == "." || name == ".." { // the bundle's bytes are input: never a path out of its directory
-		return &SerializeError{Reason: fmt.Sprintf("the n-gram table's checkpoint is named %q, not a directory beside the bundle", name)}
+		return &giwcodec.SerializeError{Reason: fmt.Sprintf("the n-gram table's checkpoint is named %q, not a directory beside the bundle", name)}
 	}
 	dir := filepath.Join(filepath.Dir(bundle), name)
-	st, err := openCheckpointMmap(dir)
+	st, err := open(dir)
 	if err != nil {
 		return fmt.Errorf("decoder: %s keeps its n-gram table in %s, which must sit beside it: %w", filepath.Base(bundle), dir, err)
 	}
