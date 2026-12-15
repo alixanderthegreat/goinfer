@@ -9,7 +9,7 @@
 - **Regression protection:** G-1 and G-2 (tier 0, on the card, `mamba_resident_test.go`) are the only gates that stay in the tree. The tier 1 instrument is a one-off kept as text (see the end): CI never compiles it, so nothing guards the 7,675 → 65 MiB reading.
 
 The ledger row (`docs/tasks/task-memory-campaign-2026-10.md`, MEM13-copies-CUDA; P36 in `docs/queue-performance.md`): the dense projections already stream to the device in row blocks through one staging block
-(`backend/cuda/pack_stream.go:planWeight`, `cudaResident.streamW`), and what was left of the whole-tensor host packing is `backend/cuda/kernels/packers_test.go:packWeight`, "about 4 GB of int8 host copies on Nemotron-H 9B
+(`backend/cuda/pack_stream.go:planWeight`, `cudaResident.streamW`), and what was left of the whole-tensor host packing is `backend/cuda/hostw.go:packWeight`, "about 4 GB of int8 host copies on Nemotron-H 9B
 by the survey's arithmetic". **Read against the code at `6ab62e5b2`, the only caller left is `packMambaLayer`** (`backend/cuda/mamba_resident.go`): every Mamba-2 layer's `in_proj` and `out_proj` are packed whole into
 host memory while the build walks the layers, and held until `upW` uploads them. The shared experts and the drafter's weights the row names are already planned (`planWeight`, `planRows`); `packWeight` has no other caller outside tests.
 
