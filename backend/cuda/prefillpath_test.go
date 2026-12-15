@@ -296,7 +296,7 @@ func TestPrefillBounds_layersWithoutAttentionDoNotCount(t *testing.T) {
 	if err := r.checkPrefillShmemImgBlocks(0, past, nil); err != nil {
 		t.Errorf("the image-block guard declined a hybrid's prompt over its recurrent layers: %v", err)
 	}
-	r.layers[3].hd = 96 // an attention head dim no fused kernel covers: that layer still sends a long prompt exact
+	r.layers[3].hd = 80 // an attention head dim no fused kernel covers: that layer still sends a long prompt exact
 	if !r.prefillPastBoundExact(past) {
 		t.Errorf("an attention layer with no fused kernel did not send a %d-key prompt to the exact kernels", past)
 	}
