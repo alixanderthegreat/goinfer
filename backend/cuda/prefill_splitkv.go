@@ -36,11 +36,13 @@ func (r *cudaResident) loadPrefillSplitKV() {
 		r.psScores, r.psSoftmax, r.psVsum = Pipeline{}, Pipeline{}, Pipeline{}
 		return
 	}
-	// The folded kernels are optional: without both, every layer keeps the unfolded ones.
+	// The folded kernels are optional: without every one, every layer keeps the unfolded ones.
 	load(&r.psScoresFold, "splitkv_scores_fold")
 	load(&r.psVsumFold, "splitkv_vsum_fold")
+	load(&r.psScoresFold6, "splitkv_scores_fold6")
+	load(&r.psVsumFold6, "splitkv_vsum_fold6")
 	if !ok {
-		r.psScoresFold, r.psVsumFold = Pipeline{}, Pipeline{}
+		r.psScoresFold, r.psVsumFold, r.psScoresFold6, r.psVsumFold6 = Pipeline{}, Pipeline{}, Pipeline{}, Pipeline{}
 	}
 }
 
@@ -68,6 +70,8 @@ func splitKVFoldShapeFor(g, hd int) (sh splitKVFoldShape, ok bool) {
 	switch g {
 	case 8:
 		sh, scRows = splitKVFoldShape{vsRows: 1}, []int{4, 2, 1}
+	case 6:
+		sh, scRows = splitKVFoldShape{vsRows: 1}, []int{4, 2}
 	case 4:
 		sh, scRows = splitKVFoldShape{vsRows: 2}, []int{4, 2}
 	case 2:
@@ -119,10 +123,10 @@ func (r *cudaResident) prefillSplitKVReady() bool {
 }
 
 // fusedLoadedFor reports whether the fused prefill attention is loaded for head dim hd. While planning (before any module loads)
-// it answers as a build whose modules load: under fastAttn, head dims 64, 128 and 256 (attnFusedFor).
+// it answers as a build whose modules load: under fastAttn, head dims 64, 96, 128 and 256 (attnFusedFor).
 func (r *cudaResident) fusedLoadedFor(hd int) bool {
 	if r.planning {
-		return r.fastAttn && (hd == 64 || hd == 128 || hd == 256)
+		return r.fastAttn && (hd == 64 || hd == 96 || hd == 128 || hd == 256)
 	}
 	p, _ := r.attnFusedFor(hd)
 	return p != (Pipeline{})
@@ -157,7 +161,7 @@ func (r *cudaResident) foldEveryDepth(Ly *cudaLayer) bool {
 // with no attention cap, a head dim attn_fused.cu emits, and none of the model-wide classes choosePassKernels keeps exact.
 // It reads nothing a module load decides, so the plan and the loaded build answer alike.
 func (r *cudaResident) fusedMayServe(hd int) bool {
-	return r.fastAttn && r.attnCap == 0 && (hd == 64 || hd == 128) && !r.recurrent() && !r.eModel && !r.actG32
+	return r.fastAttn && r.attnCap == 0 && (hd == 64 || hd == 96 || hd == 128) && !r.recurrent() && !r.eModel && !r.g32Exact()
 }
 
 // anyFoldEveryDepth reports whether any layer takes the folded kernels at every depth.
@@ -288,23 +292,37 @@ func (r *cudaResident) prefillSplitKVAttn(l, startPos, M int, qBb, cctxB, scB, i
 		n := min(R, M-row0)
 		widest := startPos + row0 + n // the last row of the group attends this many keys before its window
 		if folded {
-			if e := r.launch(r.psScoresFold, LaunchConfig{GridX: uint32(Ly.nKV), GridY: uint32((widest + 127) / 128), GridZ: uint32((n + fold.scRows - 1) / fold.scRows),
-				BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: uint32(fold.scRows * g * Ly.hd * 4)},
-				r.kvScaled(l, Arg(qBb), Arg(r.kvK(l)), Arg(r.kvT(l)), gpu.ArgValue(int32(r.nH)), gpu.ArgValue(int32(Ly.nKV)), gpu.ArgValue(int32(Ly.hd)),
-					gpu.ArgValue(int32(startPos)), gpu.ArgValue(int32(row0)), gpu.ArgValue(int32(n)), gpu.ArgValue(int32(fold.scRows)),
-					gpu.ArgValue(r.attnScale), Arg(scB), gpu.ArgValue(int32(stride)))...); e != nil {
-				return e
+			scCfg := LaunchConfig{GridX: uint32(Ly.nKV), GridY: uint32((widest + 127) / 128), GridZ: uint32((n + fold.scRows - 1) / fold.scRows),
+				BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: uint32(fold.scRows * g * Ly.hd * 4)}
+			scArgs := r.kvScaled(l, Arg(qBb), Arg(r.kvK(l)), Arg(r.kvT(l)), gpu.ArgValue(int32(r.nH)), gpu.ArgValue(int32(Ly.nKV)), gpu.ArgValue(int32(Ly.hd)),
+				gpu.ArgValue(int32(startPos)), gpu.ArgValue(int32(row0)), gpu.ArgValue(int32(n)), gpu.ArgValue(int32(fold.scRows)),
+				gpu.ArgValue(r.attnScale), Arg(scB), gpu.ArgValue(int32(stride)))
+			var scErr error
+			if g == 6 {
+				scErr = r.launch(r.psScoresFold6, scCfg, scArgs...)
+			} else {
+				scErr = r.launch(r.psScoresFold, scCfg, scArgs...)
+			}
+			if scErr != nil {
+				return scErr
 			}
 			if e := r.launch(r.psSoftmax, LaunchConfig{GridX: uint32(r.nH), GridY: uint32(n), GridZ: 1, BlockX: 128, BlockY: 1, BlockZ: 1, SharedMemBytes: 128 * 4},
 				Arg(scB), gpu.ArgValue(int32(r.nH)), gpu.ArgValue(int32(startPos)), gpu.ArgValue(Ly.window), gpu.ArgValue(int32(row0)),
 				gpu.ArgValue(int32(stride)), Arg(invB), r.sinkArg(l), blocksArg, gpu.ArgValue(int32(nBlocks))); e != nil {
 				return e
 			}
-			if e := r.launch(r.psVsumFold, LaunchConfig{GridX: uint32(Ly.nKV), GridY: uint32((Ly.hd/splitKVFoldDims + dTile - 1) / dTile), GridZ: uint32((n + fold.vsRows - 1) / fold.vsRows), BlockX: dTile, BlockY: 1, BlockZ: 1},
-				r.kvScaled(l, Arg(scB), Arg(r.kvV(l)), Arg(r.kvT(l)), Arg(invB), gpu.ArgValue(int32(r.nH)), gpu.ArgValue(int32(Ly.nKV)), gpu.ArgValue(int32(Ly.hd)),
-					gpu.ArgValue(int32(startPos)), gpu.ArgValue(int32(row0)), gpu.ArgValue(int32(n)), gpu.ArgValue(int32(fold.vsRows)),
-					gpu.ArgValue(int32(stride)), Arg(cctxB))...); e != nil {
-				return e
+			vsCfg := LaunchConfig{GridX: uint32(Ly.nKV), GridY: uint32((Ly.hd/splitKVFoldDims + dTile - 1) / dTile), GridZ: uint32((n + fold.vsRows - 1) / fold.vsRows), BlockX: dTile, BlockY: 1, BlockZ: 1}
+			vsArgs := r.kvScaled(l, Arg(scB), Arg(r.kvV(l)), Arg(r.kvT(l)), Arg(invB), gpu.ArgValue(int32(r.nH)), gpu.ArgValue(int32(Ly.nKV)), gpu.ArgValue(int32(Ly.hd)),
+				gpu.ArgValue(int32(startPos)), gpu.ArgValue(int32(row0)), gpu.ArgValue(int32(n)), gpu.ArgValue(int32(fold.vsRows)),
+				gpu.ArgValue(int32(stride)), Arg(cctxB))
+			var vsErr error
+			if g == 6 {
+				vsErr = r.launch(r.psVsumFold6, vsCfg, vsArgs...)
+			} else {
+				vsErr = r.launch(r.psVsumFold, vsCfg, vsArgs...)
+			}
+			if vsErr != nil {
+				return vsErr
 			}
 			r.psLaunches++
 			r.psFold.launches++

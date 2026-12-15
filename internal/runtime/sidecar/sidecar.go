@@ -7,7 +7,6 @@ package sidecar
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -16,7 +15,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/townsendmerino/aikit/v2/gguf"
@@ -47,7 +45,7 @@ const metaPrefixCap = 64 << 20
 // split-half, 4-row-interleaved layout) instead of kind 3
 // (decoder/serialize.go's weightMat vs weightMatKind3Only decides which tensors are eligible); every
 // other target, including giwcodec.TargetNone, writes kind 3 for every int4 tensor.
-// giwcodec.TargetForBackend derives a target from a backend name (EnsureCachedGIW);
+// giwcodec.TargetForBackend derives a target from a backend name (EnsureCached);
 // Parsegiwcodec.Target parses cmd/prequant's own -target flag. A cpu-arm64 target needs an arm64
 // box (the repack functions are NEON-only in aikit); a shape the repack rejects, or a non-arm64
 // build, falls back to kind 3 for that tensor, so any target is always safe to pass.
@@ -324,7 +322,7 @@ func EnsureCached(ops Ops, ctx context.Context, ggufPath, quant, backend string,
 			}
 		}
 		if free, ok := ops.freeDisk(filepath.Dir(cache)); ok && free < need {
-			return "", fmt.Errorf("stream-weights: refusing to transcode %s — projected sidecar size ~%.1f GB exceeds %.1f GB free on this disk (a half-written sidecar on a full disk is worse than refusing up front); free some space and retry",
+			return "", fmt.Errorf("sidecar: refusing to transcode %s — projected sidecar size ~%.1f GB exceeds %.1f GB free on this disk (a half-written sidecar on a full disk is worse than refusing up front); free some space and retry",
 				filepath.Base(ggufPath), float64(need)/1e9, float64(free)/1e9)
 		}
 		onDisk = "~" + diskSize(need)
@@ -334,7 +332,7 @@ func EnsureCached(ops Ops, ctx context.Context, ggufPath, quant, backend string,
 			return "", &Refusal{Err: err}
 		}
 	}
-	logs.Infof("stream-weights: transcoding %s → %s (%s, one-time — minutes + %s on disk)…",
+	logs.Infof("sidecar: transcoding %s → %s (%s, one-time — minutes + %s on disk)…",
 		filepath.Base(ggufPath), filepath.Base(cache), sidecarQuantLabel(quant), onDisk)
 	t0 := time.Now()
 	ph, err := TranscodeTimed(ops, ctx, ggufPath, cache, quant, embedInt4, target)
@@ -342,11 +340,11 @@ func EnsureCached(ops Ops, ctx context.Context, ggufPath, quant, backend string,
 		return "", err
 	}
 	if fi, e := os.Stat(cache); e == nil {
-		logs.Infof("stream-weights: cache ready (%.0f MB) in %s: %s",
+		logs.Infof("sidecar: cache ready (%.0f MB) in %s: %s",
 			float64(fi.Size())/1048576, time.Since(t0).Round(time.Second), ph)
 	}
 	if lf, e := os.Stat(LegacyCachePath(ops, ggufPath, quant, embedInt4, target)); e == nil {
-		logs.Infof("stream-weights: note: %s (%.0f MB) is from a build that wrote unversioned sidecar names; this build leaves it alone. Delete it once no such build is in use.",
+		logs.Infof("sidecar: note: %s (%.0f MB) is from a build that wrote unversioned sidecar names; this build leaves it alone. Delete it once no such build is in use.",
 			filepath.Base(LegacyCachePath(ops, ggufPath, quant, embedInt4, target)), float64(lf.Size())/1048576)
 	}
 	return cache, nil
@@ -391,7 +389,7 @@ func PathIfCurrent(ops Ops, src, quant, backend string, embedInt4 bool) (string,
 }
 
 // Path is the sidecar .giw a load of ggufPath (a .gguf or a safetensors directory) at quant/backend's target and
-// embedInt4 setting opens, or builds first when it is not there or not fresh (EnsureCachedGIW). It reads nothing.
+// embedInt4 setting opens, or builds first when it is not there or not fresh (EnsureCached). It reads nothing.
 func Path(ops Ops, ggufPath, quant, backend string, embedInt4 bool) string {
 	return StreamCachePath(ops, ggufPath, quant, embedInt4, ops.TargetForBackend(backend))
 }
@@ -488,8 +486,29 @@ func HasPerLayerTable(ops Ops, src string) bool {
 		return false
 	}
 	defer g.Close()
+	if arch, _ := g.Str("general.architecture"); arch == "qwen4exp" {
+		return false // Qwen4's per_layer_token_embd.weight is a hashed n-gram table, not Gemma 4's PLE
+	}
 	_, ok := g.Dims("per_layer_token_embd.weight")
 	return ok
+}
+
+// GGUFNeedsDirectLoad reports whether a .gguf must be loaded directly rather than transcoded to a .giw sidecar
+// (for example, a qwen4exp checkpoint whose large PLE n-gram table stays demand-paged from the .gguf mapping).
+func GGUFNeedsDirectLoad(ops Ops, src string) bool {
+	if !strings.HasSuffix(src, ".gguf") {
+		return false
+	}
+	g, err := ops.OpenGGUFMmap(src)
+	if err != nil {
+		return false
+	}
+	defer g.Close()
+	if arch, _ := g.Str("general.architecture"); arch != "qwen4exp" {
+		return false
+	}
+	dims, ok := g.Dims("per_layer_token_embd.weight")
+	return ok && wbuild.Qwen4NgramPaged("per_layer_token_embd.weight", dims)
 }
 
 // FreshCache reports whether the sidecar at cache is fresh for src, adopting the legacy-named file first when this
@@ -515,7 +534,7 @@ func adoptLegacy(ops Ops, cache, legacy, src string) bool {
 		return false
 	}
 	_ = os.Link(ops.VerifyMarkerPath(legacy), ops.VerifyMarkerPath(cache)) // best effort: the marker keeps the first load off a whole-file CRC
-	logs.Infof("stream-weights: using %s as %s (the same file: already this build's format)", filepath.Base(legacy), filepath.Base(cache))
+	logs.Infof("sidecar: using %s as %s (the same file: already this build's format)", filepath.Base(legacy), filepath.Base(cache))
 	return true
 }
 
@@ -537,16 +556,16 @@ func CacheFresh(ops Ops, cache, src string) bool {
 		return false
 	}
 	if why := scalesStale(ops, cache, src); why != "" {
-		logs.Warnf("stream-weights: cache %s %s — rebuilding", filepath.Base(cache), why)
+		logs.Warnf("sidecar: cache %s %s — rebuilding", filepath.Base(cache), why)
 		return false
 	}
 	if err := ops.SelfCheck(context.Background(), cache); err != nil {
-		logs.Warnf("stream-weights: cache %s is newer than the source but does not "+
+		logs.Warnf("sidecar: cache %s is newer than the source but does not "+
 			"load (%v) — rebuilding", filepath.Base(cache), err)
 		return false
 	}
 	if why := generationConfigStale(ops, cache, src); why != "" {
-		logs.Warnf("stream-weights: cache %s %s — rebuilding", filepath.Base(cache), why)
+		logs.Warnf("sidecar: cache %s %s — rebuilding", filepath.Base(cache), why)
 		return false
 	}
 	return true
@@ -722,39 +741,37 @@ func SweepTempGIW(ops Ops, out string) {
 
 // orphanedTemp reports whether name is a TempGIWPath name of stem whose process has exited.
 func orphanedTemp(name, stem string) bool {
-	mid, ok := strings.CutPrefix(name, stem+".")
+	s, pid, ok := tempName(name)
+	return ok && s == stem && !processRunning(pid)
+}
+
+// OrphanedTemp reports whether name (a file name, no directory) is a TempGIWPath name, of any sidecar, whose process has
+// exited here: the temporary file of an interrupted build, which only a repeat of the same load sweeps (SweepTempGIW). A
+// live build in another PID namespace looks exited, as it does to that sweep.
+func OrphanedTemp(name string) bool {
+	_, pid, ok := tempName(name)
+	return ok && !processRunning(pid)
+}
+
+// tempName parses a TempGIWPath name, <stem>.<pid>-<16 hex>.tmp.giw, into its stem and pid.
+func tempName(name string) (stem string, pid int, ok bool) {
+	mid, ok := strings.CutSuffix(name, tempInfix)
 	if !ok {
-		return false
+		return "", 0, false
 	}
-	if mid, ok = strings.CutSuffix(mid, tempInfix); !ok {
-		return false
+	i := strings.LastIndexByte(mid, '.')
+	if i < 0 {
+		return "", 0, false
 	}
-	pidStr, tag, ok := strings.Cut(mid, "-")
+	pidStr, tag, ok := strings.Cut(mid[i+1:], "-")
 	if !ok {
-		return false
+		return "", 0, false
 	}
 	pid, err := strconv.Atoi(pidStr)
 	if _, terr := strconv.ParseUint(tag, 16, 64); err != nil || terr != nil {
-		return false
+		return "", 0, false
 	}
-	return !processRunning(pid)
-}
-
-// processRunning reports whether pid names a running process in this PID namespace. An error other than "finished" (a
-// process of another user) counts as running.
-func processRunning(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	defer p.Release()
-	if runtime.GOOS == "windows" {
-		return true // FindProcess opens a handle, and fails, only for a live process
-	}
-	return !errors.Is(p.Signal(syscall.Signal(0)), os.ErrProcessDone)
+	return mid[:i], pid, true
 }
 
 func fileExists(p string) bool {

@@ -25,32 +25,44 @@ func bppUniq(i int) string {
 	return fmt.Sprintf("Session %04d. ", i)
 }
 
-func bppParseOpenAI(line string) (string, *int) {
+// bppChunk is what the first-token mode reads from one streamed line: its text, the prompt-token count, and the count of
+// generated tokens when the engine reports one.
+type bppChunk struct {
+	Text      string
+	PromptTok *int
+	Generated int
+}
+
+func bppParseOpenAI(line string) bppChunk {
 	if !strings.HasPrefix(line, "data: ") {
-		return "", nil
+		return bppChunk{}
 	}
 	body := line[6:]
 	if body == "[DONE]" {
-		return "", nil
+		return bppChunk{}
 	}
 	var d map[string]any
 	if err := json.Unmarshal([]byte(body), &d); err != nil {
-		return "", nil
+		return bppChunk{}
 	}
-	var ptok *int
+	var c bppChunk
 	if u, ok := d["usage"].(map[string]any); ok {
 		if f, ok := vrNum(u["prompt_tokens"]); ok && f > 0 {
 			n := int(f)
-			ptok = &n
+			c.PromptTok = &n
+		}
+		if f, ok := vrNum(u["completion_tokens"]); ok && f > 0 {
+			c.Generated = int(f)
 		}
 	}
 	ch, _ := d["choices"].([]any)
 	if len(ch) == 0 {
-		return "", ptok
+		return c
 	}
 	c0, _ := ch[0].(map[string]any)
 	dl, _ := c0["delta"].(map[string]any)
-	return bppFirstText(dl, "content", "reasoning_content", "reasoning"), ptok
+	c.Text = bppFirstText(dl, "content", "reasoning_content", "reasoning")
+	return c
 }
 
 // bppFirstText is the first non-empty string among a streamed message's text fields. A model that reasons before it
@@ -64,39 +76,57 @@ func bppFirstText(msg map[string]any, fields ...string) string {
 	return ""
 }
 
-func bppParseOllama(line string) (string, *int) {
+func bppParseOllama(line string) bppChunk {
 	var d map[string]any
 	if err := json.Unmarshal([]byte(line), &d); err != nil {
-		return "", nil
+		return bppChunk{}
 	}
-	var ptok *int
+	var c bppChunk
 	if f, ok := vrNum(d["prompt_eval_count"]); ok && f > 0 {
 		n := int(f)
-		ptok = &n
+		c.PromptTok = &n
+	}
+	if done, _ := d["done"].(bool); done {
+		if f, ok := vrNum(d["eval_count"]); ok && f > 0 {
+			c.Generated = int(f)
+		}
 	}
 	msg, _ := d["message"].(map[string]any)
-	return bppFirstText(msg, "content", "thinking"), ptok
+	c.Text = bppFirstText(msg, "content", "thinking")
+	return c
 }
 
-func bppTTFT(url string, payload map[string]any, parse func(string) (string, *int)) (float64, bool, *int, error) {
+// bppReply is one timed request: seconds to its first token, whether it had one, the prompt-token count the engine
+// reported, and whether the first token was read from the engine's count of generated tokens rather than from text.
+type bppReply struct {
+	Secs      float64
+	HasFirst  bool
+	PromptTok *int
+	ByCount   bool
+}
+
+// bppTTFT times one streamed request to its first token: the first chunk with text or, when no chunk carries text, the
+// first chunk that counts a generated token. A one-token request whose token the engine's parser hides (a reasoning
+// model's channel opener) streams no text, but the engine has prefilled and sampled it when it reports the count.
+func bppTTFT(url string, payload map[string]any, parse func(string) bppChunk) (bppReply, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return 0, false, nil, err
+		return bppReply{}, err
 	}
 	client := &http.Client{Timeout: 900 * time.Second}
 	tSend := time.Now()
 	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
-		return 0, false, nil, err
+		return bppReply{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return 0, false, nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return bppReply{}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	var first float64
-	hasFirst := false
-	var ptok *int
+	var r bppReply
+	var counted float64
+	hasCounted := false
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
@@ -104,16 +134,21 @@ func bppTTFT(url string, payload map[string]any, parse func(string) (string, *in
 		if line == "" {
 			continue
 		}
-		txt, p := parse(line)
-		if p != nil {
-			ptok = p
+		c := parse(line)
+		if c.PromptTok != nil {
+			r.PromptTok = c.PromptTok
 		}
-		if txt != "" && !hasFirst {
-			first = time.Since(tSend).Seconds()
-			hasFirst = true
+		if c.Text != "" && !r.HasFirst {
+			r.Secs, r.HasFirst = time.Since(tSend).Seconds(), true
+		}
+		if c.Generated > 0 && !hasCounted {
+			counted, hasCounted = time.Since(tSend).Seconds(), true
 		}
 	}
-	return first, hasFirst, ptok, sc.Err()
+	if !r.HasFirst && hasCounted {
+		r.Secs, r.HasFirst, r.ByCount = counted, true, true
+	}
+	return r, sc.Err()
 }
 
 func bppMedian(xs []float64) float64 {
@@ -175,10 +210,11 @@ func bppArmNames(arms []bppArm) []string {
 // request (NGen), the num_gpu an Ollama request carries on a GPU cell (zero sends none) and whether each arm's prompt
 // cache is checked first.
 type bppOpts struct {
-	Backend       string
-	N, NGen       int
-	OllamaNumGPU  int
-	VerifyNoCache bool
+	Backend           string
+	N, NGen           int
+	OllamaNumGPU      int
+	VerifyNoCache     bool
+	VerifyNoCacheOnce bool
 }
 
 // bppTokenGate is the first-token mode's token gate. A request is timed to its first token, so the count an engine can
@@ -217,19 +253,19 @@ func bppTokenGate(promptTokens []*int, firsts, n, calibrated int) map[string]any
 
 // bppCacheCheck times a repeated prompt against fresh ones and returns repeat over fresh, or nil when a request failed.
 // Under the bar, the engine caches a repeated prompt and the unique prefix of each timed request is what defeats it.
-func bppCacheCheck(send func(i int) (float64, bool, *int, error)) *float64 {
+func bppCacheCheck(send func(i int) (bppReply, error)) *float64 {
 	med := func(idx func(i int) int) (float64, bool) {
 		var ts []float64
 		for i := range 2 {
-			if t, ok, _, err := send(idx(i)); err == nil && ok && t > 0 {
-				ts = append(ts, t)
+			if r, err := send(idx(i)); err == nil && r.HasFirst && r.Secs > 0 {
+				ts = append(ts, r.Secs)
 			}
 		}
 		return bppMedian(ts), len(ts) > 0
 	}
-	_, _, _, _ = send(8000)
+	_, _ = send(8000)
 	fresh, okFresh := med(func(i int) int { return 8100 + i })
-	_, _, _, _ = send(8200)
+	_, _ = send(8200)
 	rep, okRep := med(func(int) int { return 8200 })
 	if !okFresh || !okRep {
 		return nil
@@ -300,11 +336,11 @@ func bppRunArm(cfg *bpConfig, active *bpActiveProc, arm bppArm, o bppOpts, model
 	if arm.Engine == "ollama" || arm.Engine == "ollama_old" {
 		parse = bppParseOllama
 	}
-	send := func(i int) (float64, bool, *int, error) {
+	send := func(i int) (bppReply, error) {
 		prompt = bppUniq(i) + base
 		return bppTTFT(srv.url, srv.mkPayload(), parse)
 	}
-	if _, _, _, err := send(9000); err != nil {
+	if _, err := send(9000); err != nil {
 		return fail(fmt.Sprintf("warmup failed: %v", err))
 	}
 	if o.VerifyNoCache {
@@ -314,17 +350,21 @@ func bppRunArm(cfg *bpConfig, active *bpActiveProc, arm bppArm, o bppOpts, model
 	var ttfts []float64
 	var ptoks []*int
 	var lastErr error
+	byCount := 0
 	mem.Measure()
 	for i := range o.N {
-		t, ok, p, err := send(i)
+		r, err := send(i)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		ptoks = append(ptoks, p)
-		if ok && t > 0 {
-			ttfts = append(ttfts, t)
+		ptoks = append(ptoks, r.PromptTok)
+		if r.HasFirst && r.Secs > 0 {
+			ttfts = append(ttfts, r.Secs)
 			mem.Mark()
+			if r.ByCount {
+				byCount++
+			}
 		}
 	}
 	memRec := mem.Finish()
@@ -339,6 +379,7 @@ func bppRunArm(cfg *bpConfig, active *bpActiveProc, arm bppArm, o bppOpts, model
 		}
 	}
 	counts["prompt_tokens_all"] = ptokOut
+	counts["first_token_by_count"] = byCount
 	counts["token_gate"] = bppTokenGate(ptoks, len(ttfts), o.N, pe.Tokens)
 	counts["mem"] = memRec
 	counts["system_info"] = bpSystemInfoOrNil(arm.Engine, srv)
@@ -470,8 +511,11 @@ func runBenchPeerPrefill(args []string) int {
 	numGPUFlag := fs.Int("ollama-num-gpu", 99, "num_gpu sent to Ollama on a GPU cell (99 offloads every layer); 0 sends none and leaves the offload to Ollama")
 	enginesFlag := fs.String("engines", "", "comma-separated engines in run order: goinfer, goinfer_exact, ollama, ollama_old, llamacpp, mlx (default: goinfer,ollama; on metal goinfer_exact,goinfer,ollama)")
 	verifyNoCache := fs.Bool("verify-nocache", true, "run repeat-vs-fresh cache check")
+	verifyNoCacheOnce := fs.Bool("verify-nocache-once", false, "run repeat-vs-fresh cache check only once per engine (on its first model and depth)")
 	cacheBar := fs.Float64("cache-bar", 0.80, "repeat/fresh threshold")
 	requireScaling := fs.Bool("require-scaling", true, "refuse if TTFT does not rise with depth")
+	swapScopeFlag := fs.String("swap-scope", "", "swap void scope: system|process (default: BENCH_SWAP_SCOPE or system)")
+	continueOnVoid := fs.Bool("continue-on-void", false, "record a cell VOID and continue remaining cells instead of stopping the sweep")
 	flags := bpRegisterFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -503,12 +547,25 @@ func runBenchPeerPrefill(args []string) int {
 		return 1
 	}
 	flags.apply(cfg)
+	if *swapScopeFlag != "" {
+		if *swapScopeFlag != "system" && *swapScopeFlag != "process" {
+			fmt.Fprintf(os.Stderr, "-swap-scope: %q is not system|process\n", *swapScopeFlag)
+			return 2
+		}
+		cfg.SwapScope = *swapScopeFlag
+	}
+	if *continueOnVoid {
+		cfg.ContinueOnVoid = true
+	}
 	arms, err := bppPlanArms(*enginesFlag, *backendFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	opts := bppOpts{Backend: *backendFlag, N: *nFlag, NGen: *ngenFlag, OllamaNumGPU: *numGPUFlag, VerifyNoCache: *verifyNoCache}
+	opts := bppOpts{
+		Backend: *backendFlag, N: *nFlag, NGen: *ngenFlag, OllamaNumGPU: *numGPUFlag,
+		VerifyNoCache: *verifyNoCache, VerifyNoCacheOnce: *verifyNoCacheOnce,
+	}
 	var depths []int
 	for s := range strings.SplitSeq(*depthsFlag, ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(s))
@@ -580,21 +637,35 @@ func bppRun(cfg *bpConfig, active *bpActiveProc, arms []bppArm, o bppOpts, model
 		b, _ := json.MarshalIndent(payload, "", "  ")
 		return os.WriteFile(outPath, append(b, '\n'), 0o644)
 	}
+	cacheChecked := map[string]bool{}
 	for _, item := range plan {
 		key := fmt.Sprintf("%s:%d", item.Model, item.Depth)
 		pe := prompts[key]
 		cell := map[string]any{"model": item.Model, "depth": item.Depth, "calibrated_tokens": pe.Tokens}
 		results = append(results, cell)
 		for _, arm := range arms {
+			armOpts := o
+			if o.VerifyNoCacheOnce && cacheChecked[arm.Engine] {
+				armOpts.VerifyNoCache = false
+			}
 			t0 := time.Now()
 			res, swapVoids, err := bpGuardedCell(cfg, item.Model, func() bpCellResult {
-				return bppRunArm(cfg, active, arm, o, item.Model, item.Depth, pe)
+				return bppRunArm(cfg, active, arm, armOpts, item.Model, item.Depth, pe)
 			})
 			if err != nil {
+				if cfg.ContinueOnVoid && strings.HasPrefix(err.Error(), "STOPPED:") {
+					fmt.Fprintf(os.Stderr, "# continuing after voided prefill arm %s %s: %v\n", arm.Engine, key, err)
+					cell[arm.Engine] = map[string]any{"error": err.Error(), "swap_voids": swapVoids}
+					_ = write()
+					continue
+				}
 				_ = write()
 				return 1, err
 			}
-			rec, unmatched := bppArmRecord(cfg, arm, o, engines, item.Model, pe, res, swapVoids, time.Since(t0))
+			if armOpts.VerifyNoCache {
+				cacheChecked[arm.Engine] = true
+			}
+			rec, unmatched := bppArmRecord(cfg, arm, armOpts, engines, item.Model, pe, res, swapVoids, time.Since(t0))
 			cell[arm.Engine] = rec
 			if r, ok := rec["cache_repeat_over_new"]; ok {
 				cacheChk = append(cacheChk, map[string]any{"model": item.Model, "depth": item.Depth, "engine": arm.Engine, "repeat_over_new": r})

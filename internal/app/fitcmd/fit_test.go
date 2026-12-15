@@ -23,18 +23,39 @@ import (
 // this repo, e.g. internal/pullcmd).
 func captureStdout(t *testing.T, fn func()) string {
 	t.Helper()
-	orig := os.Stdout
+	return capture(t, &os.Stdout, fn)
+}
+
+// captureStderr is captureStdout for os.Stderr, where Run prints usage, flags and errors.
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	return capture(t, &os.Stderr, fn)
+}
+
+// capture points *f at a pipe while fn runs and returns what fn wrote. The pipe is drained while fn runs: a Windows
+// pipe buffer is small, and a writer whose output exceeds it blocks until someone reads.
+func capture(t *testing.T, f **os.File, fn func()) string {
+	t.Helper()
+	orig := *f
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("pipe: %v", err)
 	}
-	os.Stdout = w
+	var buf bytes.Buffer
+	var readErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, readErr = buf.ReadFrom(r)
+	}()
+	*f = w
+	defer func() { *f = orig }()
 	fn()
 	w.Close()
-	os.Stdout = orig
-	var buf bytes.Buffer
-	if _, err := buf.ReadFrom(r); err != nil {
-		t.Fatalf("read pipe: %v", err)
+	<-done
+	r.Close()
+	if readErr != nil {
+		t.Fatalf("read pipe: %v", readErr)
 	}
 	return buf.String()
 }
@@ -59,6 +80,26 @@ func TestRun_noPathIsUsageError(t *testing.T) {
 	}
 	if code := Run([]string{"-ctx", "4096"}); code != 2 {
 		t.Errorf("Run with only flags, no path = %d, want 2", code)
+	}
+}
+
+// fit -h prints the flags under the usage text, and -ctx's says what fit plans when it is not given and what giving it
+// changes.
+func TestRun_helpSaysWhatAnUnsetCtxPlans(t *testing.T) {
+	var code int
+	out := captureStderr(t, func() { code = Run([]string{"-h"}) })
+	if code != 2 {
+		t.Errorf("fit -h = %d, want 2", code)
+	}
+	_, ctxHelp, ok := strings.Cut(out, "\n  -ctx ")
+	if !ok {
+		t.Fatalf("fit -h lists no -ctx flag:\n%s", out)
+	}
+	ctxHelp, _, _ = strings.Cut(ctxHelp, "\n  -")
+	for _, want := range []string{"Unset", "16384 positions", "the model's own window", "a pin", "refused rather than shrunk"} {
+		if !strings.Contains(ctxHelp, want) {
+			t.Errorf("-ctx's help does not say %q:\n%s", want, ctxHelp)
+		}
 	}
 }
 
@@ -451,7 +492,7 @@ func TestSelfMeasureOptions_propagatesPlannedPlacementAndWindowedKV(t *testing.T
 	}
 	src := fitSource{path: "model.giw", quant: "int4", group: 64}
 	plan := fit.Plan{Placement: fit.PlacementExpertCached, Ctx: 40960}
-	opts := selfMeasureOptions("cuda", src, plan, true, false)
+	opts := selfMeasureOptions("cuda", src, plan, 0, true, false)
 	if !opts.MoECacheExperts {
 		t.Error("selfMeasureOptions did not enable MoECacheExperts for PlacementExpertCached")
 	}
@@ -464,11 +505,18 @@ func TestSelfMeasureOptions_propagatesPlannedPlacementAndWindowedKV(t *testing.T
 	if opts.KVPrecision != "f16" {
 		t.Errorf("selfMeasureOptions KVPrecision = %q, want f16", opts.KVPrecision)
 	}
-	resOpts := selfMeasureOptions("metal", src, fit.Plan{Placement: fit.PlacementResident, Ctx: 16384}, false, true)
+	resOpts := selfMeasureOptions("metal", src, fit.Plan{Placement: fit.PlacementResident, Ctx: 16384}, 0, false, true)
 	if resOpts.MoECacheExperts {
 		t.Error("selfMeasureOptions enabled MoECacheExperts for PlacementResident")
 	}
 	if resOpts.KVQuant != "i8" {
 		t.Errorf("selfMeasureOptions KVQuant = %q, want i8", resOpts.KVQuant)
+	}
+	cpuPlan := fit.Plan{Placement: fit.PlacementResident, Ctx: 1 << 20}
+	if got := selfMeasureOptions("cpu", src, cpuPlan, 0, false, false).ResidentContext; got != 0 {
+		t.Errorf("cpu without -ctx: ResidentContext = %d, want 0 (the load's own choice, not the plan's %d)", got, cpuPlan.Ctx)
+	}
+	if got := selfMeasureOptions("cpu", src, cpuPlan, 512, false, false).ResidentContext; got != 512 {
+		t.Errorf("cpu with -ctx 512: ResidentContext = %d, want the pin", got)
 	}
 }

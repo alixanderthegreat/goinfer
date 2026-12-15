@@ -16,10 +16,12 @@ const MinShared = 512
 
 // Entry is one held prefix snapshot in host memory.
 type Entry struct {
-	Root     kvmgr.Root
-	IDs      []int
-	Classes  []kvmgr.ClassRun
-	Handle   resident.KVSnapshot
+	Root    kvmgr.Root
+	IDs     []int
+	Classes []kvmgr.ClassRun
+	Handle  resident.KVSnapshot
+	// Preamble marks a boundary anchor that CheckAdmission never lets a deeper snapshot replace. Only a root's most
+	// recent preamble is evicted after the other snapshots (victimLocked).
 	Preamble bool
 
 	restores int
@@ -188,6 +190,35 @@ func (s *Store) removeLocked(x *Entry) {
 	}
 }
 
+// victimLocked returns the next snapshot to evict: the least recently used one, passing over each root's most recent
+// preamble while anything else is held. A live conversation continuing in its slot never restores its preamble, so plain
+// recency would drop it first; protecting one per root keeps that anchor without letting stale preambles of abandoned
+// conversations outlast newer snapshots.
+func (s *Store) victimLocked() *Entry {
+	for i := len(s.list) - 1; i >= 0; i-- {
+		if !s.newestPreambleLocked(s.list[i]) {
+			return s.list[i]
+		}
+	}
+	return s.list[len(s.list)-1]
+}
+
+// newestPreambleLocked reports whether x is a preamble and no more recently used preamble shares its root.
+func (s *Store) newestPreambleLocked(x *Entry) bool {
+	if !x.Preamble {
+		return false
+	}
+	for _, y := range s.list {
+		if y == x {
+			return true
+		}
+		if y.Preamble && y.Root == x.Root {
+			return false
+		}
+	}
+	return false
+}
+
 func (s *Store) roomLocked(need int64) bool {
 	var droppable int64
 	for _, x := range s.list {
@@ -197,7 +228,7 @@ func (s *Store) roomLocked(need int64) bool {
 		return false
 	}
 	for s.used+need > s.budget {
-		victim := s.list[len(s.list)-1]
+		victim := s.victimLocked()
 		if s.disk != nil {
 			if spilled, evicted := s.disk.spill(victim); spilled {
 				s.st.Spilled++
@@ -440,7 +471,7 @@ func (s *Store) CheckAdmission(root kvmgr.Root, prompt []int, b int, from *Entry
 	case from != nil && recurrent && HoldsTarget(from, b, recurrent):
 		s.Decline("held")
 		return nil, false
-	case from != nil && from.Rows() < b && !from.Preamble:
+	case from != nil && from.Rows() < b && !from.Preamble && !(recurrent && msgRows > 0 && from.Rows() == msgRows):
 		return from, true
 	case from != nil:
 		return nil, true

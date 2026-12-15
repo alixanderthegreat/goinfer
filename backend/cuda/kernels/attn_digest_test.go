@@ -383,29 +383,33 @@ func adCasesSplitKVFold() []adCase {
 	instances := map[int]struct {
 		sc []int
 		vs int
-	}{2: {[]int{4, 8}, 4}, 4: {[]int{2, 4}, 2}, 8: {[]int{1, 2, 4}, 1}}
-	shapes := []struct{ hd, nH, nKV int }{{64, 4, 2}, {128, 8, 2}, {256, 8, 4}, {256, 16, 2}, {512, 4, 1}}
+	}{2: {[]int{4, 8}, 4}, 4: {[]int{2, 4}, 2}, 6: {[]int{2, 4}, 1}, 8: {[]int{1, 2, 4}, 1}}
+	shapes := []struct{ hd, nH, nKV int }{{64, 4, 2}, {128, 8, 2}, {256, 8, 4}, {256, 16, 2}, {256, 24, 4}, {512, 4, 1}}
 	for kvi, m := range adSplitRow {
 		for _, g := range shapes {
 			inst := instances[g.nH/g.nKV]
+			scores, vsum := "splitkv_scores_fold", "splitkv_vsum_fold"
+			if g.nH/g.nKV == 6 { // entries of its own
+				scores, vsum = "splitkv_scores_fold6", "splitkv_vsum_fold6"
+			}
 			for _, sm := range [][2]int{{0, 40}, {100, 60}} {
 				for _, rt := range inst.sc {
 					for _, sink := range []bool{false, true} {
 						f16, nH, nKV, hd, startPos, M := kvi == 1, g.nH, g.nKV, g.hd, sm[0], sm[1]
 						id := fmt.Sprintf("%s/hd%d_h%d_kv%d/s%d_m%d/rt%d/%s", adKVNames[kvi], hd, nH, nKV, startPos, M, rt, adSinkText(sink))
-						cs = append(cs, adCase{"splitkv_scores_fold", "splitkv_scores_fold/" + id, func(r *adRig) [][]float32 {
+						cs = append(cs, adCase{scores, scores + "/" + id, func(r *adRig) [][]float32 {
 							nTot, kvDim, group := startPos+M, nKV*hd, nH/nKV
 							stride := (nTot + 3) &^ 3 // a multiple of 4: the value sum reads a row's scores four at a time
 							q := r.f32(adRand(M*nH*hd, 81, 1))
 							kc, vc := r.kv(adRand(nTot*kvDim, 82, 1), f16), r.kv(adRand(nTot*kvDim, 83, 1), f16)
 							sc, inv, ctx := r.zeros(M*nH*stride), r.zeros(M*nH), r.zeros(M*nH*hd)
 							null := gc.KernelArg(gc.ArgDevicePtr(0))
-							r.launch(m, "splitkv_scores_fold", adCfg(nKV, (nTot+127)/128, (M+rt-1)/rt, 128, rt*group*hd*4), gc.Arg(q), kc, r.kvt(nTot), adI(nH), adI(nKV), adI(hd),
+							r.launch(m, scores, adCfg(nKV, (nTot+127)/128, (M+rt-1)/rt, 128, rt*group*hd*4), gc.Arg(q), kc, r.kvt(nTot), adI(nH), adI(nKV), adI(hd),
 								adI(startPos), adI(0), adI(M), adI(rt), gc.ArgValue(adScale(hd)), gc.Arg(sc), adI(stride))
 							raw := r.read(sc, M*nH*stride)
 							r.launch(m, "splitkv_softmax_rows", adCfg(nH, M, 1, 128, 128*4), gc.Arg(sc), adI(nH), adI(startPos), adI(0), adI(0),
 								adI(stride), gc.Arg(inv), adSink(r, nH, sink), null, adI(0))
-							r.launch(m, "splitkv_vsum_fold", adCfg(nKV, (hd/4+31)/32, (M+inst.vs-1)/inst.vs, 32, 0), gc.Arg(sc), vc, r.kvt(nTot), gc.Arg(inv), adI(nH), adI(nKV), adI(hd),
+							r.launch(m, vsum, adCfg(nKV, (hd/4+31)/32, (M+inst.vs-1)/inst.vs, 32, 0), gc.Arg(sc), vc, r.kvt(nTot), gc.Arg(inv), adI(nH), adI(nKV), adI(hd),
 								adI(startPos), adI(0), adI(M), adI(inst.vs), adI(stride), gc.Arg(ctx))
 							return [][]float32{raw, r.read(sc, M*nH*stride), r.read(inv, M*nH), r.read(ctx, M*nH*hd)}
 						}})
@@ -620,8 +624,16 @@ func adCasesFlash() []adCase {
 	return cs
 }
 
-// attn_fused_hd{64,128,256} and the six attn_fused_bm* tile variants: the tensor-core prefill kernels. The bm variants serve head
-// dimensions 64 and 128 only; hd 256 runs 64-row query tiles over attnFusedHD256BN-key tiles.
+// adFusedThreads is a fused attention kernel's block: 32 threads a 16-row warp strip, and attn_fused_hd256's two warps a
+// strip (one per half of the head).
+func adFusedThreads(hd, bm int) int {
+	if hd == 256 {
+		return 2 * bm / 16 * 32
+	}
+	return bm / 16 * 32
+}
+
+// attn_fused_hd{64,96,128} and the six attn_fused_bm* tile variants (hd 64 and 128 only): the tensor-core prefill kernels.
 func adCasesFused() []adCase {
 	type k struct {
 		name   string
@@ -636,7 +648,7 @@ func adCasesFused() []adCase {
 			k{fmt.Sprintf("attn_fused_bm32n32_hd%d", hd), adFusedBM, hd, 32, 32},
 			k{fmt.Sprintf("attn_fused_bm128_hd%d", hd), adFusedBM, hd, 128, 64})
 	}
-	ks = append(ks, k{"attn_fused_hd256", adFused, 256, attnFusedBM, attnFusedHD256BN})
+	ks = append(ks, k{"attn_fused_hd96", adFused, 96, attnFusedBM, attnFusedBM}, k{"attn_fused_hd256", adFusedBM, 256, attnFusedBM, 32})
 	var cs []adCase
 	for _, kk := range ks {
 		for kvi, m := range kk.mods {
@@ -649,7 +661,7 @@ func adCasesFused() []adCase {
 						case 128:
 							nH = 8
 						case 256:
-							nH, nKV = 8, 4
+							nH = 16 // Qwen3.6-35B-A3B's 8:1 grouping
 						}
 						name, bm, bn := kk.name, kk.bm, kk.bn
 						cs = append(cs, adCase{name, fmt.Sprintf("%s/%s/s%d_m%d/%s/%s", name, adKVNames[kvi], startPos, M, adWindowText(window), adSinkText(sink)),
@@ -659,7 +671,7 @@ func adCasesFused() []adCase {
 								kc, vc := r.kv(adRand(nTot*kvDim, 82, 1), f16), r.kv(adRand(nTot*kvDim, 83, 1), f16)
 								ctx := r.zeros(M * nH * hd)
 								shared := 2 * (bn*(hd+attnFusedKPAD) + hd*(bn+attnFusedKPAD))
-								r.launch(m, name, adCfg(nH, (M+bm-1)/bm, 1, bm/16*32, shared), gc.Arg(q), kc, vc, r.kvt(nTot),
+								r.launch(m, name, adCfg(nH, (M+bm-1)/bm, 1, adFusedThreads(hd, bm), shared), gc.Arg(q), kc, vc, r.kvt(nTot),
 									adI(nH), adI(nKV), adI(hd), adI(startPos), gc.ArgValue(adScale(hd)), adI(window), adI(M), gc.Arg(ctx), adSink(r, nH, sink))
 								return [][]float32{r.read(ctx, M*nH*hd)}
 							}})
@@ -769,8 +781,8 @@ func adDrivenKernels(cs []adCase) map[string]bool {
 		// driven inside a chain case, after the score kernel that names it
 		"splitkv_softmax": true, "splitkv_vsum": true, "splitkv_vsum_partial": true, "splitkv_vsum_combine": true,
 		"splitkv_softmax_rows": true, "splitkv_vsum_rows": true, "splitkv_softmax_ragged": true, "splitkv_vsum_ragged": true,
-		"splitkv_vsum_fold": true,
-		"fa_combine":        true, "fa_combine_rows": true, "fa_combine_ragged": true,
+		"splitkv_vsum_fold": true, "splitkv_vsum_fold6": true,
+		"fa_combine": true, "fa_combine_rows": true, "fa_combine_ragged": true,
 		"attn_sk_combine": true, "attn_qsa_combine": true,
 	}
 	for _, c := range cs {

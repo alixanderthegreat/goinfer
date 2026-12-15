@@ -9,7 +9,7 @@ cross-compile it like anything else. No Python, no llama.cpp, no C toolchain, no
 - **Output your types guarantee** — constrain generation to a Go struct or a JSON Schema; an
   invalid token is unreachable, not retried.
 - **One static binary** — and, if you want, the model baked into it.
-- **68 model families**, each behind a [logit-parity gate](docs/what-parity-gated-means.md) against a reference forward.
+- **71 model families**, each behind a [logit-parity gate](docs/what-parity-gated-means.md) against a reference forward.
 - **CPU, CUDA and Metal**, cgo-free; **WebGPU** as an opt-in cgo build.
 - **Runs offline** — no telemetry, no update check, no account. The one thing that reaches the network is fetching a
   model when you ask for one, from HuggingFace: `pull`, an `hf:` or `demo:` model reference, or the web UI's search and
@@ -96,11 +96,14 @@ go get github.com/townsendmerino/goinfer/decoder@latest github.com/townsendmerin
 Name the packages you import, as above. A bare `go get github.com/townsendmerino/goinfer` records
 the requirement but does not fetch enough to build against, and the next build fails with
 `missing go.sum entry for module providing package …`. One command like the one above is enough
-for every other package in the same module (`chat`, `constrain`, …).
+for every other package in the same module (`chat`, `constrain`, …). Until a file of yours imports
+one of them, `go.mod` marks goinfer `// indirect`; `go mod tidy` after the first import clears that
+(ordinary Go behaviour, not a goinfer quirk).
 
-[`apps/examples/embed/main.go`](apps/examples/embed/main.go) is a complete 40-line program.
-`decoder.Model.Generate` is a raw completion primitive with no notion of chat turns, so the
-example resolves the checkpoint's own template with `chat.Detect` before encoding. Skip that step
+[`apps/examples/embed/main.go`](apps/examples/embed/main.go) is a complete program: 76 lines, 48
+of them code once comments and blank lines are left out. `decoder.Model.Generate` is a raw completion
+primitive with no notion of chat turns, so the example resolves the checkpoint's own template with
+`chat.DetectFor` before encoding. Skip that step
 and an instruct model will repeat itself.
 
 Requires Go 1.27+. A walkthrough of this example, the struct and schema constraints, and
@@ -134,8 +137,11 @@ Each release carries `checksums.txt` and a build attestation for every asset. To
 repo's release workflow from that tag, run `gh attestation verify goinfer-serve --repo townsendmerino/goinfer`.
 
 ```bash
-# model included — nothing else to fetch
+# model included — nothing else to fetch; this starts an interactive chat
 ./goinfer-chat-1.5b-darwin-arm64
+
+# one prompt, one answer, then exit (only the answer goes to stdout)
+./goinfer-chat-1.5b-darwin-arm64 -p "Write a Go function that reverses a string."
 
 # or bring your own GGUF
 ./goinfer-chat-darwin-arm64 --model ~/models/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf
@@ -192,9 +198,35 @@ goinfer-serve -web -model ~/models/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf
 
 `-web` adds a local UI at `http://127.0.0.1:8080` for chat and for browsing and pulling models.
 It is embedded in the binary, uses no external assets, is off by default, and starts fine with no
-model at all. The HTTP surface (OpenAI, Anthropic, multi-model, vision, embeddings, admin) is in
+model at all.
+
+One request, from the shell and from the `openai` Python package. The `model` is the id the server
+prints at startup and lists at `/v1/models` (for a `.gguf`, its file name without the extension);
+with no `-api-key` set, any API key string is accepted.
+
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "qwen2.5-coder-1.5b-instruct-q4_k_m",
+  "messages": [{"role": "user", "content": "Write a Go function that reverses a string."}]
+}'
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="unused")
+resp = client.chat.completions.create(
+    model="qwen2.5-coder-1.5b-instruct-q4_k_m",
+    messages=[{"role": "user", "content": "Write a Go function that reverses a string."}],
+)
+print(resp.choices[0].message.content)
+```
+
+The HTTP surface (OpenAI, Anthropic, multi-model, vision, embeddings, admin) is in
 [docs/server.md](docs/server.md). Pointing a real agent (Claude Code, opencode) at it:
-[docs/integrations/](docs/integrations). A coding agent's first request is about 11,000 tokens. The default GPU context holds it when the model leaves room for 16384 positions
+[docs/integrations/](docs/integrations). An agent's first request depends on the agent and its version: opencode v2.5.1's was
+7,169 tokens on 2026-12-12 ([record](docs/measurements/cold-user-2026-12-12-mbp2.md), scenario B), opencode 1.18.29's 11,137 on
+2026-10-01, and Claude Code 2.1.268's is 19,692, over 16384 ([its recipe](docs/integrations/claude-code.md) uses `-ctx 32768`). The default GPU context holds it when the model leaves room for 16384 positions
 in each KV slot (4 on CUDA, 2 on Metal); on a model too big for that the server picks less and says so at startup in a `harness:` line,
 so start the server for an agent with `-ctx 16384` as those recipes do; a longer prompt gets a 400 that names `-ctx`. `serve check` and the `tools:` line of
 `goinfer-chat models` report which checkpoints hold up under a real agent's tool schema. The one measured to: Qwen2.5-7B-Instruct `q4_k_m` on an 8 GB RTX 2070 SUPER (CUDA), the only card it has been tried on. Qwen2.5-Coder-7B-Instruct on the same card did not (opencode made no edits), so run `serve check` before trusting a checkpoint for an agent ([measured table](docs/integrations/opencode.md#picking-a-model)).
@@ -281,12 +313,22 @@ five seconds; with it, RSS peaked at 8.95 GB with zero swapouts.
 goinfer-chat pull gpt-oss-20b
 ```
 
+Before loading it, ask how this machine would place it. `fit` reads the checkpoint and loads nothing; for each backend it
+prints the plan, or a refusal that names the flag to use instead:
+
+```bash
+goinfer-chat fit ~/models/gpt-oss-20b-MXFP4.gguf
+```
+
 ```bash
 # <!-- smoke-help --> the flag to reach for whenever the checkpoint file is larger than about half your physical RAM
 goinfer-serve -stream-weights -weight-cache 6 -model ~/models/gpt-oss-20b-MXFP4.gguf
 ```
 
-This applies to `goinfer-serve`; `goinfer-chat` holds all weights resident.
+`goinfer-chat` takes the same two flags (`goinfer-chat --stream-weights --weight-cache 6 --model …`). On macOS and Linux
+either binary, with the flag or without it, loads a `.gguf` through a sidecar `.giw` it writes once beside it, about the
+model's size on disk: that is the default load path, so resident weights are mapped rather than copied (`-direct-load`
+skips it). The progress line reads `sidecar: transcoding …` either way: it is the sidecar build, not weight streaming.
 
 **GPU — `-moe-cache-experts`.** The non-expert core stays in VRAM and experts stream host→VRAM on
 demand: 50.2 tok/s at ctx 2048 for `gemma-4-26b-a4b` on an 8 GB RTX 2070 SUPER (2026-11-20;
@@ -364,7 +406,7 @@ in-process. Longer form: [docs/positioning.md](docs/positioning.md).
 
 ## What it runs
 
-- **68 model families** — Gemma 1/2/3/4 (and CodeGemma), the Qwen line (Qwen 1, Qwen2, Qwen2.5, Qwen3, Qwen3-MoE, Qwen3-Next, Qwen3.5-MoE, Qwen3.8, Qwen4-MoE, Qwen2.5-VL,
+- **71 model families** — Gemma 1/2/3/4 (and CodeGemma), the Qwen line (Qwen 1, Qwen2, Qwen2.5, Qwen3, Qwen3-MoE, Qwen3-Next, Qwen3.5-MoE, Qwen3.8, Qwen4-MoE, Qwen2.5-VL,
   Qwen3-VL and its MoE, Qwen3-ASR), Llama, Mistral, Mixtral, Phi-3, DeepSeek/MLA,
   GLM, Kimi, Granite, Nemotron, Mellum, Olmo 3, Olmo Hybrid (on Metal at `int4` only; on WebGPU read only on the M1 Pro's adapter), Flint, Inkling-2-Mini (resident on CUDA and Metal) and more; one page each at
   [goinfer.dev/models](https://goinfer.dev/models/), generated from the `decoder` registry
