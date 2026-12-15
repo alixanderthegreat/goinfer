@@ -76,6 +76,9 @@ type prefillProf struct {
 	// moePart splits moe for a layer on prefillMoEExpertMajorRun, indexed by moeProfPart. The parts sum to that layer's moe
 	// time; a layer on another MoE path adds to moe only.
 	moePart [moeProfParts]time.Duration
+	// noParts skips the moePart laps and their stream syncs, so the expert-major MoE FFN runs its expert DMA under its
+	// launches as an unprofiled pass does and moe charges the overlapped copies once (moePart stays zero).
+	noParts bool
 }
 
 // moeProfPart names one part of prefillMoEExpertMajorRun's time in prefillProf.moePart.
@@ -91,9 +94,9 @@ const (
 )
 
 // profMoeLap syncs the stream, adds the time since t0 to the named part and returns the next part's start time (the zero
-// Time, with no sync, when profiling is off).
+// Time, with no sync, when profiling is off or noParts is set).
 func (r *cudaResident) profMoeLap(part moeProfPart, t0 time.Time) time.Time {
-	if r.prof == nil {
+	if r.prof == nil || r.prof.noParts {
 		return time.Time{}
 	}
 	_ = r.stream.Sync()
@@ -444,8 +447,12 @@ func (r *cudaResident) choosePassKernels(startPos, M, tail int, rows []stepRow) 
 	// bit-identity contract, speculative verify's "verify == sequential greedy"), so the fast L2/L3 levers, cosine-close but
 	// not proven bit-identical, must not engage. forceExactKernels is a field, not a parameter, to avoid threading it
 	// through bGemvB's call sites (see its comment in resident.go).
-	otherExact := tail != tailLastLogits && !(tail == tailKVOnly && (r.chunkOrdinary || r.splitOrdinary)) &&
-		!(tail == tailResidualAll && r.splitOrdinary) ||
+	exactTail := tail != tailLastLogits && !(tail == tailKVOnly && (r.chunkOrdinary || r.splitOrdinary)) &&
+		!(tail == tailResidualAll && r.splitOrdinary)
+	// The fallback hd 256 fused attention (useAttnFused256) keeps the tail and the model classes below, except the recurrent
+	// model's and the row-batched bound's, which are about the GEMMs.
+	r.attn256Pass = r.fastAttn256 && r.fastAttn && !exactTail && !r.eModel && r.deepPlan == nil && !r.g32Exact() && !r.dnetExactPrefill
+	otherExact := exactTail ||
 		// A recurrent state the levers have no evidence for (recurrentExact): Mamba, and Gated DeltaNet when its knob asks.
 		r.recurrentExact() ||
 		// Gemma 4 E-model: the fast levers have no fidelity evidence on this family, and a real E2B prompt above the floor
@@ -464,17 +471,17 @@ func (r *cudaResident) choosePassKernels(startPos, M, tail int, rows []stepRow) 
 		// the slower class there: an 8-row continuation at 10K context spent 25 of its 57 ms of kernels widening the int4 mixes and
 		// running 64-row f32 tiles on 8 rows (goinfer #156).
 		r.q4 != nil && M < gemmMMAMinRows
-	// Per-32 activations (the q4k lane) keep the levers off too: they have no fidelity evidence on it, and on the exact kernels
-	// its pass is bit-identical to the sequential path (prefill_g32.cu). Its own lever, the tensor-core q4k GEMM, may take an
-	// ordinary prompt's pass when GOINFER_CUDA_Q4K_TC asks, and nothing else would keep the pass exact.
-	r.forceExactKernels = otherExact || r.actG32
+	// Per-32 activations (the q4k lane) keep the levers off too, unless the operator opted in (g32LeversOff): on the exact
+	// kernels its pass is bit-identical to the sequential path (prefill_g32.cu). Its own lever, the tensor-core q4k GEMM, may
+	// take an ordinary prompt's pass when GOINFER_CUDA_Q4K_TC asks, and nothing else would keep the pass exact.
+	r.forceExactKernels = otherExact || r.g32LeversOff()
 	r.q4kTCPass = r.q4kTC && r.actG32 && (!otherExact || r.q4kTCAll) && rows == nil
 	r.g32AttnPass = r.g32Attn && r.actG32 && (!otherExact || r.g32AttnAll) && rows == nil
 	if c := &r.stepChunk; rows != nil && c.rows > 0 {
 		// A step's prefill chunk: the floor is its prompt's, and its class is the one its own pass takes as a pass of an ordinary
 		// prompt (chunkOrdinary), so only the model-wide reasons above make it exact. The step's other rows stay exact.
 		r.passPromptLen = c.promptLen
-		c.exact = c.exact || r.recurrentExact() || r.eModel || r.deepPlan != nil || r.actG32 || r.prefillPastBoundExact(r.passPromptLen)
+		c.exact = c.exact || r.recurrentExact() || r.eModel || r.deepPlan != nil || r.g32LeversOff() || r.prefillPastBoundExact(r.passPromptLen)
 	}
 }
 

@@ -248,6 +248,9 @@ func (s *buildState) admit() error {
 	var dnetP *dnetParams
 	if dnetOK {
 		dnetP = dnetParamsOf(dnConvK, dnHK, dnHV, dnNK, dnNV)
+		if e := dnetP.ruleErr(); e != nil {
+			return decline(e)
+		}
 	}
 
 	// Mamba-2 hybrid geometry (Nemotron-H). A block of that family carries one operation (cudaMixerOf), and its non-gated MoE blocks are not built
@@ -533,12 +536,10 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 	for l := range r.layers {
 		r.eModel = r.eModel || r.layers[l].kvShared
 	}
-	r.fastAttn, r.fastGemm = fastPrefillEnabled(r.knobValue("GOINFER_CUDA_FAST_PREFILL"))
+	r.selectFastPrefill(m)
 	r.dnetExactPrefill = r.knobValue("GOINFER_CUDA_DELTANET_EXACT_PREFILL") == "1"
-	r.gemmRowFree = r.fastGemm // planning: as a build whose gemm_w4a8_tc80 loads; bindFastPrefill corrects it
-	if m.ExactPrefill() {
-		r.fastAttn, r.fastGemm = false, false
-	}
+	// planning: as a build whose gemm_w4a8_tc80 loads; bindFastPrefill corrects it
+	_, r.gemmRowFree, _ = fastPrefillEnabled(r.knobValue("GOINFER_CUDA_FAST_PREFILL"))
 	r.planning = true
 	// A MoE build whose context is planned opens its device before the plan reads free VRAM, and on gpt-oss pays the router's
 	// local-memory pool (payRoutePool) there, on the context it keeps: the startup self-test's pool is released with its own context

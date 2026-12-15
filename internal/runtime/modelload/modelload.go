@@ -24,6 +24,7 @@ import (
 	"github.com/townsendmerino/goinfer/internal/runtime/logs"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 	"github.com/townsendmerino/goinfer/internal/runtime/prequant"
+	"github.com/townsendmerino/goinfer/internal/runtime/sidecar"
 	"github.com/townsendmerino/goinfer/pull"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
@@ -168,7 +169,7 @@ func Load(ctx context.Context, req Request) (*Result, error) {
 	switch route {
 	case routeStreamSidecar, routeSidecar:
 		if loadPath, err = ensureGIW(); err != nil {
-			if refused, ok := errors.AsType[*decoder.SidecarRefusal](err); ok {
+			if refused, ok := errors.AsType[*sidecar.Refusal](err); ok {
 				return nil, fmt.Errorf("load model (%s): %w", src, refused.Err)
 			}
 			if errors.Is(err, decoder.ErrLoadAborted) {
@@ -178,11 +179,16 @@ func Load(ctx context.Context, req Request) (*Result, error) {
 		}
 	case routeDirSidecar:
 		p, gerr := ensureGIW()
+		refused, isRefusal := errors.AsType[*sidecar.Refusal](gerr)
 		switch {
 		case gerr == nil:
 			loadPath = p
+		case isRefusal:
+			return nil, fmt.Errorf("load model (%s): %w", src, refused.Err) // the load's own refusal: the direct load would hold more
 		case errors.Is(gerr, decoder.ErrLoadAborted):
 			return nil, gerr // the direct load holds more than the build did
+		case ctx.Err() != nil:
+			return nil, gerr // the load was interrupted, not the build refused
 		default:
 			logs.Warnf("note: loading %s directly: its sidecar .giw could not be built (%v)", src, gerr)
 		}
@@ -233,6 +239,10 @@ func Load(ctx context.Context, req Request) (*Result, error) {
 		}
 	}
 	loadTime := time.Since(t0)
+	if err := ctx.Err(); err != nil { // decoder.Load takes no context: an interrupt during it ends the load here
+		model.Close()
+		return nil, fmt.Errorf("load model (%s): %w", src, err)
+	}
 	if err := model.CheckGiwQuantMatch(req.ExplicitQuant); err != nil {
 		model.Close()
 		return nil, fmt.Errorf("--model %q: %w", req.Spec, err)
@@ -247,7 +257,7 @@ const (
 	routeDirect        sourceRoute = iota
 	routeStreamSidecar             // -stream-weights on a .gguf: the sidecar is required
 	routeSidecar                   // a .gguf's default sidecar: a failed build is the load's error
-	routeDirSidecar                // a safetensors directory's sidecar: a failed build falls back to the direct load
+	routeDirSidecar                // a safetensors directory's sidecar: a failed build falls back to the direct load, a refused one does not
 )
 
 // sidecarBuildError is Load's error when the sidecar .giw a route needs cannot be built, with the way out that works on
@@ -283,12 +293,25 @@ func routeFor(src string, opts decoder.Options, directLoad bool) (sourceRoute, e
 		return routeDirect, nil
 	case opts.NativeExperts:
 		return routeDirect, nil
+	case gguf && ggufNeedsDirectLoad(src):
+		return routeDirect, nil
 	case gguf && prequant.DefaultToSidecar(directLoad):
 		return routeSidecar, nil
 	case decoder.DirSidecarApplies(src, opts) && prequant.DefaultToSidecar(directLoad):
 		return routeDirSidecar, nil
 	}
 	return routeDirect, nil
+}
+
+func ggufNeedsDirectLoad(src string) bool {
+	g, err := decoder.OpenGGUFMmap(src)
+	if err != nil {
+		return false
+	}
+	defer g.Close()
+	arch, _ := g.Str("general.architecture")
+	dims, ok := g.Dims("per_layer_token_embd.weight")
+	return ok && fit.Qwen4GGUFNgramPaged(arch, "per_layer_token_embd.weight", dims)
 }
 
 // Planned is the file a Load of a Request would open and the options it would open it with, resolved without fetching a

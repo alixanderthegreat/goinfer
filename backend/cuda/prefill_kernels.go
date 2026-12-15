@@ -15,33 +15,68 @@ import (
 )
 
 // fastPrefillEnabled reports which fast prefill kernels are selected, per lever: L2 (fused attention) and L3
-// (tensor-core GEMM). They are separately selectable so each can be measured against the exact path alone, and so a
-// fidelity failure of the combined path can be attributed to a kernel.
+// (tensor-core GEMM), and g32, whether they also serve a model with per-32 activations (actG32, the q4k lane). The levers
+// are separately selectable so each can be measured against the exact path alone, and so a fidelity failure of the
+// combined path can be attributed to a kernel.
 //
 // Default on above fastPrefillFloor, and `=0` is a complete undo. The default rests on the fidelity gate passing at
 // every cell at or above that floor on both bench models and failing below it, which is why the floor is 512 and not
 // lower; that failure stands on the record (docs/code-notes/cuda.md#fastPrefillEnabled,
 // ). The exact path (attn_batched, gemv_w4a8_rn) stays bit-identical to the M=1
 // decode kernels, is what spec-decode verify and the parity gates run, and serves every shape the fast kernels decline
-// (hd not in {64,128}, M below the mma row floors, int8 bundles, K%32 != 0, every prompt below the floor).
+// (hd not in {64,96,128}, M below the mma row floors, int8 bundles, K%32 != 0, every prompt below the floor).
 //
-//	GOINFER_CUDA_FAST_PREFILL  unset | 1 | true   both levers — THE DEFAULT, above the floor
+// An actG32 model takes the levers only on the explicit q4k value: their fidelity evidence on that lane is one checkpoint,
+// with no registered gate, and its exact pass is bit-identical to the sequential path (prefill_g32.cu). Every other value
+// leaves it exact (choosePassKernels), so a setting of 1 written before the q4k lane had fast kernels keeps its meaning.
+//
+//	GOINFER_CUDA_FAST_PREFILL  unset | 1 | true   both levers — THE DEFAULT, above the floor; actG32 models stay exact
+//	                           q4k                 both levers, actG32 models included (attn_fused, gemm_g32_mma)
 //	                           0 | false | off    neither: the exact path everywhere (complete undo)
-//	                           attn                L2 only (fused attention; exact GEMV)
-//	                           gemm                L3 only (tensor-core GEMM; exact attention)
-func fastPrefillEnabled(v string) (attn, gemm bool) {
+//	                           attn                L2 only (fused attention; exact GEMV); actG32 models stay exact
+//	                           gemm                L3 only (tensor-core GEMM; exact attention); actG32 models stay exact
+//	                           hd256               the default (kept so a setting written when head dim 256 was opt-in still reads)
+//
+// L2 includes the fused attention at head dim 256 (attn_fused_hd256, fastAttn256), which unlike the other levers also serves
+// a recurrent model's attention layers while its GEMMs stay exact. Its fidelity evidence is one model, ambiguous by its
+// registered gate, and it is on by the maintainer's decision (docs/measurements/pt14f-hd256-gate-2026-12-14/README.md); 0,
+// off, gemm and --exact-prefill turn it off.
+func fastPrefillEnabled(v string) (attn, gemm, g32 bool) {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "0", "false", "off":
-		return false, false
+		return false, false, false
 	case "attn":
-		return true, false
+		return true, false, false
 	case "gemm":
-		return false, true
+		return false, true, false
+	case "q4k":
+		return true, true, true
 	}
-	// Unset, "1", "true" or anything else: both levers. An unrecognised value takes the default, not off: a typo'd knob must
-	// not silently change which kernels serve production, and PrefillPath reports what is in use.
-	return true, true
+	// Unset, "1", "true", "hd256" or anything else: both levers. An unrecognised value takes the default, not off: a typo'd
+	// knob must not silently change which kernels serve production, and PrefillPath reports what is in use.
+	return true, true, false
 }
+
+// selectFastPrefill sets the fast prefill levers for model m: GOINFER_CUDA_FAST_PREFILL's selection (fastPrefillEnabled),
+// with Options.FastPrefillQ4K (--fast-prefill-q4k) opting an actG32 model in as the knob's q4k value does, and
+// Options.ExactPrefill (--exact-prefill) clearing every lever, so it wins over both.
+func (r *cudaResident) selectFastPrefill(m residentModel) {
+	r.fastAttn, r.fastGemm, r.fastG32 = fastPrefillEnabled(r.knobValue("GOINFER_CUDA_FAST_PREFILL"))
+	r.fastAttn256 = r.fastAttn
+	r.fastG32 = r.fastG32 || m.FastPrefillQ4K()
+	if m.ExactPrefill() {
+		r.fastAttn, r.fastGemm, r.fastG32, r.fastAttn256 = false, false, false, false
+	}
+}
+
+// g32Exact reports whether this is an actG32 model the operator has not opted in to the fast levers
+// (GOINFER_CUDA_FAST_PREFILL=q4k or --fast-prefill-q4k, selectFastPrefill): every one of its passes runs the exact kernels.
+func (r *cudaResident) g32Exact() bool { return r.actG32 && !r.fastG32 }
+
+// g32LeversOff reports whether a per-32 model's passes keep off the levers the other models take: one that did not opt in
+// (g32Exact), and a recurrent one, whose resumed prompt must equal a cold one while gemm_g32_mma serves only passes of
+// gemmMMAMinRows rows and up.
+func (r *cudaResident) g32LeversOff() bool { return r.actG32 && (!r.fastG32 || r.recurrent()) }
 
 // batchedHeadArgmax is tailAllArgmax's tail: ONE batched final norm, ONE batched head GEMV over all M rows, M argmax
 // reductions, then a 4-bytes-per-row readback. The per-row tail issues the head as an M=1 GEMV per row, re-reading the
@@ -280,14 +315,16 @@ func (r *cudaResident) FastPrefillFloor() int {
 	if r.actG32 {
 		// choosePassKernels keeps every per-32 pass on the exact kernels unless a per-32 lever is on, and those take an ordinary
 		// prompt's prefill at every length: fast from the first token.
-		attn := r.g32Attn && (r.bAttnFused64 != (Pipeline{}) || r.bAttnFused128 != (Pipeline{}) || r.bAttnFused256 != (Pipeline{}))
+		attn := r.g32Attn && (r.bAttnFused64 != (Pipeline{}) || r.bAttnFused96 != (Pipeline{}) || r.bAttnFused128 != (Pipeline{}) || r.attnFused256Bound())
 		if attn || r.q4kTC && (r.bQ4KTC64 != (Pipeline{}) || r.bW8TC64 != (Pipeline{})) {
 			return 1
 		}
-		return 0
 	}
-	attn := r.fastAttn && (r.bAttnFused64 != (Pipeline{}) || r.bAttnFused128 != (Pipeline{}) || r.bAttnFused256 != (Pipeline{}))
-	gemm := r.fastGemm && (r.bGemmMMA != (Pipeline{}) || r.bGemmTC64 != (Pipeline{}) || r.fBF16TC != (Pipeline{}))
+	if r.g32Exact() {
+		return 0 // choosePassKernels keeps every other pass of a per-32 model that did not opt in on the exact kernels
+	}
+	attn := r.fastAttn && (r.bAttnFused64 != (Pipeline{}) || r.bAttnFused96 != (Pipeline{}) || r.bAttnFused128 != (Pipeline{}) || r.attnFused256Bound())
+	gemm := r.fastGemm && (r.bGemmMMA != (Pipeline{}) || r.bGemmTC64 != (Pipeline{}) || r.fBF16TC != (Pipeline{}) || r.gemmG32MMALoaded())
 	if !attn && !gemm {
 		return 0
 	}
@@ -298,7 +335,7 @@ func (r *cudaResident) FastPrefillFloor() int {
 // is constant in K, unlike the exact path's (maxNWin+128)*4 scratch, so a layer it serves is not held to
 // singleBlockAttnShmemLimit's span bound (checkPrefillShmem).
 //
-// hd 256 runs 32-key tiles (attn_fused_hd256, BNT = 32 in attn_fused.cu): ~37 KB, inside the default limit.
+// hd 256 runs 32-key tiles (attn_fused_sk_hd256 and attn_fused_hd256): ~37 KB, inside the default limit.
 func attnFusedShmem(hd int) uint32 {
 	bn := attnFusedBM
 	if hd == 256 {
@@ -307,7 +344,7 @@ func attnFusedShmem(hd int) uint32 {
 	return uint32(2 * (bn*(hd+attnFusedKPAD) + hd*(bn+attnFusedKPAD)))
 }
 
-// attnFusedHD256BN is attn_fused_hd256's key tile (its BNT).
+// attnFusedHD256BN is the key tile of both head-dim-256 kernels.
 const attnFusedHD256BN = launchgeom.AttnFusedHD256BN
 
 // The split-key hd256 attention (attn_fused_sk.cu): a pass of at most attnSKMaxRows rows splits each tile's keys up to attnSKMaxSplits
@@ -324,7 +361,7 @@ const (
 // attnSKLoaded reports whether the split-key hd256 attention serves this model: its kernels loaded (while planning, as a build whose
 // modules load under fastAttn) and a layer that attends at hd 256.
 func (r *cudaResident) attnSKLoaded() bool {
-	if !(r.bAttnSK256 != (Pipeline{}) && r.bAttnSKCombine != (Pipeline{}) || r.planning && r.fastAttn) {
+	if !(r.attnSKBound() || r.planning && r.fastAttn) {
 		return false
 	}
 	for l := range r.layers {
@@ -343,17 +380,36 @@ func (r *cudaResident) attnSKScratchRows(M int) int {
 	return min(M*attnSKMaxSplits, attnSKRowSplits)
 }
 
-// attnFusedFor returns the fused pipeline serving this head dim, or the zero Pipeline. hd 64, 128 and 256 are the three
-// instantiations attn_fused.cu emits; any other hd, or a build where the module did not load, is served by attn_batched,
+// attnSKBound reports whether the split-key hd256 attention's two kernels loaded. They serve head dim 256 wherever they did, and
+// attn_fused_hd256 (useAttnFused256) only where they did not.
+func (r *cudaResident) attnSKBound() bool {
+	return r.bAttnSK256 != (Pipeline{}) && r.bAttnSKCombine != (Pipeline{})
+}
+
+// attnFused256Bound reports whether a fused attention is loaded for head dim 256: the split-key kernels, or attn_fused_hd256 on a
+// cache it serves.
+func (r *cudaResident) attnFused256Bound() bool {
+	return r.attnSKBound() || r.bAttnFused256 != (Pipeline{}) && !r.kvI8
+}
+
+// attnFusedFor returns the fused pipeline serving this head dim, or the zero Pipeline. hd 64, 96 and 128 are the three
+// instantiations attn_fused.cu emits, and hd 256 has its own kernels (attnFused256Bound); any other hd, or a build where the module did not load, is served by attn_batched,
 // which handles every shape, so there is no special case to write.
 func (r *cudaResident) attnFusedFor(hd int) (Pipeline, uint32) {
 	switch hd {
 	case 64:
 		return r.bAttnFused64, attnFusedShmem(64)
+	case 96:
+		return r.bAttnFused96, attnFusedShmem(96)
 	case 128:
 		return r.bAttnFused128, attnFusedShmem(128)
 	case 256:
-		return r.bAttnFused256, attnFusedShmem(256)
+		if r.attnSKBound() {
+			return r.bAttnSK256, attnFusedShmem(256)
+		}
+		if r.attnFused256Bound() {
+			return r.bAttnFused256, attnFusedShmem(256)
+		}
 	}
 	return Pipeline{}, 0
 }
@@ -364,11 +420,17 @@ func (r *cudaResident) attnFusedFor(hd int) (Pipeline, uint32) {
 // tailLastLogits, independent of M/K/position; the M/floor gates alone (attnFusedMinRows, aboveFastPrefillFloor) could
 // be met by verify's own M by coincidence of constants.
 //
-// It returns only the shared-memory size, NOT the pipeline: the launch site names r.bAttnFused64 / r.bAttnFused128
+// It returns only the shared-memory size, NOT the pipeline: the launch site names r.bAttnFused64 / r.bAttnFused96 / r.bAttnFused128
 // explicitly. Handing back a Pipeline in a local variable would hide WHICH kernel runs from every static reader,
 // including TestPipelineLint_boundKernelsAreLaunched, which flags a field bound at every model load and launched by
 // nothing.
 func (r *cudaResident) useAttnFused(hd, M int) (uint32, bool) {
+	if hd == 256 && !r.attnSKBound() {
+		return r.useAttnFused256(M)
+	}
+	if hd == 256 && !r.fastAttn256 {
+		return 0, false
+	}
 	// A per-32 load's pass may take it under GOINFER_CUDA_G32_FAST_ATTN (g32AttnPass): at every prompt length, so a prompt's rows
 	// are never split between the two classes, as gemm_q4k_tc80's are not.
 	if r.forceExactKernels && !r.g32AttnPass || !r.fastAttn || r.attnCap != 0 || M < r.attnFusedRowFloor() ||
@@ -397,6 +459,26 @@ func (r *cudaResident) attnFusedRowFloor() int {
 		}
 	}
 	return 1
+}
+
+// attnFused256Threads is attn_fused_hd256's block: 8 warps, 4 query strips of 16 rows times 2 halves of the head.
+const attnFused256Threads = 256
+
+// attnFused256Shmem is attn_fused_hd256's dynamic shared memory: Ksh[32][256+KPAD] plus Vtsh[256][32+KPAD], in halves.
+const attnFused256Shmem = 2 * (attnFusedHD256BN*(256+attnFusedKPAD) + 256*(attnFusedHD256BN+attnFusedKPAD))
+
+// useAttnFused256 is useAttnFused's rule for attn_fused_hd256, which serves head dim 256 where the split-key kernels did not load
+// (attnSKBound). It is on wherever L2 is (fastAttn256, set with fastAttn by
+// selectFastPrefill, so GOINFER_CUDA_FAST_PREFILL=0 or =gemm and Options.ExactPrefill turn it off). attn256Pass replaces
+// forceExactKernels: it holds the same tail and model classes except two. A recurrent model's attention may take it (its
+// GEMMs stay exact), and so may a prompt past the row-batched attention's bound (prefillPastBoundExact keeps the GEMM exact
+// there, not the attention). The 64-row tile and the M and prompt floors are the other head dims'. An int8 cache keeps the
+// exact attention: the _kv8 build of the kernel has no fidelity reading.
+func (r *cudaResident) useAttnFused256(M int) (uint32, bool) {
+	if !r.attn256Pass || r.kvI8 || r.bAttnFused256 == (Pipeline{}) || r.attnCap != 0 || M < attnFusedMinRows || !r.aboveFastPrefillFloor() {
+		return 0, false
+	}
+	return attnFused256Shmem, true
 }
 
 // gemmMMAMinRows: tensor cores lose below a warp's worth of rows, so M<16 takes gemv_w4a8_rn, the exact path. 16 is two
@@ -542,11 +624,63 @@ func ppMinWeightsFor(v string) int {
 	return ppMinWeights
 }
 
-// bGemvRowsG32 is bGemvRows under per-32 activations: prefill_g32.cu's rows GEMV for the weight's kind, each output bit for bit
-// its decode kernel's (doG). a and as hold M activation rows of K/4 ints and actScaleLen(K) floats.
+// useGemmG32MMA reports whether a per-32 K-quant GEMV takes the sm_75 s8 tensor-core MMA kernel (gemm_g32_mma.cu): the
+// pass and shape are eligible (gemmG32MMAEligible) and the kind's pipeline loaded. Every "no" is the exact rows GEMV.
+func (r *cudaResident) useGemmG32MMA(kind string, K, M int) bool {
+	return r.gemmG32MMAEligible(kind, K, M) && r.gemmG32MMAPipeline(kind) != (Pipeline{})
+}
+
+// gemmG32MMAEligible is useGemmG32MMA's rule without the pipeline handle, which a test cannot forge without a device:
+// the pass is not forced exact, L3 is selected, M reaches the MMA row floor, the prompt reaches the fast-prefill floor,
+// K is whole super-blocks and the kind is one gemm_g32_mma.cu emits.
+func (r *cudaResident) gemmG32MMAEligible(kind string, K, M int) bool {
+	if r.forceExactKernels || !r.fastGemm || M < gemmMMAMinRows || !r.aboveFastPrefillFloor() || K%256 != 0 {
+		return false
+	}
+	return kind == "q4k" || kind == "q5k" || kind == "q6k"
+}
+
+// gemmG32MMAPipeline returns the gemm_g32_mma pipeline for a weight kind, or the zero Pipeline when it did not load or the
+// kind has none.
+func (r *cudaResident) gemmG32MMAPipeline(kind string) Pipeline {
+	switch kind {
+	case "q4k":
+		return r.bQ4KMMA
+	case "q5k":
+		return r.bQ5KMMA
+	case "q6k":
+		return r.bQ6KMMA
+	}
+	return Pipeline{}
+}
+
+// gemmG32MMALoaded reports whether any gemm_g32_mma pipeline loaded.
+func (r *cudaResident) gemmG32MMALoaded() bool {
+	return r.bQ4KMMA != (Pipeline{}) || r.bQ5KMMA != (Pipeline{}) || r.bQ6KMMA != (Pipeline{})
+}
+
+// bGemvRowsG32 is bGemvRows under per-32 activations: gemm_g32_mma.cu's tensor-core MMA when useGemmG32MMA selects it,
+// else prefill_g32.cu's exact rows GEMV for the weight's kind (bit for bit its decode kernel's). a and as hold M
+// activation rows of K/4 ints and actScaleLen(K) floats.
 func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst Buffer, M int, accum int32) error {
-	cfg := LaunchConfig{GridX: uint32(launchgeom.PrefillG32RowsGridX(wt.N)), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
 	nSB, n, m := gpu.ArgValue(int32(wt.K/256)), gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(M))
+	// GOINFER_CUDA_Q4K_TC names gemm_q4k_tc80 for Q4_K, so it wins over the opt-in's kernel where both are on.
+	if tc := wt.kind == "q4k" && r.q4kTCPass && r.bQ4KTC64 != (Pipeline{}); !tc && r.useGemmG32MMA(wt.kind, wt.K, M) {
+		gx, gy := launchgeom.GemmG32MMAGrid(wt.N, M)
+		mcfg := LaunchConfig{GridX: gx, GridY: gy, GridZ: 1,
+			BlockX: launchgeom.GemmG32MMAThreads, BlockY: 1, BlockZ: 1, SharedMemBytes: launchgeom.GemmG32MMAShmem()}
+		args := []KernelArg{Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum)}
+		r.fastGemmLaunches++
+		switch wt.kind {
+		case "q4k":
+			return r.launch(r.bQ4KMMA, mcfg, args...)
+		case "q5k":
+			return r.launch(r.bQ5KMMA, mcfg, args...)
+		case "q6k":
+			return r.launch(r.bQ6KMMA, mcfg, args...)
+		}
+	}
+	cfg := LaunchConfig{GridX: uint32(launchgeom.PrefillG32RowsGridX(wt.N)), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
 	switch wt.kind {
 	case "q4k":
 		if r.q4kTCPass && r.bQ4KTC64 != (Pipeline{}) {

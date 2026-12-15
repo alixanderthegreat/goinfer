@@ -83,6 +83,7 @@ func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, ski
 		w.LocateIQ3S(ggufrw.Finder(shards, ggufrw.TypeIQ3S))
 		w.KQuantFile, w.GGUFPath, keep = g, path, true
 	}
+	keep = keep || w.GGUF != nil
 	return w, nil
 }
 

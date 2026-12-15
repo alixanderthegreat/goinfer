@@ -3,7 +3,6 @@ package decoder
 import (
 	"github.com/townsendmerino/goinfer/internal/runtime/cpuengine"
 	"github.com/townsendmerino/goinfer/internal/runtime/wbuild"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -119,6 +118,8 @@ type fitCheck struct {
 	// Carried into declineErr()'s *FitDeclineError so a caller can decide whether an automatic
 	// retry is sound without re-deriving this from the arch registry itself.
 	denseStreamable bool
+	// cpuMoE is true for a mixture-of-experts model that decodes on the CPU: the refusal does not offer it -stream-weights.
+	cpuMoE bool
 
 	// isGGUF is true when the source that was priced is a .gguf FILE, false for a safetensors DIRECTORY; remedy() needs it because
 	// -stream-weights only has anything to do for a .gguf source.
@@ -142,7 +143,7 @@ func (f *fitCheck) ratio() float64 { return f.check().Ratio() }
 func (f *fitCheck) check() mem.HostCheck {
 	l := mem.HostLoad{Name: f.name, Quant: f.quant, WeightBytes: f.weightBytes, KVBytes: f.kvBytes, SourceBytes: f.srcFileBytes,
 		CUDABuildBytes: f.cudaBuildBytes, ExpertBytes: f.expertBytes, PackBytes: f.packBytes, DeviceKV: f.deviceKV, SnapshotBytes: f.snapshotBytes,
-		Ctx: f.effCtx, Pinned: f.pinned, NoGuard: f.noGuard, GGUF: f.isGGUF, DenseStreamable: f.denseStreamable}
+		Ctx: f.effCtx, Pinned: f.pinned, NoGuard: f.noGuard, GGUF: f.isGGUF, DenseStreamable: f.denseStreamable, CPUMoE: f.cpuMoE}
 	if f.quant != "int4" && f.quant != "int4mix" {
 		l.Int4Smaller = quantBytesPerElem(quantInt4) < quantBytesPerElem(quantInt8)
 	}
@@ -192,6 +193,12 @@ func denseStreamable(cfg *Config) bool {
 		return false
 	}
 	return arch.GenericKindsOnly()
+}
+
+// isMoE reports whether cfg resolves to a mixture-of-experts architecture; false when it does not resolve.
+func isMoE(cfg *Config) bool {
+	arch, _, err := resolveArchitecture(cfg)
+	return err == nil && arch != nil && arch.MoE != nil
 }
 
 // declineErr is the refusal. It is an error, not a warning, because the measured alternative is a
@@ -494,6 +501,7 @@ func estimateSafetensorsWeightBytesWith(dir string, q quantMode, seams *loadSeam
 		if qc, qerr := wbuild.ParseCheckpointQuantConfig(cfg); qerr == nil && qc != nil && qc.Method == "mlx" {
 			r.MLXBits = qc.Bits
 		}
+		r.Kept = wbuild.Qwen4NgramKept(cfg)
 	}
 	return fit.SafetensorsWeightBytes(st.Names(), func(name string) ([]int, bool) {
 		t, err := st.Tensor(name)
@@ -618,6 +626,7 @@ func (f *fitCheck) priceCtxAndKV(cfg *Config, opts Options) *fitCheck {
 	out.cfg = cfg
 	out.snapshotBytes = snapshotStoreBytes(cfg, opts)
 	out.denseStreamable = denseStreamable(cfg) && mem.QuantPages(out.quant) // TestStreamedGIW_pagesOnlyTheQuantsTheFitGuardOffers
+	out.cpuMoE = isMoE(cfg) && decodesOnCPUBeforeLoad(cfg, opts)
 	p, ok := kvPricingFor(cfg, opts)
 	out.pinned = p.pinned
 	if !ok {
@@ -754,13 +763,6 @@ var loadCalls atomic.Int64
 // tensor each and release it before the next (wbuild's release), so at most workers of the largest tensors. A tensor whose
 // stored size is unknown makes it unbounded (math.MaxInt64), which leaves the whole file priced.
 func ggufInFlightSourceBytes(g *gguf.GGUFFile, workers int) int64 {
-	var largest int64
-	for _, name := range g.Names() {
-		n, ok := g.TensorBytes(name)
-		if !ok {
-			return math.MaxInt64
-		}
-		largest = max(largest, int64(n))
-	}
-	return int64(max(workers, 1)) * largest
+	arch, _ := g.Str("general.architecture")
+	return fit.GGUFInFlightSourceBytes(g.Names(), g.Dims, g.TensorBytes, arch, workers)
 }

@@ -255,6 +255,12 @@ func (s *buildState) bindPrefillKernels(r *cudaResident, bv decoder.BackendModel
 				if e8 != nil || e9 != nil {
 					r.bRouterRows, r.bRouteRows = Pipeline{}, Pipeline{}
 				}
+				// Gemma 4's batched pure-f32 router. Optional: without both, its prefill routes row by row.
+				r.bRmsNWRows, e8 = r.dev.NewComputePipeline(rmod, "rmsnorm_nw_rows")
+				r.bRouterF32Rows, e9 = r.dev.NewComputePipeline(rmod, "gemv_f32_f32_rows")
+				if e8 != nil || e9 != nil {
+					r.bRmsNWRows, r.bRouterF32Rows = Pipeline{}, Pipeline{}
+				}
 			}
 			if lnmod, e6 := r.dev.CompileLibrary(layernormQuantPTX); e6 == nil {
 				load(&r.bLN, lnmod, "layernorm_quant_batched")
@@ -330,7 +336,7 @@ func (s *buildState) bindFastPrefill(r *cudaResident, m residentModel) {
 	// L2 fused prefill attention: default on above fastPrefillFloor;
 	// GOINFER_CUDA_FAST_PREFILL=0 or Options.ExactPrefill keeps the exact path. Own module, prefill_batched.ptx untouched. A
 	// load failure is not fatal: bAttnFused* stay zero and every selection site falls back to attn_batched, the exact path.
-	r.fastAttn, r.fastGemm = fastPrefillEnabled(r.knobValue("GOINFER_CUDA_FAST_PREFILL"))
+	r.selectFastPrefill(m)
 	r.dnetExactPrefill = r.knobValue("GOINFER_CUDA_DELTANET_EXACT_PREFILL") == "1"
 	// The tensor-core per-32 GEMMs (q4k and int8 weights): off unless GOINFER_CUDA_Q4K_TC=1, and never for an exact-prefill
 	// model. "all" also gives them the decode-identical every-row passes, so an every-position scorer (goinfer-kl) can measure
@@ -343,9 +349,6 @@ func (s *buildState) bindFastPrefill(r *cudaResident, m residentModel) {
 	r.g32Attn, r.g32AttnAll = (fa == "1" || fa == "all") && !m.ExactPrefill(), fa == "all"
 	r.bindQ4KTC()
 	r.gemmRowFree = false // set below if gemm_w4a8_tc80 loads
-	if m.ExactPrefill() { // Options.ExactPrefill: this model's prefill stays on the exact path
-		r.fastAttn, r.fastGemm = false, false
-	}
 	if (r.fastAttn || r.fastGemm) && r.prefillReady {
 		// The tensor-core prefill attention loads its cache's build: f32, f16 or int8 (the _kv8 twins stage K and V as f16 from the int8 cache and
 		// its scales, docs/measurements/cuda-kv-i8-2026-11/s6-registration.md); its launches pass the layer's scale pools (kvScaled).
@@ -356,8 +359,8 @@ func (s *buildState) bindFastPrefill(r *cudaResident, m residentModel) {
 				}
 			}
 			loadF(&r.bAttnFused64, "attn_fused_hd64")
+			loadF(&r.bAttnFused96, "attn_fused_hd96")
 			loadF(&r.bAttnFused128, "attn_fused_hd128")
-			loadF(&r.bAttnFused256, "attn_fused_hd256")
 			if smod, es := r.compileKV(r.kvPTX8(attnFusedSKPTX, attnFusedSKKV16PTX, attnFusedSKKV8PTX)); es == nil {
 				loadS := func(dst *Pipeline, name string) {
 					if pl, pe := r.dev.NewComputePipeline(smod, name); pe == nil {
@@ -379,6 +382,7 @@ func (s *buildState) bindFastPrefill(r *cudaResident, m residentModel) {
 				loadF2(&r.bAttnBM32x32hd128, "attn_fused_bm32n32_hd128")
 				loadF2(&r.bAttnBM128hd64, "attn_fused_bm128_hd64")
 				loadF2(&r.bAttnBM128hd128, "attn_fused_bm128_hd128")
+				loadF2(&r.bAttnFused256, "attn_fused_hd256")
 				if v := r.knobValue("GOINFER_CUDA_ATTN_FUSED_TILE"); v == "64x64" {
 					r.attnTile = -1
 				} else if v == "128x64" {
@@ -422,6 +426,19 @@ func (s *buildState) bindFastPrefill(r *cudaResident, m residentModel) {
 						}
 					}
 					loadG(&r.bGemmMMA, "gemm_w4a8_mma")
+				}
+			}
+			// L3 for actG32: Q4_K / Q5_K / Q6_K tensor-core MMA GEMMs (gemm_g32_mma.cu).
+			if r.actG32 && r.fastG32 {
+				if gmod, e8 := r.dev.CompileLibrary(gemmG32MMAPTX); e8 == nil {
+					loadG32 := func(dst *Pipeline, name string) {
+						if pl, pe := r.dev.NewComputePipeline(gmod, name); pe == nil {
+							*dst = pl
+						}
+					}
+					loadG32(&r.bQ4KMMA, "gemm_q4k_g32_mma")
+					loadG32(&r.bQ5KMMA, "gemm_q5k_g32_mma")
+					loadG32(&r.bQ6KMMA, "gemm_q6k_g32_mma")
 				}
 			}
 		}

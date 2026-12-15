@@ -96,6 +96,467 @@ This run decides no change to the code. It decides what is published.
    refused is not queued.
 4. **Estimated wall** for each job, as a start and an expected finish time.
 
+### Amendment, 2026-12-13: the RTX 2070 SUPER machine (the CUDA cells), before its first timed cell
+
+Filled in before any timed cell on this machine; nothing below changes a band, a bar, a cell or a guard. The x86 CPU cells
+on the same machine are not in this run (they need the clock boost switched off, which is the maintainer's), and are owed.
+
+**Correction to "Why".** The 2026-11-20 CUDA rows were read on driver 595.112.07, as their record says
+([`peer-reanchor-2026-11-19`](../peer-reanchor-2026-11-19/README.md), "What differs from 09-29"), not 595.91.07.
+
+**The machine.** An RTX 2070 SUPER (8 GB) on driver 620.70.06 (the script stops on any other); an AMD Ryzen 9 5900XT
+(16 cores, 32 threads, boost on: these are GPU cells); 64 GB of DDR4 whose four modules all read a configured speed of
+**2,133 MT/s** (`udevadm`; the firmware memory profile off since the boot of 2026-12-12 19:39:58 PST, the maintainer's
+decision of 2026-12-13 after a host memory fault at 3,600 MT/s, `pt2-cuda-upload-overlap-soak-2026-12` README, its last
+two sections; the script stops on any other speed); kernel 7.3.4; a desktop session logged in, whose compositor holds
+118 MiB of the card.
+
+**What that means for comparison with the 2026-11-20 rows.** Those rows were read on another driver (595.112.07), another
+CPU (a Ryzen 7 3700X, replaced on 2026-11-30) and the memory at another speed. A row here and its 2026-11-20 row are two
+machine states as well as two goinfer builds and two peer releases. A movement between them is reported as moved and is not
+attributed to any one of those. The host memory speed bears most on the two MoE cells, whose experts are uploaded to the
+card from page-locked host memory; the four small models run resident on the card. The bridge arm (Ollama 0.32.5 at
+1.5B, 128 tokens) is the one same-session reading of how much of a row's move is Ollama's.
+
+**1. Harness.** #1724, run as `repotool` built from a clean detached worktree at `50e68f1d8` (sha256 `f9ec32af…`), from
+that worktree. The first-token token gate is #1724's: an arm is void when any request gave no first token, when the engine
+reported no prompt-token count, or when the lowest reported count is under half the calibrated prompt (floor 10).
+
+**2. Pins.**
+- **goinfer:** the `v0.27.0` tag (`3e61316ee`) from a clean detached worktree; `serve-cuda` built there with
+  `CGO_ENABLED=0 go build -tags cuda ./backend/cuda/cmd/serve` (go 1.27.2), sha256 `14b0c8cc…`. aikit v2.2.1 (`go.mod`).
+- **Ollama v0.40.22** (the latest release on 2026-12-13): the release's `ollama-linux-amd64.tar.zst`, its published sha256
+  checked, unpacked under `~/goinfer-bench/peers/`; the binary's sha256 `7928c23f…`. Its own model store, made of
+  copy-on-write copies of the five tags these cells use (`q05`, `q15`, `q7b`, `p3m-local`, `m26q4km`) from the 0.32.5 store,
+  so both releases read blobs of the same digests; the old store is untouched.
+- **Ollama 0.32.5** (`~/ollama-0325`, its own store), as `ollama_old`: the bridge arm only.
+- **llama.cpp v1.1.1** (the latest release on 2026-12-13, commit `1579b025`), built for this card: `GGML_CUDA=ON`,
+  `CMAKE_CUDA_ARCHITECTURES=75`, Release, nvcc 12.6.85 with a gcc 13.4 host compiler and `-allow-unsupported-compiler`,
+  run paths to the same CUDA 12.6 libraries: the options of the `a37cc46` build behind the November rows. One addition:
+  the CUDA 12.6 toolkit on this machine has no `nvml.h`, which v1.1.1 includes, so the driver package's copy (from
+  `cuda-nvml-devel` 13.2.51) is on the include path; NVML is loaded at run time. `llama-server` sha256 `edbb6351…`; the
+  build options are in its `CMakeCache.txt`, which the harness records. The old build stays where it was.
+- **Checkpoints,** all on local NVMe under `~/models` (the script refuses an archive path): the 0.5B, 1.5B and 7B Qwen
+  `Q4_K_M` GGUFs and Phi-3 mini's `q4` GGUF, the same files to every engine, goinfer at `int4` (Phi-3 mini at `q4k`); the
+  26B as goinfer's `int4` bundle against the `Q4_K_M` GGUF to both peers (an architecture comparison, as in November); the
+  35B's `Q4_K_M` GGUF to both engines, goinfer loading its `int4` CUDA sidecar.
+
+**3. Fit checks** (2026-12-13 11:11–11:13 PST, the serve binary and the flags each load is started with), every load
+`cuda-resident`:
+- 0.5B, 1.5B, 7B at context 4,096: 4 KV slots each; Phi-3 mini (`q4k`): 2 KV slots (4 asked for); the same four with
+  `-require-backend` for the first-token cells.
+- The 26B at context 2,048: 1 conversation; its expert cache capped by free VRAM at 52 slots a layer (3.52 GiB).
+- The 35B at context 32,768 (the long conversation): 1 conversation; weights 18.66 GiB, KV 1.25 GiB; its expert cache
+  capped at 39 slots a layer (3.75 GiB).
+
+**4. How the cells run** (`run-cuda.sh` here, under the exclusive timing lock; the harness's defaults: 3 runs a decode
+cell, 6 requests a first-token cell, `BENCH_MAX_LOADAVG=1.0`, the zero swap bar, `BENCH_SWAP_VOID_STOP=3`). Before each
+step it drops the page cache of every checkpoint (the November sweep's `evict_cache.py`) and waits for the 1-minute load
+to settle under 0.8, as November's script did.
+- `dense`: decode at 128 tokens for 0.5B, 7B and Phi-3 mini; the same for 1.5B with `ollama_old` as a fourth arm (the
+  bridge); decode at 3,900 for all four; first token at 512 and 3,900 for all four. Engines goinfer, Ollama, llama.cpp.
+- `moe`: the 26B's decode at 128 and first token at 512 (context 2,048); then the 35B's long conversation.
+- **The long conversation** (`lc_pass` in the script): the four served requests of the PF0 set
+  ([`pf5b-cuda-upload-overlap-2026-12-10`](../pf5b-cuda-upload-overlap-2026-12-10/README.md), "Served"): a cold prompt
+  of 16,375 tokens, 8,177 appended, 2,069 appended, then the 26,623-token prompt again for 64 tokens; `/v1/completions`,
+  greedy, seed 1; one token out for the first three. One pass is one server start and the four requests; the order is
+  goinfer, llama.cpp, llama.cpp, goinfer. goinfer is started as those records started it (`-ctx 32768 -backend cuda
+  -moe-cache-experts`), llama.cpp with `--ctx-size 32768` and no `-ngl` (the harness's rule for a MoE: llama.cpp places
+  the layers itself). The prompts' sha256 are pinned in the script. Seconds a request is curl's total time. r = llama.cpp's
+  seconds ÷ goinfer's, one pair a block (first goinfer pass with the first llama.cpp pass, second with second); a request is
+  AHEAD (both pairs above 1.03) or BEHIND (both below 0.97) only when both pairs agree, LEVEL when both are inside 0.97–1.03,
+  AMBIGUOUS otherwise. Each pass is a cell for the void rule (`repotool void-rule`: start with load at most 8.0 and
+  `MemAvailable` at least 20,388 MiB, the 35B's fit figure; void on any swap growth while it runs); a void pass re-runs in
+  place and three in a row stop the step. Each pass also records the server's peak `VmHWM`, its peak `VmSwap` and its peak
+  device memory, once a second, reported beside the times.
+- **The smoke part** runs first and is not timed: each engine loads and answers once (0.5B decode with all four arms,
+  0.5B first token, the 26B decode, one long-conversation pass an engine). It skips the idle gates, since nothing in it is
+  graded.
+
+**5. Estimated wall,** from November's step walls scaled to these cells (a-dense 727 s for 27 engine-cells, b-controls
+457 s for 12, d-prefill 61 s for 4, c-26b 743 s) and the PF records' served passes (about 2 minutes a goinfer pass and
+2.5 a llama.cpp pass with the load): `dense` about 45 min, `moe` about 40 min. Both by day (each under 2 hours, so not a
+night case); start and expected finish below, as each part starts.
+
+**6. Smoke checks, the first untimed cells** (2026-12-13 11:26–11:39 PST; `results` of the `smoke` part, not graded):
+- **Every engine loaded and answered** with token gates `ok` and whole memory readings: the 0.5B decode with goinfer,
+  Ollama v0.40.22, llama.cpp v1.1.1 and Ollama 0.32.5; the 0.5B first token with the three engines; the 26B decode with the
+  three (goinfer from its bundle, `cuda-resident (int4)`; both peers placed the GGUF themselves).
+- **The long conversation, one pass an engine.** goinfer's four replies hashed as PF5b's served cell did for r1–r3, and
+  llama.cpp's pass ran all four requests. llama.cpp counts each prompt one token shorter than goinfer (16,374 against
+  16,375), returns an empty text for r1's one token, and stops r4 at 60 tokens. llama.cpp's first pass was void
+  (system swap grew 147 MB during it, while it read its 21.7 GB GGUF) and its re-run was valid. That void-and-re-run is
+  the registered rule working, and the rule stays as it is.
+- **One reply differed, and why is not known.** goinfer's r4 text in the smoke pass (`3c6c6a1b38a5bd5b`) is not the
+  reference text of PT2's served cells (`911c867b688b927a`, 28 of 29 there), and r1–r3 matched. Two re-checks on the same
+  binary gave the reference text: one without `seed` (as PT2 sent it), then with `seed: 1`, and one with every request
+  at `seed: 1` (as these cells send). So the seed is not the cause. The smoke pass's expert cache held 52 slots a layer and
+  both re-checks 48: free VRAM moved as the desktop compositor's share of the card grew from 118 to 156 MiB, and the
+  52-slot pin asked for in the second re-check was capped to 48. Whether the slot count alone changes r4's text, or this
+  was one more wrong result on this machine at 2,133 MT/s, is not shown. It is listed for the maintainer. Each timed pass
+  records its four hashes against these references, and a differing one is listed. No pass is re-run because of a hash.
+- **The idle gate.** The first smoke attempt waited out its 10-minute settle and was stopped by hand: another job on the
+  machine (an archive extraction onto the archive disk, not part of this run) held the load near 2–3. The smoke part
+  then ran without the idle gates, as above. The timed parts keep them and start only after that job ends.
+- **The expert-cache slot count follows free VRAM at load** (52, 48 or 39 slots a layer on the 35B today, 52 on the 26B),
+  as the fit plan says it does. Each timed cell's serve log records its own count, and the record lists it.
+
+### Second amendment, 2026-12-13 13:11 PST: the 26B's 512-token prompt, before its first-token cell
+
+The harness at `50e68f1d8` has calibrated 26B prompts at 128 and 8,000 tokens only, so the registered 26B first token at
+512 failed at once (`no prompt for M26:512`). That is a gap in this machine's run plan, which the smoke checks did not
+exercise; no cell was measured. The prompt was calibrated by the harness's own tool (`repotool bench-prompts-calibrate`,
+the v0.27.0 serve binary, the 26B bundle, context 2,048) into a copy of the harness's prompt file, so the harness stays
+at its pinned commit: `M26:512` is the same `essay-v2` format as every other prompt and counts 514 tokens; every other
+entry of the copy equals the harness's own. The entry is [`prompt-m26-512.json`](prompt-m26-512.json); the whole copy's
+sha256 is `4f07c0bf…54a67`, and `run-cuda.sh` checks it and passes it to the `t-26b` step as `BENCH_PROMPTS`. Nothing
+else in the cell changes: 6 requests an engine, the first-token token gate, the registered bands.
+
+### Third amendment, 2026-12-13 13:20 PST: the 26B first token's Ollama arm, before its re-run
+
+The `t-26b` step ran at 13:15 PST. Its goinfer arm is valid. Its Ollama arm did not load: the first-token harness sends
+Ollama `num_gpu` 99 on a GPU cell (every layer on the card) unless told otherwise, and the 26B's 16.8 GB does not fit on
+an 8 GB card, so Ollama's runner stopped with `cudaMalloc failed: out of memory`. The 26B decode cell sent no `num_gpu` and
+left the split between card and host to Ollama, which is how Ollama runs the model by default. Sending 99 there was this
+machine's run plan's error, not a limit of Ollama's. Its llama.cpp arm then voided three times in a row on system swap
+growth (+2.0, +30.4 and +2.6 MB), which stops the step, and it is reported VOID.
+
+The Ollama comparison is re-run as `t-26b-ollama`: goinfer and Ollama, interleaved in one session as every cell is, the
+same calibrated prompt, 6 requests an engine, `-ollama-num-gpu 0` so that Ollama places the model itself, as in the
+decode cell. The goinfer arm of the first `t-26b` is kept in its record and not graded, since its pair was never run.
+llama.cpp is not re-run: its arm stopped on the void rule, and only a void cell re-runs, which three in a row ends.
+
+### Fourth amendment, 2026-12-13 17:27 PST: the retry of this machine's four VOID cells, before it runs
+
+The maintainer asked at 17:17 PST for the four VOID cells to be retried once: phi3-mini's first token at 512 (llama.cpp),
+the 26B decode (llama.cpp), and the 26B first token (llama.cpp and Ollama). The photo server's two containers are
+**stopped**, not paused, for the retry and started again after it (the maintainer's decision, 2026-12-13 about 14:52 PST).
+In the first run, the largest swapped process was the paused photo server. Nothing else changes: the same pins, the
+same fit checks, eviction and settle, the same bands, the zero swap bar and `BENCH_SWAP_VOID_STOP=3`. A cell that voids
+three times in a row in the retry is reported VOID with its reason and is not retried again without the maintainer.
+
+**Why the 26B first token read no timings, on both peers.** Re-checked by hand on this machine, untimed, under the shared
+timing lock. The 26B thinks by default through Ollama v0.40.22's `gemma4` parser and through llama.cpp v1.1.1's
+reasoning parser. A one-token request therefore generates the thinking-channel opener, and both parsers drop it.
+Ollama's whole stream is one chunk:
+`"message":{"content":""},"done":true,"done_reason":"length",…,"eval_count":1`. llama.cpp's is `delta.content: null`,
+`finish_reason: "length"`, then `usage.completion_tokens: 1`, with no text. At four tokens, both stream the next token as
+thinking text. The harness at `50e68f1d8` marked a first token only on text, so every request read "no first token". In
+the first run, llama.cpp's arm stopped on swap voids before this showed; it would have voided on the token gate as well.
+
+**The harness for the 26B first-token step** is PR #1747 (commit `c63057654`). When no chunk carries text, it times the
+first chunk in which the engine counts a generated token, and it records how many requests were timed that way
+(`first_token_by_count`). A request with text is timed as before. It was built from a clean detached worktree at
+`c63057654` with go 1.27.5 (the registered harness was built with 1.27.2); `repotool-c63057654` sha256 `5ba176f2…`. The
+two other steps run the registered harness at `50e68f1d8`, which they do not exercise differently.
+
+**The cells** ([`run-cuda-retry.sh`](run-cuda-retry.sh), part `retry`, under the exclusive timing lock):
+- `r-t-phi3`: phi3-mini first token at 512, goinfer and llama.cpp, 6 requests an arm. Ollama's arm of that cell was valid,
+  is graded, and is not re-run. phi3-mini's 3,900-token first-token cells were not run when the step stopped, are not
+  among the four, and are not run here.
+- `r-d-26b`: the 26B decode at 128 tokens, context 2,048, goinfer and llama.cpp, 3 runs an arm. Ollama's arm is kept.
+- `r-t-26b`: the 26B first token at 512 (the calibrated prompt of the second amendment), goinfer, Ollama and llama.cpp in
+  one session, 6 requests an arm, Ollama placing the model itself (`-ollama-num-gpu 0`, the third amendment).
+
+**Photo server:** the script runs `podman stop immich_server immich_machine_learning` after the pins and before the fit
+checks, and `podman start immich_server immich_machine_learning` on any exit. It refuses to stop the containers while an
+`immich-go` import runs. Both commands and their times are written to the run log.
+
+**Estimated wall:** about 30 minutes (two fit checks, the load settling after the stop, then the three steps from the
+first run's step walls). Start about 17:32 PST, expected finish about 18:05 PST (18:15 at the latest if the load is slow
+to settle after the photo server stops).
+
+### Amendment, 2026-12-14 12:45 PST: the Apple M1 Pro machine (the Metal cells), before its first timed cell
+
+Filled in before any timed cell on this machine; nothing below changes a band, a bar or a guard. **Only the `dense` part
+is run from this amendment.** The `moe` part (the 26B and gpt-oss 20B) is held for the maintainer: the start check of
+the void rule cannot pass on this machine for either model (item 5). Its cells are not run until a dated amendment
+settles that.
+
+**The machine.** A MacBook Pro, Apple M1 Pro (8 cores), 16 GB of unified memory, macOS 26.7.3 (25G342), on mains power;
+every checkpoint on the internal SSD. Desktop apps stay open, so by day the 1-minute load sits at about 3 to 5 and other
+work on the machine raises it further; the job runs at night (case (a)).
+
+**What differs from the CUDA machine, and why.**
+- **No page-cache drop before a step.** macOS has no unprivileged per-file eviction (`posix_fadvise` does not exist there;
+  `purge` needs root). Each step instead waits for the 1-minute load to fall under 4.0, the harness's own void-at-start
+  threshold (half of 8 cores), and each cell runs behind the harness's darwin instant idle gate, as every Mac peer run
+  since 2026-10-02 has. The void rule is unchanged.
+- **mlx-lm is a fourth engine** on every small-model cell, as the Cells table registers.
+- **Memory is host only:** the peak physical footprint summed over each engine's process tree; unified memory has no
+  separate device figure.
+- **goinfer's gpt-oss 20B arm will not run here.** Maintainer decision of 2026-09: gpt-oss 20B is off-limits to goinfer on
+  this Mac by any path, after a decode on it drove system swap to 22.6 GB of a 23.5 GB swap file. Its peers' cells are
+  reported, not graded, when the `moe` part runs.
+- **No mlx-lm arm on the 26B or gpt-oss 20B.** Their MLX 4-bit checkpoints are about 15 and 12 GB. The 26B's is over the
+  Metal working set this machine recommends to a process (12,713 MB, as llama.cpp's log reads it), and gpt-oss's is at
+  its edge; with the GGUFs, goinfer's bundle and system swap on the same disk there was not room for both. mlx-lm on
+  these two is recorded as not attempted, for that reason, not as a load failure.
+
+**1. Harness.** The registered harness at `50e68f1d8` (`repotool` sha256 `8cb76979…`) for every step, and PR #1747's at
+`c63057654` (sha256 `04f52026…`) for the 26B and gpt-oss first-token steps, whose replies stream no text for a one-token
+request (the CUDA machine's fourth amendment). Each built with go 1.27.2 from a clean detached worktree and run from it.
+
+**2. Pins.**
+- **goinfer:** the `v0.27.0` tag (`3e61316ee`) from a clean detached worktree; the Metal server built there with
+  `CGO_ENABLED=0 go build ./cmd/serve` in `backend/metal` (go 1.27.2), sha256 `2c240c52…`. aikit v2.2.1.
+- **Ollama v0.40.22:** the release's `ollama-darwin.tgz`, its published sha256 (`52d17a0e…`) checked, unpacked under
+  `~/goinfer-bench/peers/`; the binary's sha256 `b8323008…`. Its own model store, made of APFS clones: the `q05`, `q15`
+  and `p3m-local` tags from the 0.32.5 store, and the `m26q4km` and `g20` tags with the CUDA machine's manifests and
+  small blobs and clones of the two GGUFs below. Every digest equals the CUDA machine's; the old store is untouched.
+- **Ollama 0.32.5** (Homebrew, its default store) as `ollama_old`: the bridge arm only.
+- **llama.cpp v1.1.1** (commit `1579b025`), built here: Release, `GGML_METAL=ON` with the library embedded, AppleClang 21,
+  CMake 4.5.1, the `llama-server` target; sha256 `9c2c81eb…`; the options are in its `CMakeCache.txt`.
+- **mlx-lm 0.32.2** with mlx 0.32.5, in its own venv (Python 3.13.12), the older install untouched;
+  `mlx_lm.server` sha256 `7c9271ec…`. mlx-community checkpoints: Qwen2.5-Coder-0.5B-Instruct-4bit at `6b16732e` and
+  Phi-3-mini-4k-instruct-4bit at `5b3819ed` (both new), and the Qwen2.5-Coder-1.5B-Instruct-4bit already on the machine.
+- **Checkpoints,** all under `~/models` on the internal SSD (the script refuses an archive path): the 0.5B and 1.5B
+  `Q4_K_M` GGUFs and Phi-3 mini's `q4` GGUF, the same files to every engine except mlx-lm, goinfer at `int4` (Phi-3 mini
+  at `q4k`). For the held `moe` part: the 26B as goinfer's `int4` bundle (sha256 `b8ab035c…`) against the `Q4_K_M` GGUF
+  (`f55fc9ef…`), both the CUDA machine's files; gpt-oss 20B as ggml-org's `MXFP4` GGUF (`27cd6c43…`).
+- **Prompts for the held part:** the 26B's at 512 tokens is the CUDA machine's calibrated file (`4f07c0bf…`). gpt-oss had
+  no 512-token prompt; `G20:512` was calibrated the same way, by the harness's own tool with the v0.27.0 CUDA server on
+  the CUDA machine (goinfer does not load gpt-oss on this Mac), into a copy of the harness's prompt file: 514 tokens,
+  every other entry equal to the harness's own, the file's sha256 `bcba0f30…`.
+
+**3. Fit checks** (2026-12-14 11:49–11:50 and 12:16 PST, the server and the flags each load starts with):
+- 0.5B and 1.5B at context 4,096: `metal-resident (int4)`, 2 KV slots each (4 asked for); Phi-3 mini (`q4k`):
+  `metal-resident (q4k)`, 2 KV slots, 0.78 GiB left for a request's own prefill. The `dense` part checks the same three
+  again with `-require-backend` for the first-token cells.
+- The 26B at context 2,048 with `-moe-cache-experts -require-backend`: `metal-resident (int4)`, weights 13.56 GiB, 2 KV
+  slots (0.87 GiB), 0.69 GiB left for a request's own prefill. It loaded by day with the desktop apps open.
+
+**4. How the `dense` cells run** ([`run-mac.sh`](run-mac.sh), part `dense`, one night job under the exclusive timing
+lock; the harness's defaults: 3 runs a decode cell, 6 requests a first-token cell, the zero swap bar,
+`BENCH_SWAP_VOID_STOP=3`, and `BENCH_SWAP_KILL_MB=1024`): decode at 128 for 0.5B and Phi-3 mini; the same for 1.5B with
+`ollama_old` as a fifth arm (the bridge); decode at 3,900 for all three; first token at 512 and 3,900 for all three.
+Engines goinfer, Ollama, llama.cpp, mlx-lm. A fit refusal exits 75 before any cell, and the night queue retries the job.
+
+**5. Smoke checks** (untimed, not graded; 2026-12-14):
+- **The small models, 11:50–11:56 PST:** the 0.5B decode with goinfer (`metal-resident (int4)`), Ollama v0.40.22,
+  llama.cpp v1.1.1, mlx-lm 0.32.2 and Ollama 0.32.5, and the 0.5B first token at 512 with the four engines: every arm
+  loaded and answered, token gates `ok`, whole memory readings, no swap growth.
+- **The 26B and gpt-oss, 12:16–12:37 PST: no cell started, for two reasons.**
+  - **The 26B cannot pass the void rule's start check on this machine, at any hour.** A cell starts only when available
+    memory is at least the model's fit need: goinfer's `fit:` banner once one has been read, else the checkpoint's file
+    size, with no margin; both in MiB. For the 26B that is 16,017 MiB (the GGUF). goinfer's banner would give
+    14,776 MiB (13.56 GiB of weights and 0.87 GiB of KV), but the harness reads a banner only once goinfer's server has
+    started, which its first cell never does, so the need stays at the file size. The machine has 16,384 MiB in all and
+    showed 7,855 to 11,624 MiB available over the ten minutes. goinfer pages the 26B's experts, so its own fit check
+    passes; the start check counts the whole checkpoint. Changing the start check's need for this model is a guard
+    threshold, which is the maintainer's.
+  - **gpt-oss's need is 11,548 MiB (the GGUF),** inside what this machine showed available at its best moment
+    (11,624 MiB) and more than it showed for most of those ten minutes. Its smoke cells voided on load instead: another
+    job on the machine (a JavaScript test suite, not part of this run) held the 1-minute load at 25 to 73 throughout.
+
+**6. Estimated wall:** the `dense` part, from the smoke's arm times (about 25 to 70 s an arm-run with server start, 4 or 5
+arms a cell, 3 runs) and the CUDA machine's first-token step: about 120 minutes, under the 3-hour budget. Queued
+not before 22:00 PST; expected to finish about 00:00 PST if it starts at 22:00.
+
+### Amendment, 2026-12-14: the remaining cells (Apple M1 Pro, then x86 CPU) run `bench-peer-suite` at its defaults
+
+Decided by the maintainer on 2026-12-14, before any remaining cell: the Apple M1 Pro cells, then the Ryzen 9 5900XT CPU
+cells, run `go run ./cmd/repotool bench-peer-suite` (merged as `1faf53372`;
+`cmd/repotool/bench_peer_suite.go:runBenchPeerSuite`) and are graded with `bench-peer-grade`, at the suite's defaults. The
+reason: one server lifecycle a model and engine replaces a server start and model load for every cell, which shortens the
+remaining machines' runs and needs no hand-built run plan. The bands, the 5% spread cap, the token and decode-path gates, 3
+runs a decode cell, 6 requests a first-token cell and the quant-class refusal are unchanged. For the Apple M1 Pro this
+replaces the harness and run plan of the amendment above (its items 1 and 4, `run-mac.sh` with `bench-peer` and
+`bench-peer-prefill`); that amendment's pins, fit checks and its hold on the `moe` part stand.
+
+Each registered setting this replaces, and what replaces it:
+- **8 completions of 64 tokens a run** ("Inherited unchanged") → **4 completions** a run (`-ncomp 4`), still 64 tokens.
+- **Three voids in a row stop the step** (the cell validity rule, inherited, and `BENCH_SWAP_VOID_STOP=3` in the CUDA
+  amendments) → **continue on void** (`-continue-on-void`, default on): a voided session is recorded VOID with its reason
+  and the run goes on to the next model and engine.
+- **The load-average idle gate** (`BENCH_MAX_LOADAVG=1.0` and the settle under a 1-minute load of 0.8, the CUDA
+  amendment's item 4) → **the instant idle gate** (`-idle-gate instant`): a cell starts when at most 10% of all CPUs are
+  busy over a 3-second window and no other timed workload is using CPU, waiting up to 10 minutes. On macOS the harness
+  already defaulted to this gate.
+- **Voids on system-wide swap growth** (the inherited rule, kept by the maintainer on 2026-12-11; "the zero swap bar") →
+  **per-process swap on Linux** (`-swap-scope process`): a session voids when the server's own `VmSwap` rose above 0, and
+  system swap is recorded as context. On macOS the suite's default stays system-wide swap.
+- **Ollama `num_gpu` 99 on a GPU first-token cell** (the third amendment) → **0** (`-ollama-num-gpu 0`): no `num_gpu` is
+  sent on any GPU cell, so Ollama places the model itself. A CPU cell still sends `num_gpu` 0, as before.
+- **A server start for every cell** (the harness behind "servers restarted between engines" started one for each phase and
+  depth) → **one server lifecycle per (model, engine)**: a cold-start warm-up, the prompt-cache checks, the first-token
+  depths, then the decode depths, in that order (and on the first model, a sampled decode phase that is not a registered
+  cell), one engine after another. Engines are still restarted between each other, but they now alternate per model, not
+  per cell.
+
+**The CUDA rows and the new rows are not like-for-like.** The RTX 2070 SUPER rows under *Results* were read with the harness
+and settings the CUDA amendments name; the remaining rows are read with the suite's. A comparison across machines in this
+campaign is therefore across two protocols as well as two machines, and is not published as like-for-like. Re-running the
+CUDA cells under the suite would remove that difference; it is not planned (the maintainer's call).
+
+### Amendment, 2026-12-14 13:00 PST: the Mac's 26B and gpt-oss 20B cells are dropped
+
+Maintainer decision, 2026-12-14: the 26B and gpt-oss 20B cells on the Apple M1 Pro are not run, and the void rule's start
+check is not changed for them. That check cannot pass for the 26B on a 16 GB machine (the Mac amendment's item 5), and
+gpt-oss 20B on this Mac would have had no goinfer arm to grade against. Both rows are published for this machine as not
+run, with this reason. The Mac's section is the three small models alone, run as the amendment above says; nothing else
+changes.
+
 ## Results
 
-None yet.
+### RTX 2070 SUPER (8 GB), CUDA, 2026-12-13 (driver 620.70.06, Ryzen 9 5900XT, memory at 2,133 MT/s, boost on)
+
+Run from 12:20 to 13:26 PST under the exclusive timing lock, with the photo server's two containers paused for each part
+and resumed after it. goinfer v0.27.0 (`3e61316ee`), Ollama v0.40.22, llama.cpp v1.1.1 (`1579b025`), Ollama 0.32.5 on the
+bridge arm; pins and hashes as in the amendment above, every checkpoint read from local NVMe. Each decode and first-token cell
+started with the 1-minute load under 1.0 (the harness's gate) and over 56 GB available; the long conversation's passes
+started at 0.66 to 2.15 (its registered cap is 8.0) with over 58 GB available. Raw records, grader output and the run logs are in
+[`results-cuda-2026-12-13/`](results-cuda-2026-12-13/); the servers' own logs are in its `serve-logs.tar.gz`. The outcome
+column is the grader's (`repotool bench-peer-grade`), by the registered bands. Memory is each server's own: host is the
+`VmHWM` summed over its process tree, device the peak of its `nvidia-smi` per-process figure; LOWER and HIGHER are
+goinfer's against the peer.
+
+**What stopped, and what was not run:**
+
+- **An attempt before the counted run is not counted.** The dense part first started at 11:49 PST. Another job on the
+  machine (a photo import, not part of this run) raised the load to about 17 a few minutes in, and the run was stopped by
+  hand at 11:59 PST with six decode cells recorded. They are kept in `dense-attempt1/` and are not graded.
+- **phi3-mini's first token: the 512-token llama.cpp arm is VOID** (three swap voids in a row, +38.8, +4.5 and +0.65 MB),
+  which stops the step, so **phi3-mini's 3,900-token first-token cells were not run.**
+- **The 26B decode against llama.cpp is VOID** (three swap voids in a row, +446, +32 and +12 MB). The goinfer and Ollama
+  arms of that cell are valid and graded.
+- **The 26B first token against llama.cpp is VOID** (three swap voids in a row, +2.0, +30.4 and +2.6 MB). **Against Ollama
+  it is VOID** as well: the first run sent `num_gpu` 99 and Ollama could not load the model (third amendment). The re-run
+  let Ollama place it and Ollama answered every request, but it ran the 26B through its bundled llama-server runner, whose
+  replies carry none of the timing fields the harness reads, so every request failed the token gate. goinfer's arm of each
+  run is valid: a median of 4,656 ms (first run) and 4,634 ms (re-run) to the first token of a 514-token prompt. For context
+  only, not graded and not the same instrument: the peers' own server logs give 1,181–1,226 ms (Ollama) and
+  1,292–1,355 ms (llama.cpp) of prompt evaluation for the same prompt.
+- **Where the swap went.** Every swap void today was on a llama.cpp load except one goinfer pass of the long conversation
+  (+160.7 MB). The system swap-out counter did not move across any valid decode cell; it moved in the voided cells and
+  during the untimed fit checks that load the 26B and the 35B (7,418 to 7,588 MB). Swap here
+  is zram first (8 GB, priority 100) with zswap on and swappiness 10; no cgroup limit applies; the largest swapped process
+  was the paused photo server (926 MB). That says what was pushed out, not why the kernel pushed it with over 50 GB free.
+  The zero-growth bar is the registered one and is unchanged.
+
+**Decode, tokens a second** (three runs an arm; pairs are goinfer ÷ peer, run by run):
+
+| model | depth | peer | goinfer tok/s | peer tok/s | pairs | outcome | host MiB goinfer / peer | device MiB goinfer / peer |
+|---|---|---|---|---|---|---|---|---|
+| 1.5B | 128 | ollama | 265.5 | 232.3 | 1.145, 1.141, 1.143 | AHEAD | 1332.9 / 1539.1 (LOWER) | 1610 / 1242 (HIGHER) |
+| 1.5B | 128 | llamacpp | 265.5 | 228.7 | 1.161, 1.161, 1.159 | AHEAD | 1332.9 / 1493.8 (LOWER) | 1610 / 1242 (HIGHER) |
+| 1.5B | 128 | ollama_old | 265.5 | 214.6 | 1.237, 1.237, 1.238 | REPORTED | 1332.9 / 1544.7 (LOWER) | 1610 / 1236 (HIGHER) |
+| 0.5B | 3900 | ollama | 425.7 | 365.2 | 1.167, 1.165, 1.165 | AHEAD | 697.4 / 942.3 (LOWER) | 670 / 584 (HIGHER) |
+| 0.5B | 3900 | llamacpp | 425.7 | 354.8 | 1.199, 1.201, 1.199 | AHEAD | 697.4 / 896.5 (LOWER) | 670 / 584 (HIGHER) |
+| 1.5B | 3900 | ollama | 225.6 | 215.2 | 1.047, 1.048, 1.050 | AHEAD | 1441.2 / 1540.3 (LOWER) | 1812 / 1246 (HIGHER) |
+| 1.5B | 3900 | llamacpp | 225.6 | 212.5 | 1.063, 1.061, 1.061 | AHEAD | 1441.2 / 1494.1 (LEVEL) | 1812 / 1246 (HIGHER) |
+| 7B | 3900 | ollama | 73.0 | 75.0 | 0.974, 0.974, 0.975 | LEVEL | 4677.4 / 4938.1 (LOWER) | 5620 / 4670 (HIGHER) |
+| 7B | 3900 | llamacpp | 73.0 | 74.4 | 0.982, 0.981, 0.982 | LEVEL | 4677.4 / 4895.8 (LEVEL) | 5620 / 4670 (HIGHER) |
+| phi3-mini | 3900 | ollama | 73.9 | 72.4 | 1.022, 1.020, 1.020 | LEVEL | 4066.8 / 2706.5 (HIGHER) | 5872 / 3968 (HIGHER) |
+| phi3-mini | 3900 | llamacpp | 73.9 | 69.9 | 1.057, 1.057, 1.058 | AHEAD | 4066.8 / 2659.4 (HIGHER) | 5872 / 3968 (HIGHER) |
+| 0.5B | 128 | ollama | 540.9 | 385.4 | 1.398, 1.407, 1.406 | AHEAD | 668.5 / 942 (LOWER) | 670 / 582 (HIGHER) |
+| 0.5B | 128 | llamacpp | 540.9 | 375.6 | 1.440, 1.439, 1.441 | AHEAD | 668.5 / 897.3 (LOWER) | 670 / 582 (HIGHER) |
+| 7B | 128 | ollama | 82.5 | 78.8 | 1.047, 1.047, 1.048 | AHEAD | 4399.1 / 4939 (LOWER) | 5170 / 4664 (HIGHER) |
+| 7B | 128 | llamacpp | 82.5 | 78.3 | 1.054, 1.054, 1.054 | AHEAD | 4399.1 / 4895.8 (LOWER) | 5170 / 4664 (HIGHER) |
+| phi3-mini | 128 | ollama | 133.9 | 130.7 | 1.023, 1.024, 1.025 | LEVEL | 2547.6 / 2705.1 (LOWER) | 5580 / 3964 (HIGHER) |
+| phi3-mini | 128 | llamacpp | 133.9 | 130.5 | 1.025, 1.025, 1.026 | LEVEL | 2547.6 / 2660.7 (LEVEL) | 5580 / 3964 (HIGHER) |
+
+The bridge arm (1.5B at 128 tokens, Ollama 0.32.5) is reported, not graded: 214.6 tok/s against 232.3 for v0.40.22 in
+the same session, so Ollama's own release moved this cell by about 8%. The 2026-11-20 rows were read on another CPU,
+another driver and another memory speed, so no move from them is attributed here.
+
+**The 26B decode, at 128 tokens, context 2,048:**
+
+| model | depth | peer | goinfer tok/s | peer tok/s | pairs | outcome | host MiB goinfer / peer | device MiB goinfer / peer |
+|---|---|---|---|---|---|---|---|---|
+| Gemma 4 26B-A4B | 128 | ollama | 45.9 | 29.2 | 1.570, 1.566, 1.577 | AHEAD | 26667 / 16888 (HIGHER) | 6576 / 5828 (HIGHER) |
+| Gemma 4 26B-A4B | 128 | llamacpp | | | | VOID (three swap voids) | | |
+
+**First token, milliseconds** (six requests an arm; the outcome reads the six pairs):
+
+| model | prompt tokens | peer | goinfer ms (median) | peer ms (median) | median pair | outcome | host MiB goinfer / peer | device MiB goinfer / peer |
+|---|---|---|---|---|---|---|---|---|
+| 0.5B | 512 | ollama | 35.8 | 31.9 | 0.886 | AMBIGUOUS-LOW | 669.5 / 940.6 (LOWER) | 670 / 592 (HIGHER) |
+| 0.5B | 512 | llamacpp | 35.8 | 34.9 | 0.975 | AMBIGUOUS-LOW | 669.5 / 897.3 (LOWER) | 670 / 592 (HIGHER) |
+| 0.5B | 3900 | ollama | 289.9 | 240.1 | 0.829 | BEHIND | 1150.5 / 1212.3 (LEVEL) | 784 / 586 (HIGHER) |
+| 0.5B | 3900 | llamacpp | 289.9 | 237.2 | 0.819 | BEHIND | 1150.5 / 1159.7 (LEVEL) | 784 / 586 (HIGHER) |
+| 1.5B | 512 | ollama | 89.8 | 68.7 | 0.769 | AMBIGUOUS-LOW | 1334.3 / 1540.7 (LOWER) | 1672 / 1254 (HIGHER) |
+| 1.5B | 512 | llamacpp | 89.8 | 73.0 | 0.815 | BEHIND | 1334.3 / 1493.2 (LOWER) | 1672 / 1254 (HIGHER) |
+| 1.5B | 3900 | ollama | 652.4 | 564.8 | 0.866 | BEHIND | 2474.3 / 1848.9 (HIGHER) | 1820 / 1246 (HIGHER) |
+| 1.5B | 3900 | llamacpp | 652.4 | 550.1 | 0.843 | BEHIND | 2474.3 / 1796.5 (HIGHER) | 1820 / 1246 (HIGHER) |
+| 7B | 512 | ollama | 407.1 | 247.0 | 0.607 | AMBIGUOUS-LOW | 4426.9 / 4937.5 (LOWER) | 5294 / 4678 (HIGHER) |
+| 7B | 512 | llamacpp | 407.1 | 266.5 | 0.653 | BEHIND | 4426.9 / 4895.9 (LOWER) | 5294 / 4678 (HIGHER) |
+| 7B | 3900 | ollama | 2939.9 | 2020.2 | 0.687 | BEHIND | 6865.3 / 4940.3 (HIGHER) | 5620 / 4670 (HIGHER) |
+| 7B | 3900 | llamacpp | 2939.9 | 1982.2 | 0.675 | BEHIND | 6865.3 / 4895.6 (HIGHER) | 5620 / 4670 (HIGHER) |
+| phi3-mini | 512 | ollama | 1250.5 | 195.7 | 0.156 | BEHIND | 2548.6 / 2709.2 (LOWER) | 5668 / 3974 (HIGHER) |
+| phi3-mini | 512 | llamacpp | | | | VOID (llamacpp: no arm recorded) | | |
+| phi3-mini | 3900 | both | | | | not run (the step stopped) | | |
+| Gemma 4 26B-A4B | 512 | ollama | 4634 | | | VOID (no timings from Ollama's runner) | | |
+| Gemma 4 26B-A4B | 512 | llamacpp | 4656 | | | VOID (three swap voids) | | |
+
+phi3-mini's first token at 512 tokens is the largest gap read here: 1,251 ms against Ollama's 196. Its prefill ran the
+batched CUDA path (the serve log's `prefill path: batched`), so it is that path's speed on this `q4k` checkpoint, not a
+fallback.
+
+**The long conversation, Qwen3.6-35B-A3B** (goinfer A1 B1 B2 A2; seconds a request; r is llama.cpp ÷ goinfer, so above 1 is
+goinfer faster; graded by `grade_lc.py`):
+
+| request | goinfer s (A1, A2) | llama.cpp s (B1, B2) | pairs | outcome |
+|---|---|---|---|---|
+| r1, cold 16,375-token prompt, 1 token | 49.18, 49.13 | 53.53, 53.55 | 1.088, 1.090 | AHEAD |
+| r2, 8,178 tokens added, 1 token | 33.35, 33.35 | 27.80, 27.80 | 0.833, 0.833 | BEHIND |
+| r3, 2,070 tokens added, 1 token | 9.90, 9.90 | 7.20, 7.20 | 0.727, 0.727 | BEHIND |
+| r4, the same prompt again, 64 tokens | 2.775, 2.775 | 1.891, 1.873 | 0.681, 0.675 | BEHIND |
+
+- Peak memory: goinfer 36,529 / 36,549 MiB host and 6,666 MiB device; llama.cpp 21,176 MiB host and 5,858 MiB device. Neither
+  server's own `VmSwap` rose above 0.
+- Valid passes: B1 voided once (+13.6 MB) and A2 once (+160.7 MB); each re-run in place was valid.
+- goinfer's expert cache held 48 slots a layer in every pass (free VRAM at load), and all four of goinfer's replies equal
+  the reference texts in both passes and in the voided attempt. The smoke pass's differing r4, at 52 slots, did not recur.
+- llama.cpp counts each prompt one token shorter, returns an empty text for r1's one token and stops r4 at 60 tokens, as
+  in the smoke checks. r4 is graded on seconds a request as registered, so llama.cpp's figure covers 60 tokens against
+  goinfer's 64.
+
+Under the decision rule, the BEHIND first-token rows and the three BEHIND long-conversation requests become ranked rows in
+the speed work's ledger. Publishing to `docs/benchmarks.md` and the website waits for the other machines' sections.
+
+**Still owed:** the x86 CPU cells (boost off, the maintainer's step) and the Apple M1 Pro cells.
+
+### RTX 2070 SUPER, CUDA: the retry of the four VOID cells, 2026-12-13 17:29–17:43 PST
+
+Run as the fourth amendment registered it (`run-cuda-retry.sh retry`, under the exclusive timing lock), with the machine,
+pins and conditions of the section above. The 26B first-token step ran the harness built from PR #1747 at `c63057654`
+(merged as `abfa76b14`). The other two steps ran the registered harness at `50e68f1d8`. Raw records, the grader's output,
+the run log, the fit logs and the servers' logs are in [`results-cuda-2026-12-13/retry/`](results-cuda-2026-12-13/retry/).
+The peers' raw one-token streams behind the fix are in its `hidden-first-token-streams.txt`.
+
+**The photo server:** `podman stop immich_server immich_machine_learning` at 17:29:07 PST, before the fit checks (no
+`immich-go` import was running), and `podman start immich_server immich_machine_learning` at 17:43:41 PST, as the script
+exited. Both containers were up again a second later.
+
+**Each cell started** with the 1-minute load at 0.64 to 0.93 and between 60,550 and 60,634 MiB available. System swap was
+1,335 MiB when the first step started and 1,615 MiB when the run ended. Every swap void was on a llama.cpp load of the 26B
+GGUF for the first-token cell. The photo server was stopped for the whole run.
+
+| cell | peer | goinfer | peer | pairs | outcome | host MiB goinfer / peer | device MiB goinfer / peer |
+|---|---|---|---|---|---|---|---|
+| phi3-mini first token, 512 tokens (ms, median) | llamacpp | 1,246.8 | 196.6 | 0.157 to 0.158 (six) | BEHIND | 2549 / 2662.5 (LEVEL) | 5668 / 3976 (HIGHER) |
+| Gemma 4 26B-A4B decode, 128 tokens (tok/s) | llamacpp | 45.9 | 28.9 | 1.586, 1.577, 1.585 | AHEAD | 26639.1 / 16866.6 (HIGHER) | 6578 / 5930 (HIGHER) |
+| Gemma 4 26B-A4B first token, 514-token prompt (ms, median) | ollama | 4,629.6 | 1,217.4 | 0.263 to 0.265 (six) | BEHIND | 26655.3 / 19184.4 (HIGHER) | 6672 / 5850 (HIGHER) |
+| Gemma 4 26B-A4B first token, 514-token prompt | llamacpp | | | | VOID (three swap voids, +146.9, +87.4 and +47.0 MB) | | |
+
+- **Each valid cell was valid on its first attempt,** with both token gates `ok` and each server's own `VmSwap` at 0.
+- **The 26B first token against llama.cpp is VOID for the second time.** The rule stopped the step after three swap voids
+  in a row. It is not retried again without the maintainer. Its goinfer and Ollama arms ran first in the same session, as
+  the harness orders them, and that pair is graded above.
+- **Ollama's first token on the 26B was read from its count of generated tokens on all six requests**
+  (`first_token_by_count` 6). Its stream carries no text for the one token asked for, as the fourth amendment says.
+  goinfer's six requests all streamed text (`first_token_by_count` 0).
+- **The pinned-harness cells are unchanged in instrument.** The phi3-mini and 26B decode cells ran `50e68f1d8`. The fix is
+  in the first-token mode only, and it changes nothing for a request whose first token streams text.
+- goinfer's 26B expert cache held 37 slots a layer in both 26B cells, which is what its served cells held in the first
+  run (`moe/serve-logs` there). goinfer's 26B first token, 4,629.6 ms, matches the first run's 4,656 and 4,634 ms.
+  phi3-mini's, 1,246.8 ms, matches its 1,250.5. Ollama's 1,217.4 ms falls inside the 1,181–1,226 ms that its server log
+  gave in the first run for prompt evaluation alone.
+- Ollama's host peak rose request by request, from 18,100.6 to 19,184.4 MiB over the six. The figure in the table is the
+  peak, as registered.
+- **Not run:** phi3-mini's first token at 3,900 tokens. The first run's stop left it unrun. It is not among the four cells
+  and is still owed.
+
+Under the decision rule, the two new BEHIND first-token rows (phi3-mini against llama.cpp, the 26B against Ollama) become
+ranked rows in the speed work's ledger.

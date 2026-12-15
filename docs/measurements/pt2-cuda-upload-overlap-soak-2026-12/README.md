@@ -391,6 +391,11 @@ Totals for waited cells: 8 differing in 1,491 (4 in 1,011 on the unpatched binar
 
 ## The v0.26.0 control (registered before its first cell; not queued when this was written)
 
+**Not run (2026-12-12 19:32 PST, the maintainer's decision).** Its two jobs were queued for the night of 2026-12-12
+and removed from the queue before they started. On a box that still gives a wrong prefill at about the earlier rate
+(see "Memory-speed test result"), a v0.26.0 result cannot tell v0.26.0 from v0.27.0. The registration below stands
+and the preparation is kept (`v026-prep/`, the loop's source, `run-soak.sh F`) for when the box is trusted again.
+
 - **Question.** Does v0.26.0 give a cold 2,048-token prefill whose logits differ, in the same regime? That says whether
   the defect is a regression between the two tags or older.
 - **Instrument.** `run-soak.sh F`. v0.26.0's `TestPrefillDecomp` has no loop and no hash, so the cell is one new test
@@ -607,3 +612,193 @@ question of repeats in one process is not answered. The count joins the rate bel
   cell:** turning the profile off is not enough; the sticks or the board are next (two sticks at a time).
   **The record of the run states the memory speed the box booted with, as the maintainer reports it,** because nothing
   readable without root shows it.
+
+## Amendment to the memory-speed test, 2026-12-12 18:05 PST, before any cell
+
+The test above was registered for "the profile off (2,133 MT/s) and nothing else changed". That is not the condition
+on the box, so the test is amended before its first cell.
+
+- **The condition, as the maintainer reports it** (nothing readable without root shows it): the box was rebooted twice
+  (boots at 14:18 and 16:18 PST). The memory profile is still on and the memory still runs at 3,600 MT/s on all four
+  sticks. What changed is the Infinity Fabric clock: it was on Auto and is now set by hand to 1,800 MHz, 1:1 with the
+  memory. A memory check he ran after the change found no errors. Not known here, and not claimed: what Auto had
+  chosen, which memory check ran and for how long, and whether any voltage or timing changed.
+- **The test is otherwise unchanged:** `run-soak.sh J`, the third control's loop and binary, 960 cells in 8 processes
+  of 120, stopping after the first process with a differing cell; the same model file and 1,024-row regime, at most
+  400 MiB of the card in use at the start (the run refuses to start otherwise), exclusive timing lock. It is held
+  against the same rate: 8 events in 2,556 waited cells at 3,600 MT/s with the fabric clock on Auto, about 1 in 320.
+- **Outcomes under this condition.**
+  - **960 clean cells:** a 5% chance if the rate were unchanged. It would support the fabric clock setting as what
+    removed the flips. It would not prove it: the memory speed in use when the bits flipped is unchanged, only one
+    setting differs, the reboots also gave the box fresh physical pages, and the events came in about one process in
+    five, so 8 clean processes happen about one time in six by that count alone. A second clean count on another day,
+    and tonight's 1,000 v0.26.0 cells under the same setting, are what would add to it.
+  - **A differing cell:** the fabric clock setting did not remove the fault. The memory speed and the sticks
+    themselves are then next (the profile off, then two sticks at a time), which are the maintainer's to change.
+- **A clean memory check does not stand in for this loop.** The fault showed about once in 5 TiB of copies made by the
+  card from page-locked memory, and 2,000 back-to-back re-reads of the same bytes straight after an event were clean;
+  a tester that passes says little about that access pattern.
+
+## Second amendment, 2026-12-12 18:22 PST, before any counted cell: the slot count is pinned
+
+The loop was started at 18:18 PST with 353 MiB of the card in use (the desktop's on-screen keyboard, 84 MiB on this
+boot, had been quit at the maintainer's word; on 2026-12-11 and 12 the card read 382 MiB). With that much more free,
+the loader took 58 slots and planned 512-row passes, which is not the registered regime. The run was stopped by hand
+before its first graded cell; nothing is counted from it.
+
+`run-soak.sh J` now passes the test's own `-decomp.slots 56`, and its banner check requires 1,024-row passes and 56
+slots. A three-cell check with that flag (`control-2026-12-12/regime-check-slots56.log`) planned
+`passRows=1024 cacheSlots=56`, gave the reference logits `19a448a385cf36a5`, and ran 6.15 s a cell. Nothing else in
+the amended test changes. The pin makes the slot count a request and not a cap found at load; the cells then run the
+same passes over the same 56 slots as every control above.
+
+## Memory-speed test result, 2026-12-12: a wrong prefill under the hand-set fabric clock
+
+Run 18:20 to 19:13 PST under the exclusive timing lock; every process printed `passRows=1024 cacheSlots=56 off="dma"`;
+353 MiB of the card in use at each start; load 1.8 to 3.4; 60 GB available; logs `control-2026-12-12/control-j.log`
+and `control-j-block4.log`.
+
+| process | result |
+|---|---|
+| 1, 2, 3 | 120 of 120 cells identical each |
+| 4 | **stopped before its first graded cell: its two reference prefills differ** (`e9421d8b1b4875b8`, then the reference `19a448a385cf36a5`) |
+| 5 | 120 of 120 cells identical |
+| 6 | stopped by hand seconds after its start, no cell |
+
+**Reading: the differing-cell outcome.** A cold 2,048-token prefill gave wrong logits with the memory at 3,600 MT/s and
+the fabric clock set by hand to 1,800 MHz. Setting the fabric clock did not remove the fault.
+
+- The wrong prefill was the first prefill of its process, one of the two reference runs each process makes before
+  its graded cells. The second run of that process gave the reference logits every other process gave, so the first
+  was the wrong one. Counting reference runs with cells, this run made 490 waited prefills and 1 was wrong; at the
+  earlier rate (about 1 in 320) 1.5 were expected. The count does not show a rate change in either direction.
+- This binary carries no slot check, so the byte and its page offset are not known for this event. Whether it is the
+  same bit as the fifth control's two events (bit 4 at page offset 3,672) is not shown.
+- The run script did not class a differing reference pair as a differing cell: it logged the process as broken and
+  started the next. The loop was stopped by hand at 19:13 PST, when that was read, under the registered rule (stop
+  after the first process with a wrong prefill). Process 5's 120 clean cells ran in between and are reported, not
+  discarded.
+- A memory check that found no errors and this result do not conflict: see the amendment above.
+
+Next, and not this session's to change: the memory profile off (2,133 MT/s), which is the test first registered
+above, then two sticks at a time. The two v0.26.0 jobs queued for this night were removed at the maintainer's
+decision (see "The v0.26.0 control").
+
+## The memory-speed test at 2,133 MT/s, 2026-12-12 19:47 PST, before any cell
+
+- **The condition is now the test's first registration** ("The memory-speed test", above): the memory profile off.
+  The maintainer turned it off at about 19:38 to 19:40 PST; the firmware's save dialog, as he showed it, read
+  "A-XMP: [Profile 1]->[Disabled]", "DRAM Frequency: [DDR4-3600]->[Auto]", "FCLK Frequency: [1800MHz]->[Auto]", and
+  nothing else. Read here at 19:43 PST from udev: all four sticks (F4-3600C19-16GVRB) report
+  `MEMORY_DEVICE_n_CONFIGURED_SPEED_MTS=2133`. The fabric clock is on Auto, as the dialog says; its value is not
+  readable here without root. The box booted at 19:39:58 PST.
+- **The amendment for 3,600 MT/s with the fabric clock at 1,800 MHz** was run and is closed by its result
+  ("Memory-speed test result", above).
+- **The rate it is held against**, with that run added: 9 events in 3,036 graded waited cells (the 2,556 above, the
+  480 graded cells of the last run, and its one wrong reference prefill counted as an event), about 1 in 337. The
+  earlier counts did not count reference prefills, so a reference prefill counted now makes the rate slightly high,
+  not low. 960 cells and the 16 reference prefills of 8 processes clean: about a 6% chance at that rate.
+- **The stop rule, fixed before any cell.** In the last run the script logged a process whose two reference prefills
+  differed as a broken process and started the next one. `run-soak.sh` now counts a process whose two reference runs
+  differ, or whose reference is not `19a448a385cf36a5`, as a process with a wrong prefill: it reports it, starts no
+  new process, and exits 1. Proved before the first cell (`control-2026-12-12/plant-wrongref.log`): the detector on
+  the last run's own logs names process 4 and passes process 5, and a planted red (an expected hash no process gives)
+  stopped the loop after its first process, with exit 1.
+- **Outcomes, as first registered.** **960 clean cells** support the memory speed as the cause; they are not proof,
+  and stepping back up (2,933, then 3,200) is what would show where it breaks. **A wrong prefill** (a differing cell
+  or a wrong reference): the profile off is not enough, and the sticks or the board are next (two sticks at a time).
+  Either way it is one run, on a box under suspicion.
+
+## Memory-speed test result at 2,133 MT/s, 2026-12-12: 960 of 960 cells identical
+
+Run 19:47 to 21:31 PST under the exclusive timing lock, the memory profile off (udev: 2133 configured on all four
+sticks), the fabric clock on Auto. Every process printed `passRows=1024 cacheSlots=56 off="dma"` and gave the reference
+logits `19a448a385cf36a5`; 353 MiB of the card in use at each start; load 1.4 to 3.0; 60 GB available; no swap. Log
+`control-2026-12-12/control-j2133.log`.
+
+| processes | graded cells | differing cells | wrong reference prefills |
+|---|---|---|---|
+| 8 | 960 | 0 | 0 of 16 |
+
+**Reading: the clean outcome.** 976 waited prefills with none wrong, where the rate at 3,600 MT/s (9 in 3,036, about
+1 in 337) gives a clean run of this length about 6% of the time. It supports the memory speed as the cause of the
+wrong prefills. It does not prove it:
+
+- It is one run, on a box under suspicion, after a reboot that also gave the process fresh physical pages.
+- Under the per-process reading (events came in about one process in five), 8 clean processes happen about one time
+  in six.
+- Two settings changed together: the memory speed, and the fabric clock, which went from 1,800 MHz set by hand back to
+  Auto (its value at 2,133 MT/s is not readable here).
+
+Cells ran 6.17 to 6.23 s, against 6.13 to 6.16 s at 3,600 MT/s: about 1% slower, from host-side work in the cell.
+
+Next, and the maintainer's to choose: a second clean count at 2,133 MT/s on another boot firms this up; stepping the
+memory back up (2,933, then 3,200) with the same loop would show where it breaks. Until one of those, a CUDA result on
+this box at 3,600 MT/s that hinges on bit identity is open to the same fault.
+
+## Two repeats at 2,133 MT/s, 2026-12-12 21:36 PST, before their first cell
+
+- **What and why:** two more runs of the registered memory-speed loop (`run-soak.sh J`, unchanged: 960 cells each,
+  stop at the first wrong prefill, a differing cell or a wrong reference), at the maintainer's word, back to back
+  under one exclusive hold of the timing lock. The second does not start after a wrong prefill in the first.
+- **Settings:** as the first clean run: the profile off, 2,133 MT/s (udev, read again at 21:34 PST), the fabric clock
+  on Auto, and **the same boot** (19:39:58 PST).
+- **What they cannot answer:** three clean loops on one boot share one placement of the process's pages in physical
+  memory only in part (each process gets its own pages, but from the same boot's free lists). They do not answer
+  whether the first clean run owed something to where the pages landed after the reboot. A run on another boot stays
+  the open recommendation for that.
+- **Outcomes, with the combined count.** At the 3,600 MT/s rate (9 in 3,036, about 1 in 337), 2,880 cells and 48
+  reference prefills all clean happen about 0.02% of the time (1 in 6,000; one of the two repeats clean, with the first
+  run, 1,952 prefills, about 0.3%). **All three clean:** strong evidence that the memory speed is the cause on this
+  boot; the step back up (2,933, then 3,200) is what would show where it breaks. **A wrong prefill in either
+  repeat:** 2,133 MT/s is not enough; the sticks or the board are next (two sticks at a time), and the first clean run
+  was luck at about the 1-in-18 level it was quoted at.
+
+## Two repeats at 2,133 MT/s, result, 2026-12-13: both clean
+
+Run back to back under one exclusive hold of the timing lock, on the boot of 2026-12-12 19:39:58 PST, the profile
+off (udev: 2133 configured on all four sticks), the fabric clock on Auto. Every process printed
+`passRows=1024 cacheSlots=56 off="dma"` and gave the reference logits `19a448a385cf36a5`; 353 MiB of the card in use at
+each start. Log `control-2026-12-12/control-repeat2.log`.
+
+| run (PST) | processes | graded cells | differing cells | wrong reference prefills | cell time |
+|---|---|---|---|---|---|
+| first, 19:47 to 21:31 | 8 | 960 | 0 | 0 of 16 | 6.17 to 6.23 s |
+| repeat 1, 21:35 to 23:19 | 8 | 960 | 0 | 0 of 16 | 6.17 to 6.22 s |
+| repeat 2, 23:19 to 01:03 | 8 | 960 | 0 | 0 of 16 | 6.17 to 6.22 s |
+| **at 2,133 MT/s** | **24** | **2,880** | **0** | **0 of 48** | |
+
+**Reading: all three clean.** 2,928 waited prefills with none wrong, where the 3,600 MT/s rate (9 in 3,036, about 1 in
+337) gives a clean count this long about 0.02% of the time (1 in 6,000); under the per-process reading (an event in
+about one process in five), 24 clean processes about 0.5% of the time. On this boot, the wrong prefills stopped when
+the memory speed came down from 3,600 to 2,133 MT/s. That is strong evidence that the memory speed is the cause.
+
+What it does not show:
+
+- **Whether another boot holds.** All three runs share the boot of 19:39:58, so they do not rule out that the clean
+  count owes something to how that boot's free memory was laid out. A run on another boot is still the open check.
+- **Which setting.** The profile change took the memory speed and the fabric clock together (1,800 MHz set by hand to
+  Auto); the run at 3,600 MT/s with the fabric clock at 1,800 MHz set by hand gave a wrong prefill, so the fabric clock
+  alone at 3,600 did not fix it.
+- **Where it breaks.** Nothing between 2,133 and 3,600 MT/s was run; 2,933 and 3,200 are the steps that would show it.
+- **Which part.** Memory speed is a property of the sticks, the CPU's memory controller and the board together; this
+  does not separate them.
+
+## The maintainer's decision, 2026-12-13 04:44 PST: the box stays at 2,133 MT/s
+
+Asked how to run the box after the three clean runs (keep 2,133 MT/s and test another boot then 2,933 MT/s; step up
+now; or stay at 2,133 MT/s and stop testing), the maintainer chose the last. The memory profile stays off, the memory at
+2,133 MT/s with the fabric clock on Auto, and no further memory-speed loop is planned. The open points listed in the
+result above (another boot, the speed where it breaks, which part) stay open and are not being pursued.
+
+What follows from it:
+
+- **Timings on this box from before 2026-12-12 19:40 PST were taken at 3,600 MT/s.** A timing comparison across that
+  boundary is not like for like, the same as a driver change: a peer or goinfer timing row needs re-measuring at
+  2,133 MT/s before it is compared with a new one. Prefill cells in this record ran about 1% slower; CPU-bound work
+  will lose more.
+- **Bit-identity results at 3,600 MT/s are open to this fault.** A wrong cell measured on this box between the CPU
+  change (2026-11-30) and the profile change is not by itself evidence of a goinfer defect.
+- **PT2's own question** (does the v0.27.0 upload overlap give wrong prefills?) is answered by the third control and its
+  successors: the wrong prefills came with the overlap off and were traced to the host side. The v0.26.0 control stays
+  not run.

@@ -82,7 +82,7 @@ func GIWAdapterLoRA(adapterDir, modelPath string) (string, error) {
 	return sidecar.AdapterLoRA(adapterDir, modelPath)
 }
 
-func EnsureCachedGIW(ctx context.Context, ggufPath, quant, backend string, embedInt4 bool) (string, error) {
+func ensureCachedGIW(ctx context.Context, ggufPath, quant, backend string, embedInt4 bool) (string, error) {
 	return sidecar.EnsureCached(sidecarOps(), ctx, ggufPath, quant, backend, embedInt4)
 }
 
@@ -118,9 +118,9 @@ func residentDirBody(ctx context.Context, w io.Writer, dir, lora, quant string, 
 
 // sidecarRoute is what Load opens for src: src itself, or the sidecar .giw the apps open for it (internal/modelload
 // routes by the same rules). A .gguf whose sidecar cannot be built is the load's error, naming Options.DirectLoad as the
-// apps' refusal names -direct-load; a safetensors directory falls back to the direct load with a note. A q4k .gguf under
-// StreamWeights loads directly: its paging is not built for kind 8, and so does a NativeExperts load, whose experts alias
-// the .gguf.
+// apps' refusal names -direct-load; a safetensors directory whose build fails falls back to the direct load with a note, and
+// one its checks refuse before the build is refused. A q4k .gguf under StreamWeights loads directly: its paging is not
+// built for kind 8, and so does a NativeExperts load, whose experts alias the .gguf.
 func sidecarRoute(src string, opts Options) (string, error) {
 	if opts.DirectLoad || opts.NativeExperts || opts.noSelfTest || opts.planResidency || testing.Testing() && !sidecarInTests {
 		return src, nil
@@ -134,11 +134,11 @@ func sidecarRoute(src string, opts Options) (string, error) {
 	}
 	gguf := strings.HasSuffix(src, ".gguf")
 	switch {
-	case gguf && opts.Quant == "q4k" && opts.StreamWeights:
+	case gguf && (opts.Quant == "q4k" && opts.StreamWeights || sidecar.GGUFNeedsDirectLoad(sidecarOps(), src)):
 		return src, nil
 	case gguf && (opts.StreamWeights || DefaultToSidecar(false)):
 		p, err := ensure()
-		if refused, ok := errors.AsType[*SidecarRefusal](err); ok {
+		if refused, ok := errors.AsType[*sidecar.Refusal](err); ok {
 			return "", refused.Err
 		}
 		if err != nil {
@@ -147,6 +147,9 @@ func sidecarRoute(src string, opts Options) (string, error) {
 		return p, nil
 	case DirSidecarApplies(src, opts) && DefaultToSidecar(false):
 		p, err := ensure()
+		if refused, ok := errors.AsType[*sidecar.Refusal](err); ok {
+			return "", refused.Err // the load's own refusal: the direct load would hold more
+		}
 		if err != nil {
 			logs.Warnf("decoder: loading %s directly: its sidecar .giw could not be built (%v)", src, err)
 			return src, nil

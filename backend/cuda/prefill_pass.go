@@ -551,6 +551,15 @@ func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPo
 				attnErr = r.launch(r.bAttnImg, imgCfg, imgArgs...)
 			}
 		}
+	} else if fsh, use := r.useAttnFused(hd, M); use && hd == 256 && !r.attnSKBound() {
+		// attn_fused_hd256 (useAttnFused256): the 64-row query tile on its own 32-key tile; no tile arms.
+		cfg := LaunchConfig{GridX: uint32(r.nH), GridY: uint32((M + attnFusedBM - 1) / attnFusedBM), GridZ: 1,
+			BlockX: attnFused256Threads, BlockY: 1, BlockZ: 1, SharedMemBytes: fsh}
+		attnErr = r.launch(r.bAttnFused256, cfg, r.kvScaled(l, attnArgs...)...)
+		r.fastAttnLaunches++
+		if attnErr == nil && r.attn256DiffForTest != nil {
+			attnErr = r.attn256DiffForTest(r, l, startPos, M, qBb, cctxB)
+		}
 	} else if fsh, use := r.useAttnFused(hd, M); use {
 		fcfg := LaunchConfig{GridX: uint32(r.nH),
 			GridY: uint32((M + attnFusedBM - 1) / attnFusedBM), GridZ: 1,
@@ -560,6 +569,10 @@ func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPo
 		// grouping starts at the block's first row, so a taller block is not bit-identical there.
 		// GOINFER_CUDA_ATTN_FUSED_TILE=64x64 forces 64x64.
 		tile := r.attnTile
+		if hd == 96 {
+			// attn_fused_bm only emits hd 64 and 128; hd 96 stays on the 64x64 tile (attn_fused_hd96).
+			tile = 0
+		}
 		if tile == 0 && hd == 128 && Ly.window <= 0 && r.bAttnBM128hd128 != (Pipeline{}) {
 			tile = 3
 		}
@@ -596,11 +609,11 @@ func (p *prefillPass) ordAttn(l int, Ly *cudaLayer, g *prefillLayerGeom, startPo
 		} else if hd == 64 {
 			attnErr = r.launch(r.bAttnFused64, fcfg, r.kvScaled(l, attnArgs...)...)
 			r.fastAttnLaunches++
-		} else if hd == 256 && r.bAttnSK256 != (Pipeline{}) && r.bAttnSKCombine != (Pipeline{}) {
+		} else if hd == 256 {
 			attnErr = p.attnSK256(l, fcfg, attnArgs, M, startPos+M)
 			r.fastAttnLaunches++
-		} else if hd == 256 {
-			attnErr = r.launch(r.bAttnFused256, fcfg, r.kvScaled(l, attnArgs...)...)
+		} else if hd == 96 {
+			attnErr = r.launch(r.bAttnFused96, fcfg, r.kvScaled(l, attnArgs...)...)
 			r.fastAttnLaunches++
 		} else {
 			attnErr = r.launch(r.bAttnFused128, fcfg, r.kvScaled(l, attnArgs...)...)
@@ -700,7 +713,7 @@ func (p *prefillPass) stepMoE(l int, Ly *cudaLayer) error {
 			return e
 		}
 	} else if g4moe && r.prefillGemma4ExpertMajorEligible(Ly) {
-		if e := r.prefillGemma4ExpertMajorRun(ctx, Ly, xB, M, hidden); e != nil {
+		if e := r.prefillGemma4ExpertMajorRun(p, Ly); e != nil {
 			return e
 		}
 	} else {
@@ -1148,18 +1161,21 @@ type prefillKernels struct {
 	zeroBias                         Buffer   // [hidden] zeros for bias-free layernorm_quant_batched
 	psScores, psSoftmax, psVsum      Pipeline // the exact batched-prefill attention past attn_batched's shared-memory bound (prefill_splitkv.cu)
 	psLaunches                       int      // launch groups of it, for tests
-	// The query-head-folded scores and value sum (splitkv_scores_fold, splitkv_vsum_fold): both loaded or both zero.
-	psScoresFold, psVsumFold Pipeline
-	psFold                   splitKVFold
+	// The query-head-folded scores and value sum (splitkv_scores_fold, splitkv_vsum_fold) and their six-head entries: all loaded
+	// or all zero.
+	psScoresFold, psVsumFold   Pipeline
+	psScoresFold6, psVsumFold6 Pipeline
+	psFold                     splitKVFold
 	// L2: the fused prefill attention, one instantiation per supported head
 	// dim. Zero-valued unless GOINFER_CUDA_FAST_PREFILL selected it AND the module loaded; every selection site
 	// treats the zero Pipeline as "use attn_batched".
-	bAttnFused64, bAttnFused128 Pipeline
-	bAttnFused256               Pipeline // attn_fused_hd256: 32-key tiles, no query-tile arms
-	// bAttnSK256 and bAttnSKCombine are attn_fused_sk.cu: attn_fused_hd256's tiles with the keys split across blocks, and the fold of
-	// the splits, for a pass whose (head, query tile) grid leaves the device mostly idle. Loaded beside bAttnFused256.
+	bAttnFused64, bAttnFused96, bAttnFused128 Pipeline
+	// bAttnSK256 and bAttnSKCombine are attn_fused_sk.cu, the head-dim-256 attention: 64-row query tiles, 32-key tiles and the keys
+	// split across blocks, and the fold of the splits, for a pass whose (head, query tile) grid leaves the device mostly idle.
 	bAttnSK256, bAttnSKCombine Pipeline
 	skSplitLaunches            int // split (more than one) launches of bAttnSK256, for tests
+	// attn_fused_hd256 (attn_fused_bm.cu): head dim 256 where attn_fused_sk.cu did not load (useAttnFused256).
+	bAttnFused256 Pipeline
 	// Tile-shape arms of attn_fused (attn_fused_bm.cu): 32x64 and 32x32 (query rows x keys), per head dim.
 	// attnTile: 0 = default (128x64 for hd128 layers without a window, else 64x64), -1 = 64x64 everywhere (GOINFER_CUDA_ATTN_FUSED_TILE=64x64), 1/2/3 = force 32x64 / 32x32 / 128x64 (experiment arms).
 	bAttnBM32x64hd64, bAttnBM32x64hd128, bAttnBM32x32hd64, bAttnBM32x32hd128 Pipeline
@@ -1168,11 +1184,22 @@ type prefillKernels struct {
 	// L3: the tensor-core int4 GEMM. Zero-valued unless selected AND loaded; bGemvB
 	// treats the zero Pipeline as "use gemv_w4a8_rn", which is the exact path.
 	bGemmMMA Pipeline
+	// L3 for actG32: tensor-core s8xs8->s32 MMA GEMMs for Q4_K, Q5_K and Q6_K (gemm_g32_mma.cu).
+	// Zero-valued unless fastGemm and actG32 and loaded; bGemvRowsG32 falls back to the exact rows kernels.
+	bQ4KMMA, bQ5KMMA, bQ6KMMA Pipeline
 	// gemm_w4a8_tc80's token tiles (launchgeom.GemmTC80Tile): sm_80 and newer only, the module does not compile below. Zero
 	// unless fastGemm and loaded; when they are, they take useGemmMMA's passes in place of bGemmMMA.
 	bGemmTC16, bGemmTC32, bGemmTC48, bGemmTC64 Pipeline
-	// Per-lever selection: fastAttn drives L2, fastGemm drives L3.
-	fastAttn, fastGemm bool
+	// Per-lever selection: fastAttn drives L2, fastGemm drives L3. fastG32 is the operator's opt-in for an actG32 model
+	// (GOINFER_CUDA_FAST_PREFILL=q4k); without it such a model's passes stay exact (g32Exact).
+	fastAttn, fastGemm, fastG32 bool
+	// fastAttn256 is L2 at head dim 256 (on with fastAttn, selectFastPrefill), and attn256Pass says this pass's class allows
+	// it (choosePassKernels). Unlike the other levers it also serves a recurrent model,
+	// whose GEMMs may stay exact.
+	fastAttn256, attn256Pass bool
+	// attn256DiffForTest, when set (tests only), runs after each attn_fused_hd256 launch with the layer, the pass's start and
+	// rows, and its query and context buffers, so a test can run the exact kernel on the same inputs.
+	attn256DiffForTest func(r *cudaResident, l, startPos, M int, q, ctx Buffer) error
 	// dnetExactPrefill is GOINFER_CUDA_DELTANET_EXACT_PREFILL=1: a Gated-DeltaNet model's prefill stays on the exact kernels
 	// (recurrentExact).
 	dnetExactPrefill bool

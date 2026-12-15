@@ -2,7 +2,11 @@
 
 package cuda
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
 
 // TestGemmMMA_selectorKeepsExactBelowFloor pins the M floor AT THE SELECTOR, not at the kernel.
 //
@@ -81,5 +85,201 @@ func TestFastPrefillFloor_selectorHonoursIt(t *testing.T) {
 		t.Errorf("fastPrefillFloor is %d; §3 has passing gate cells at 512 and 1024 and a FAILING "+
 			"one at 256, so any other value is interpolating a fidelity result nobody took",
 			fastPrefillFloor)
+	}
+}
+
+// TestGemmG32MMA_selector pins useGemmG32MMA's rule by calling it: with no pipeline loaded it selects nothing, and
+// gemmG32MMAEligible (the same rule without the device-only pipeline handle) answers each shape, floor and lever case.
+// The forced-exact cases are set by choosePassKernels, the caller that decides a pass's class, not by hand.
+func TestGemmG32MMA_selector(t *testing.T) {
+	r := &cudaResident{fastGemm: true, actG32: true, passPromptLen: 512}
+	for _, kind := range []string{"q4k", "q5k", "q6k", "int8"} {
+		if r.useGemmG32MMA(kind, 3072, 512) {
+			t.Errorf("selected %s MMA with no pipeline loaded: must fall back to the exact rows kernel", kind)
+		}
+	}
+	for _, tc := range []struct {
+		name            string
+		kind            string
+		K, M, promptLen int
+		tail            int
+		fastGemm        bool
+		want            bool
+	}{
+		{"q4k eligible", "q4k", 3072, 512, 512, tailLastLogits, true, true},
+		{"q5k eligible", "q5k", 3072, 16, 512, tailLastLogits, true, true},
+		{"q6k eligible", "q6k", 8192, 64, 3900, tailLastLogits, true, true},
+		{"below M floor", "q4k", 3072, 15, 512, tailLastLogits, true, false},
+		{"below prompt floor", "q4k", 3072, 256, 256, tailLastLogits, true, false},
+		{"K not multiple of 256", "q4k", 3008, 512, 512, tailLastLogits, true, false},
+		{"int8 not served", "int8", 3072, 512, 512, tailLastLogits, true, false},
+		{"verify tail forces exact", "q4k", 3072, 512, 512, tailAllArgmax, true, false},
+		{"fastGemm off", "q4k", 3072, 512, 512, tailLastLogits, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := &cudaResident{fastGemm: tc.fastGemm, actG32: true}
+			rr.fastG32 = true // the operator's opt-in; without it choosePassKernels keeps an actG32 pass exact (TestChoosePassKernels_g32OptIn)
+			rr.choosePassKernels(tc.promptLen-tc.M, tc.M, tc.tail, nil)
+			if got := rr.gemmG32MMAEligible(tc.kind, tc.K, tc.M); got != tc.want {
+				t.Errorf("gemmG32MMAEligible(%s, K=%d, M=%d) at prompt %d = %v, want %v", tc.kind, tc.K, tc.M, tc.promptLen, got, tc.want)
+			}
+			if rr.useGemmG32MMA(tc.kind, tc.K, tc.M) {
+				t.Error("useGemmG32MMA selected with no pipeline loaded")
+			}
+		})
+	}
+}
+
+// TestFusedAttnNote_namesOnlyLoadedG32Gemm checks that PrefillPath's note names gemm_g32_mma only when its module loaded.
+func TestFusedAttnNote_namesOnlyLoadedG32Gemm(t *testing.T) {
+	r := &cudaResident{fastGemm: true, actG32: true, fastG32: true}
+	note := r.fusedAttnNote()
+	if strings.Contains(note, "gemm_g32_mma (L3)") || !strings.Contains(note, "did not load") {
+		t.Errorf("no gemm_g32_mma pipeline loaded, yet the note reads %q", note)
+	}
+}
+
+// TestChoosePassKernels_g32OptIn holds an actG32 (q4k lane) model on the exact kernels unless the operator opts in with
+// GOINFER_CUDA_FAST_PREFILL=q4k, and an int4 model to its default (both levers) either way. It reads the knob through
+// fastPrefillEnabled and the decision through choosePassKernels and the selectors, as a load and a pass do.
+func TestChoosePassKernels_g32OptIn(t *testing.T) {
+	const M, hd = 1024, 96
+	for _, tc := range []struct {
+		knob     string
+		actG32   bool
+		wantFast bool
+	}{
+		{"", true, false},
+		{"1", true, false},
+		{"true", true, false},
+		{"attn", true, false},
+		{"gemm", true, false},
+		{"bogus", true, false},
+		{"q4k", true, true},
+		{"Q4K", true, true},
+		{"0", true, false},
+		{"", false, true},
+		{"1", false, true},
+		{"q4k", false, true},
+		{"0", false, false},
+	} {
+		t.Run(fmt.Sprintf("knob=%q/actG32=%v", tc.knob, tc.actG32), func(t *testing.T) {
+			r := &cudaResident{actG32: tc.actG32}
+			r.fastAttn, r.fastGemm, r.fastG32 = fastPrefillEnabled(tc.knob)
+			r.choosePassKernels(0, M, tailLastLogits, nil)
+			if got := !r.forceExactKernels && r.fastAttn; got != tc.wantFast {
+				t.Errorf("pass class fast=%v (forceExactKernels=%v fastAttn=%v), want fast=%v", got, r.forceExactKernels, r.fastAttn, tc.wantFast)
+			}
+			if tc.actG32 {
+				if got := r.gemmG32MMAEligible("q4k", 3072, M); got != tc.wantFast {
+					t.Errorf("gemmG32MMAEligible = %v, want %v", got, tc.wantFast)
+				}
+				if got := r.fusedMayServe(hd); got != (tc.wantFast && r.fastAttn) {
+					t.Errorf("fusedMayServe(%d) = %v, want %v", hd, got, tc.wantFast)
+				}
+				if (r.fastAttn || r.fastGemm) && tc.wantFast == strings.Contains(r.fusedAttnNote(), "exact kernels") {
+					t.Errorf("PrefillPath note %q disagrees with the pass class (fast=%v)", r.fusedAttnNote(), tc.wantFast)
+				}
+			}
+		})
+	}
+}
+
+// fastPrefillOptsModel is a residentModel that answers only the two prefill options selectFastPrefill reads.
+type fastPrefillOptsModel struct {
+	residentModel
+	exact, q4k bool
+}
+
+func (m fastPrefillOptsModel) ExactPrefill() bool   { return m.exact }
+func (m fastPrefillOptsModel) FastPrefillQ4K() bool { return m.q4k }
+
+// TestFastPrefillQ4K_optionReachesThePass holds Options.FastPrefillQ4K (--fast-prefill-q4k) to its contract through
+// selectFastPrefill, which a load calls, and choosePassKernels, which a pass calls: omitted, an actG32 model's pass is
+// exact; given, it takes the levers; with Options.ExactPrefill (--exact-prefill) as well, exact wins. An int4 model is
+// unaffected by it.
+func TestFastPrefillQ4K_optionReachesThePass(t *testing.T) {
+	t.Setenv("GOINFER_CUDA_FAST_PREFILL", "")
+	for _, tc := range []struct {
+		name               string
+		actG32, q4k, exact bool
+		wantFast           bool
+	}{
+		{"q4k model, flag omitted", true, false, false, false},
+		{"q4k model, --fast-prefill-q4k", true, true, false, true},
+		{"q4k model, both flags: exact wins", true, true, true, false},
+		{"int4 model, flag omitted", false, false, false, true},
+		{"int4 model, --fast-prefill-q4k", false, true, false, true},
+		{"int4 model, --exact-prefill", false, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &cudaResident{actG32: tc.actG32}
+			r.selectFastPrefill(fastPrefillOptsModel{exact: tc.exact, q4k: tc.q4k})
+			r.choosePassKernels(0, 1024, tailLastLogits, nil)
+			if got := !r.forceExactKernels && r.fastAttn && r.fastGemm; got != tc.wantFast {
+				t.Errorf("pass fast=%v (forceExactKernels=%v fastAttn=%v fastGemm=%v fastG32=%v), want %v",
+					got, r.forceExactKernels, r.fastAttn, r.fastGemm, r.fastG32, tc.wantFast)
+			}
+			if tc.actG32 {
+				if got := r.gemmG32MMAEligible("q4k", 3072, 1024); got != tc.wantFast {
+					t.Errorf("gemmG32MMAEligible = %v, want %v", got, tc.wantFast)
+				}
+			}
+		})
+	}
+}
+
+// TestChoosePassKernels_hd256Default holds the hd 256 fused attention's pass class (attn256Pass, read by useAttnFused256)
+// to its contract: it is on wherever L2 is (the default, 1, attn, hd256, q4k), off under 0 and gemm, --exact-prefill clears
+// it, a recurrent model's pass takes it while its GEMMs stay exact (forceExactKernels), and a tail that needs
+// decode-identical numerics never does. The other levers' selection is the knob's own.
+func TestChoosePassKernels_hd256Default(t *testing.T) {
+	for _, tc := range []struct {
+		knob             string
+		exact, recurrent bool
+		tail             int
+		want256          bool
+	}{
+		{"", false, false, tailLastLogits, true},
+		{"", false, true, tailLastLogits, true},
+		{"1", false, true, tailLastLogits, true},
+		{"attn", false, true, tailLastLogits, true},
+		{"q4k", false, true, tailLastLogits, true},
+		{"hd256", false, false, tailLastLogits, true},
+		{"HD256", false, true, tailLastLogits, true},
+		{"gemm", false, true, tailLastLogits, false},
+		{"off", false, true, tailLastLogits, false},
+		{"0", false, true, tailLastLogits, false},
+		{"", true, true, tailLastLogits, false},
+		{"", false, true, tailAllLogits, false},
+		{"", false, true, tailHiddenLast, false},
+		{"", false, true, tailKVOnly, false},
+	} {
+		t.Run(fmt.Sprintf("knob=%q/exact=%v/recurrent=%v/tail=%d", tc.knob, tc.exact, tc.recurrent, tc.tail), func(t *testing.T) {
+			t.Setenv("GOINFER_CUDA_FAST_PREFILL", tc.knob)
+			r := &cudaResident{}
+			if tc.recurrent {
+				r.dnet = &dnetParams{}
+			}
+			r.selectFastPrefill(fastPrefillOptsModel{exact: tc.exact})
+			r.choosePassKernels(0, 1024, tc.tail, nil)
+			if r.attn256Pass != tc.want256 {
+				t.Errorf("attn256Pass = %v, want %v (fastAttn256=%v fastAttn=%v)", r.attn256Pass, tc.want256, r.fastAttn256, r.fastAttn)
+			}
+			wantAttn, wantGemm, _ := fastPrefillEnabled(tc.knob)
+			if tc.exact {
+				wantAttn, wantGemm = false, false
+			}
+			if r.fastAttn != wantAttn || r.fastGemm != wantGemm {
+				t.Errorf("levers attn=%v gemm=%v, want %v %v: the knob sets the other levers as fastPrefillEnabled does", r.fastAttn, r.fastGemm, wantAttn, wantGemm)
+			}
+			if tc.recurrent && !r.forceExactKernels {
+				t.Error("a recurrent model's pass left forceExactKernels clear: its GEMMs must stay exact")
+			}
+			r.kvI8 = true
+			if _, ok := r.useAttnFused256(1024); ok {
+				t.Error("useAttnFused256 served an int8 cache")
+			}
+		})
 	}
 }

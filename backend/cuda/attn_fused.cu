@@ -68,10 +68,8 @@
 //                     numerator, which is the definition attn_batched implements in two steps.
 //   attnScale       : applied to the QK^T accumulator before the max, as attn_batched does
 //
-// hd MUST be 64, 128 or 256. The host declines to attn_batched for anything else rather than
-// special-casing it. hd 256 (Qwen3.5/3.8's attention layers, Gemma 3/4's) runs BNT = 32-key tiles: its Q fragments (64
-// registers) and O accumulator (128) already fill most of a thread's 255, and 32 keys halve the score tile's share; the
-// shared footprint, Ksh[32][264] + Vtsh[256][40] in f16, is ~37 KB, inside the default 48 KB, so no opt-in on any card.
+// hd MUST be 64, 96, or 128. The host declines to attn_batched for anything else rather than
+// special-casing it.
 //
 // AND hd IS A TEMPLATE PARAMETER, NOT AN ARGUMENT, for a reason the tree already has a test for.
 // The O accumulator is a per-thread array indexed by an hd-derived loop bound; with hd passed as an
@@ -99,7 +97,7 @@ __device__ __forceinline__ void mma_m16n8k8_f32(float &d0, float &d1, float &d2,
         : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
 }
 
-template <int HD, int BNT = BN>
+template <int HD>
 __device__ __forceinline__ void attn_fused_impl(const float* __restrict__ q,
                                                 const KV_T* __restrict__ kc,
                                                 const KV_T* __restrict__ vc,
@@ -108,7 +106,7 @@ __device__ __forceinline__ void attn_fused_impl(const float* __restrict__ q,
                                                 float* __restrict__ ctx,
                                                 const float* __restrict__ sinks KV_SCALE_PARAMS) {
     constexpr int OT = HD / 8;   // 8-wide n-slices of the output, constexpr so acc[] stays in regs
-    constexpr int NG = BNT / 8;  // 8-wide key groups per tile
+    constexpr int NG = BN / 8;   // 8-wide key groups per tile
 
     const int h = blockIdx.x;
     if (h >= nH) return;
@@ -125,10 +123,10 @@ __device__ __forceinline__ void attn_fused_impl(const float* __restrict__ q,
     const int qDim = nH * HD;
 
     extern __shared__ __half sh[];
-    __half* Ksh  = sh;                                 // [BNT][HD + KPAD]
-    __half* Vtsh = sh + (size_t)BNT * (HD + KPAD);     // [HD][BNT + KPAD]
+    __half* Ksh  = sh;                                 // [BN][HD + KPAD]
+    __half* Vtsh = sh + (size_t)BN * (HD + KPAD);      // [HD][BN + KPAD]
     constexpr int kStride = HD + KPAD;
-    constexpr int vStride = BNT + KPAD;
+    constexpr int vStride = BN + KPAD;
 
     const int mBase = qTile + warp * 16;
     const int m0abs = mBase + qRow0, m1abs = mBase + qRow1;
@@ -180,8 +178,8 @@ __device__ __forceinline__ void attn_fused_impl(const float* __restrict__ q,
         blockMinWinStart = (firstRowKeys > window) ? firstRowKeys - window : 0;
     }
 
-    for (int s0 = blockMinWinStart; s0 < blockMaxKeys; s0 += BNT) {
-        const int nk = (blockMaxKeys - s0 < BNT) ? blockMaxKeys - s0 : BNT;
+    for (int s0 = blockMinWinStart; s0 < blockMaxKeys; s0 += BN) {
+        const int nk = (blockMaxKeys - s0 < BN) ? blockMaxKeys - s0 : BN;
         __syncthreads();
         // ---- stage K [nk][HD] and V^T [HD][nk], f32 -> f16 ----
         // A tile of BN <= 64 keys lies in at most two blocks: keys [s0, s0 + split) in s0's, the rest in the next one's. Their first rows
@@ -327,7 +325,7 @@ __device__ __forceinline__ void attn_fused_impl(const float* __restrict__ q,
     }
 }
 
-// Three instantiations, three entry points (hd256 last, so the two older entries' PTX keeps its labels). The host picks by hd and declines anything else to
+// Three instantiations, three entry points. The host picks by hd and declines anything else to
 // attn_batched; there is no runtime-hd variant on purpose (see the header note on local memory).
 extern "C" __global__ void attn_fused_hd64(const float* __restrict__ q, const KV_T* __restrict__ kc,
                                            const KV_T* __restrict__ vc, const int* __restrict__ kvt, int nH, int nKV, int hd,
@@ -336,16 +334,16 @@ extern "C" __global__ void attn_fused_hd64(const float* __restrict__ q, const KV
     attn_fused_impl<64>(q, kc, vc, kvt, nH, nKV, startPos, scale, window, M, ctx, sinks KV_SCALE_ARGS);
 }
 
+extern "C" __global__ void attn_fused_hd96(const float* __restrict__ q, const KV_T* __restrict__ kc,
+                                           const KV_T* __restrict__ vc, const int* __restrict__ kvt, int nH, int nKV, int hd,
+                                           int startPos, float scale, int window, int M,
+                                           float* __restrict__ ctx, const float* __restrict__ sinks KV_SCALE_PARAMS) {
+    attn_fused_impl<96>(q, kc, vc, kvt, nH, nKV, startPos, scale, window, M, ctx, sinks KV_SCALE_ARGS);
+}
+
 extern "C" __global__ void attn_fused_hd128(const float* __restrict__ q, const KV_T* __restrict__ kc,
                                             const KV_T* __restrict__ vc, const int* __restrict__ kvt, int nH, int nKV, int hd,
                                             int startPos, float scale, int window, int M,
                                             float* __restrict__ ctx, const float* __restrict__ sinks KV_SCALE_PARAMS) {
     attn_fused_impl<128>(q, kc, vc, kvt, nH, nKV, startPos, scale, window, M, ctx, sinks KV_SCALE_ARGS);
-}
-
-extern "C" __global__ void __launch_bounds__(WARPS * 32, 1) attn_fused_hd256(const float* __restrict__ q, const KV_T* __restrict__ kc,
-                                            const KV_T* __restrict__ vc, const int* __restrict__ kvt, int nH, int nKV, int hd,
-                                            int startPos, float scale, int window, int M,
-                                            float* __restrict__ ctx, const float* __restrict__ sinks KV_SCALE_PARAMS) {
-    attn_fused_impl<256, 32>(q, kc, vc, kvt, nH, nKV, startPos, scale, window, M, ctx, sinks KV_SCALE_ARGS);
 }
