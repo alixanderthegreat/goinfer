@@ -560,10 +560,11 @@ func (a *Architecture) KVInt8OK() bool {
 }
 
 // KVF16OK reports whether NewCache may store this architecture's KV at f16 (Options.KVQuant == "f16"): a family whose
-// attention is the batched kernel (attnOrder) on the generic loop, MoE included, held to the f16 exactness gate (TestKVF16_F1Exactness). A family
-// with its own forward loop keeps f32 until it is checked on its own.
+// attention is the batched kernel (attnOrder) on the generic loop, MoE included, or Inkling 2, whose visit attention reads the
+// cache through the f16-aware host (inkling2Host.AppendKV); both are held to the f16 exactness gate (TestKVF16_F1Exactness).
+// Any other family with its own forward loop keeps f32 until it is checked on its own.
 func (a *Architecture) KVF16OK() bool {
-	return !a.OwnLoopFamily() && a.AttnOrder() == attnBatchedAcc64
+	return a.Inkling2 != nil || !a.OwnLoopFamily() && a.AttnOrder() == attnBatchedAcc64
 }
 
 // RingLayerAt reports whether NewCache stores layer i as a ring: a sliding-window (local) layer of a family kvRingsOK admits.

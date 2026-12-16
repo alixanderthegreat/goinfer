@@ -86,8 +86,8 @@ type session struct {
 	// reasoning is printed (dimmed) or hidden. A model whose template has no recognised thinking control is unaffected by both.
 	think        chat.ThinkMode
 	showThinking bool
-	// effort is gpt-oss's reasoning effort (--reasoning-effort; /effort changes it): "" = the template's own default (medium). It reaches
-	// no other family's prompt (chat.Template.WithReasoningEffort is a no-op for them).
+	// effort is the reasoning effort (--reasoning-effort; /effort changes it): "" = the template's own default. It reaches only the
+	// families that take one (chat.Template.WithReasoningEffort is a no-op for the rest).
 	effort string
 
 	// plain is script-friendly output: no banner, no `you>` label, no ANSI escapes, no `bye`, the
@@ -143,7 +143,7 @@ func registerFlags(fs *flag.FlagSet) *chatFlags {
 	c.spec = fs.String("spec", "", "speculative decoding without a second model: \"\" (off) | ngram — lossless n-gram (prompt-lookup) drafting with adaptive depth, as goinfer-serve's --spec. Wins on copy-heavy turns (code edits, quoting the conversation back); output is identical to plain decode (greedy bit-exact, sampled in-distribution). Falls back to plain decode per turn when it cannot apply (e.g. with --schema). Not combinable with --draft")
 	c.specK = fs.Int("spec-k", 4, "speculative decoding: draft tokens proposed per verify pass (with --draft)")
 	c.thinking = fs.String("thinking", "template", "thinking mode for a model whose chat template has a recognised thinking control (Qwen3, Qwen3.5, Gemma 4): template (what the model's own template renders — the default), asis (the prompt as goinfer rendered it before thinking was modelled), on, or off. /think changes it mid-session")
-	c.effort = fs.String("reasoning-effort", "", "how hard the model reasons — low | medium | high | xhigh (default: the template's own), for gpt-oss (xhigh is its high), Qwen4 and Inkling 2. Lower is faster and spends fewer tokens before the answer. Ignored by every other model. /effort changes it mid-session; a --batch line's own reasoning_effort overrides it")
+	c.effort = fs.String("reasoning-effort", "", "gpt-oss, Inkling 2 and Qwen 4: how hard the model reasons — low | medium | high | xhigh | off, each family taking its own subset (gpt-oss: low, medium, high; Qwen 4: xhigh, high, low, off, and medium as high). Default: the template's own. Lower is faster and spends fewer tokens before the answer. Ignored by every other model. /effort changes it mid-session; a --batch line's own reasoning_effort overrides it")
 	c.showThinking = fs.Bool("show-thinking", true, "print the model's reasoning, dimmed, before its answer (false: show only a \"thinking…\" marker). The reasoning is never kept in the conversation history either way")
 	c.batch = fs.String("batch", "", "run a batch file instead of chatting: an OpenAI-style JSONL of chat requests (the same file goinfer-serve's POST /v1/batches reads), one reply each, written to -o. No server; resumable — rerun the same command after an interruption and finished lines are skipped. A line that states no sampling settings gets the API's defaults (temperature 1, 512 tokens, random seed), not this binary's interactive ones, unless you pass the flag")
 	c.out = fs.String("o", "", "with --batch: the output file. Finished lines are appended as they land and already-finished custom_ids are skipped on a rerun; lines that failed go to a sibling <name>.errors.jsonl")
@@ -235,16 +235,7 @@ func dispatchSubcommand() bool {
 	// has an answer that is not "go read Hugging Face". Every row derives from a
 	// docs/capability-matrix.json family with a parity status (pull/registry.go).
 	if len(os.Args) > 1 && (os.Args[1] == "models" || os.Args[1] == "list") {
-		all := pull.RecommendedAll()
-		fmt.Printf("Checkpoints goinfer has run, smallest first. Fetch one with `%s pull <name>`.\n\n", filepath.Base(os.Args[0]))
-		for _, c := range all {
-			fmt.Printf("  %s\n", c.Describe())
-			fmt.Printf("  %-22s %s\n", "", c.Needs)
-			fmt.Printf("  %-22s %s · %s · parity %s\n", "", c.Repo, c.Family, c.Parity)
-			fmt.Printf("  %-22s tools: %s\n\n", "", c.DescribeTools())
-		}
-		fmt.Printf("Downloads come from Hugging Face and are sha256-verified against a digest this\n" +
-			"build pins; goinfer hosts no weights. Any other GGUF works too — pass owner/repo:quant.\n")
+		writeModels(os.Stdout, filepath.Base(os.Args[0]))
 		os.Exit(0)
 	}
 	// POINT AT THE OTHER BINARY INSTEAD OF SWALLOWING THE ARGUMENT.
@@ -270,10 +261,24 @@ func dispatchSubcommand() bool {
 	return false
 }
 
+// writeModels prints the `models` listing: every registry checkpoint, smallest first, for the binary named bin.
+func writeModels(w io.Writer, bin string) {
+	fmt.Fprintf(w, "Checkpoints goinfer has run, smallest first. Fetch one with `%s pull <name>`.\n\n", bin)
+	for _, c := range pull.RecommendedAll() {
+		fmt.Fprintf(w, "  %s\n", c.Describe())
+		fmt.Fprintf(w, "  %-22s %s\n", "", c.Needs)
+		fmt.Fprintf(w, "  %-22s %s · %s · parity %s\n", "", c.Repo, c.Family, c.Parity)
+		fmt.Fprintf(w, "  %-22s tools: %s\n\n", "", c.DescribeTools())
+	}
+	fmt.Fprint(w, "Downloads come from Hugging Face and are sha256-verified against a digest this\n"+
+		"build pins; goinfer hosts no weights. Any other GGUF works too — pass owner/repo:quant.\n")
+}
+
 // parseFlags parses chat's command line onto flag.CommandLine, exiting 2 on an argument it cannot take. It returns
 // nil when --version was printed and Main is done.
 func parseFlags() *chatFlags {
 	cf := registerFlags(flag.CommandLine)
+	short := cliutil.RegisterShortHelp(flag.CommandLine)
 	if serveOnly := serveOnlyInvocation(os.Args[1:], flag.CommandLine); serveOnly != "" {
 		fmt.Fprintf(os.Stderr, `%s: %q belongs to goinfer-serve, not this binary.
 
@@ -320,6 +325,10 @@ All flags:
 	}
 
 	flag.Parse()
+	if *short {
+		shortHelp.Write(flag.CommandLine.Output(), filepath.Base(os.Args[0]))
+		os.Exit(0)
+	}
 	if *cf.showVersion {
 		fmt.Print(versionReport(filepath.Base(os.Args[0])))
 		return nil
@@ -448,9 +457,9 @@ func configureSession(s *session, cf *chatFlags, img *imageInput, opts decoder.O
 	}
 	s.think, s.showThinking = mode, *cf.showThinking
 	if *cf.effort != "" {
-		e, ok := chat.NormalizeReasoningEffort(*cf.effort)
-		if !ok {
-			fmt.Fprintf(os.Stderr, "error: --reasoning-effort %q: want low, medium, high or xhigh\n", *cf.effort)
+		e, err := sessionEffort(s.tmpl, *cf.effort)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: --reasoning-effort %q: %v\n", *cf.effort, err)
 			os.Exit(2)
 		}
 		s.effort = e
@@ -947,12 +956,12 @@ func (s *session) command(line string) bool {
 		fmt.Printf("(thinking: %s)\n", s.think)
 	case "/effort":
 		if arg == "" {
-			fmt.Printf("(reasoning effort: %s — /effort low|medium|high|xhigh)\n", effortLabel(s.effort))
+			fmt.Printf("(reasoning effort: %s — /effort low|medium|high|xhigh|off; gpt-oss, Inkling 2 and Qwen 4)\n", effortLabel(s.effort))
 			break
 		}
-		e, ok := chat.NormalizeReasoningEffort(arg)
-		if !ok {
-			fmt.Printf("(bad effort %q — want low, medium, high or xhigh)\n", arg)
+		e, err := sessionEffort(s.tmpl, arg)
+		if err != nil {
+			fmt.Printf("(bad effort %q — %v)\n", arg, err)
 			break
 		}
 		s.effort = e
@@ -1002,9 +1011,23 @@ func (s *session) command(line string) bool {
 // effortLabel names an effort for display: "" is the template's own default.
 func effortLabel(e string) string {
 	if e == "" {
-		return "template default (medium)"
+		return "template default"
 	}
 	return e
+}
+
+// sessionEffort is the effort --reasoning-effort, /effort or a batch line names, accepted as serve
+// accepts reasoning_effort (chat.RequestEffort) and refused when tm's family declares it does not
+// take it (chat.Template.CheckReasoningEffort).
+func sessionEffort(tm *chat.Template, raw string) (string, error) {
+	e, ok := chat.RequestEffort(raw)
+	if !ok {
+		return "", fmt.Errorf("want low, medium, high, xhigh or off")
+	}
+	if err := tm.CheckReasoningEffort(e); err != nil {
+		return "", err
+	}
+	return e, nil
 }
 
 func (s *session) printParams() {
@@ -1215,7 +1238,7 @@ const helpText = `commands:
   /topp <f>       nucleus (0=off)               /seed <n>  RNG seed
   /max <n>        max tokens per reply          /json      toggle JSON-only output
   /think <mode>   thinking: template | asis | on | off (no arg: show)
-  /effort <level> gpt-oss reasoning effort: low | medium | high (no arg: show)
+  /effort <level> reasoning effort: low | medium | high | xhigh | off (gpt-oss, Inkling 2, Qwen 4; no arg: show)
   /reset          clear conversation history    /params    show settings
   /demos          list canned demo prompts      /demo <n>  run demo n (or by name)
   /help           this list                     /quit      exit

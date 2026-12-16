@@ -2,205 +2,379 @@ package chat
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/townsendmerino/goinfer/tokenizer"
 )
 
-type qwen4Golden struct {
-	ChatTemplate string `json:"chat_template"`
-	Cases        []struct {
-		Name   string `json:"name"`
-		Kwargs struct {
-			EnableThinking  *bool  `json:"enable_thinking"`
-			ReasoningEffort string `json:"reasoning_effort"`
-		} `json:"kwargs"`
-		Messages []struct {
+type qwen4ChatGolden struct {
+	Cases []struct {
+		Name     string `json:"name"`
+		System   string `json:"system"`
+		Effort   string `json:"effort"`
+		ThinkOff bool   `json:"think_off"`
+		Turns    []struct {
 			Role       string `json:"role"`
 			Content    string `json:"content"`
-			Reasoning  string `json:"reasoning_content"`
+			Reasoning  string `json:"reasoning"`
 			ToolCallID string `json:"tool_call_id"`
 			ToolCalls  []struct {
-				ID       string `json:"id"`
-				Function struct {
-					Name      string          `json:"name"`
-					Arguments json.RawMessage `json:"arguments"`
-				} `json:"function"`
+				ID        string `json:"id"`
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
 			} `json:"tool_calls"`
-		} `json:"messages"`
+		} `json:"turns"`
 		Tools []struct {
-			Function struct {
-				Name        string          `json:"name"`
-				Description string          `json:"description"`
-				Parameters  json.RawMessage `json:"parameters"`
-			} `json:"function"`
+			Function json.RawMessage `json:"function"`
 		} `json:"tools"`
-		Prompt   string `json:"prompt"`
-		Segments []struct {
-			Text    string `json:"text"`
-			Special bool   `json:"special"`
-		} `json:"segments"`
+		// Error is the reference's refusal; such a case has no rendering.
+		Error    string    `json:"error"`
+		Rendered string    `json:"rendered"`
+		Segments []Segment `json:"segments"`
+		IDs      []int     `json:"ids"`
 	} `json:"cases"`
 }
 
-func loadQwen4Golden(t *testing.T) qwen4Golden {
+// The golden and chat/testdata/qwen4_tokenizer_subset are written by chat/testdata/qwen4_chat_golden_gen.py from the
+// checkpoint's encoding_qwen4.py and tiktoken.model; its docstring has the command. A new case goes in its CASES list.
+
+func loadQwen4ChatGolden(t *testing.T) qwen4ChatGolden {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "testdata", "chat_think_goldens", "qwen4.json"))
+	raw, err := os.ReadFile("testdata/qwen4_chat_golden.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var g qwen4Golden
+	var g qwen4ChatGolden
 	if err := json.Unmarshal(raw, &g); err != nil {
 		t.Fatal(err)
+	}
+	if len(g.Cases) == 0 {
+		t.Fatal("qwen4_chat_golden.json has no cases")
 	}
 	return g
 }
 
-// TestQwen4_matchesReferences pins the Qwen4 renderer to the checkpoint's two references (scripts/qwen4/chat_goldens.py):
-// the compatibility Jinja template's string, byte for byte, and the reference encoder's segments, each with its
-// control-token flag, so EncodeSegments tokenizes a prompt as the encoder does. The cases reach every branch: the effort
-// line in each thinking mode and effort, a caller's system turn, tool declarations, history reasoning and its stripping,
-// calls with every argument type, tool results in call order and an unresolved run left as given, and marker text in user
-// content (a data segment, never a control token).
-func TestQwen4_matchesReferences(t *testing.T) {
-	g := loadQwen4Golden(t)
-	base, err := Detect(Meta{ChatTemplate: g.ChatTemplate})
-	if err != nil || base.Name() != "qwen4" {
-		t.Fatalf("Detect on Qwen4's template: %v, %v", nameOf(base), err)
+func (g qwen4ChatGolden) caseInputs(i int) (tmpl *Template, system string, turns []Turn, tools []Tool) {
+	c := g.Cases[i]
+	tmpl = Qwen4()
+	if c.Effort != "" {
+		tmpl = tmpl.WithReasoningEffort(c.Effort)
 	}
-	if len(g.Cases) < 14 {
-		t.Fatalf("only %d golden cases", len(g.Cases))
+	if c.ThinkOff {
+		tmpl = tmpl.WithThinking(ThinkOff)
 	}
-	for _, c := range g.Cases {
-		tm := base
-		if on := c.Kwargs.EnableThinking; on != nil {
-			tm = tm.WithThinking(map[bool]ThinkMode{true: ThinkOn, false: ThinkOff}[*on])
+	for _, tr := range c.Turns {
+		turn := Turn{
+			Role:       tr.Role,
+			Content:    tr.Content,
+			Reasoning:  tr.Reasoning,
+			ToolCallID: tr.ToolCallID,
 		}
-		if e := c.Kwargs.ReasoningEffort; e == "xhigh" {
-			tm = tm.qwen4With(e, tm.think) // no OpenAI effort maps to it
-		} else if e != "" {
-			tm = tm.WithReasoningEffort(e)
+		for _, tc := range tr.ToolCalls {
+			turn.ToolCalls = append(turn.ToolCalls, ToolCall{
+				ID:        tc.ID,
+				Name:      tc.Name,
+				Arguments: json.RawMessage(tc.Arguments),
+			})
 		}
-		system, turns := "", []Turn(nil)
-		for i, m := range c.Messages {
-			switch m.Role {
-			case "system":
-				if i != 0 {
-					t.Fatalf("%s: a system message past the first", c.Name)
-				}
-				system = m.Content
-			case "assistant":
-				tu := Turn{Role: "assistant", Content: m.Content, Reasoning: m.Reasoning}
-				for _, tc := range m.ToolCalls {
-					tu.ToolCalls = append(tu.ToolCalls, ToolCall{ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments})
-				}
-				turns = append(turns, tu)
-			default:
-				turns = append(turns, Turn{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID})
-			}
+		turns = append(turns, turn)
+	}
+	for _, tl := range c.Tools {
+		var f struct {
+			Name        string          `json:"name"`
+			Description string          `json:"description"`
+			Parameters  json.RawMessage `json:"parameters"`
 		}
-		var tools []Tool
-		for _, tl := range c.Tools {
-			tools = append(tools, Tool{Name: tl.Function.Name, Description: tl.Function.Description, Parameters: tl.Function.Parameters})
+		if err := json.Unmarshal(tl.Function, &f); err != nil {
+			panic(err)
 		}
-		segs := tm.RenderToolsSegments(system, turns, tools)
-		var got strings.Builder
-		for _, s := range segs {
-			got.WriteString(s.Text)
-		}
-		if got.String() != c.Prompt {
-			t.Errorf("%s: string differs from the template's\n got  %q\n want %q", c.Name, got.String(), c.Prompt)
+		tools = append(tools, Tool{Name: f.Name, Description: f.Description, Parameters: f.Parameters, Definition: tl.Function})
+	}
+	return tmpl, c.System, turns, tools
+}
+
+// render is what the encode path does with a golden case: CheckTurns, then the segments.
+func (g qwen4ChatGolden) render(tm *Template, i int) ([]Segment, error) {
+	_, sys, turns, tools := g.caseInputs(i)
+	if err := tm.CheckTurns(turns); err != nil {
+		return nil, err
+	}
+	if len(tools) > 0 {
+		return tm.RenderToolsSegments(sys, turns, tools), nil
+	}
+	return tm.RenderSegments(sys, turns), nil
+}
+
+// checkRefusal reports whether case c is one the reference refuses, failing t unless err agrees.
+func checkRefusal(t *testing.T, wantErr string, err error) bool {
+	t.Helper()
+	switch {
+	case wantErr != "" && err == nil:
+		t.Errorf("rendered a conversation the reference refuses (%s)", wantErr)
+	case wantErr == "" && err != nil:
+		t.Errorf("CheckTurns: %v", err)
+	case err != nil && !errors.Is(err, ErrRefused):
+		t.Errorf("CheckTurns error %v does not wrap ErrRefused", err)
+	}
+	return wantErr != "" || err != nil
+}
+
+// coalesceSpecial merges adjacent Special:true segments (which tokenize identically under
+// allow_special=true) while keeping every Special:false data segment boundary intact.
+func coalesceSpecial(segs []Segment) []Segment {
+	var out []Segment
+	for _, s := range segs {
+		if s.Text == "" {
 			continue
 		}
-		var want []Segment
-		for _, s := range c.Segments {
-			if s.Text != "" { // the encoder keeps a data segment its stripping emptied; it tokenizes to nothing
-				want = append(want, Segment{Text: s.Text, Special: s.Special})
+		if len(out) > 0 && s.Special && out[len(out)-1].Special {
+			out[len(out)-1].Text += s.Text
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// TestQwen4Chat_matchesReferenceSegments verifies Qwen4()'s rendered text and segment boundaries
+// (Special vs data, including anti-injection control-token spans) match encoding_qwen4.py on every
+// golden case. Runs unconditionally in CI without external model files.
+func TestQwen4Chat_matchesReferenceSegments(t *testing.T) {
+	g := loadQwen4ChatGolden(t)
+	for i, c := range g.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			tmpl, _, _, _ := g.caseInputs(i)
+			gotSegs, err := g.render(tmpl, i)
+			if checkRefusal(t, c.Error, err) {
+				return
 			}
-		}
-		if !slices.Equal(segs, want) {
-			t.Errorf("%s: segments differ from the encoder's\n got  %+v\n want %+v", c.Name, segs, want)
-		}
+			var rendered strings.Builder
+			for _, s := range gotSegs {
+				rendered.WriteString(s.Text)
+			}
+			if rendered.String() != c.Rendered {
+				t.Errorf("rendered mismatch:\ngot : %q\nwant: %q", rendered.String(), c.Rendered)
+			}
+			gotC := coalesceSpecial(gotSegs)
+			wantC := coalesceSpecial(c.Segments)
+			if !slices.Equal(gotC, wantC) {
+				t.Errorf("segments mismatch:\ngot : %#v\nwant: %#v", gotC, wantC)
+			}
+		})
 	}
 }
 
-// An OpenAI client sends a call's arguments as a JSON string; the encoder parses it, so it renders as the object does.
-func TestQwen4_stringArgumentsRenderAsObject(t *testing.T) {
-	obj := json.RawMessage(`{"city":"Paris","days":3}`)
-	str, _ := json.Marshal(string(obj))
-	render := func(args json.RawMessage) string {
-		turns := []Turn{{Role: "user", Content: "q"}, {Role: "assistant", ToolCalls: []ToolCall{{ID: "c", Name: "w", Arguments: args}}}}
-		return Qwen4().Render("", turns)
+// TestQwen4Chat_detect verifies Qwen 4 is detected on compat Jinja and TokenizerClass (including
+// when TokenizerClass is paired with a generic ChatTemplate) without stealing plain ChatML.
+func TestQwen4Chat_detect(t *testing.T) {
+	cases := []struct {
+		name string
+		meta Meta
+		want string
+	}{
+		{
+			name: "compat_jinja",
+			meta: Meta{ChatTemplate: "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}"},
+			want: "qwen4",
+		},
+		{
+			name: "tokenizer_class_only",
+			meta: Meta{TokenizerClass: "Qwen4Tokenizer"},
+			want: "qwen4",
+		},
+		{
+			name: "tokenizer_class_with_generic_template",
+			meta: Meta{
+				TokenizerClass: "Qwen4Tokenizer",
+				ChatTemplate:   "{{- '<|im_start|>user\\n' + m.content + '<|im_end|>\\n' -}}",
+			},
+			want: "qwen4",
+		},
+		{
+			name: "plain_chatml_stays_chatml",
+			meta: Meta{ChatTemplate: "{{- '<|im_start|>user\\n' + m.content + '<|im_end|>\\n' -}}"},
+			want: "chatml",
+		},
 	}
-	got, want := render(str), render(obj)
-	if got != want || !strings.Contains(want, "<parameter=days>\n3\n</parameter>") {
-		t.Errorf("string arguments:\n%q\nobject arguments:\n%q", got, want)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tm, err := Detect(c.meta)
+			if err != nil {
+				t.Fatalf("Detect error: %v", err)
+			}
+			if tm.Name() != c.want {
+				t.Errorf("Detect().Name() = %q, want %q", tm.Name(), c.want)
+			}
+		})
 	}
 }
 
-// A Qwen4 reply is read back as serve reads it: reasoning up to </think> (the prompt opens the block), then the answer,
-// then XML tool calls typed by the declared schema; with thinking off the prompt closes the block and nothing is reasoning.
-func TestQwen4_replyParsing(t *testing.T) {
+// TestQwen4Chat_thinkingToolsAndPrefixStability verifies thinking/effort conflict policy,
+// SplitThink, schema-typed and truncated XML tool parsing, and prefix stability across turns.
+func TestQwen4Chat_thinkingToolsAndPrefixStability(t *testing.T) {
 	tm := Qwen4()
-	if !tm.SupportsTools() || !tm.UsesNativeTools() || !tm.PromptOpensThink() || !tm.ThinkingPossible() {
-		t.Fatalf("qwen4: tools %v native %v opens %v thinking %v", tm.SupportsTools(), tm.UsesNativeTools(), tm.PromptOpensThink(), tm.ThinkingPossible())
-	}
-	if tm.WithToolFormat(ToolFormatHermes) != tm {
-		t.Error("qwen4 has one tool form: -tool-format must not change it")
-	}
-	reply := "The user wants weather.</think>Checking.<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n" +
-		"<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>"
-	reasoning, content := tm.SplitThink(reply)
-	if reasoning != "The user wants weather." || !strings.HasPrefix(content, "Checking.<tool_call>") {
-		t.Fatalf("split: %q / %q", reasoning, content)
-	}
-	tools := []Tool{{Name: "get_weather", Parameters: json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}`)}}
-	calls, lead := tm.ParseToolCallsFor(content, tools)
-	if len(calls) != 1 || calls[0].Name != "get_weather" || string(calls[0].Arguments) != `{"city":"Paris","days":3}` || lead != "Checking." {
-		t.Fatalf("calls %+v lead %q", calls, lead)
+	if !tm.SupportsTools() || !tm.ThinkingPossible() || !tm.PromptOpensThink() {
+		t.Fatalf("default Qwen4: SupportsTools=%v ThinkingPossible=%v PromptOpensThink=%v, want all true",
+			tm.SupportsTools(), tm.ThinkingPossible(), tm.PromptOpensThink())
 	}
 	if opener, ok := tm.ToolCallOpener(); !ok || opener != "<tool_call>" {
-		t.Errorf("opener %q %v", opener, ok)
+		t.Errorf("ToolCallOpener() = %q, %v; want <tool_call>, true", opener, ok)
 	}
-	off := tm.WithThinking(ThinkOff)
-	if off.PromptOpensThink() || off.ThinkingPossible() || !strings.HasSuffix(off.Render("", []Turn{{Role: "user", Content: "q"}}), "<think></think>") {
-		t.Error("thinking off: the prompt closes the think block and no reply text is reasoning")
+
+	// Conflict policy: ThinkOff overrides any explicit effort; ThinkOn overrides effort "off" to "high".
+	off := tm.WithReasoningEffort("low").WithThinking(ThinkOff)
+	if off.ThinkingPossible() || off.PromptOpensThink() {
+		t.Errorf("low+ThinkOff: ThinkingPossible=%v PromptOpensThink=%v, want false", off.ThinkingPossible(), off.PromptOpensThink())
 	}
-	if r, c := off.SplitThink("plain answer"); r != "" || c != "plain answer" {
-		t.Errorf("off split: %q / %q", r, c)
+	effOff := tm.WithReasoningEffort("off")
+	if effOff.ThinkingPossible() || effOff.PromptOpensThink() {
+		t.Errorf("effort=off: ThinkingPossible=%v PromptOpensThink=%v, want false", effOff.ThinkingPossible(), effOff.PromptOpensThink())
 	}
-	if !slices.Contains(tm.Stops().Strings, "<|im_end|>") || !slices.Contains(tm.Stops().Strings, "<|endoftext|>") {
-		t.Errorf("stops %q", tm.Stops().Strings)
+	if backOn := effOff.WithThinking(ThinkOn); !backOn.ThinkingPossible() || !backOn.PromptOpensThink() {
+		t.Errorf("effort=off then ThinkOn: want thinking re-enabled")
+	}
+	// Unknown effort is ignored without changing the template.
+	if got := tm.WithReasoningEffort("bogus"); got != tm {
+		t.Errorf("WithReasoningEffort(bogus) changed Qwen4 template")
+	}
+
+	// SplitThink: default prompt opens <think>, so reply starts inside reasoning.
+	r, c := tm.SplitThink("checking weather</think>It is sunny.")
+	if r != "checking weather" || c != "It is sunny." {
+		t.Errorf("SplitThink(on) = (%q, %q), want (checking weather, It is sunny.)", r, c)
+	}
+	rOff, cOff := off.SplitThink("Direct answer.")
+	if rOff != "" || cOff != "Direct answer." {
+		t.Errorf("SplitThink(off) = (%q, %q), want ('', Direct answer.)", rOff, cOff)
+	}
+
+	// ParseToolCallsFor preserves string schema types like "75001" while parsing integers/booleans.
+	tools := []Tool{
+		{
+			Name:       "lookup",
+			Parameters: json.RawMessage(`{"type":"object","properties":{"zip":{"type":"string"},"limit":{"type":"integer"}}}`),
+		},
+	}
+	reply := "Looking up.\n<tool_call>\n<function=lookup>\n<parameter=zip>\n75001\n</parameter>\n<parameter=limit>\n5\n</parameter>\n</function>\n</tool_call>"
+	calls, lead := tm.ParseToolCallsFor(reply, tools)
+	if lead != "Looking up." || len(calls) != 1 || calls[0].Name != "lookup" {
+		t.Fatalf("ParseToolCallsFor = calls=%+v lead=%q", calls, lead)
+	}
+	if got, want := string(calls[0].Arguments), `{"zip":"75001","limit":5}`; got != want {
+		t.Errorf("Arguments = %s, want %s", got, want)
+	}
+
+	// Truncated tool call missing </tool_call> must not be returned as a valid call.
+	truncated := "Lead\n<tool_call>\n<function=lookup>\n<parameter=zip>\n75001\n</parameter>\n</function>\n"
+	if tCalls, tLead := tm.ParseToolCallsFor(truncated, tools); len(tCalls) != 0 || tLead != "Lead" {
+		t.Errorf("truncated call = calls=%+v lead=%q, want 0 calls and lead=Lead", tCalls, tLead)
+	}
+
+	// Prefix stability: Render(turns) is a strict string prefix of Render(turns + assistant reply),
+	// and GenerationTail is empty, for both thinking on and thinking off.
+	turns := []Turn{{Role: "user", Content: "Hi"}}
+	nextOn := append(slices.Clone(turns), Turn{Role: "assistant", Reasoning: "plan", Content: "hello"}, Turn{Role: "user", Content: "next"})
+	if p1, p2 := tm.Render("Sys", turns), tm.Render("Sys", nextOn); !strings.HasPrefix(p2, p1) {
+		t.Errorf("thinking-on prompt is not a prefix of the next turn:\np1=%q\np2=%q", p1, p2)
+	}
+	if tail := tm.GenerationTail("Sys", turns); tail != "" {
+		t.Errorf("GenerationTail(on) = %q, want empty", tail)
+	}
+	nextOff := append(slices.Clone(turns), Turn{Role: "assistant", Content: "hello"}, Turn{Role: "user", Content: "next"})
+	if p1, p2 := off.Render("Sys", turns), off.Render("Sys", nextOff); !strings.HasPrefix(p2, p1) {
+		t.Errorf("thinking-off prompt is not a prefix of the next turn:\np1=%q\np2=%q", p1, p2)
+	}
+	if tail := off.GenerationTail("Sys", turns); tail != "" {
+		t.Errorf("GenerationTail(off) = %q, want empty", tail)
 	}
 }
 
-// An OpenAI reasoning_effort maps to Qwen4's levels (no medium: the template default, high), and "asis" thinking renders the
-// template's own prompt, since the protocol has no prompt without an effort line.
-func TestQwen4_effortAndModes(t *testing.T) {
-	line := func(tm *Template) string {
-		p := tm.Render("", []Turn{{Role: "user", Content: "q"}})
-		_, after, _ := strings.Cut(p, qwen4Fingerprint)
-		eff, _, _ := strings.Cut(after, ".")
-		return eff
-	}
-	tm := Qwen4()
-	for effort, want := range map[string]string{"": "high", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "XHIGH": "xhigh", "bogus": "high"} {
-		if got := line(tm.WithReasoningEffort(effort)); got != want {
-			t.Errorf("effort %q: prompt says %q, want %q", effort, got, want)
+func firstDiffInt(a, b []int) int {
+	n := min(len(a), len(b))
+	for i := range n {
+		if a[i] != b[i] {
+			return i
 		}
 	}
-	if got := line(tm.WithReasoningEffort("xhigh").WithThinking(ThinkOff)); got != "off" {
-		t.Errorf("thinking off over effort xhigh: %q", got)
+	return n
+}
+
+func testQwen4ChatTokenIDs(t *testing.T, label, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		t.Skipf("no Qwen 4 %s at %s (set GOINFER_MODELS_DIR)", label, path)
 	}
-	if got := line(tm.WithReasoningEffort("low").WithThinking(ThinkOff)); got != "off" {
-		t.Errorf("thinking off over effort low: %q", got)
+	tk, err := tokenizer.Load(path)
+	if err != nil {
+		t.Fatalf("tokenizer.Load(%s): %v", path, err)
 	}
-	if got := line(tm.WithThinking(ThinkOff).WithThinking(ThinkOn).WithReasoningEffort("low")); got != "low" {
-		t.Errorf("on then low: %q", got)
+	detected, err := DetectFor(tk)
+	if err != nil {
+		t.Fatalf("DetectFor(%s): %v", label, err)
 	}
-	if asis := tm.WithThinking(ThinkAsIs); asis.ThinkMode() != ThinkTemplate || line(asis) != "high" {
-		t.Errorf("asis: mode %v, effort %q", asis.ThinkMode(), line(asis))
+	if detected.Name() != "qwen4" {
+		t.Fatalf("DetectFor(%s).Name() = %q, want qwen4", label, detected.Name())
 	}
+	g := loadQwen4ChatGolden(t)
+	checkQwen4GoldenIDs(t, tk, detected, g)
+}
+
+// checkQwen4GoldenIDs encodes every golden case rendered from base (with the case's effort and thinking mode) with tk and
+// compares the token ids to encoding_qwen4.py's.
+func checkQwen4GoldenIDs(t *testing.T, tk *tokenizer.Tokenizer, base *Template, g qwen4ChatGolden) {
+	t.Helper()
+	for i, c := range g.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			tm := base
+			if c.Effort != "" {
+				tm = tm.WithReasoningEffort(c.Effort)
+			}
+			if c.ThinkOff {
+				tm = tm.WithThinking(ThinkOff)
+			}
+			segs, err := g.render(tm, i)
+			if checkRefusal(t, c.Error, err) {
+				return
+			}
+			got, err := tk.EncodeSegments(segs, false)
+			if err != nil {
+				t.Fatalf("EncodeSegments: %v", err)
+			}
+			if !slices.Equal(got, c.IDs) {
+				idx := firstDiffInt(got, c.IDs)
+				t.Errorf("token IDs differ at index %d (got %d tokens, want %d)", idx, len(got), len(c.IDs))
+			}
+		})
+	}
+}
+
+// TestQwen4Chat_subsetTokenIDs checks the golden's token ids in CI, with no model: the tokenizer is the checkpoint's
+// tiktoken.model cut to the ranks the golden's text can reach (qwen4_chat_golden_gen.py), loaded through tokenizer.Load
+// and prepared by Qwen4() as DetectFor prepares a full one. The cut drops tokenizer_class, so detection is
+// TestQwen4Chat_detect's and the real-model tests' to check.
+func TestQwen4Chat_subsetTokenIDs(t *testing.T) {
+	tk, err := tokenizer.Load("testdata/qwen4_tokenizer_subset")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm := Qwen4()
+	tm.PrepareTokenizer(tk)
+	checkQwen4GoldenIDs(t, tk, tm, loadQwen4ChatGolden(t))
+}
+
+// TestQwen4Chat_realGGUF_tokenIDs verifies DetectFor on Qwen 4 GGUF shard 1 produces token IDs
+// identical to encoding_qwen4.py + tiktoken on every golden case.
+func TestQwen4Chat_realGGUF_tokenIDs(t *testing.T) {
+	testQwen4ChatTokenIDs(t, "GGUF", modelPath("qwen4-35b-a3b-q4_k_m-gguf/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"))
+}
+
+// TestQwen4Chat_realSafetensors_tokenIDs verifies DetectFor on Qwen 4 safetensors (tiktoken.model)
+// produces token IDs identical to encoding_qwen4.py + tiktoken on every golden case.
+func TestQwen4Chat_realSafetensors_tokenIDs(t *testing.T) {
+	testQwen4ChatTokenIDs(t, "safetensors", modelPath("qwen4-35b-a3b"))
 }

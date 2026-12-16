@@ -228,19 +228,17 @@ backend does not count is listed in that operation's `unmeasured`, never reporte
   `reused`, `slot`, `div` (`match` when `match < slot`), and `kv`. `match < slot` means the prompt diverged from the
   cached prefix at token `match`.
 
-**The server refuses new work before the machine swaps.** At startup it prints `swap guard: armed,
-threshold +512 MB over baseline` and the baseline swap-used it measured; if swap-used then grows past
-that threshold while serving, every generation route answers **503** with
-`{"error":"halted","reason":"swap guard tripped: …"}` (the same shape as an admin halt) until swap has
-stayed back within the threshold for 30 s — requests already running are left to finish, nothing is
-cancelled. The load is guarded too, for a `.gguf` built directly and for every `.giw` load, the
-default sidecar included: if swap grows past the threshold during it, the load aborts with a message
-naming the swap growth and the model's priced memory terms. A `-stream-weights` load and a safetensors
-directory loaded without a sidecar are not watched while they load, and the server prints
-`swap guard (load): not armed for <path>` for them. After a model loaded through the admin endpoint or
-the web UI finishes loading, the serving watch takes a new baseline, so swap that load left behind does
-not count against serving. `GOINFER_SWAP_GUARD`
-sets the threshold in MB or `off` (`docs/env-vars.md`); `goinfer-chat` has the load-time half only.
+**The server refuses new work while the machine is short of memory.** At startup it prints `swap guard: armed — …`
+with what it watches: kernel memory pressure (PSI on Linux), the rate of disk swap I/O, a Linux swap device that is nearly
+full and still filling, and system disk swap growing 4 GB past its baseline. While one of those holds, every generation
+route answers **503** with `{"error":"halted","reason":"swap guard tripped: …"}` (the same shape as an admin halt);
+requests already running are left to finish. It reopens by itself after 30 s with none of it happening. Memory that is
+merely compressed, or swap left full from earlier, does not keep it shut. A load is guarded too, for a `.gguf` built
+directly and for every `.giw` load, the default sidecar included: it aborts with a message naming the reason and the
+model's priced memory terms. A `-stream-weights` load and a safetensors directory loaded without a sidecar are not watched
+while they load, and the server prints `swap guard (load): not armed for <path>` for them. After a model loaded through
+the admin endpoint or the web UI finishes loading, the serving watch takes a new baseline. `GOINFER_SWAP_GUARD` sets the
+swap limit in MB or `off` (`docs/env-vars.md`); `goinfer-chat` has the load-time half only.
 
 **`GET /health` says whether the server is taking work.** Its `status` is `ok` while the generation routes accept
 requests and `halted` while they answer 503 `{"error":"halted",…}`: after an admin halt, which `halted`, `halt_reason`
@@ -1161,7 +1159,7 @@ to ignore.**
   **`reasoning_effort: "low" | "medium" | "high" | "xhigh"`** (chat completions, and `reasoning.effort` on `/v1/responses`, jobs and
   batches) is written on the template's own `Reasoning:` line — medium when the request says nothing, and `xhigh` as its highest
   level, `high` — and a lower effort spends fewer tokens before the answer. Qwen4 and Inkling 2 take it too, on their own levels:
-  Qwen4 writes `low`, `high` (for medium and high) or `xhigh`, Inkling 2 its numeric level (`xhigh` is 0.99). On every other model
+  Qwen4 writes `low`, `high` (for medium and high), `xhigh` or `off`, Inkling 2 its numeric level (`xhigh` is 0.99). On every other model
   `reasoning_effort` still means just `"none"`, so a client that sends a bare `"high"` or `"xhigh"` to every endpoint (dsh does)
   changes no other prompt; an unrecognised value is ignored, never a 400.
   `goinfer-chat` has `--reasoning-effort` and `/effort`, and a `--batch` line's own `reasoning_effort` overrides the flag. **The reasoning budget applies to it** (`-reasoning-budget`,

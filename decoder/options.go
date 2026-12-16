@@ -11,6 +11,12 @@ func (o Options) layoutBackend() string {
 }
 
 // Options configures Load.
+//
+// A zero Options is not what goinfer-serve and goinfer-chat load with, so the same model and prompt can answer
+// differently at temperature 0. Their defaults set Quant "int4", KVQuant "auto" (an f16 CPU KV cache for most families,
+// where zero is f32), EmbedInt4 with EmbedInt4Default (an int4 head below 1B parameters), Backend "auto",
+// Knobs{"GOINFER_AMD64_ROW4": "1"} on the CPU, NativeExperts, and settings only a GPU backend reads. docs/use-from-go.md
+// § "Answering as the server does" lists every field and value; loadflags.TestDefaults_matchUseFromGo holds it to the flags.
 type Options struct {
 	noSelfTest bool   // set only by the resident self-test's own fixture loads (selftest_gpu.go); unexported so the type stays comparable and the API unchanged
 	Backend    string // "cpu" (default), "webgpu", "cuda", "metal", or "auto" (AutoBackend); a name not compiled in falls back to cpu
@@ -149,11 +155,9 @@ type Options struct {
 	// --cpu-exact-prefill and --cpu-fast-attention, more granular than this bool, travel through Options.Knobs) is not
 	// overridden. This is the library-level chokepoint; --exact-prefill sets it.
 	ExactPrefill bool
-	// FastPrefillQ4K lets a q4k-lane model (per-32 activations) take CUDA's fast prefill levers (fused attention and the
-	// tensor-core K-quant GEMM) above their prompt floor, which such a model otherwise declines: its exact prefill is
-	// bit-identical to sequential decode, and the levers' outputs differ from it. The levers themselves still follow
-	// GOINFER_CUDA_FAST_PREFILL. ExactPrefill wins when both are set. No effect on other models or off CUDA.
-	// --fast-prefill-q4k sets it.
+	// FastPrefillQ4K has no effect: CUDA's fast prefill levers serve a q4k-lane model (per-32 activations) by default, as
+	// they serve every other model, and ExactPrefill or GOINFER_CUDA_FAST_PREFILL=0 turns them off. It is accepted so a
+	// setting written while the lane was opt-in still reads. --fast-prefill-q4k sets it.
 	FastPrefillQ4K bool
 	// ResidentKVSlots asks a GPU-resident backend for this many independent KV caches ("slots"), so several interleaved
 	// conversations each keep their own prefix resident instead of evicting one another's.

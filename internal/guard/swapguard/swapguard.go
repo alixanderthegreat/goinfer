@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -47,6 +48,30 @@ func ThresholdBytes() (thresholdBytes, thresholdMB int64, ok bool) {
 	return mb * 1024 * 1024, mb, true
 }
 
+// explicitThresholdMB is GOINFER_SWAP_GUARD when it is set to a valid positive number of MB.
+func explicitThresholdMB() (mb int64, set bool) {
+	v, err := strconv.ParseInt(os.Getenv("GOINFER_SWAP_GUARD"), 10, 64)
+	return v, err == nil && v > 0
+}
+
+// loadPressure is the load-time guard's reader and configuration on goos, over pressure and self (the per-process swap
+// reader, nil where there is none), with the reader's first sample.
+func loadPressure(goos string, pressure func() (probe.PressureSample, bool), self func() (int64, bool)) (read func() (probe.PressureSample, bool), cfg PressureConfig, first probe.PressureSample, ok bool) {
+	read = pressure
+	selfReadable := false
+	if goos == "linux" && self != nil {
+		if _, selfReadable = self(); selfReadable {
+			read = func() (probe.PressureSample, bool) {
+				s, ok := pressure()
+				s.SelfSwapBytes, s.SelfSwapKnown = self()
+				return s, ok
+			}
+		}
+	}
+	first, ok = read()
+	return read, loadPressureConfig(goos, selfReadable), first, ok
+}
+
 // StartLoad is ArmLoad with the same `go test` suppression serveapp's startSwapGuard applies to its
 // serving half: the real background watch is not started under `go test` unless a
 // test explicitly opts in via GOINFER_SWAP_GUARD (model loads are exercised by many tests that
@@ -56,7 +81,13 @@ func StartLoad(loadPath string, opts decoder.Options, advice string) (abort <-ch
 	if testing.Testing() && os.Getenv("GOINFER_SWAP_GUARD") == "" {
 		return nil, func(err error) error { return err }, func() {}
 	}
+	if _, _, on := ThresholdBytes(); !on {
+		return nil, func(err error) error { return err }, func() {}
+	}
 	own, why := probe.SelfSwapReader()
+	if read, cfg, first, ok := loadPressure(runtime.GOOS, probe.ReadPressure, own); ok {
+		return armPressureLoad(loadPath, opts, advice, read, cfg, first)
+	}
 	srcs, banner, on := Select(own, why, probe.SwapUsed)
 	if !on {
 		return nil, func(err error) error { return err }, func() {}
@@ -116,13 +147,66 @@ type trip struct {
 	tripped     bool
 	name        string
 	used, delta int64
+	whyText     string
 }
 
 // reason says what tripped the watch, as the growth during what it watched; tripped is false while nothing has.
 func (t *trip) reason(during string) (text string, tripped bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.whyText != "" {
+		return fmt.Sprintf("%s during %s", t.whyText, during), t.tripped
+	}
 	return fmt.Sprintf("%s grew %.2f GB over baseline during %s (%.2f GB now)", t.name, float64(t.delta)/1e9, during, float64(t.used)/1e9), t.tripped
+}
+
+func armPressureLoad(loadPath string, opts decoder.Options, advice string, read func() (probe.PressureSample, bool), cfg PressureConfig, first probe.PressureSample) (abort <-chan struct{}, wrapErr func(error) error, stop func()) {
+	t := armPressureTrip("swap guard (load)", "the load of "+loadPath, loadPath, read, cfg, first, nil)
+	wrap := func(err error) error {
+		if err == nil || !errors.Is(err, decoder.ErrLoadAborted) {
+			return err
+		}
+		reason, _ := t.reason("load")
+		if desc, derr := decoder.FitDescribe(loadPath, opts); derr == nil {
+			return fmt.Errorf("load aborted: %s — %s; %s: %w", reason, desc, advice, err)
+		}
+		return fmt.Errorf("load aborted: %s; %s: %w", reason, advice, err)
+	}
+	return t.abort, wrap, t.watch.Stop
+}
+
+func armPressureBuild(src string, cancel func(), read func() (probe.PressureSample, bool), cfg PressureConfig, first probe.PressureSample) (wrapErr func(error) error, stop func()) {
+	t := armPressureTrip("swap guard (sidecar build)", "the sidecar .giw build of "+src, src, read, cfg, first, cancel)
+	wrap := func(err error) error {
+		reason, tripped := t.reason("the sidecar .giw build of " + src)
+		if err == nil || !tripped {
+			return err
+		}
+		return fmt.Errorf("sidecar build aborted: %s, and the partial file was removed; free memory or use a smaller model or quant: %w (the build stopped with: %w)", reason, decoder.ErrLoadAborted, err)
+	}
+	return wrap, t.watch.Stop
+}
+
+func armPressureTrip(label, what, path string, read func() (probe.PressureSample, bool), cfg PressureConfig, first probe.PressureSample, onTrip func()) *trip {
+	t := &trip{abort: make(chan struct{})}
+	logs.Infof("%s: armed for %s: %s", label, path, PressureBanner(cfg, first))
+	t.watch = StartPressure(label, read, cfg, LoadPollInterval, func(why string) {
+		t.mu.Lock()
+		firstTrip := !t.tripped
+		if firstTrip {
+			t.tripped = true
+			t.whyText = why
+		}
+		t.mu.Unlock()
+		if firstTrip {
+			close(t.abort)
+			if onTrip != nil {
+				onTrip()
+			}
+		}
+		logs.Warnf("%s: TRIPPED — %s; aborting %s", label, why, what)
+	}, nil)
+	return t
 }
 
 // armTrip starts a watch over srcs under label, armed for path: the first source past its threshold is recorded, closes
@@ -158,7 +242,13 @@ func StartBuild(src string, cancel func()) (wrapErr func(error) error, stop func
 	if testing.Testing() && os.Getenv("GOINFER_SWAP_GUARD") == "" {
 		return func(err error) error { return err }, func() {}
 	}
+	if _, _, on := ThresholdBytes(); !on {
+		return func(err error) error { return err }, func() {}
+	}
 	own, why := probe.SelfSwapReader()
+	if read, cfg, first, ok := loadPressure(runtime.GOOS, probe.ReadPressure, own); ok {
+		return armPressureBuild(src, cancel, read, cfg, first)
+	}
 	srcs, banner, on := Select(own, why, probe.SwapUsed)
 	if !on {
 		return func(err error) error { return err }, func() {}

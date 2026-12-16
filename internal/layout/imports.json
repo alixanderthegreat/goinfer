@@ -1317,6 +1317,7 @@
       "internal/chat/gemma4tools",
       "internal/chat/harmony",
       "internal/chat/inkling2",
+      "internal/chat/qwen4",
       "internal/chat/reasoning",
       "internal/chat/toolwire",
       "tokenizer"
@@ -1657,6 +1658,10 @@
     ],
     "internal/chat/inkling2": [
       "internal/chat/chatcore"
+    ],
+    "internal/chat/qwen4": [
+      "internal/chat/chatcore",
+      "internal/chat/toolwire"
     ],
     "internal/chat/reasoning": [
       "internal/chat/chatcore",
@@ -2165,6 +2170,7 @@
       "constrain",
       "decoder",
       "internal/batchio",
+      "internal/config",
       "internal/runtime/prequant",
       "internal/runtime/sidecar",
       "internal/testassets",
@@ -2273,10 +2279,16 @@
       "internal/app/serveapp/media",
       "internal/vision"
     ],
+    "internal/app/serveapp/wirecore": [
+      "chat"
+    ],
     "internal/audio": [
       "internal/vision"
     ],
     "internal/chat/inkling2": [
+      "internal/chat/chatcore"
+    ],
+    "internal/chat/qwen4": [
       "internal/chat/chatcore"
     ],
     "internal/chat/toolwire": [

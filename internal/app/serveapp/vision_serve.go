@@ -167,12 +167,12 @@ func (s *server) serveVisionChatWith(w http.ResponseWriter, r *http.Request, req
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	system, turns := messagesToTurns(req.Messages)
+	system, turns := messagesToTurnsFor(lm.tmpl, req.Messages)
 	if err := lm.glmOcrExtractionTurn(req.Sampling.ResponseFormat, turns); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	ts, terr := s.resolveThink(req.Think())
+	ts, terr := s.resolveThinkFor(lm, req.Think())
 	if terr != nil {
 		writeErr(w, http.StatusBadRequest, terr.Error())
 		return
@@ -289,7 +289,7 @@ func (s *server) serveVisionMessages(w http.ResponseWriter, r *http.Request, req
 		aerr.Write(w)
 		return
 	}
-	ts, terr := s.resolveThink(req.ThinkRequest())
+	ts, terr := s.resolveThinkFor(lm, req.ThinkRequest())
 	if terr != nil {
 		writeAnthropicErr(w, http.StatusBadRequest, "invalid_request_error", terr.Error())
 		return

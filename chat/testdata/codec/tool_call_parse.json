@@ -21369,27 +21369,11 @@
     {
      "output": "hermes_unterminated",
      "parse": {
-      "calls": [
-       {
-        "ID": "",
-        "Name": "get_weather",
-        "Arguments": {
-         "location": "Paris"
-        }
-       }
-      ],
+      "calls": null,
       "lead": ""
      },
      "parse_for": {
-      "calls": [
-       {
-        "ID": "",
-        "Name": "get_weather",
-        "Arguments": {
-         "location": "Paris"
-        }
-       }
-      ],
+      "calls": null,
       "lead": ""
      }
     },
@@ -22102,27 +22086,11 @@
     {
      "output": "hermes_unterminated",
      "parse": {
-      "calls": [
-       {
-        "ID": "",
-        "Name": "get_weather",
-        "Arguments": {
-         "location": "Paris"
-        }
-       }
-      ],
+      "calls": null,
       "lead": ""
      },
      "parse_for": {
-      "calls": [
-       {
-        "ID": "",
-        "Name": "get_weather",
-        "Arguments": {
-         "location": "Paris"
-        }
-       }
-      ],
+      "calls": null,
       "lead": ""
      }
     },
@@ -22835,27 +22803,11 @@
     {
      "output": "hermes_unterminated",
      "parse": {
-      "calls": [
-       {
-        "ID": "",
-        "Name": "get_weather",
-        "Arguments": {
-         "location": "Paris"
-        }
-       }
-      ],
+      "calls": null,
       "lead": ""
      },
      "parse_for": {
-      "calls": [
-       {
-        "ID": "",
-        "Name": "get_weather",
-        "Arguments": {
-         "location": "Paris"
-        }
-       }
-      ],
+      "calls": null,
       "lead": ""
      }
     },

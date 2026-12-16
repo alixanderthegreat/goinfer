@@ -33,7 +33,15 @@ The `auto` cells are what `goinfer-serve` and `goinfer-chat` build with `--kv au
 - **f16 on the CPU** (`auto` for the families whose CPU attention reads an f16 cache): a maintainer decision of 2026-12-06, to halve the
   KV bytes at long context and to match Metal and CUDA. Its quality gate against an f32 cache passed at 3,900 keys on Qwen2.5-Coder-0.5B
   (`int4`) and Phi-3 mini (`q4k`), teacher-forced on held-out prompt set B (2026-11-23): `docs/measurements/cpu-kv-f16-2026-11-23/README.md`
-  and `docs/measurements/cpu-kv-f16-read-2026-11-23/README.md`. Those are the two models the gate has run on. `--kv f32` keeps the f32 cache.
+  and `docs/measurements/cpu-kv-f16-read-2026-11-23/README.md`. `--kv f32` keeps the f32 cache. Three more families, at `int4`, 2026-12-12 to
+  2026-12-15 (`docs/measurements/cpu-kv-f16-more-families-2026-12-12/README.md`): Gemma 2 2B passes; Gemma 3 4B misses on mean KL
+  (1.125x f32's, one ill-conditioned row) and stays f16 by a maintainer decision of 2026-12-13; Command R7B stays f16 by a maintainer
+  decision of 2026-12-15: mean KL 1.087x f32's on ten prompts at 3,900 tokens, inside the 1.05x to 1.10x band where the default is kept,
+  with hard flips and agreement passing.
+- **f16 on the CPU for `inkling2_loop`** is `auto` by a maintainer decision of 2026-12-15: half the CPU cache, exact against the
+  f16-rounded reference (gate F1, `TestKVF16_F1Exactness`). At the released Inkling-2-Mini geometry (48 visits, 8 KV heads of 128) the CPU
+  cache holds 384 KiB a position at f32 and 192 KiB at f16 (1.5 against 0.75 GiB at 4,096 positions). The evidence is the tiny fixture
+  (|logit delta| against an unrounded f32 cache at most 0.006, argmax 24 of 24); no real-checkpoint reading yet. `--kv f32` keeps f32.
 
 ## CUDA resident
 
@@ -123,7 +131,7 @@ The `auto` cells are what `goinfer-serve` and `goinfer-chat` build with `--kv au
 | Mamba-2 hybrid (`nemotron-tiny`) | f32 (auto is f32 on the CPU) | f32 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 |
 | short-conv hybrid (`lfm2-tiny`) | f32 (auto is f32 on the CPU) | f32 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 |
 | Gemma 4, MoE (`gemma4-moe-kv-tiny`) | f32 (auto is f32 on the CPU) | f32 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 |
-| Inkling 2, looped MoE (`inkling2-loop-tiny`) | f32 (auto is f32 on the CPU) | f32 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 |
+| Inkling 2, looped MoE (`inkling2-loop-tiny`) | f16 (auto is f16 on the CPU for this family) | f32 | f16 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 |
 
 ## CPU, batched decode on
 
@@ -141,4 +149,4 @@ The `auto` cells are what `goinfer-serve` and `goinfer-chat` build with `--kv au
 | Mamba-2 hybrid (`nemotron-tiny`) | f32 (auto is f32 on the CPU) | f32 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 |
 | short-conv hybrid (`lfm2-tiny`) | f32 (auto is f32 on the CPU) | f32 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 |
 | Gemma 4, MoE (`gemma4-moe-kv-tiny`) | f32 (auto is f32 on the CPU) | f32 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 |
-| Inkling 2, looped MoE (`inkling2-loop-tiny`) | f32 (auto is f32 on the CPU) | f32 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 |
+| Inkling 2, looped MoE (`inkling2-loop-tiny`) | f16 (auto is f16 on the CPU for this family) | f32 | f16 | refused: this family's own forward loop keeps an f32 CPU cache until phase 4 |

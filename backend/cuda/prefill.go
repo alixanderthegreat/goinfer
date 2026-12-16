@@ -471,7 +471,7 @@ func (r *cudaResident) choosePassKernels(startPos, M, tail int, rows []stepRow) 
 		// the slower class there: an 8-row continuation at 10K context spent 25 of its 57 ms of kernels widening the int4 mixes and
 		// running 64-row f32 tiles on 8 rows (goinfer #156).
 		r.q4 != nil && M < gemmMMAMinRows
-	// Per-32 activations (the q4k lane) keep the levers off too, unless the operator opted in (g32LeversOff): on the exact
+	// Per-32 activations (the q4k lane) keep the levers off too when they are turned off or the model is recurrent (g32LeversOff): on the exact
 	// kernels its pass is bit-identical to the sequential path (prefill_g32.cu). Its own lever, the tensor-core q4k GEMM, may
 	// take an ordinary prompt's pass when GOINFER_CUDA_Q4K_TC asks, and nothing else would keep the pass exact.
 	r.forceExactKernels = otherExact || r.g32LeversOff()
