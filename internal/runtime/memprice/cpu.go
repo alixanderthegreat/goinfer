@@ -41,7 +41,7 @@ func CPUKVBytesForRows(a *darch.Architecture, ctx int, quant CPUKVQuant, bufsOf 
 			continue
 		}
 		for _, b := range bufsOf(l) {
-			if b.Unit != program.PerPosition || b.Index {
+			if b.Unit != program.PerPosition {
 				continue
 			}
 			rows := int64(ctx)
