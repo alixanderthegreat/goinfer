@@ -36,6 +36,7 @@ func TestServe_qwen4LoneToolKeepsThinking(t *testing.T) {
 		"parameters": map[string]any{"type": "object", "properties": map[string]any{"city": map[string]any{"type": "string"}}, "required": []string{"city"}}}}
 	chatTools := []chat.Tool{{Name: "get_weather", Description: "Weather for a city",
 		Parameters: json.RawMessage(`{"properties":{"city":{"type":"string"}},"required":["city"],"type":"object"}`)}}
+	chatTools[0].Definition, _ = json.Marshal(tool["function"]) // declared as the client sent it, key order included
 	userTurn := []chat.Turn{{Role: "user", Content: "Weather in Paris?"}}
 	render := func(tm *chat.Template) []int {
 		ids, err := lm.tk.EncodeSegments(tm.RenderToolsSegments("", userTurn, chatTools), false)

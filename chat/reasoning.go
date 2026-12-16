@@ -67,11 +67,18 @@ func (r *Reasoning) suffix(m ThinkMode) []Segment {
 
 // WithThinking returns a copy of t rendering thinking mode m, or t unchanged when unmanaged.
 func (t *Template) WithThinking(m ThinkMode) *Template {
+	if t != nil && t.enc != nil {
+		te, ok := t.enc.(thinkingEncoding)
+		if !ok || m == t.think {
+			return t
+		}
+		c := *t
+		c.think = m
+		c.reason = te.Reasoning(c.encOpts())
+		return &c
+	}
 	if t != nil && t.name == "inkling2" && m != t.think {
 		return t.inklingWith(t.effort, m)
-	}
-	if t != nil && t.name == "qwen4" {
-		return t.qwen4With(t.effort, m)
 	}
 	if t == nil || t.reason == nil || m == t.think {
 		return t
@@ -99,6 +106,12 @@ func (t *Template) ThinkMode() ThinkMode {
 
 // PromptOpensThink reports whether the generation prompt ends inside an open think block.
 func (t *Template) PromptOpensThink() bool {
+	if t != nil && t.enc != nil {
+		if te, ok := t.enc.(thinkingEncoding); ok {
+			return te.PromptOpensThink(t.encOpts())
+		}
+		return false
+	}
 	if t == nil || t.reason == nil {
 		return false
 	}
@@ -108,6 +121,12 @@ func (t *Template) PromptOpensThink() bool {
 
 // ThinkingPossible reports whether a reply to a prompt from t may contain reasoning.
 func (t *Template) ThinkingPossible() bool {
+	if t != nil && t.enc != nil {
+		if te, ok := t.enc.(thinkingEncoding); ok {
+			return te.ThinkingPossible(t.encOpts())
+		}
+		return false
+	}
 	if t != nil && t.name == "harmony" {
 		return true
 	}
@@ -147,7 +166,7 @@ func (t *Template) renderThinking(system string, turns []Turn) []Segment {
 		on, _ := r.EffectiveOn(t.think)
 		return gemma4Segments(system, turns, gemma4Opts{think: on, hist: r.Hist == histGemma4 || r.OldGemma4, old: r.OldGemma4, scaffold: r.offScaffold()})
 	}
-	if t.name == "flint" || t.name == "qwen4" {
+	if t.name == "flint" {
 		return t.render(system, turns)
 	}
 	segs := chatMLSegments(system, turns, t.historyKind())

@@ -489,22 +489,21 @@ func TestInkling2_cudaResidentParity(t *testing.T) {
 			}
 
 			got := runSeq(t, m, golden.InputIDs)
-			var sumCPU, sumGPU float64
+			// The bar grades the GPU against the CPU at the same quant, not against the f32 golden: on this random-init fixture,
+			// top-2-of-8 routing has near-ties that quantization flips, so f32 measures the ties, not the kernel (the diagnosis
+			// under row PT5d, PR #1788). The f32 cosines are logged only.
+			var sumPair float64
 			for i := range golden.InputIDs {
-				cCPU := cos(cpuLogits[i], golden.Logits[i])
-				cGPU := cos(got[i], golden.Logits[i])
 				cPair := cos(got[i], cpuLogits[i])
-				sumCPU += cCPU
-				sumGPU += cGPU
-				t.Logf("pos %d: cos(gpu,cpu)=%.6f cos(gpu,f32)=%.6f cos(cpu,f32)=%.6f", i, cPair, cGPU, cCPU)
+				sumPair += cPair
+				t.Logf("pos %d: cos(gpu,cpu)=%.6f cos(gpu,f32)=%.6f cos(cpu,f32)=%.6f", i, cPair, cos(got[i], golden.Logits[i]), cos(cpuLogits[i], golden.Logits[i]))
 				if i == 0 && tc.quant == "int8int8" && cPair < 0.99 {
 					t.Errorf("pos 0 cos(gpu,cpu) = %.6f < 0.99", cPair)
 				}
 			}
-			meanCPU := sumCPU / float64(len(golden.InputIDs))
-			meanGPU := sumGPU / float64(len(golden.InputIDs))
-			if meanGPU < 0.5 || meanGPU < meanCPU-0.1 {
-				t.Errorf("mean cos(gpu,f32)=%.4f vs cpu=%.4f", meanGPU, meanCPU)
+			// 0.999, not 0.5: the same-quant CPU agrees at 1.000000, and a mean of 0.5 passed with one layer's attention output zeroed.
+			if meanPair := sumPair / float64(len(golden.InputIDs)); meanPair < 0.999 {
+				t.Errorf("mean cos(gpu,cpu)=%.6f < 0.999", meanPair)
 			}
 
 			// Reset + determinism check.
@@ -778,8 +777,10 @@ func TestInkling2_cudaGIWSidecar(t *testing.T) {
 // TestInkling2_cudaKVF16 checks f16 KV on the tiny Inkling 2 fixture: `--kv-precision f16` is delivered (the resident holds f16 KV and its
 // device KV is half the f32 load's, give or take a few bytes of block table), the logits differ from the f32 KV load's, and with the
 // default on as serve ships it, no `--kv` loads f16 and gives the explicit f16 load's logits bit for bit (the family's auto is f16 by
-// decision; docs/kv-precision-matrix.md). The fixture's random weights amplify any rounding through its W4A8 activations (its int4 logits sit at cosine 0.53-0.85 to its own
-// f32 golden), so the cosine bar here only tells a working f16 read from a broken one; fidelity is the real-checkpoint gate's
+// decision; docs/kv-precision-matrix.md). Its cosine bar grades the GPU's f16 KV against the CPU's f16 cache at the same quant, not
+// against an f32 cache: the random-init fixture's top-2-of-8 routing has near-ties that f16 rounding flips, so an f32 reference measures
+// the ties, not the kernel. The bar is resident parity's, a mean of 0.999 over positions, with the old 0.9 kept as a per-position floor.
+// It does not grade f16 KV fidelity; that is the real-checkpoint gate's
 // (goinfer-notes measurements/inkling2-small-card-2026-12/is2b-kv16-registration.md).
 func TestInkling2_cudaKVF16(t *testing.T) {
 	if dev, err := CreateSystemDefaultDevice(); err != nil {
@@ -820,6 +821,23 @@ func TestInkling2_cudaKVF16(t *testing.T) {
 		}
 		return logits, r.kvF16, kvBytes, m.ResidentKVPrecision()
 	}
+	mCPU, err := decoder.Load(gguf, decoder.Options{Backend: "cpu", Quant: "int4", KVQuant: "f16"})
+	if err != nil {
+		t.Fatalf("Load CPU with KVQuant f16: %v", err)
+	}
+	defer mCPU.Close()
+	if p := mCPU.CPUKVPrecision(); p != "f16" {
+		t.Fatalf("CPU reference KV precision = %q, want f16", p)
+	}
+	cCPU := mCPU.NewCache(len(ids))
+	cpu := make([][]float32, len(ids))
+	for i, id := range ids {
+		lg, _, err := mCPU.ForwardCapture(id, cCPU, nil)
+		if err != nil {
+			t.Fatalf("CPU pos %d: %v", i, err)
+		}
+		cpu[i] = slices.Clone(lg)
+	}
 	for _, cache := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cache%v", cache), func(t *testing.T) {
 			ref, refF16, refBytes, refPrec := run(t, "f32", cache)
@@ -836,20 +854,21 @@ func TestInkling2_cudaKVF16(t *testing.T) {
 			if d := f16Bytes*2 - refBytes; refBytes == 0 || d < -64 || d > 64 {
 				t.Errorf("device KV: f16 %d bytes, f32 %d bytes; want half", f16Bytes, refBytes)
 			}
-			differ := 0
+			differ, sum := 0, 0.0
 			for i := range ref {
 				if !slices.Equal(ref[i], got[i]) {
 					differ++
 				}
-				var ab, aa, bb float64
-				for v := range ref[i] {
-					ab += float64(ref[i][v]) * float64(got[i][v])
-					aa += float64(ref[i][v]) * float64(ref[i][v])
-					bb += float64(got[i][v]) * float64(got[i][v])
+				c, _ := cosMaxAbs(got[i], cpu[i])
+				f32c, _ := cosMaxAbs(got[i], ref[i])
+				sum += c
+				t.Logf("pos %d: cos(gpu f16, cpu f16) = %.6f, cos(gpu f16, gpu f32) = %.6f", i, c, f32c)
+				if c < 0.9 {
+					t.Errorf("pos %d: cos(gpu f16 KV, cpu f16 KV) = %.6f < 0.9", i, c)
 				}
-				if c := ab / math.Sqrt(aa*bb); c < 0.9 {
-					t.Errorf("pos %d: cosine(f16 KV, f32 KV) = %.6f < 0.9", i, c)
-				}
+			}
+			if mean := sum / float64(len(ref)); mean < 0.999 {
+				t.Errorf("mean cos(gpu f16 KV, cpu f16 KV) = %.6f < 0.999", mean)
 			}
 			if differ == 0 {
 				t.Error("f16 KV logits equal f32's at every position: the f16 path did not run")

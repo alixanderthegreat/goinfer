@@ -10,11 +10,11 @@
     "internal/runtime/families/arch_modern_dense_wave4.go",
     "internal/runtime/families/arch_wave9_moe.go"
   ],
-  "deps_hash": "sha256:ab87f50438e29836213d6b883c2d0b0994978764c399f52e8b3649525c31c22d",
+  "deps_hash": "sha256:2dfadaf70213456ba35524f065b2d1086c4d4a68f8a610b9598bb04d38038931",
   "status": "experimental",
-  "validated_at": "cf57c156f",
-  "date": "2026-12-08",
-  "reference": "refforward v0.23.0 f64, anchored to the transformers 5.15.0 float64 golden, re-derived under 5.16.1 (Dots1ForCausalLM, tiny random)",
+  "validated_at": "b9453ffa4",
+  "date": "2026-12-15",
+  "reference": "refforward v0.23.0 f64, checked against the transformers 5.16.1 float64 golden of scripts/pin_tiny_released_values.py (Dots1ForCausalLM, tiny random, non-zero e_score_correction_bias); refforward's anchor is the transformers 5.15.0 float64 golden",
   "machine": "darwin-arm64",
   "method": "tiny-golden",
   "metrics": {
