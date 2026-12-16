@@ -8,11 +8,11 @@
     "decoder/modern_dense_wave4_test.go",
     "internal/runtime/families/arch_modern_dense_wave4.go"
   ],
-  "deps_hash": "sha256:6d9711e6766e2e57803ba412db5d16974859354b6e72a99cee48806bf73b8d44",
+  "deps_hash": "sha256:6cfcfbd2d1f5072ae109c7a25445fa978d7015a67839e0561332586202f318c0",
   "status": "experimental",
-  "validated_at": "f4f5fefc8",
-  "date": "2026-12-07",
-  "reference": "refforward v0.22.0 f64, anchored to the transformers 5.15.0 float64 golden, re-derived under 5.16.1 (SeedOssForCausalLM, tiny random)",
+  "validated_at": "b9453ffa4",
+  "date": "2026-12-15",
+  "reference": "refforward v0.22.0 f64, checked against the transformers 5.16.1 float64 golden of scripts/pin_tiny_released_values.py (SeedOssForCausalLM, tiny random, head_dim decoupled); refforward's anchor is the transformers 5.15.0 float64 golden",
   "machine": "darwin-arm64",
   "method": "tiny-golden",
   "metrics": {

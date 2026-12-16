@@ -252,6 +252,9 @@ func TestServe_qwen4ChatWithTools(t *testing.T) {
 	chatTools := []chat.Tool{{Name: "get_weather", Description: "Weather for a city",
 		Parameters: json.RawMessage(`{"properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"],"type":"object"}`)},
 		{Name: "search", Description: "Search the web", Parameters: json.RawMessage(`{"properties":{"query":{"type":"string"}},"type":"object"}`)}}
+	for i, tl := range []map[string]any{tool, search} { // Qwen4 declares a tool as the client sent it, key order included
+		chatTools[i].Definition, _ = json.Marshal(tl["function"])
+	}
 	wantPrompt := func(turns []chat.Turn) []int {
 		ids, err := lm.tk.EncodeSegments(chat.Qwen4().RenderToolsSegments("Be brief.", turns, chatTools), false)
 		if err != nil {
