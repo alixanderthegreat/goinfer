@@ -21429,38 +21429,38 @@
     {
      "output": "hermes_args_array",
      "parse": {
-      "calls": [
-       {
-        "ID": "",
-        "Name": "get_weather",
-        "Arguments": [
-         "Paris"
-        ]
-       }
-      ],
+      "calls": null,
       "lead": ""
      },
      "parse_for": {
-      "calls": [
-       {
-        "ID": "",
-        "Name": "get_weather",
-        "Arguments": [
-         "Paris"
-        ]
-       }
-      ],
+      "calls": null,
       "lead": ""
      }
     },
     {
      "output": "hermes_nested_braces",
      "parse": {
-      "calls": null,
+      "calls": [
+       {
+        "ID": "",
+        "Name": "search_web",
+        "Arguments": {
+         "query": "{json} and </tool_call> in text"
+        }
+       }
+      ],
       "lead": ""
      },
      "parse_for": {
-      "calls": null,
+      "calls": [
+       {
+        "ID": "",
+        "Name": "search_web",
+        "Arguments": {
+         "query": "{json} and </tool_call> in text"
+        }
+       }
+      ],
       "lead": ""
      }
     },
@@ -22146,38 +22146,38 @@
     {
      "output": "hermes_args_array",
      "parse": {
-      "calls": [
-       {
-        "ID": "",
-        "Name": "get_weather",
-        "Arguments": [
-         "Paris"
-        ]
-       }
-      ],
+      "calls": null,
       "lead": ""
      },
      "parse_for": {
-      "calls": [
-       {
-        "ID": "",
-        "Name": "get_weather",
-        "Arguments": [
-         "Paris"
-        ]
-       }
-      ],
+      "calls": null,
       "lead": ""
      }
     },
     {
      "output": "hermes_nested_braces",
      "parse": {
-      "calls": null,
+      "calls": [
+       {
+        "ID": "",
+        "Name": "search_web",
+        "Arguments": {
+         "query": "{json} and </tool_call> in text"
+        }
+       }
+      ],
       "lead": ""
      },
      "parse_for": {
-      "calls": null,
+      "calls": [
+       {
+        "ID": "",
+        "Name": "search_web",
+        "Arguments": {
+         "query": "{json} and </tool_call> in text"
+        }
+       }
+      ],
       "lead": ""
      }
     },
@@ -22863,38 +22863,38 @@
     {
      "output": "hermes_args_array",
      "parse": {
-      "calls": [
-       {
-        "ID": "",
-        "Name": "get_weather",
-        "Arguments": [
-         "Paris"
-        ]
-       }
-      ],
+      "calls": null,
       "lead": ""
      },
      "parse_for": {
-      "calls": [
-       {
-        "ID": "",
-        "Name": "get_weather",
-        "Arguments": [
-         "Paris"
-        ]
-       }
-      ],
+      "calls": null,
       "lead": ""
      }
     },
     {
      "output": "hermes_nested_braces",
      "parse": {
-      "calls": null,
+      "calls": [
+       {
+        "ID": "",
+        "Name": "search_web",
+        "Arguments": {
+         "query": "{json} and </tool_call> in text"
+        }
+       }
+      ],
       "lead": ""
      },
      "parse_for": {
-      "calls": null,
+      "calls": [
+       {
+        "ID": "",
+        "Name": "search_web",
+        "Arguments": {
+         "query": "{json} and </tool_call> in text"
+        }
+       }
+      ],
       "lead": ""
      }
     },
