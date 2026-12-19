@@ -148,7 +148,8 @@ func loadDecoder(ctx context.Context, spec modelSpec, cfg config) (*loadedModel,
 		opts.Drafter = true // decoder.ResolveKV: auto is f32 on CUDA beside a drafter, and an explicit f16 refuses
 	}
 	// A CUDA vision tower loads after this model and claims VRAM too (tower_reserve.go): price it the same way, so the KV plan leaves room for it.
-	opts.ExtraResidentBytes += towerReserve(cfg, spec.path)
+	// It loads on device 0 whatever the layer split, so the other devices' ranges keep no room for it.
+	reserveTower(&opts, towerReserve(cfg, spec.path))
 
 	// Resolve, sidecar / streaming transcode, tokenizer, swap-guarded load, the one automatic
 	// streaming retry on a dense fit decline, and the .giw quant check: the path chat and fit share

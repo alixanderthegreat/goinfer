@@ -140,6 +140,7 @@ Regenerate: `go test ./decoder -run OptionStateGrid -update`. Design record and 
 - `Drafter`: tells ResolveKV at load that a block drafter will attach: auto stays f32 on CUDA, and an explicit f16 refuses
 - `EmbedInt4Default`: resolved into EmbedInt4 at the top of Load (EmbedInt4For) and cleared, so no path reads it
 - `ExtraResidentBytes`: prices a companion allocation when the resident is planned
+- `ExtraResidentFirstDeviceBytes`: the part of ExtraResidentBytes a layer split reserves on device 0 alone, when the resident is planned
 - `ExtraResidentKVPerPosition`: prices a companion allocation's K/V when the resident context is chosen
 - `FlashDecodeHD96Default`: tells the backend at load that FlashDecodeHD96 is the caller's default, which CUDA and Metal apply only at a context of at most 4096
 - `LoRA`: merged into the base weights at load ("merged into the base at load"), so every path runs the merged weights; compute-time adapters are Session state, in the cache-state grid

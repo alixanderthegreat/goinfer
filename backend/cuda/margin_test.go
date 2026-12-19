@@ -5,6 +5,7 @@ package cuda
 import (
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -199,6 +200,52 @@ func TestPlanMemory(t *testing.T) {
 	unknown.KVOK = false
 	if p, err := b.planMemory(m, unknown); err != nil || p.Decline != "" || p.KVSlots != 1 {
 		t.Errorf("unknown KV reading: %+v %v, want one slot and no refusal", p, err)
+	}
+}
+
+// TestSplitCompanionReserve plans each range of a two-device split without a device. A companion priced on device 0 alone (a vision
+// tower) is reserved there and not on device 1, while the rest of the companion bytes (a drafter) and its per-position K/V stay
+// reserved on both. A KV reading that covers device 1's need is admitted there and refused on device 0, where the tower will load.
+func TestSplitCompanionReserve(t *testing.T) {
+	const tower, drafter, perPos, ctx = int64(2 << 30), int64(100 << 20), int64(1000), 64
+	m, err := decoder.Load("../../testdata/llama-tiny", decoder.Options{Backend: "cpu", Quant: "int4", ResidentContext: ctx,
+		ExtraResidentBytes: tower + drafter, ExtraResidentFirstDeviceBytes: tower, ExtraResidentKVPerPosition: perPos})
+	if err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	defer m.Close()
+	n := m.BackendView().Dims().Layers
+	if n < 2 {
+		t.Fatalf("fixture has %d layers, a split needs 2", n)
+	}
+	parts, err := splitPlan(strconv.Itoa(n-1)+",1", n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := func(p layerPart, kv int64) memPlan {
+		t.Helper()
+		mp := &memPlanRun{in: memReadings{Weights: 8 << 30, KV: kv, WeightsOK: true, KVOK: true}}
+		s := &buildState{m: m, part: p}
+		_, err := s.build(false, mp)
+		_ = s.kq.Close()
+		if !mp.done {
+			t.Fatalf("device %d: the plan stopped early: %v", p.dev, err)
+		}
+		return mp.out
+	}
+	var out [2]memPlan
+	for i, want := range []int64{tower + drafter + perPos*ctx, drafter + perPos*ctx} {
+		out[i] = plan(parts[i], 8<<30)
+		if out[i].Decline != "" || out[i].ExtraBytes != want {
+			t.Errorf("device %d: reserves %d companion bytes (decline %q), want %d", i, out[i].ExtraBytes, out[i].Decline, want)
+		}
+	}
+	enough := func(p memPlan) int64 { return p.KVBytes + p.Margin + drafter + perPos*ctx }
+	if p := plan(parts[1], enough(out[1])); p.Decline != "" {
+		t.Errorf("device 1, with room for all it will hold: refused: %s", p.Decline)
+	}
+	if p := plan(parts[0], enough(out[0])); p.DeclineAt != "kv" {
+		t.Errorf("device 0, with no room for the tower: %+v, want a refusal at kv", p)
 	}
 }
 

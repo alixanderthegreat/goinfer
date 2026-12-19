@@ -37,6 +37,15 @@ type layerPart struct {
 
 func (p layerPart) split() bool { return p.hi > 0 }
 
+// companionBytes is the companion bytes (Model.ExtraResidentBytes) this build's device must keep free: all of them on device 0 and
+// for a whole model, and on a split's later devices all but the part that lands on device 0 (a vision tower).
+func (p layerPart) companionBytes(m residentModel) int64 {
+	if p.dev == 0 {
+		return m.ExtraResidentBytes()
+	}
+	return m.ExtraResidentBytes() - m.ExtraResidentFirstDeviceBytes()
+}
+
 // holdsHead reports whether this build uploads the LM head: the whole model, or a split's last range (the one the head runs on:
 // splitResident.last). An earlier range only hands its residual rows on.
 func (p layerPart) holdsHead(nLayers int) bool { return !p.split() || p.hi == nLayers }

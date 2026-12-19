@@ -587,7 +587,7 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 	// A drafter's device K/V is priced at the FINAL ctxCap. resolveCtxCapFit's ExtraBytes consult priced it at candidate, the
 	// widest ctx that call considered, and the real allocation can only be <= candidate, so this is never a smaller price than the
 	// one planned against; checkKVFits enforces it.
-	r.extraBytes = m.ExtraResidentBytes() + m.ExtraResidentKVPerPosition()*int64(r.ctxCap)
+	r.extraBytes = r.part.companionBytes(m) + m.ExtraResidentKVPerPosition()*int64(r.ctxCap)
 	if mp != nil {
 		return nil, r.finishMemPlan(m, hls, planned, mp)
 	}

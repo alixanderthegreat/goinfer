@@ -20,6 +20,7 @@ type residentModel interface {
 	Config() *decoder.Config
 	ExactPrefill() bool
 	ExtraResidentBytes() int64
+	ExtraResidentFirstDeviceBytes() int64
 	ExtraResidentKVPerPosition() int64
 	FeaturesOutsideProgram() []darch.ResidentFeature
 	FitDisabled() bool
