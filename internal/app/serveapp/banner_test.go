@@ -717,3 +717,12 @@ func TestBanner_fitLinePricesEveryResidentSlot(t *testing.T) {
 		t.Errorf("one resident slot: %q, want the cap's own figure", got)
 	}
 }
+
+// TestReserveTower: a tower is priced beside a drafter already priced, and only the tower's bytes are marked as device 0's.
+func TestReserveTower(t *testing.T) {
+	o := decoder.Options{ExtraResidentBytes: 5}
+	reserveTower(&o, 7)
+	if o.ExtraResidentBytes != 12 || o.ExtraResidentFirstDeviceBytes != 7 {
+		t.Errorf("reserves %d in all, %d on device 0 alone; want 12 and 7", o.ExtraResidentBytes, o.ExtraResidentFirstDeviceBytes)
+	}
+}

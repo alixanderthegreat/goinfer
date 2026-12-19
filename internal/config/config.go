@@ -293,6 +293,7 @@ var Settings = []Setting{
 	{Name: "EmbedInt4Default", Option: "EmbedInt4Default", Class: Internal, Reason: "chat and serve set it when --embed-int4 was not given, so the model's size chooses the head (decoder.EmbedInt4For)"},
 	{Name: "MoECacheExpertsDefault", Option: "MoECacheExpertsDefault", Class: Internal, Reason: "chat, serve and fit set it when --moe-cache-experts was not given, so a routed MoE that does not fit resident on Metal takes the expert cache"},
 	{Name: "ExtraResidentBytes", Option: "ExtraResidentBytes", Class: Internal, Reason: "serve prices a --drafter's weights into it"},
+	{Name: "ExtraResidentFirstDeviceBytes", Option: "ExtraResidentFirstDeviceBytes", Class: Internal, Reason: "serve prices a vision tower's device memory into it"},
 	{Name: "ExtraResidentKVPerPosition", Option: "ExtraResidentKVPerPosition", Class: Internal, Reason: "serve prices a --drafter's KV rate into it"},
 	{Name: "ActQuantGroup", Option: "ActQuantGroup", Class: Internal, Reason: "library callers only; a q4k load picks 32 itself"},
 	{Name: "NativeExpertsDefault", Option: "NativeExpertsDefault", Class: Internal, Reason: "chat, serve and fit set it when --native-experts was not given, so GGUFs with supported low-bit expert tensors keep them as stored on cpu/cuda while other sources quietly turn it off"},

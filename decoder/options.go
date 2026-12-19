@@ -141,6 +141,9 @@ type Options struct {
 	// is built (a --drafter's weights; internal/serveapp's loadDecoder computes it via decoder.DrafterResidentBytesEstimate before
 	// calling Load). See Model.ExtraResidentBytes. 0 (the default) means nothing else is attaching.
 	ExtraResidentBytes int64
+	// ExtraResidentFirstDeviceBytes is the part of ExtraResidentBytes that lands on device 0 wherever the layers are: serve's vision
+	// tower. A layer split reserves it on device 0 alone. 0 (the default) reserves all of ExtraResidentBytes on every device.
+	ExtraResidentFirstDeviceBytes int64
 	// ExtraResidentKVPerPosition is ExtraResidentBytes' ctx-scaling twin: a companion allocation's device K/V scales with the
 	// resident context THIS model ends up choosing, which is unknowable when ExtraResidentBytes is priced (in loadDecoder). See
 	// Model.ExtraResidentKVPerPosition and decoder.DrafterKVBytesPerPosition. 0 (the default) means no such term.

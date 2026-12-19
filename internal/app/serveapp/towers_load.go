@@ -56,6 +56,12 @@ func towerReserve(cfg config, modelPath string) int64 {
 	return towerfit.Reserve(cfg.towerConfig(), modelPath)
 }
 
+// reserveTower prices a device vision tower of n bytes into o, beside any companion already priced there.
+func reserveTower(o *decoder.Options, n int64) {
+	o.ExtraResidentBytes += n
+	o.ExtraResidentFirstDeviceBytes = n
+}
+
 func webgpuTowerFits(cfg config, dir string) error {
 	return towerfit.WebGPUTowerFits(cfg.towerConfig(), dir)
 }

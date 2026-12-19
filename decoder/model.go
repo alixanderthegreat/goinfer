@@ -331,6 +331,9 @@ func (m *Model) ResidentKVSlots() int {
 // else is attaching.
 func (m *Model) ExtraResidentBytes() int64 { return m.extraBytes }
 
+// ExtraResidentFirstDeviceBytes returns Options.ExtraResidentFirstDeviceBytes: the part of ExtraResidentBytes only device 0 holds.
+func (m *Model) ExtraResidentFirstDeviceBytes() int64 { return m.opts.ExtraResidentFirstDeviceBytes }
+
 // ExtraResidentKVPerPosition returns Options.ExtraResidentKVPerPosition: the rate at which a companion allocation's device
 // K/V scales with the resident context THIS model ends up choosing, which ExtraResidentBytes (priced in loadDecoder, before
 // this model's residency exists) cannot know. A residency builder that knows its own candidate/final ctx multiplies by it
