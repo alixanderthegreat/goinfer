@@ -136,6 +136,7 @@ type residLayer struct {
 	g4moe                         *gemma4MoeLayer // non-nil ⇒ Gemma-4 parallel dense‖MoE FFN (gemma4_moe.go)
 	uLayerScalar                  Buffer          // Gemma 4 dense layer's output scalar; zero Buffer when 1 or absent
 	layerScaleRead                bool            // the build read the layer's output scalar (any value), so its steps end with the layer scale
+	loopNorm                      bool            // Nanbeige inter-loop FinalNorm after this visit's FFN residual
 	// ffnI is this dense layer's FFN width and uFFNI its uniform. Equal to the model's I (and r.uI) for every family
 	// except a Gemma 4 E-model, whose KV-shared layers are double-wide.
 	ffnI  int
@@ -193,6 +194,11 @@ type residLayer struct {
 	mla *mlaLayer
 	// ink non-nil marks an Inkling 2 visit (inkling2.go): its physical weights live on r.ink.phys, its KV cache in kc/vc, and its conv windows in ink.win.
 	ink *inkling2VisitLayer
+	// q4 non-nil marks a Qwen4-MoE layer (qwen4.go): 4-stream gated residual, GDN or QSA mixer, sparse MoE, optional PLE.
+	q4 *qwen4Layer
+	// Llama 4 per-layer attention attributes: parameter-free L2 QK-norm after RoPE, and NoPE-layer query temperature.
+	qkL2        bool
+	hasAttnTemp bool
 	// ffn is whether a feed-forward block follows the mixer (decoder.Model.ResidentLayerOps); false on Nemotron-H's
 	// Mamba and attention blocks.
 	ffn bool
@@ -206,13 +212,13 @@ type residLayer struct {
 // recurrent reports whether the layer's mixer keeps per-sequence state instead of a KV cache: every path that cannot
 // carry that state (a batched step, a KV copy, a layer-major prefill) declines on it.
 func (L *residLayer) recurrent() bool {
-	return L.delta != nil || L.sconv != nil || L.mamba != nil || L.ink != nil
+	return L.delta != nil || L.sconv != nil || L.mamba != nil || L.ink != nil || L.q4 != nil
 }
 
-// recurrentModel reports whether any layer has a recurrent mixer (DeltaNet, ShortConv, Mamba-2 or Inkling 2): the model-level form of
+// recurrentModel reports whether any layer has a recurrent mixer (DeltaNet, ShortConv, Mamba-2, Inkling 2, or Qwen4-MoE): the model-level form of
 // residLayer.recurrent, for the paths that decline such a model whole.
 func (r *resident) recurrentModel() bool {
-	return r.dnet != nil || r.sconv != nil || r.mamba != nil || r.ink != nil
+	return r.dnet != nil || r.sconv != nil || r.mamba != nil || r.ink != nil || r.q4 != nil
 }
 
 // recurrentPrefillOK reports whether the batched prefill implements this resident's recurrent mixers: none, DeltaNet in the
@@ -220,7 +226,7 @@ func (r *resident) recurrentModel() bool {
 // sequential), or Mamba-2 in the shape prefill_mamba.go covers (mambaPrefillOn, the widths below, pre-norm layers).
 func (r *resident) recurrentPrefillOK() bool {
 	switch {
-	case r.sconv != nil:
+	case r.sconv != nil || r.q4 != nil:
 		return false
 	case r.mamba != nil:
 		// The batched Mamba-2 prefill (prefill_mamba.go): the int8 GEMMs read K in 32-wide slabs, and mamba_conv_seq holds the window in 8 registers.
@@ -290,6 +296,7 @@ type resident struct {
 	pW8Rows                                                            [batchMaxSeqs + 1]Pipeline
 	pQKNorm, pRmsF32                                                   Pipeline // per-head QK-RMSNorm; Gemma sandwich in-place RMSNorm
 	pAttnGateHead                                                      Pipeline // head-wise attention output gate (delta_attn_gate_head)
+	pAttnGateSoftplus, pAttnGateSoftplusHead                           Pipeline // Laguna softplus attention output gate (element-wise / head-wise)
 	pGemvW8, pGemvW8Amax                                               Pipeline // int8 GEMV + fused block-argmax LM head
 	pCopyVec, pCopyU32                                                 Pipeline // copy_f32 (batched emb); copy_u32 (routing capture)
 	pLayerNorm, pActQuant                                              Pipeline // GPT-2 layernorm_quant, act_quant
@@ -319,46 +326,49 @@ type resident struct {
 	mlaState
 
 	// Model geometry and feature flags.
-	H, nL, nH, I, V    int
-	ctxCap             int          // resolved resident KV capacity in positions (resolveMetalCtxCap)
-	built              metalCtxPlan // the build's plan (residentPreBuild's) less its fit choice, which ctxPlan's readers ask again
-	g4VNorm            bool
-	qkNorm             bool
-	qkNormWhole        bool
-	sandwich           bool
-	postOnly           bool
-	layerNorm          bool
-	layerNormBias      bool
-	nonGatedMLP        bool
-	outBias            bool
-	learnedPos         bool
-	pairwiseRoPE       bool
-	parallelBlock      bool
-	attnSink           bool
-	w8, w8Attn         bool
-	preciseMath        bool
-	prefillOK          bool
-	moeStep            bool
-	recurrentStep      bool
-	gemma4Step         bool
-	pagedNoHead        bool
-	ksd7Old            bool
-	promptStepOff      bool
-	curNKeys           int
-	encNKeys           int
-	encLayer           int
-	stepHeadroom       int64
-	stepDecline        string
-	finalSoftcap       float32
-	attnSoftcap        float32
-	embedScale         float32
-	embedNorm          []float32
-	embedNormEps       float64
-	logitScale         float32
-	gptossAlpha        float64
-	gptossLimit        float64
-	attnTempBeta       float64
-	attnTempOrigMaxPos float64
+	H, nL, nH, I, V     int
+	ctxCap              int          // resolved resident KV capacity in positions (resolveMetalCtxCap)
+	built               metalCtxPlan // the build's plan (residentPreBuild's) less its fit choice, which ctxPlan's readers ask again
+	g4VNorm             bool
+	qkNorm              bool
+	qkNormWhole         bool
+	sandwich            bool
+	postOnly            bool
+	layerNorm           bool
+	layerNormBias       bool
+	nonGatedMLP         bool
+	outBias             bool
+	learnedPos          bool
+	pairwiseRoPE        bool
+	parallelBlock       bool
+	attnSink            bool
+	w8, w8Attn          bool
+	preciseMath         bool
+	prefillOK           bool
+	moeStep             bool
+	recurrentStep       bool
+	gemma4Step          bool
+	pagedNoHead         bool
+	ksd7Old             bool
+	promptStepOff       bool
+	curNKeys            int
+	encNKeys            int
+	encLayer            int
+	stepHeadroom        int64
+	credit              liveCredit // what the live reading already excludes of this build
+	stepDecline         string
+	finalSoftcap        float32
+	attnSoftcap         float32
+	embedScale          float32
+	embedNorm           []float32
+	embedNormEps        float64
+	logitScale          float32
+	gptossAlpha         float64
+	gptossLimit         float64
+	attnTempBeta        float64
+	attnTempOrigMaxPos  float64
+	attnTempPosOffset   int
+	hasPerLayerAttnTemp bool
 
 	// Host/model weights, layers, and MoE/prefill/batch owners.
 	embed                    *linalg.WeightMat
@@ -369,6 +379,7 @@ type resident struct {
 	moe                      *moeResident
 	g4moe                    *gemma4MoeResident
 	ink                      *inkling2Resident
+	q4                       *qwen4Resident
 	batch                    *batchState
 	pf                       *prefillState
 	pfErr                    error
@@ -379,6 +390,7 @@ type resident struct {
 	mropeAxis                                                  Buffer
 	x, aq, aSc, ctx, cq, cSc, oO, mq, mSc, dq, dSc, dO, logits Buffer
 	invf, uH, uI, uNH, uScale, uEps                            Buffer
+	uPostEps                                                   Buffer // the post-attention and post-MLP norms' epsilon (decodeShape.postNormEps)
 	uPos, uNKeys, uRopePos, uQTempScale                        Buffer
 	uAct, uAddOne, uWindow, uZero, vNormUnit                   Buffer
 	uLNHasBias                                                 Buffer
@@ -572,7 +584,7 @@ func buildResident(m residentModel, plan metalCtxPlan) (res *resident, err error
 		return nil, fmt.Errorf("metal: %w", err)
 	}
 	kvSlots := metalKVSlots(m, plan)
-	stepHeadroom := metalStepHeadroom(m, plan, kvSlots)
+	stepHeadroom, ckptBefore := metalStepHeadroom(m, plan, kvSlots), metalCkptRoomBefore(m, plan, kvSlots)
 	d, err := CreateSystemDefaultDevice()
 	if err != nil {
 		return nil, err
@@ -588,7 +600,7 @@ func buildResident(m residentModel, plan metalCtxPlan) (res *resident, err error
 			d.ReleaseObjects()
 		}
 	}()
-	b := &residentBuild{m: m, plan: plan, d: d, shape: shape, kvSlots: kvSlots, stepHeadroom: stepHeadroom}
+	b := &residentBuild{m: m, plan: plan, d: d, shape: shape, kvSlots: kvSlots, stepHeadroom: stepHeadroom, ckptBefore: ckptBefore}
 	defer func() { _ = b.kq.Close() }() // nil-safe: only the q4k lane opens one
 	if err := b.compileKernels(); err != nil {
 		return nil, err

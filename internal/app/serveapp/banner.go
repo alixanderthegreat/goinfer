@@ -39,13 +39,18 @@ func factsOf(lm *loadedModel) bannerFacts {
 		Resident:     lm.model.ResidentActive(),
 		Snapshots:    lm.model.KVSnapshotsSupported(),
 		HasTemplate:  lm.tmpl != nil,
-		Spec:         lm.spec,
+		Spec:         lm.specAsked,
+		SpecDecline:  lm.specDecline,
 		BlockDrafter: lm.blockSpec != nil,
 	}
 	if lm.tmpl != nil {
 		_, _, _, _, f.ToolCallForm = lm.tmpl.ToolCallWrapper()
+		if _, own, _ := lm.tmpl.CallsGrammar(nil); own {
+			f.ToolCallForm = true
+		}
 	}
 	f.FitCtx, f.FitKVBytes, f.FitWeightBytes, f.FitBudgetBytes, f.FitKnown = lm.model.FitBudgetSummary()
+	f.Rewind = lm.model.SessionRewind()
 	f.CtxWindow = lm.contextWindow(lm.adapter == "")
 	f.MaxPositions = lm.model.Config().MaxPositions
 	f.KV = lm.model.KVPrecisionReports()
@@ -91,6 +96,7 @@ func serverBanner(s *server, cfg config) []string {
 		AllowAdmin:  cfg.allowAdmin,
 		LogRequests: cfg.logRequests,
 		LoadSummary: loadSum,
+		KeepAlive:   cfg.keepAlive,
 	})
 }
 

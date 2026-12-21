@@ -29,9 +29,11 @@ func QwenASRProgram(c QwenASRConfig) vision.TowerBlock {
 }
 
 // qwenASRRegs are the walker's registers: x is the residual stream [n, d_model]; mid is [n, ffn]; the others are
-// [n, d_model].
+// [n, d_model]. lin is not a register: it holds each projection's result before the op stores or adds it. One call of the
+// encoder owns them all, since requests run the encoder at the same time.
 type qwenASRRegs struct {
 	x, xn, q, k, v, ctx, mid []float32
+	lin                      []float32
 }
 
 func (r *qwenASRRegs) reg(n vision.TowerReg) []float32 {
@@ -56,7 +58,7 @@ func (r *qwenASRRegs) reg(n vision.TowerReg) []float32 {
 
 // walkBlock runs one layer's program over r.x [n, d_model] in place, attention within consecutive windows of window
 // positions, each op through the function the hand-ordered layer called: layerNormEps (into another register, after
-// copying its input), linear, attendWindowed, e.gelu (with its planted defect), and the residual adds. An op whose
+// copying its input), linear, attendWindowed, geluInto (with its planted defect), and the residual adds. An op whose
 // registers do not fit its kind (vision.TowerOp.CheckRegs), whose weight the layer lacks or does not fit its registers
 // (CheckShape), or that does not fit this tower (a LayerNorm only, at least one row and a window of at least one
 // position) is an error before it runs.
@@ -106,7 +108,11 @@ func (e *QwenASREncoder) walkBlock(prog vision.TowerBlock, ly *qwenASRLayer, r *
 			if err := op.CheckShape(rows, cols, D, F); err != nil {
 				return fmt.Errorf("op %d: %w", i, err)
 			}
-			y := linear(in, w, b, n, cols, rows)
+			if cap(r.lin) < n*rows {
+				r.lin = make([]float32, n*max(D, F))
+			}
+			y := r.lin[:n*rows]
+			linearInto(y, in, w, b, n, cols, rows)
 			if op.Kind == vision.TowerLinear {
 				copy(out, y)
 				break
@@ -123,9 +129,7 @@ func (e *QwenASREncoder) walkBlock(prog vision.TowerBlock, ly *qwenASRLayer, r *
 			}
 			e.attendWindowed(q, k, v, out, n, window, float32(op.Scale))
 		case vision.TowerGELUErf:
-			for j, v := range out {
-				out[j] = e.gelu(v)
-			}
+			e.geluInto(out)
 		default:
 			return fmt.Errorf("op %d: kind %s not implemented on the Qwen3-ASR encoder", i, op.Kind)
 		}

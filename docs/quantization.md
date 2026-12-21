@@ -25,6 +25,9 @@ goinfer **reads** 15 ggml types — `F32`, `F16`, `Q4_0`, `Q4_K`, `Q5_0`, `Q5_K`
 `Q2_K`, `Q3_K`, `IQ2_S`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `MXFP4` — and then **requantizes** to one of
 five resident precisions it actually computes in: `f32`, `int8`, `int8int8`, `int4`, `int4mix`.
 The on-disk type is a transport question; the resident precision is what the arithmetic runs at.
+`q4k` is the exception: it computes on the file's own Q4_K blocks, and on its Q5_K and Q6_K ones where the machine has a
+kernel for them. A CPU load straight from the file (`--direct-load`) also keeps Q8_0 projections, mapped in place: closer to
+the file than int8, and a little slower to decode.
 
 So the honest floor is set by **whichever of the two is lossier**, and reading a Q2_K file at
 `--quant int8int8` does not buy you int8 quality — it buys you Q2_K quality computed carefully.
@@ -95,6 +98,14 @@ prompt runs one forward per token (no batched bf16 GEMM yet), and the MTP head, 
 WebGPU and a `.giw` refuse `bf16`, `f16` loads a safetensors checkpoint on the CPU only, and neither builds a sidecar. A source that is
 not already 16-bit is rounded to it, and then it is not f32's answer.
 
+### `--native-dense`: a GGUF's 1.6 to 4.5-bit blocks as stored (CPU)
+
+Attention and MLP tensors that a GGUF stores as `Q2_0`, `MXFP4`, `NVFP4`, `IQ1_S`, `IQ2_XXS`, `IQ2_XS` or `IQ2_S` are re-quantized to
+`--quant` by default. `--native-dense` (`Options.NativeDense`) keeps them as the file's own blocks, mapped in place, and every other
+tensor still loads at `--quant`. The second rounding goes away and the weights take the file's size. Their kernels decode the blocks
+into f32 and are slower than the int8 and int4 ones, so it is an opt-in for when memory or the file's exact weights matter more than
+speed. No quality or speed figure has been measured on a real checkpoint in these formats.
+
 ## What we refuse, and why — each one measured, not assumed
 
 A stance is only worth stating if something is actually excluded. These were funded, measured, and
@@ -161,6 +172,10 @@ Stated so nobody reads absence as endorsement:
     about size, not family; a size it cannot read (a prebuilt `.giw`) keeps the int4 default. An explicit
     `--embed-int4` or `--embed-int4=false`, or serve's per-model `embed-int4=` key, wins at any size. A load of a 1B+
     `.gguf` now opens the plain-head sidecar, which it builds once if only the `e4h` one exists.
+  - **On CUDA, Qwen3-ASR's default is the int8 head too,** though it is under 1B parameters. On 73
+    LibriSpeech clips with its encoder on the GPU, the CUDA decoder made 63 word errors of 1,150 with the int4 head and 51 with the int8
+    one, against the CPU decoder's 54 with either, for 66 MiB more GPU memory (`docs/measurements/is-p49-audio-resident-2026-12/RESULTS.md`). Every other backend keeps the size rule,
+    and the other families under 1B parameters have not been measured this way.
 - The recommendation is for the families and shapes in `parity_manifest.json`. A family outside
   the gated set inherits no promise from this page.
 

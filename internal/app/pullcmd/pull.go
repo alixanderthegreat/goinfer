@@ -102,6 +102,8 @@ func runWithContext(baseCtx context.Context, args []string) int {
 	outDir := fs.String("o", "", "directory to download into (default: <user cache>/goinfer/models/<owner>/<repo>)")
 	embed := fs.Bool("embed", false, "after fetching, bake the model into a single static binary per target (default: the host). Requires a goinfer source checkout and a Go toolchain — it drives demo/chat/build-embed.sh, the same pipeline the released goinfer-chat-0.5b/1.5b binaries are built with")
 	embedGGUF := fs.Bool("embed-gguf", false, "with -embed: bake the raw GGUF and quantize at launch (smaller binary, slower start, full-size weight heap) instead of the default prequant bundle (~5x faster cold start, ~10x less heap)")
+	hfTokenFlag := fs.String("hf-token", "", "HuggingFace access token for a gated or private repo, sent only to https://huggingface.co (never to the download CDN). Default: $HF_TOKEN, $HUGGING_FACE_HUB_TOKEN, then the token file huggingface-cli login writes (~/.cache/huggingface/token)")
+	hfTokenFile := fs.String("hf-token-file", "", "read the HuggingFace access token from this file instead of --hf-token (keeps it out of the shell history and the process list)")
 	embedName := fs.String("name", "", "with -embed: output basename, producing <name>-<os>-<arch> (default: derived from the repo name)")
 	// Go's flag package stops parsing at the first non-flag argument, so a bare
 	// fs.Parse(args) silently treats `pull <ref> -embed` — the form the usage text above
@@ -150,6 +152,12 @@ func runWithContext(baseCtx context.Context, args []string) int {
 	// partial is exactly what a re-run resumes from.
 	ctx, stop := signal.NotifyContext(baseCtx, os.Interrupt)
 	defer stop()
+	token, err := pull.HFToken(*hfTokenFlag, *hfTokenFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "goinfer-chat pull: %v\n", err)
+		return 2
+	}
+	ctx = pull.WithHFToken(ctx, token)
 
 	if err := pull.CheckAccess(ctx, ref.Repo); err != nil {
 		fmt.Fprintf(os.Stderr, "goinfer-chat pull: %v\n", err)
@@ -497,10 +505,15 @@ func listingLine(f pull.Listed) string {
 }
 
 // runHint is what pull prints after fetching a checkpoint: how to open it. An embedding encoder opens as serve's
-// embedding model, not as a --model.
+// embedding model, not as a --model. A vision family opens in goinfer-serve, which takes images as image_url parts:
+// goinfer-chat's --image is GLM-OCR's alone, so GLM-OCR keeps the --model hint.
 func runHint(p pull.Plan, path string) string {
 	if p.Family == pull.EncoderFamily {
 		return fmt.Sprintf("\nserve it as the embedding model:\n  serve --embed-model %s\n", path)
+	}
+	if p.Family != "glm_ocr" && pull.FamilyReadsImages(p.Family) {
+		return fmt.Sprintf("\nserve it (it reads images):\n  goinfer-serve -model %s\n"+
+			"  then send an image as an image_url content part (a data: URI) to /v1/chat/completions; docs/multimodal.md\n", path)
 	}
 	return modelHint(path)
 }

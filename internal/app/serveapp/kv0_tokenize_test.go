@@ -204,7 +204,7 @@ func kv0RenderIDs(s *server, lm *loadedModel, route string, body []byte, useIDs 
 		if mode, name := anthropicToolMode(req.ToolChoice); len(req.Tools) > 0 && mode != "none" {
 			tools = anthropicTools(req.Tools)
 			if anthropicToolsConstrainedFromStart(tm, mode, name, tools) {
-				tm = lm.constrainedTemplate(ts)
+				tm = lm.constrainedToolTemplate(ts)
 			}
 		}
 		return lm.encodePrompt(tm, system, turns, tools, ck)

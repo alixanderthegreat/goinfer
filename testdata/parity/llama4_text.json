@@ -13,16 +13,16 @@
   "programs": [
     "testdata/llama4-tiny"
   ],
-  "deps_hash": "sha256:835f70a9ef192fc2ba1779019a73fbc94d99bcdbc328e7d644b44952bbd5e2a8",
-  "status": "experimental",
-  "validated_at": "3f23c96",
-  "date": "2026-06-16",
-  "reference": "tiny HF f32 Llama-4 golden (iRoPE/NoPE, L2 QK-norm, attn-temp, dense/MoE) + real Llama-4-Scout-17B-16E Q2_K GGUF (int4 resident; coherent+factual)",
-  "machine": "linux-62gb",
-  "method": "tiny-golden+coherent",
+  "deps_hash": "sha256:86d1d2cf694fbccd13c7ffbc25055110b5453974d4b3bed3afbea9955ac491a9",
+  "status": "validated",
+  "validated_at": "a57b1a5d1",
+  "date": "2026-12-20",
+  "reference": "refforward v0.26.0 float64 (unsloth/Llama-4-Scout-17B-16E-Instruct 1-layer BF16 slice, Llama4ForConditionalGeneration text decoder, int8int8 CPU)",
+  "machine": "darwin-arm64",
+  "method": "layer-slice",
   "metrics": {
     "argmax_pct": 100.0,
-    "cosine_min": 1.0,
-    "cosine_mean": 1.0
+    "cosine_min": 0.99974,
+    "cosine_mean": 0.99974
   }
 }

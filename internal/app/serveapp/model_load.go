@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,9 +17,11 @@ import (
 	"github.com/townsendmerino/aikit/v2/tokenizer"
 	"github.com/townsendmerino/goinfer/chat"
 	"github.com/townsendmerino/goinfer/decoder"
-	"github.com/townsendmerino/goinfer/internal/clef"
 	"github.com/townsendmerino/goinfer/internal/codec"
+	"github.com/townsendmerino/goinfer/internal/deberta"
+	"github.com/townsendmerino/goinfer/internal/modernbert"
 	"github.com/townsendmerino/goinfer/internal/runtime/modelload"
+	"github.com/townsendmerino/goinfer/internal/runtime/mtp"
 	"github.com/townsendmerino/goinfer/internal/runtime/scheduler"
 	"github.com/townsendmerino/goinfer/pull"
 )
@@ -51,9 +55,10 @@ func (s *server) loadAdapters(cfg config) error {
 		lm := &loadedModel{
 			caches:           modelCaches{tokenBytesFrom: base},
 			modelIdentity:    modelIdentity{tk: base.tk, model: base.model, closer: base.closer, tmpl: base.tmpl, stopIDs: base.stopIDs, eosIDs: base.eosIDs, vocab: base.vocab, name: spec.name, fp: fp, adapter: spec.name},
-			modelSpecConfig:  modelSpecConfig{sampling: base.sampling, spec: cfg.spec == "ngram", specAdaptive: cfg.specAdaptive},
+			modelSpecConfig:  modelSpecConfig{sampling: base.sampling, specAdaptive: cfg.specAdaptive},
 			modelConcurrency: modelConcurrency{sessions: newSessionLRU(base.model, cfg.kvSessions, 0, fp)},
 		}
+		lm.decideSpec(cfg.spec == "ngram")
 		lm.sessions.SetAdapter(spec.name)
 		if cfg.maxQueue > 0 {
 			lm.queue = scheduler.NewQueue(1, cfg.maxQueue)
@@ -87,6 +92,12 @@ func servedNameFor(path string) string {
 // and returns it as a *loadedModel. The served name is the spec's name=, else (a
 // single unnamed --model) --served-model-name, else the file/dir basename.
 func loadDecoder(ctx context.Context, spec modelSpec, cfg config) (*loadedModel, error) {
+	if modernbert.IsModernBERT(spec.path) {
+		return loadModernBERT(spec, cfg)
+	}
+	if deberta.IsDeBERTaV2(spec.path) {
+		return loadDeBERTa(spec, cfg)
+	}
 	// Resolve this model's knobs (per-model overrides over server-global defaults)
 	// and reject invalid enums up front.
 	opts := spec.options(&cfg)
@@ -94,19 +105,9 @@ func loadDecoder(ctx context.Context, spec modelSpec, cfg config) (*loadedModel,
 	if err != nil {
 		return nil, fmt.Errorf("--model %q: %w", spec.path, err)
 	}
-	// A model directory that carries joint_head.safetensors is a Clef decision model (Route C): its backbone is a plain qwen3_5 with the adapters merged, and
-	// the head is loaded and checked here so a bad one stops startup, not the first request.
-	var clefHead *clef.Head
-	if isClefDir(spec.path) {
-		if spec.head != nil {
-			return nil, fmt.Errorf("--model %q carries joint_head.safetensors (a Clef model) and also head=%s (a JEV head): an entry is one or the other", spec.path, *spec.head)
-		}
-		if err := clefQuantRefusal(opts.Quant); err != nil {
-			return nil, fmt.Errorf("--model %q: %w", spec.path, err)
-		}
-		if clefHead, err = clef.LoadHead(spec.path); err != nil {
-			return nil, fmt.Errorf("--model %q: %w", spec.path, err)
-		}
+	sidecars, err := loadDecisionSidecars(spec, opts.Quant)
+	if err != nil {
+		return nil, err
 	}
 	if err := opts.Validate(); err != nil {
 		return nil, fmt.Errorf("--model %q: %w", spec.path, err)
@@ -182,7 +183,7 @@ func loadDecoder(ctx context.Context, spec modelSpec, cfg config) (*loadedModel,
 	lm := &loadedModel{
 		decisions:        decisionState{head: head},
 		modelIdentity:    modelIdentity{tk: tk, model: model, vocab: mcfg.VocabSize, eosIDs: mcfg.EOSIDs(), name: name, fp: fp, source: spec.path},
-		modelSpecConfig:  modelSpecConfig{sampling: mcfg.Sampling, spec: cfg.spec == "ngram", specAdaptive: cfg.specAdaptive},
+		modelSpecConfig:  modelSpecConfig{sampling: mcfg.Sampling, specAdaptive: cfg.specAdaptive},
 		modelConcurrency: modelConcurrency{sessions: newSessionLRU(model, cfg.kvSessions, 0, fp)},
 	}
 	// --drafter: attach a pretrained block drafter ONCE, here, on the BASE model only. Adapter-bearing requests route down
@@ -201,28 +202,34 @@ func loadDecoder(ctx context.Context, spec modelSpec, cfg config) (*loadedModel,
 			return nil, fmt.Errorf("-mtp-depth %d: %w", cfg.mtpDepth, err)
 		}
 	}
-	// --spec ngram: the same startup-refusal rule, for the same reason. The resident branch in
-	// openai.go treats a spec error as "fall back to plain Generate" PER REQUEST, which is right for
-	// a sampler the spec path does not support and wrong for a load-time property: it would leave an
-	// operator who asked for speculation serving every request at 1x with no signal. --drafter needs
-	// no separate check here — NewBlockSpec refuses inside attachBlockDrafter above.
-	if lm.spec {
+	// --spec ngram refuses to start where decode and verify run different kernels, since the engine turns a spec error into plain
+	// decode per request. A model that only cannot speculate starts, and the banner's features line says why (factsOf).
+	// --drafter needs no check here: NewBlockSpec refuses inside attachBlockDrafter above.
+	if cfg.spec == "ngram" {
 		if err := model.SpecDecodeConflict(); err != nil {
 			return nil, fmt.Errorf("--spec ngram: %w", err)
 		}
 	}
-	if clefHead != nil {
-		if tk == nil {
-			return nil, fmt.Errorf("--model %q is a Clef model but has no tokenizer.json: its record encoder tokenizes the schema fragment by fragment", spec.path)
+	if lm.blockSpec == nil && (cfg.spec == "mtp" || cfg.spec == "ngram") {
+		if fi, statErr := os.Stat(spec.path); statErr == nil && fi.IsDir() {
+			if head, mtpErr := mtp.Open(spec.path, model.Weights().Arch); mtpErr == nil {
+				lm.mtpHead = head
+				log.Printf("mtp: attached built-in %s draft head for %q", head.Kind(), name)
+			}
 		}
-		if lm.decisions.clef, err = clef.NewModel(model, clefHead, clef.TokenizerFunc(tk), 0); err != nil {
-			return nil, fmt.Errorf("--model %q: %w", spec.path, err)
-		}
+	}
+	lm.decideSpec(cfg.spec == "ngram")
+	if err := attachDecisionSidecars(lm, sidecars, model, tk, spec.path); err != nil {
+		return nil, err
 	}
 	if cfg.maxQueue > 0 {
 		lm.queue = scheduler.NewQueue(1, cfg.maxQueue)
 	}
-	if tmpl, derr := codec.Template(tk); derr == nil {
+	tmpl, derr := codec.TemplateFor(tk, deref(spec.chatTmpl, cfg.chatTemplate))
+	if derr != nil && !errors.Is(derr, chat.ErrUnknownTemplate) {
+		return nil, fmt.Errorf("--model %q: %w", spec.path, derr)
+	}
+	if derr == nil {
 		lm.tmpl = cfg.tuneTemplate(tmpl)
 		for _, str := range tmpl.Stops().Strings {
 			if id, ok := tk.TokenID(str); ok {
@@ -245,9 +252,7 @@ func loadDecoder(ctx context.Context, spec modelSpec, cfg config) (*loadedModel,
 	for _, line := range modelBanner(lm, bannerCfg) {
 		fmt.Fprintf(os.Stderr, "  %s\n", line)
 	}
-	if lm.decisions.clef != nil {
-		fmt.Fprintf(os.Stderr, "  decisions: route C (clef), joint head %d-wide (CPU, f32), backbone through PromptHiddenAll: on the device when the model is resident on a backend that implements it (CUDA), the CPU otherwise, POST /v1/systemone\n", clefHead.Cfg.Width)
-	}
+	logDecisionSidecars(lm, sidecars)
 	if h := lm.decisions.head; h != nil {
 		how := "weights merged"
 		if h.AdapterDir() != "" {
@@ -268,7 +273,67 @@ func loadDecoder(ctx context.Context, spec modelSpec, cfg config) (*loadedModel,
 			return nil, err
 		}
 	}
+	spec.name = name
+	lm.residence.reload = func(ctx context.Context) (*loadedModel, error) { return loadDecoder(ctx, spec, cfg) }
 	loaded = true
+	return lm, nil
+}
+
+// loadModernBERT loads a ModernBERT sequence-classification / cross-encoder checkpoint for POST /v1/rerank.
+func loadModernBERT(spec modelSpec, cfg config) (*loadedModel, error) {
+	t0 := time.Now()
+	mb, err := modernbert.Load(spec.path)
+	if err != nil {
+		return nil, fmt.Errorf("--model %q: %w", spec.path, err)
+	}
+	name := spec.name
+	if name == "" {
+		if len(cfg.models) == 1 && cfg.name != "" {
+			name = cfg.name
+		} else {
+			name = servedNameFor(spec.path)
+		}
+	}
+	lm := &loadedModel{
+		decisions:     decisionState{modernbert: mb},
+		modelIdentity: modelIdentity{tk: mb.Tokenizer(), closer: mb, vocab: mb.Cfg.VocabSize, name: name, fp: modelFingerprint(spec.path, "f32"), source: spec.path},
+	}
+	if cfg.maxQueue > 0 {
+		lm.queue = scheduler.NewQueue(1, cfg.maxQueue)
+	}
+	spec.name = name
+	lm.residence.reload = func(ctx context.Context) (*loadedModel, error) { return loadModernBERT(spec, cfg) }
+	fmt.Fprintf(os.Stderr, "loaded %q: %d-layer modernbert cross-encoder (hidden %d, max_pos %d, pool %s) in %s [POST /v1/rerank]\n",
+		name, mb.Cfg.NumHiddenLayers, mb.Cfg.HiddenSize, mb.Cfg.MaxPositionEmbeddings, mb.Cfg.ClassifierPooling, time.Since(t0).Round(time.Millisecond))
+	return lm, nil
+}
+
+// loadDeBERTa loads a DeBERTa-v2/v3 sequence-classification / cross-encoder checkpoint for POST /v1/rerank.
+func loadDeBERTa(spec modelSpec, cfg config) (*loadedModel, error) {
+	t0 := time.Now()
+	db, err := deberta.Load(spec.path)
+	if err != nil {
+		return nil, fmt.Errorf("--model %q: %w", spec.path, err)
+	}
+	name := spec.name
+	if name == "" {
+		if len(cfg.models) == 1 && cfg.name != "" {
+			name = cfg.name
+		} else {
+			name = servedNameFor(spec.path)
+		}
+	}
+	lm := &loadedModel{
+		decisions:     decisionState{deberta: db},
+		modelIdentity: modelIdentity{tk: db.Tokenizer(), closer: db, vocab: db.Cfg.VocabSize, name: name, fp: modelFingerprint(spec.path, "f32"), source: spec.path},
+	}
+	if cfg.maxQueue > 0 {
+		lm.queue = scheduler.NewQueue(1, cfg.maxQueue)
+	}
+	spec.name = name
+	lm.residence.reload = func(ctx context.Context) (*loadedModel, error) { return loadDeBERTa(spec, cfg) }
+	fmt.Fprintf(os.Stderr, "loaded %q: %d-layer deberta-v2 cross-encoder (hidden %d, max_pos %d, labels %d) in %s [POST /v1/rerank]\n",
+		name, db.Cfg.NumHiddenLayers, db.Cfg.HiddenSize, db.Cfg.MaxPositionEmbeddings, db.NumLabels(), time.Since(t0).Round(time.Millisecond))
 	return lm, nil
 }
 
@@ -444,6 +509,9 @@ func thinkingNote(t *chat.Template) string {
 	if r == nil {
 		if t.Name() == "harmony" { // gpt-oss: always reasons (no off form in its prompt), and the reply is channel messages
 			return ", reasoning: analysis channel split from the answer (gpt-oss always reasons; -thinking cannot turn it off)"
+		}
+		if t.Name() == "muse_glimmer" { // always reasons: the prompt states a strength, never an off form
+			return ", reasoning: self channel split from the answer (Muse Glimmer always reasons; reasoning_effort sets how much)"
 		}
 		if t.Name() == "chatml" || t.Name() == "gemma4" {
 			return ", thinking: unmanaged"

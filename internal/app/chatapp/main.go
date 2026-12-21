@@ -26,7 +26,9 @@ package chatapp
 
 import (
 	"bufio"
+	"cmp"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -99,10 +101,13 @@ type session struct {
 	genFn func() string
 
 	img *imageInput // --image: one preprocessed image attached to this one-shot run (nil = text only)
+	// media is the image (a family other than GLM-OCR) or clip a --image or --audio run attaches, with the tower
+	// serve's loader attached for it (nil = none).
+	media *mediaInput
 
 	draft *decoder.Model // optional speculative-decoding draft model (--draft)
 	specK int            // speculative draft length per verify pass
-	ngram bool           // --spec ngram: lossless n-gram (prompt-lookup) drafting, adaptive depth
+	ngram bool           // --spec ngram is in use: lossless n-gram (prompt-lookup) drafting, adaptive depth
 }
 
 // chatFlags is goinfer-chat's command line: the model-loading flags it shares with goinfer-serve
@@ -116,7 +121,8 @@ type chatFlags struct {
 	seed                                       *int64
 	modelTmp, showVersion, showThinking        *bool
 	thinking, batch, out, effort, prompt       *string
-	image                                      *string
+	chatTemplate                               *string
+	image, audio                               *string
 	visionMaxPixels                            *int
 	noSelfTest                                 *bool
 }
@@ -143,12 +149,14 @@ func registerFlags(fs *flag.FlagSet) *chatFlags {
 	c.spec = fs.String("spec", "", "speculative decoding without a second model: \"\" (off) | ngram — lossless n-gram (prompt-lookup) drafting with adaptive depth, as goinfer-serve's --spec. Wins on copy-heavy turns (code edits, quoting the conversation back); output is identical to plain decode (greedy bit-exact, sampled in-distribution). Falls back to plain decode per turn when it cannot apply (e.g. with --schema). Not combinable with --draft")
 	c.specK = fs.Int("spec-k", 4, "speculative decoding: draft tokens proposed per verify pass (with --draft)")
 	c.thinking = fs.String("thinking", "template", "thinking mode for a model whose chat template has a recognised thinking control (Qwen3, Qwen3.5, Gemma 4): template (what the model's own template renders — the default), asis (the prompt as goinfer rendered it before thinking was modelled), on, or off. /think changes it mid-session")
+	c.chatTemplate = fs.String("chat-template", "auto", "which renderer turns the conversation into the model's prompt: auto (the default: goinfer's native renderer when it recognizes the checkpoint's chat template, else the checkpoint's own Jinja template through goinfer's Jinja engine, else raw completion), native, jinja (the checkpoint's own template through the Jinja engine; --thinking on|off sets its enable_thinking), a family (chatml, gemma3, gemma4, harmony, llama3, mellum2, ministral, mistral, muse_glimmer, phi3, qwen4), @FILE (a Jinja template from FILE) or raw")
 	c.effort = fs.String("reasoning-effort", "", "gpt-oss, Inkling 2 and Qwen 4: how hard the model reasons — low | medium | high | xhigh | off, each family taking its own subset (gpt-oss: low, medium, high; Qwen 4: xhigh, high, low, off, and medium as high). Default: the template's own. Lower is faster and spends fewer tokens before the answer. Ignored by every other model. /effort changes it mid-session; a --batch line's own reasoning_effort overrides it")
 	c.showThinking = fs.Bool("show-thinking", true, "print the model's reasoning, dimmed, before its answer (false: show only a \"thinking…\" marker). The reasoning is never kept in the conversation history either way")
 	c.batch = fs.String("batch", "", "run a batch file instead of chatting: an OpenAI-style JSONL of chat requests (the same file goinfer-serve's POST /v1/batches reads), one reply each, written to -o. No server; resumable — rerun the same command after an interruption and finished lines are skipped. A line that states no sampling settings gets the API's defaults (temperature 1, 512 tokens, random seed), not this binary's interactive ones, unless you pass the flag")
 	c.out = fs.String("o", "", "with --batch: the output file. Finished lines are appended as they land and already-finished custom_ids are skipped on a rerun; lines that failed go to a sibling <name>.errors.jsonl")
 	c.prompt = fs.String("p", "", "answer this one prompt and exit: only the answer is printed to stdout, with no banner, colours or prompt label (the reasoning of a thinking model, if shown, goes to stderr). Piped input and redirected output get the same plain output without -p")
-	c.image = fs.String("image", "", "answer about this image file (PNG or JPEG) and exit, like -p: one image, one answer, printed to stdout. GLM-OCR only (--model <the zai-org/GLM-OCR directory>); the image goes through its vision tower on the CPU (about a minute per megapixel). With no -p the task is text recognition; with --schema it is EXTRACTION: the prompt is the schema's JSON template and the reply is constrained to the schema (goinfer-chat --model ~/models/glm-ocr --image invoice.png --schema invoice.schema.json). Unless given, --temp defaults to 0 and --max to 2048 for an image run, and the REPL's coding system prompt is not sent")
+	c.image = fs.String("image", "", "answer about this image file (PNG, JPEG, WebP or GIF) and exit, like -p: one image, one answer, printed to stdout. --model is the checkpoint directory of a family goinfer-serve takes images for: Gemma 3, Gemma 4, Qwen2.5-VL, Qwen3.5/3.6, Qwen3-VL, GLM-OCR, Pixtral (Mistral 3) or LFM2-VL; the image goes through the same vision tower serve loads for it. With no -p the prompt is \"Describe this image.\", except on GLM-OCR, where it is text recognition, and where --schema makes it EXTRACTION: the prompt is the schema's JSON template and the reply is constrained to the schema (goinfer-chat --model ~/models/glm-ocr --image invoice.png --schema invoice.schema.json). Unless given, --temp defaults to 0 and --max to 2048 for an image run, and the REPL's coding system prompt is not sent")
+	c.audio = fs.String("audio", "", "answer about this audio clip (a WAV file) and exit, like -p: one clip, one answer, printed to stdout. --model is a Gemma 4 E2B/E4B, Qwen3-ASR or Voxtral checkpoint directory; the clip goes through the same audio tower goinfer-serve loads for it. With no -p the prompt is \"Transcribe this audio.\" Unless given, --temp defaults to 0 and --max to 2048, and the REPL's coding system prompt is not sent")
 	c.visionMaxPixels = fs.Int("vision-max-pixels", 0, "with --image: lower the image pixel budget to this many pixels (0 = the model's own ceiling, 4.82 MP; it is never raised). The CPU vision tower costs about 29 s at 1 MP, 92 s at 2 MP and 7 min at 4.8 MP on an M1 Pro.")
 	c.noSelfTest = fs.Bool("no-selftest", false, "skip the startup self-tests (a kernel check against a reference that steps a CPU kernel tier down, or declines a GPU backend, when its output disagrees); `check --hardware` prints what they found")
 	c.showVersion = fs.Bool("version", false, "print version, the backends compiled into this binary, and (embed builds) the baked-in tier and quant, then exit")
@@ -163,12 +171,19 @@ func Main() {
 	if cf == nil {
 		return
 	}
-	img, plan, done := preflight(cf)
+	img, med, plan, done := preflight(cf)
 	if done {
 		return
 	}
 	s, opts := loadSession(cf)
 	configureSession(s, cf, img, opts)
+	if med != nil {
+		s.media = med
+		if err := s.attachMediaTower(opts.Backend, *cf.visionMaxPixels); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	}
 	configureSpeculation(s, cf, opts)
 
 	if plan != nil {
@@ -186,8 +201,8 @@ func Main() {
 		os.Exit(s.runBatch(plan, bd, modelNameOf(*cf.model)))
 	}
 	// Plain one-shot mode: one prompt, plain output, exit — or the REPL, plain when it is being scripted (stdin or stdout is not a terminal).
-	s.plain = *cf.prompt != "" || img != nil || !isTerminal(os.Stdin) || !isTerminal(os.Stdout)
-	if *cf.prompt != "" || img != nil { // --image is one image, one answer: it never opens the REPL
+	s.plain = *cf.prompt != "" || img != nil || med != nil || !isTerminal(os.Stdin) || !isTerminal(os.Stdout)
+	if *cf.prompt != "" || img != nil || med != nil { // --image and --audio are one file, one answer: they never open the REPL
 		if img != nil && *cf.prompt != "" && *cf.schema != "" {
 			fmt.Fprintln(os.Stderr, "note: -p text with --schema is kept as your own prompt unless it is empty or a bare task prompt (Text Recognition: and the like); include the JSON template yourself, or omit -p to send the schema's")
 		}
@@ -270,6 +285,17 @@ func writeModels(w io.Writer, bin string) {
 		fmt.Fprintf(w, "  %-22s %s · %s · parity %s\n", "", c.Repo, c.Family, c.Parity)
 		fmt.Fprintf(w, "  %-22s tools: %s\n\n", "", c.DescribeTools())
 	}
+	fmt.Fprintf(w, "Demo tiers: the checkpoints the release binaries embed, also `-model demo:<tier>`.\n\n")
+	tiers := pull.Curated()
+	for _, name := range pull.CuratedNames() {
+		t := tiers[name]
+		fmt.Fprintf(w, "  %s\n", t.Describe(name))
+		if c, ok := t.RegistryTwin(); ok {
+			fmt.Fprintf(w, "  %-22s same file as %s above\n\n", "", c.Name)
+			continue
+		}
+		fmt.Fprintf(w, "  %-22s tools: %s\n\n", "", cmp.Or(t.Tools, "not yet measured"))
+	}
 	fmt.Fprint(w, "Downloads come from Hugging Face and are sha256-verified against a digest this\n"+
 		"build pins; goinfer hosts no weights. Any other GGUF works too — pass owner/repo:quant.\n")
 }
@@ -298,29 +324,7 @@ or download goinfer-serve-<os>-<arch> from the latest release. It installs as `+
 	// in particular is the answer to "what should I download", which is worthless if the only way
 	// to discover it is to already know.
 	flag.Usage = func() {
-		self := filepath.Base(os.Args[0])
-		fmt.Fprintf(flag.CommandLine.Output(), `%[1]s — chat with a local model. One binary, no daemon, no Python.
-
-  %[1]s models                          what to download, and what each one costs
-  %[1]s pull <name>                     fetch one, sha256-verified
-  %[1]s cache                           what pull has put on disk, and the --model path for each
-  %[1]s cache prune-sidecars [-apply]   list (or delete) old-format .giw sidecars and the files beside them
-  %[1]s fit <file.gguf|dir>             will this fit, and how — per backend, before you load it
-  %[1]s decide --model <f> in.jsonl     decisions: a distribution over each line's options, one prefill each
-  %[1]s --model <f> --batch in.jsonl -o out.jsonl   run a batch file locally; resumable
-  %[1]s --model <file.gguf|dir>         chat with it
-  %[1]s --model <f> --temp 0            greedy, for reproducible output
-  %[1]s --model <f> -p "prompt"         one answer on stdout, plain (no colours, banner or prompt), then exit
-  %[1]s --version                       version + the backends compiled in
-
-Reads a .gguf or an HF checkpoint dir. The server (OpenAI/Anthropic routes, --web,
-model zoo) is a separate binary — see goinfer-serve.
-
-%[2]s
-
-All flags:
-
-`, self, pull.CacheHelp())
+		fmt.Fprint(flag.CommandLine.Output(), longHelpHeader(filepath.Base(os.Args[0])))
 		flag.PrintDefaults()
 	}
 
@@ -346,24 +350,61 @@ All flags:
 	return cf
 }
 
-// preflight checks --image and --batch before a model loads. done reports that a batch has nothing left to run.
-func preflight(cf *chatFlags) (*imageInput, *batchPlan, bool) {
+// longHelpHeader is what --help prints above every flag, for the binary invoked as self: a pointer to the short help,
+// then the subcommands.
+func longHelpHeader(self string) string {
+	return fmt.Sprintf(`%[1]s — chat with a local model. One binary, no daemon, no Python.
+%[1]s -h prints the short help: the flags a first run needs.
+
+  %[1]s models                          what to download, and what each one costs
+  %[1]s pull <name>                     fetch one, sha256-verified
+  %[1]s cache                           what pull has put on disk, and the --model path for each
+  %[1]s cache prune-sidecars [-apply]   list (or delete) old-format .giw sidecars and the files beside them
+  %[1]s fit <file.gguf|dir>             will this fit, and how — per backend, before you load it
+  %[1]s decide --model <f> in.jsonl     decisions: a distribution over each line's options, one prefill each
+  %[1]s --model <f> --batch in.jsonl -o out.jsonl   run a batch file locally; resumable
+  %[1]s --model <file.gguf|dir>         chat with it
+  %[1]s --model <f> --temp 0            greedy, for reproducible output
+  %[1]s --model <f> -p "prompt"         one answer on stdout, plain (no colours, banner or prompt), then exit
+  %[1]s --version                       version + the backends compiled in
+
+Reads a .gguf or an HF checkpoint dir. The server (OpenAI/Anthropic routes, --web,
+model zoo) is a separate binary — see goinfer-serve.
+
+%[2]s
+
+All flags:
+
+`, self, pull.CacheHelp())
+}
+
+// preflight checks --image, --audio and --batch before a model loads. It returns GLM-OCR's preprocessed image, or the
+// file another --image or --audio run attaches; done reports that a batch has nothing left to run.
+func preflight(cf *chatFlags) (*imageInput, *mediaInput, *batchPlan, bool) {
 	// --image: check the flags and read + preprocess the image BEFORE loading a model, like --batch below: a bad path or a
 	// non-GLM-OCR directory costs a second, not a load.
 	if *cf.noSelfTest {
 		decoder.SkipSelfTests()
 	}
-	if err := checkImageFlags(*cf.image, *cf.model, *cf.batch); err != nil {
+	kind, err := planMedia(*cf.model, *cf.image, *cf.audio, *cf.batch)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(2)
 	}
 	var img *imageInput
-	if *cf.image != "" {
-		var ierr error
-		if img, ierr = loadImageInput(*cf.model, *cf.image, *cf.visionMaxPixels); ierr != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", ierr)
-			os.Exit(1)
-		}
+	var med *mediaInput
+	var ierr error
+	switch kind {
+	case mediaGlmOcr:
+		img, ierr = loadImageInput(*cf.model, *cf.image, *cf.visionMaxPixels)
+	case mediaImage:
+		med, ierr = loadMediaInput(*cf.model, *cf.image, false)
+	case mediaAudio:
+		med, ierr = loadMediaInput(*cf.model, *cf.audio, true)
+	}
+	if ierr != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", ierr)
+		os.Exit(1)
 	}
 
 	// --batch: read and check the input and the existing output BEFORE loading a model — a bad file costs a second, not a load,
@@ -383,16 +424,20 @@ func preflight(cf *chatFlags) (*imageInput, *batchPlan, bool) {
 			plan.in, len(plan.lines), len(plan.lines)-len(plan.todo), plan.out, len(plan.todo))
 		if len(plan.todo) == 0 {
 			fmt.Fprintln(os.Stderr, "nothing to do")
-			return nil, nil, true
+			return nil, nil, nil, true
 		}
 	}
-	return img, plan, false
+	return img, med, plan, false
 }
 
 // loadSession validates the load flags and loads the model into a session, exiting on an error.
 func loadSession(cf *chatFlags) (*session, decoder.Options) {
 	if err := cf.load.Validate(); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(2)
+	}
+	if err := chat.ValidTemplateMode(*cf.chatTemplate); err != nil {
+		fmt.Fprintf(os.Stderr, "error: --chat-template: %v\n", err)
 		os.Exit(2)
 	}
 	if l := cf.load.BackendLine(); l != "" {
@@ -444,6 +489,12 @@ func loadSession(cf *chatFlags) (*session, decoder.Options) {
 		fmt.Fprintf(os.Stderr, "%v\n", qerr)
 		os.Exit(1)
 	}
+	if mode := *cf.chatTemplate; mode != "auto" { // newSession resolved auto
+		if terr := s.useTemplate(mode); terr != nil {
+			fmt.Fprintf(os.Stderr, "error: --chat-template: %v\n", terr)
+			os.Exit(1)
+		}
+	}
 	return s, opts
 }
 
@@ -470,10 +521,12 @@ func configureSession(s *session, cf *chatFlags, img *imageInput, opts decoder.O
 		RepeatPenalty: *cf.repPen, PresencePenalty: *cf.presPen, FrequencyPenalty: *cf.freqPen, RepeatLastN: *cf.repLastN,
 	}
 	if img != nil {
-		explicit := map[string]bool{}
-		flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 		s.img = img
 		img.useBackend(opts.Backend)
+	}
+	if img != nil || *cf.image != "" || *cf.audio != "" {
+		explicit := map[string]bool{}
+		flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 		if !explicit["temp"] {
 			s.sp.Temperature = imageDefaultTemp
 		}
@@ -506,8 +559,13 @@ func configureSpeculation(s *session, cf *chatFlags, opts decoder.Options) {
 			fmt.Fprintln(os.Stderr, "error: --spec ngram and --draft are two ways to speculate; pick one")
 			os.Exit(2)
 		}
-		s.ngram = true
-		fmt.Fprintln(os.Stderr, "speculative decoding on (n-gram prompt lookup, adaptive depth) — output identical to plain decode")
+		why := s.model.NgramSpecDecline()
+		s.ngram = why == "" // a model that cannot use it keeps its reasoning budget
+		if why != "" {
+			fmt.Fprintf(os.Stderr, "speculative decoding: n-gram asked for, not used (%s); using plain decode\n", why)
+		} else {
+			fmt.Fprintln(os.Stderr, "speculative decoding on (n-gram prompt lookup, adaptive depth) — output identical to plain decode")
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "error: --spec must be \"\" or \"ngram\" (got %q)\n", *cf.spec)
 		os.Exit(2)
@@ -526,6 +584,10 @@ func configureSpeculation(s *session, cf *chatFlags, opts decoder.Options) {
 		}
 		s.draft = dm
 		s.specK = *cf.specK
+		if why := s.model.DraftSpecDecline(); why != "" {
+			fmt.Fprintf(os.Stderr, "speculative decoding: --draft asked for, not used (%s); using plain decode\n", why)
+			return
+		}
 		fmt.Fprintf(os.Stderr, "speculative decoding on (draft=%s, K=%d) — greedy only\n", *cf.draft, *cf.specK)
 		if *cf.temp != 0 {
 			fmt.Fprintf(os.Stderr, "  note: --temp %.2g is not greedy; set --temp 0 to use the draft (else plain decode)\n", *cf.temp)
@@ -646,19 +708,29 @@ func newSession(tk *tokenizer.Tokenizer, model *decoder.Model, opts decoder.Opti
 	}
 	s := &session{tk: tk, model: model, special: tk.Special(), vocab: cfg.VocabSize}
 	s.tokenBytes = constrain.TokenBytes(s.vocab, tk.TokenText)
-	tmpl, err := codec.Template(tk)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "note: no recognized chat template; replies may be raw completions")
-	} else {
-		s.tmpl = tmpl
-		for _, str := range tmpl.Stops().Strings {
-			if id, ok := tk.TokenID(str); ok {
-				s.stopIDs = append(s.stopIDs, id)
-			}
-		}
-		fmt.Fprintf(os.Stderr, "chat template: %s\n", tmpl.Name())
-	}
+	_ = s.useTemplate("auto") // auto has no error but the raw fallback, which useTemplate notes
 	return s
+}
+
+// useTemplate resolves s's chat template under mode (chat.ResolveTemplate) and the stop ids it names. A template that
+// resolves to none leaves raw completions, with a note; a mode that cannot be honored is the error.
+func (s *session) useTemplate(mode string) error {
+	tmpl, err := codec.TemplateFor(s.tk, mode)
+	if errors.Is(err, chat.ErrUnknownTemplate) {
+		fmt.Fprintln(os.Stderr, "note: no chat template; replies may be raw completions")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s.tmpl, s.stopIDs = tmpl, nil
+	for _, str := range tmpl.Stops().Strings {
+		if id, ok := s.tk.TokenID(str); ok {
+			s.stopIDs = append(s.stopIDs, id)
+		}
+	}
+	fmt.Fprintf(os.Stderr, "chat template: %s\n", tmpl.Name())
+	return nil
 }
 
 // progress prints a one-line status to stderr (stdout stays clean for piping).
@@ -724,7 +796,7 @@ func (s *session) generate() string {
 	var ids []int
 	var turns []chat.Turn
 	var tm *chat.Template
-	if s.img == nil { // an image request builds its own prompt below (startImageGen)
+	if s.img == nil && s.media == nil { // a media request builds its own prompt below (startImageGen, startMediaGen)
 		var err error
 		ids, turns, tm, err = s.encodePrompt()
 		if err != nil {
@@ -745,15 +817,24 @@ func (s *session) generate() string {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
+	start := time.Now()
 	var stream <-chan int
 	var gen *decoder.Generation
-	if s.img != nil {
+	var replyPrefix string
+	switch {
+	case s.img != nil:
 		var ierr error
 		if stream, gen, ierr = s.startImageGen(ctx, turns, s.maxTok, sp); ierr != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", ierr)
 			return ""
 		}
-	} else {
+	case s.media != nil:
+		var merr error
+		if stream, gen, replyPrefix, merr = s.startMediaGen(ctx, tm, turns, s.maxTok, sp); merr != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", merr)
+			return ""
+		}
+	default:
 		stream, gen = s.startGen(ctx, ids, s.maxTok, sp)
 	}
 
@@ -761,8 +842,12 @@ func (s *session) generate() string {
 	// follows in cyan; the two never mix, and only the answer goes into the conversation history.
 	rs := codec.NewReplySplitter(tm, turns) // nil for a model with no recognised thinking control: everything is the answer
 	rp := &replyPrinter{s: s}
-	start := time.Now()
-	text, _, nTok, truncated := s.streamReply(stream, rs, rp.reasoning, rp.chunk)
+	if replyPrefix != "" { // the start of the reply a family's prompt already holds, sent first as serve sends it
+		rp.chunk(replyPrefix)
+	}
+	var first time.Time
+	text, _, nTok, truncated := s.streamReply(stampFirst(stream, &first), rs, rp.reasoning, rp.chunk)
+	text = replyPrefix + text
 	rp.end()
 	if truncated {
 		fmt.Fprintln(os.Stderr, s.sgr("\033[2m")+"(no answer: the reply ended while the model was still thinking — raise /max)"+s.sgr("\033[0m"))
@@ -771,18 +856,40 @@ func (s *session) generate() string {
 	if err := gen.Err(); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "(generation error: %v)\n", err)
 	}
-	elapsed := time.Since(start)
-	if s.img != nil {
-		elapsed -= s.img.towerTime // the tower runs inside the generation call; tok/s is the model's, not the tower's
-	}
-	if elapsed > 0 && nTok > 0 {
-		fmt.Fprintf(os.Stderr, "%s[%d tok, %.1f tok/s]%s", s.sgr("\033[2m"), nTok, float64(nTok)/elapsed.Seconds(), s.sgr("\033[0m"))
+	if nTok > 0 {
+		fmt.Fprintf(os.Stderr, "%s%s%s", s.sgr("\033[2m"), turnStats(nTok, first.Sub(start), time.Since(first)), s.sgr("\033[0m"))
 		if gen.Spec != nil {
 			fmt.Fprintf(os.Stderr, "%s [spec: %.0f%% accepted, %.1f tok/pass]%s", s.sgr("\033[2m"), gen.Spec.AcceptanceRate()*100, gen.Spec.TokensPerRound(), s.sgr("\033[0m"))
 		}
 		fmt.Fprintln(os.Stderr)
 	}
 	return strings.TrimSpace(text)
+}
+
+// turnStats is a reply's timing line: the token count, the time to the first token (prefill, and an image's tower, included),
+// and the rate over the tokens after the first, which is the decode rate alone. With one token, or none timed after it, there
+// is no rate.
+func turnStats(nTok int, ttft, after time.Duration) string {
+	if nTok < 2 || after <= 0 {
+		return fmt.Sprintf("[%d tok, first token %.2fs]", nTok, ttft.Seconds())
+	}
+	return fmt.Sprintf("[%d tok, first token %.2fs, %.1f tok/s decode]", nTok, ttft.Seconds(), float64(nTok-1)/after.Seconds())
+}
+
+// stampFirst forwards tokens unchanged and sets *first when the first one arrives. *first may be read once the returned
+// channel is drained: the write happens before the channel closes.
+func stampFirst(in <-chan int, first *time.Time) <-chan int {
+	out := make(chan int)
+	go func() {
+		defer close(out)
+		for id := range in {
+			if first.IsZero() {
+				*first = time.Now()
+			}
+			out <- id
+		}
+	}()
+	return out
 }
 
 // startGen starts one generation: speculative when a draft model is loaded and the turn is greedy with no masking (output is

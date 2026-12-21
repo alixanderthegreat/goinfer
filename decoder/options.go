@@ -10,23 +10,15 @@ func (o Options) layoutBackend() string {
 	return o.Backend
 }
 
-// Options configures Load.
-//
-// A zero Options is not what goinfer-serve and goinfer-chat load with, so the same model and prompt can answer
-// differently at temperature 0. Their defaults set Quant "int4", KVQuant "auto" (an f16 CPU KV cache for most families,
-// where zero is f32), EmbedInt4 with EmbedInt4Default (an int4 head below 1B parameters), Backend "auto",
-// Knobs{"GOINFER_AMD64_ROW4": "1"} on the CPU, NativeExperts, and settings only a GPU backend reads. docs/use-from-go.md
-// § "Answering as the server does" lists every field and value; loadflags.TestDefaults_matchUseFromGo holds it to the flags.
+// Options configures Load. A zero Options differs from goinfer-serve/goinfer-chat defaults (which set Quant "int4",
+// KVQuant "auto", EmbedInt4 with EmbedInt4Default, Backend "auto", Knobs{"GOINFER_AMD64_ROW4": "1"}, NativeExperts);
+// see docs/use-from-go.md § "Answering as the server does" (loadflags.TestDefaults_matchUseFromGo pins the list).
 type Options struct {
 	noSelfTest bool   // set only by the resident self-test's own fixture loads (selftest_gpu.go); unexported so the type stays comparable and the API unchanged
 	Backend    string // "cpu" (default), "webgpu", "cuda", "metal", or "auto" (AutoBackend); a name not compiled in falls back to cpu
 	Quant      string // "" (f32), "int8" (weight-only per-row), "int8int8" (full int8×int8 W8A8), "int4" (group-wise), or "bf16" / "f16" (16-bit weights widened per tile: bit-identical to f32 over a bf16 / f16 checkpoint, half the memory; CPU, and bf16 also on CUDA for the Qwen3.5 family)
 	LoRA       string // optional PEFT adapter dir (adapter_config.json + adapter_model.safetensors), merged into the base at load. Safetensors base only.
-	// DirectLoad builds a .gguf or a safetensors directory's weights in the heap. Off (the default) on darwin and linux, Load
-	// opens the source's sidecar .giw instead, transcoding it once beside the source when it is missing or stale, so the
-	// weights are a mapping of that file rather than an anonymous copy; serve and chat do the same. A .gguf whose sidecar
-	// cannot be written (a read-only directory, a full disk) is refused, naming this field. A q4k .gguf takes its sidecar too,
-	// except under StreamWeights. A test binary loads directly, unless the test turns the default on.
+	// DirectLoad builds .gguf/safetensors weights in the heap instead of mapping/transcoding a sidecar .giw (off by default on darwin/linux, on in test binaries).
 	DirectLoad bool
 	// KVPrecision selects the GPU residency KV cache precision: "" / "auto" (the default: f16 on CUDA for a family the f16 kernels cover and
 	// the gates cleared, otherwise what the backend always did: f32, or f16 on Metal), "f32" (bit-exact, on every backend), "f16" (lossy, twice
@@ -110,20 +102,27 @@ type Options struct {
 	// model's size take it back off.
 	EmbedInt4 bool
 	// EmbedInt4Default marks EmbedInt4 as the caller's default, not a choice: Load then keeps the int8 head on a model of
-	// embedInt4DefaultMaxParams parameters or more (EmbedInt4For). A planner that picks the sidecar before Load applies the
+	// embedInt4DefaultMaxParams parameters or more, and on Qwen3-ASR on CUDA (EmbedInt4For). A planner that picks the sidecar before Load applies the
 	// same rule.
 	EmbedInt4Default bool
 	// NativeExperts keeps a GGUF's MoE expert tensors that are stored as Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS, IQ2_XS or
 	// IQ2_S as the file's own blocks (aikit's native GGUF kinds), with any weight scale applied to the expert's output as
 	// llama.cpp applies it, instead of re-quantizing them to Quant. Every other tensor loads at Quant. The weights alias
-	// the file's mapping, which the model holds until Close. The CPU and CUDA backends only (on CUDA the expert
-	// slots hold the file's bytes), read from the .gguf itself (never its sidecar), and not with Quant q4k; Load refuses an
-	// explicit request on a file in which this builds no native tensor, so it is never inert.
+	// the file's mapping, which the model holds until Close. The CPU runs them for every MoE family; CUDA and Metal for
+	// Inkling 2, and another family's load declines to the CPU there. The weights are read from the .gguf itself (never its
+	// sidecar), and not with Quant q4k; Load refuses an explicit request on a file in which this builds no native tensor, so
+	// it is never inert.
 	NativeExperts bool
 	// NativeExpertsDefault marks NativeExperts as the caller's default, not an explicit request: Load and Plan then keep it
-	// on only for a .gguf on a supported backend (not Quant q4k) that holds supported native low-bit expert tensors, and
-	// quietly turn it off otherwise (NativeExpertsFor).
+	// on only for an Inkling 2 .gguf on a supported backend (not Quant q4k) that holds such tensors, and quietly turn it off
+	// otherwise (NativeExpertsFor).
 	NativeExpertsDefault bool
+	// NativeDense keeps a GGUF's dense layer projections (attention and MLP) that are stored as Q2_0, MXFP4, NVFP4, IQ1_S,
+	// IQ2_XXS, IQ2_XS or IQ2_S as the file's own blocks, aliasing its mapping, instead of re-quantizing them to Quant. Every
+	// other tensor loads at Quant, the embedding and head included. The weights are then the ones the file holds and take its
+	// 1.6 to 4.5 bits each, but their CPU kernels multiply f32 activations and are slower than int8's and int4's. CPU only; the
+	// weights are read from the .gguf itself (never its sidecar), and Load refuses a file in which this keeps no tensor.
+	NativeDense bool
 	// ResidentContext requests a GPU-resident KV capacity in positions. 0 (default) keeps the
 	// backend's built-in default, so nobody who did not ask allocates deep-KV VRAM. When set, the
 	// backend caps it at the model's own context window — the effective cap is
@@ -257,8 +256,8 @@ type Options struct {
 	// bundle maps it, every weight payload (mmapAliasedBytes). A load from a .giw ignores it. Per model: Model.SidecarFor.
 	SidecarFor string
 
-	// planResidency is set only by FitQuery's open of a .giw and by PlanResidentLoad: withResidency builds nothing, so the caller
-	// can ask the backend what its build would decide (ResidencyPricer).
+	// planResidency is set only by loads that run no request (FitQuery's .giw open, PlanResidentLoad, selfCheck): withResidency builds
+	// nothing, so the caller can ask the backend what its build would decide (ResidencyPricer); Load prints no fit line or MoE prediction.
 	planResidency bool
 
 	// seams are the weight build's test seams (loadSeams), nil in every production load.
@@ -266,7 +265,8 @@ type Options struct {
 	// attnSoftcapOff drops the attention-score softcap, CPU and resident alike (SetAttnSoftcapOffForTest).
 	attnSoftcapOff bool
 	// moeSlowFloor, when positive, replaces the working-set floor this load's MoE refusal reads (SetMoESlowFloorForTest).
-	moeSlowFloor float64
+	moeSlowFloor  float64
+	keepGGUFPages bool // leaves Weights.GGUF's pages resident after a CUDA resident build (SetKeepGGUFPagesForTest)
 }
 
 // Validate checks the stringly-typed knobs against their allowed values, so an

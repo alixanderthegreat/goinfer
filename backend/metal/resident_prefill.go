@@ -107,6 +107,9 @@ func (a *metalResident) PrefillPath() (bool, string) {
 	if a.r.attnSink {
 		return false, "sequential — the batched prefill kernels implement neither gpt-oss's attention sink nor its clamped SwiGLU with biases"
 	}
+	if a.r.q4 != nil {
+		return false, "sequential — Qwen4-MoE runs per-token decode kernels"
+	}
 	if !a.r.prefillOK {
 		if a.fastPrefill() && a.stepPrefill() && !a.r.promptStepOff { // promptStepOK takes every prompt
 			return true, "decode rows on the batched step kernels at every length (bit-identical to sequential; the f16 MMA pass does not take this model)"
@@ -414,6 +417,14 @@ func (a *metalResident) PrefillMRoPEDeepstackLast(ctx context.Context, embedding
 // are on by owner decision after the real-checkpoint gates. Tests set them.
 var metalMRoPEPrefillOn, metalDeepstackPrefillOn = true, true
 
+// HybridMRoPEPrefill satisfies decoder.ResidentHybridMRoPEPrefill: for a dense Gated-DeltaNet hybrid (Qwen3.5+),
+// PrefillMRoPELast builds the recurrent state itself (batchedPrefill runs the DeltaNet recurrence over the spliced rows
+// and rotates the full-attention layers by the m-RoPE positions). Hybrids with MoE layers stay on the CPU prefill.
+func (a *metalResident) HybridMRoPEPrefill() bool {
+	return metalMRoPEPrefillOn && a.r.dnet != nil && a.r.mropeAxis != (Buffer{}) &&
+		a.r.prefillOK && a.r.moe == nil && a.r.g4moe == nil && a.r.ink == nil && a.r.q4 == nil
+}
+
 func (a *metalResident) prefillMRoPE(ctx context.Context, embeddings [][]float32, startPos int, mropePos [][3]int, deep *prefillDeep) ([]float32, error) {
 	if e := ctx.Err(); e != nil {
 		return nil, e
@@ -550,11 +561,11 @@ func (a *metalResident) ResidualAll(ctx context.Context, embeddings [][]float32,
 
 // prefillBlockScratch is the most row-sized scratch one pass of a blocked prefill may allocate (prefillBlockBudget may
 // give less): PrefillBlockRows is the number of rows that fit the budget.
-const prefillBlockScratch = 512 << 20
+const prefillBlockScratch = memprice.MetalPrefillScratchMax
 
 // prefillBlockRowsMin is the shortest block PrefillBlockRows reports, for a model whose rows are so wide that fewer
 // would fit prefillBlockScratch.
-const prefillBlockRowsMin = 256
+const prefillBlockRowsMin = memprice.MetalPrefillRowsMin
 
 // prefillBlockRowsForTest replaces PrefillBlockRows' figure when positive, for a test that needs several blocks in a
 // short prompt. It does not make a resident block that otherwise would not.
@@ -577,45 +588,33 @@ func (a *metalResident) PrefillBlockRows() int {
 	if prefillBlockRowsForTest > 0 {
 		return prefillBlockRowsForTest
 	}
-	// A row's price is not the same at every pass length: a long pass fuses the gate|up GEMM with SwiGLU and needs no guF
-	// (swigluFused), a short one may not. So the estimate is taken on a long pass, then stepped to the most multiple-of-64 rows
-	// that fit.
-	const probe = 4096
-	per := r.prefillScratchBytes(probe) / probe
-	if per <= 0 {
-		return 0
-	}
-	budget := a.prefillBlockBudget()
-	B := max(int(budget/per)/64*64, prefillBlockRowsMin)
-	for r.prefillScratchBytes(B+64) <= budget {
-		B += 64
-	}
-	for B > prefillBlockRowsMin && r.prefillScratchBytes(B) > budget {
-		B -= 64
-	}
+	B := memprice.MetalPrefillBlock(a.prefillBlockBudget(), r.prefillScratchBytes)
 	if r.kvWin != nil && r.kvWin.bounded { // a bounded window group takes a pass of at most decoder.MetalKVWindowPass rows
 		B = min(B, memprice.MetalKVWindowPass)
 	}
 	return B
 }
 
-// prefillBlockBudget is the scratch one blocked pass may take: prefillBlockScratch, or less when the memory guard's budget
-// (metalMemoryCeiling, the "metal" probe the fit plan reads) leaves less after this model's need, so the need and one pass
-// stay inside that budget together. An unknown need or budget leaves prefillBlockScratch.
+// prefillBlockBudget is the scratch one blocked pass may take: prefillBlockScratch, or less when the memory guard's two limits
+// (metalLimits) leave less beside this model's need. The weights the build wrote have already left the live reading, so the part of
+// them that is certain (liveCredit) does not come off it again. A budget that credit raises stays within half of what is free, so the
+// request check, which prices a pass of this size, refuses nothing for it. An unknown need or budget leaves prefillBlockScratch.
 func (a *metalResident) prefillBlockBudget() int64 {
 	budget := int64(prefillBlockScratch)
 	if a.need == nil {
 		return budget
 	}
 	need := a.need()
-	ram, err := physicalRAM()
-	if need <= 0 || err != nil || ram == 0 {
+	fixed, live, ok := metalLimits()
+	if need <= 0 || !ok {
 		return budget
 	}
-	if ceiling := metalMemoryCeiling(ram); ceiling > 0 {
-		budget = min(budget, max(ceiling-need, 0))
+	left := fixed - need
+	if live > 0 {
+		beside := live - need
+		left = min(left, max(beside, min(beside+a.r.credit.now(), live/2)))
 	}
-	return budget
+	return min(budget, max(left, 0))
 }
 
 // PrefillScratchBytes (decoder.ResidentPrefillSubsystem) is what one batched pass over rows rows allocates.

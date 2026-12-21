@@ -8,7 +8,9 @@ import (
 
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/giw"
+	"github.com/townsendmerino/goinfer/internal/runtime/giwcodec"
 	"github.com/townsendmerino/goinfer/internal/runtime/logs"
+	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 	"github.com/townsendmerino/goinfer/internal/runtime/wbuild"
 )
 
@@ -61,6 +63,9 @@ func loadGIW(dir string, opts Options, be Backend, beErr error, ctxFromCaller bo
 	}
 	if statErr == nil && !crcDone {
 		markGIWVerified(dir, gfi)
+	}
+	if !opts.planResidency { // a load that only prices is followed by the one that runs, which says it
+		noteLoad(giwcodec.Phi3WindowNote(weightsBlob))
 	}
 	// A .giw's weights are file-backed (no fitCheckFor call here, by design; see fitguard.go's srcFileBytes), but its KV cache and
 	// prefill scratch are real anonymous allocations. guardGIWFit refuses or auto-pins like the .gguf path's guardFit, against a
@@ -116,8 +121,7 @@ func loadGIW(dir string, opts Options, be Backend, beErr error, ctxFromCaller bo
 				// Predict the working-set rate and require an explicit acknowledgement below the registered floor, rather than let a long
 				// run discover it.
 				if predicted, ok := moeWorkingSetPrediction(m); ok {
-					logs.Infof("decoder: predicted paged-MoE decode rate ~%.2f tok/s "+
-						"(a prior, not a measurement — see moeHitRatePrior's own doc comment)", predicted)
+					logs.Infof("%s", mem.MoECeilingLine("paged", predicted))
 					if rerr := moeWorkingSetRefusal(filepath.Base(dir), predicted, opts); rerr != nil {
 						m.Close()
 						return nil, rerr
@@ -141,8 +145,9 @@ func loadGIW(dir string, opts Options, be Backend, beErr error, ctxFromCaller bo
 	// budget a pager would take here.
 	if !opts.StreamWeights && w.Arch.MoE != nil && !m.ResidentActive() {
 		if predicted, ok := mappedMoEWorkingSetPrediction(m, resolveWeightCacheBudget(opts.WeightCacheBytes)); ok {
-			logs.Infof("decoder: predicted mapped-MoE decode rate ~%.2f tok/s "+
-				"(a prior, not a measurement — see moeHitRatePrior's own doc comment)", predicted)
+			if !opts.planResidency {
+				logs.Infof("%s", mem.MoECeilingLine("mapped", predicted))
+			}
 			if serr := moeWorkingSetRefusal(filepath.Base(dir), predicted, opts); serr != nil {
 				m.Close()
 				return nil, serr

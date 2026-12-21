@@ -105,7 +105,7 @@ func ogMerge(ms ...map[ogPath]ogCell) map[ogPath]ogCell {
 // read by no execution path afterwards. Every path is n/a for it, for the reason given.
 var ogLoadOnly = map[string]string{
 	"noSelfTest":                    "the resident self-test's own fixture loads; read by the self-test at load",
-	"planResidency":                 "FitQuery's open of a .giw and PlanResidentLoad's open, which build no resident and are closed before they run anything",
+	"planResidency":                 "FitQuery's open of a .giw, PlanResidentLoad's open and the sidecar self-check's, which build no resident and are closed before they run anything",
 	"seams":                         "test seams read while the weights are built and priced; a loaded model runs whatever was built",
 	"DirectLoad":                    "chooses the file Load opens (the source or its sidecar .giw); the paths run whatever was opened",
 	"LoRA":                          "merged into the base weights at load (\"merged into the base at load\"), so every path runs the merged weights; compute-time adapters are Session state, in the cache-state grid",
@@ -126,6 +126,7 @@ var ogLoadOnly = map[string]string{
 	"NativeExpertsDefault":          "resolved into NativeExperts at the top of Load (NativeExpertsFor) and cleared, so no path reads it",
 	"FlashDecodeHD96Default":        "tells the backend at load that FlashDecodeHD96 is the caller's default, which CUDA and Metal apply only at a context of at most 4096",
 	"attnSoftcapOff":                "a test seam applied in withResidency at load: it zeroes the arch's attention softcap before the CPU program and the resident are built; the paths run whatever was built",
+	"keepGGUFPages":                 "a test seam read once in withResidency after the resident build, choosing whether the host mapping's pages are advised away; no path reads it afterwards",
 	"moeSlowFloor":                  "a test seam read when a paged or mapped MoE load is checked against the working-set floor, before its sidecar is built and at load",
 	"MoECacheExpertsDefault":        "tells the Metal build at load that MoECacheExperts is the caller's default, so a routed MoE that does not fit resident takes the expert cache; the paths run whatever was built",
 }
@@ -159,14 +160,27 @@ var ogGrid = map[string]map[ogPath]ogCell{
 	}, ogUntestedCell()),
 	"NativeExperts": ogFill(map[ogPath]ogCell{
 		pathCPUDecode:        ogTestedBy("TestNativeExperts_tinyInkling2"),
+		pathCPUBatchPrefill:  ogTestedBy("TestNativeExperts_batchedPaths"),
+		pathSpecVerify:       ogTestedBy("TestNativeExperts_batchedPaths"),
 		pathSessionLifecycle: ogNACell("a weight format; the session's cache does not depend on it"),
-		// WebGPU refuses it at load; Metal and CUDA hold the native blocks (an Inkling 2 visit is one token at a time
-		// on both, so prefill is the same per-token path).
+		// WebGPU refuses it at load; Metal and CUDA hold Inkling 2's native blocks and decline any other
+		// family's (ggmlExpertsDecline, TestNativeExperts_gpuDeclines). An Inkling 2 visit is one token at a time
+		// on both, so prefill is the same per-token path.
 		pathResidentDecode: ogWithCUDA(ogTestedBy("TestInkling2_metalNativeExperts"),
 			ogValueCell{"true", ogTestedBy("TestInkling2_cudaNativeExperts")}),
 		pathResidentPrefill: ogWithCUDA(ogTestedBy("TestInkling2_metalNativeExperts"),
 			ogValueCell{"true", ogTestedBy("TestInkling2_cudaNativeExperts")}),
-	}, ogNACell("Inkling 2, the one family whose loader builds native experts, does not take this path (TestNativeExperts_tinyInkling2 asserts it)")),
+	}, ogNACell("it applies to MoE models, which this path does not take (TestNativeExperts_batchedPaths asserts it)")),
+	"NativeDense": ogMerge(
+		ogResidentNA("CPU only: Load refuses it with a GPU backend (CheckNativeLoad)"),
+		map[ogPath]ogCell{
+			pathCPUDecode:        ogTestedBy("TestNativeDense_forwardMatchesF32"),
+			pathCPUBatchPrefill:  ogTestedBy("TestNativeDense_batchedPaths"),
+			pathCPUBatchDecode:   ogTestedBy("TestNativeDense_batchedPaths"),
+			pathSpecVerify:       ogTestedBy("TestNativeDense_batchedPaths"),
+			pathSessionLifecycle: ogNACell("a weight format; the session's cache does not depend on it"),
+		},
+	),
 	"ActQuantGroup": ogFill(map[ogPath]ogCell{
 		pathCPUDecode: ogTestedBy("TestActQuantGroup_perModel"),
 		// Tested on CUDA and WebGPU, the residents with per-group activation scales (WebGPU's twin:

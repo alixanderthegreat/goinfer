@@ -35,7 +35,9 @@ type modelRegistry struct {
 	pulls    pullState
 	loads    pullState
 	liveness map[io.Closer]*modelLiveness
-	draining map[string]int // served name -> drains still running for it (an unload, a reload and a second unload overlap)
+	dormant  map[string]*dormantModel // served name -> a model unloaded for idleness (keepalive.go)
+	reloadMu sync.Mutex               // held around one dormant model's reload
+	draining map[string]int           // served name -> drains still running for it (an unload, a reload and a second unload overlap)
 }
 
 // embedService groups the /v1/embeddings encoder, close gate, tokenizer, and
@@ -71,10 +73,10 @@ type serverStores struct {
 // opState groups operator halt state, swap-guard watch, and server-lifetime
 // shutdown context on server.
 type opState struct {
-	halted           atomic.Pointer[haltInfo]
-	swapGuardTripped atomic.Bool
-	swapWatch        *swapguard.Watch
-	lifeCtx          context.Context
+	halted    atomic.Pointer[haltInfo]
+	swapTrip  atomic.Pointer[haltInfo] // non-nil while the serving swap guard refuses new requests
+	swapWatch *swapguard.Watch
+	lifeCtx   context.Context
 }
 
 type server struct {
@@ -93,6 +95,7 @@ var errServerShutdown = errors.New("server shutting down")
 func (s *server) initLifeContext() (context.Context, context.CancelCauseFunc) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	s.lifeCtx = ctx
+	s.startKeepAlive()
 	return ctx, cancel
 }
 
@@ -115,7 +118,7 @@ func (s *server) lookupLocked(name string) *loadedModel {
 	// An omitted model on a single-model server routes to that model. A non-empty unknown name is rejected by the
 	// caller (modelNotFound) rather than served, so a client that sent the wrong id gets an error naming what is
 	// served instead of confident wrong output.
-	if name == "" && len(s.models) == 1 {
+	if name == "" && len(s.models) == 1 && len(s.dormant) == 0 {
 		for _, lm := range s.models {
 			return lm
 		}
@@ -196,7 +199,11 @@ func kvShareField(m *decoder.Model) string {
 
 func (s *server) pathFields(name string) map[string]any {
 	lm := s.modelByName(name)
-	if lm == nil || lm.model == nil {
+	if lm == nil {
+		fields, _ := s.dormantListing(name)
+		return fields
+	}
+	if lm.model == nil {
 		return nil
 	}
 	batched, why := lm.model.PrefillPath()
@@ -242,6 +249,9 @@ func (s *server) servedNames() []string {
 	for n := range s.models {
 		names = append(names, n)
 	}
+	for n := range s.dormant {
+		names = append(names, n)
+	}
 	for n := range s.speech {
 		names = append(names, n)
 	}
@@ -271,8 +281,12 @@ func (s *server) handleModels(w http.ResponseWriter, _ *http.Request) {
 			// Vendor extension, same convention: the alias connect points an agent's small-model setting at (fast_alias.go).
 			e["fast_model"] = alias
 		}
-		if s.speechByName(name) != nil {
-			e["capabilities"] = []string{"audio.transcriptions"} // a speech model: no decoder paths, one route
+		if sm := s.speechByName(name); sm != nil {
+			caps := []string{"audio.transcriptions"} // a speech model: no decoder paths, the audio routes
+			if sm.eng.HasTask("translate") {
+				caps = append(caps, "audio.translations")
+			}
+			e["capabilities"] = caps
 		}
 		if d := s.decisionsField(name); d != nil {
 			e["decisions"] = d // vendor extension, same convention: POST /v1/systemone's support for this entry
@@ -289,11 +303,23 @@ func (s *server) decisionsField(name string) map[string]any {
 	s.regMu.RLock()
 	lm := s.models[name]
 	s.regMu.RUnlock()
-	if lm == nil || lm.model == nil || lm.adapter != "" {
+	if lm == nil {
+		_, decisions := s.dormantListing(name)
+		return decisions
+	}
+	if lm.model == nil || lm.adapter != "" {
 		return nil
 	}
 	if lm.decisions.clef != nil {
 		return map[string]any{"endpoint": "/v1/systemone", "route": routeClef, "kinds": []string{decide.KindNoul, decide.KindChoice, decide.KindScore},
+			"calibrated": false, "confidence": clefConfidence}
+	}
+	if lm.decisions.clairic != nil {
+		return map[string]any{"endpoint": "/v1/systemone", "route": routeClairic,
+			"kinds": []string{"text", "number", "date", "time", "datetime", "duration", "list", "estimate"}}
+	}
+	if lm.decisions.nemotron != nil {
+		return map[string]any{"endpoint": "/v1/systemone", "route": routeNemotronDecision, "kinds": []string{decide.KindNoul, decide.KindChoice, decide.KindScore},
 			"calibrated": false, "confidence": clefConfidence}
 	}
 	if h := lm.decisions.head; h != nil {
@@ -353,7 +379,7 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		s.handleChatTools(w, r, req, nil)
 		return
 	}
-	s.withModel(w, req.Model, func(lm *loadedModel) { s.serveChatText(w, r, req, lm) })
+	s.withModelFor(w, req.Model, req.KeepAlive, func(lm *loadedModel) { s.serveChatText(w, r, req, lm) })
 }
 
 // serveChatText runs the text (non-vision, non-tool) chat generation. Reached ONLY through withModel,

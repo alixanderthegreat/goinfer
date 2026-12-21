@@ -23,9 +23,9 @@ import (
 // the architecture config (metadata) and the weights (dequantized from the mmap, then optionally re-quantized to resident
 // int8/int4 per the quant mode), so no separate config.json or safetensors is needed. Layout quirks against the HF
 // safetensors path are normalized at load: tensors use llama.cpp's blk.N.* names; the q/k projections of NORM-rope archs
-// (llama, granite) are in llama.cpp's interleaved-RoPE permutation, inverted here to rotate_half order (NEOX-rope archs,
-// qwen, gemma and mellum, are left as is; see ggufQKPermuted); and Gemma's (1+w) norm offset, baked into the stored weights by
-// llama.cpp, is subtracted back out.
+// (llama, granite) are in llama.cpp's interleaved-RoPE permutation, inverted here to rotate_half order unless
+// Architecture.QKPairs (NEOX-rope archs, qwen, gemma and mellum, are left as is; see ggufQKPermuted); and Gemma's (1+w) norm
+// offset, baked into the stored weights by llama.cpp, is subtracted back out.
 //
 // Architectures: whatever registry.go's `registry` map carries, not restated here (a short list reads as a limit rather
 // than an example). Quant types: F32/F16, Q8_0/Q4_0/Q5_0, the K-quants Q2_K/Q3_K/Q4_K/Q5_K/Q6_K, and IQ4_NL/IQ4_XS.
@@ -41,33 +41,43 @@ func ggufConfig(g *gguf.GGUFFile) (*Config, error) {
 	return cfg, err
 }
 
+// noteLoad logs what a load has to say, if anything.
+func noteLoad(text string) {
+	if text != "" {
+		logs.Infof("%s", text)
+	}
+}
+
 // loadGGUFWeights parses a .gguf file and builds the weight bundle, mapping
 // llama.cpp tensor names to the descriptor and un-permuting q/k.
-func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, skipRow4, native, amd64Row4 bool, abort <-chan struct{}, seams *loadSeams, loadMTP, q4kOut bool) (*darch.Weights, error) {
-	// mmap, not heap-read: the raw quantized bytes stay in reclaimable page
-	// cache while we dequantize tensor-by-tensor. The weights end up as fresh
-	// (f32 or int8) copies, so the mapping is unneeded once the build returns.
+func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, skipRow4, native, nativeDense, widenQ8_0, amd64Row4 bool, abort <-chan struct{}, seams *loadSeams, loadMTP, q4kOut bool) (*darch.Weights, error) {
+	// mmap, not heap-read: the raw quantized bytes stay in reclaimable page cache while we dequantize tensor-by-tensor.
+	// Weights are fresh copies, except K-quant ones that alias the mapping (w.GGUF, open until Model.Close).
 	prof := &darch.LoadProfile{}
 	if n, ok := GGUFFileBytes(path); ok {
 		prof.SetBytes(n)
 	}
 	var g *gguf.GGUFFile
+	var sharedMap []byte
 	// `map` is the storage-bound phase: open + mmap + header/metadata parse. Separated from
 	// `build` because a slow disk and a slow repack want different remedies.
-	if err := prof.Timed("map", func() (e error) { g, e = OpenGGUFMmap(path); return e }); err != nil {
+	if err := prof.Timed("map", func() (e error) { g, sharedMap, e = openGGUFForWeights(path); return e }); err != nil {
 		return nil, err
 	}
 	keep := false // a q4k load with Q5_K/Q6_K tensors hands the mapping to Weights for the resident build (KQuantReader)
 	defer func() {
 		if !keep {
 			g.Close()
+			if sharedMap != nil {
+				_ = unmapGIW(sharedMap)
+			}
 		}
 	}()
 	var w *darch.Weights
 	// `build` is the CPU-bound phase: dequantize every tensor and re-quantize/repack it into the
 	// resident precision. On a large model this dominates, which is the fact the banner surfaces.
 	if err := prof.Timed("build", func() (e error) {
-		w, e = buildGGUFWeights(g, quant, embedInt4, needCanonical, skipRow4, native, amd64Row4, abort, seams, loadMTP, q4kOut)
+		w, e = buildGGUFWeights(g, quant, embedInt4, needCanonical, skipRow4, native, amd64Row4, true, abort, seams, nativeDense, widenQ8_0, loadMTP, q4kOut)
 		return e
 	}); err != nil {
 		return nil, err
@@ -75,7 +85,7 @@ func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, ski
 	w.Prof = prof
 	if native {
 		if wbuild.CountNativeGGML(w) == 0 {
-			return nil, fmt.Errorf("decoder: NativeExperts: %s has no expert tensor in a native GGUF kind (Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS/XS/S) that its family's loader keeps as stored; load it without NativeExperts", path)
+			return nil, fmt.Errorf("decoder: NativeExperts: %s has no expert tensor in a native GGUF kind (Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS/XS/S); load it without NativeExperts", path)
 		}
 		w.GGUF, keep = g, true
 	}
@@ -83,19 +93,27 @@ func loadGGUFWeights(path string, quant quantMode, embedInt4, needCanonical, ski
 		w.LocateIQ3S(ggufrw.Finder(shards, ggufrw.TypeIQ3S))
 		w.KQuantFile, w.GGUFPath, keep = g, path, true
 	}
-	keep = keep || w.GGUF != nil
+	if w.GGUF != nil {
+		w.GGUFPath = path
+		keep = true
+	}
+	if keep && sharedMap != nil {
+		w.GGUFPath = path
+		w.Backing = sharedMap
+	}
 	return w, nil
 }
 
 // buildGGUFWeights builds the weight bundle from an already-open GGUF — whether
 // memory-mapped (loadGGUFWeights) or backed by an in-memory slice
 // (LoadGGUFBytes). It resolves the config + architecture from the GGUF's own
-// metadata, so both entry points produce an identical model.
-func buildGGUFWeights(g *gguf.GGUFFile, quant quantMode, embedInt4, needCanonical, skipRow4, native, amd64Row4 bool, abort <-chan struct{}, seams *loadSeams, loadMTP, q4kOut bool) (*darch.Weights, error) {
+// metadata, so both entry points produce an identical model. alias is wbuild.Hooks.AliasGGUF.
+func buildGGUFWeights(g *gguf.GGUFFile, quant quantMode, embedInt4, needCanonical, skipRow4, native, amd64Row4, alias bool, abort <-chan struct{}, seams *loadSeams, nativeDense, widenQ8_0, loadMTP, q4kOut bool) (*darch.Weights, error) {
 	cfg, err := ggufConfig(g)
 	if err != nil {
 		return nil, err
 	}
+	noteLoad(ggufconfig.Phi3WindowNote(g, cfg))
 	if err := ggufconfig.ValidateDims(cfg); err != nil {
 		return nil, err
 	}
@@ -103,7 +121,7 @@ func buildGGUFWeights(g *gguf.GGUFFile, quant quantMode, embedInt4, needCanonica
 	if err != nil {
 		return nil, err
 	}
-	return wbuild.BuildWeightsFromGGUF(cfg, arch, g, quant, embedInt4, needCanonical, skipRow4, native, nil, "", abort, wbuildHooks(seams).WithAMD64Row4(amd64Row4).WithMTP(loadMTP).WithQ4KTiledOut(q4kOut))
+	return wbuild.BuildWeightsFromGGUF(cfg, arch, g, quant, embedInt4, needCanonical, skipRow4, native, nil, "", abort, wbuildHooks(seams).WithAMD64Row4(amd64Row4).WithAliasGGUF(alias).WithNativeDense(nativeDense).WithWidenQ8_0(widenQ8_0).WithMTP(loadMTP).WithQ4KTiledOut(q4kOut))
 }
 
 // StreamTranscodeGGUF transcodes the GGUF at path into a .giw weights body written to out (the GINFW serialization plus
@@ -139,6 +157,7 @@ func StreamTranscodeGGUF(ctx context.Context, path string, out io.Writer, quant 
 	// dropping any extra stop id from a sibling generation_config.json, and the stream would diverge from the resident bundle
 	// (TestStreamTranscodeMatchesResident byte-diffs the two).
 	giwcodec.FoldGenerationConfig(filepath.Dir(path), cfg)
+	noteLoad(ggufconfig.Phi3WindowNote(g, cfg))
 	if err := ggufconfig.ValidateDims(cfg); err != nil {
 		return 0, err
 	}
@@ -211,16 +230,16 @@ func LoadGGUFBytes(raw []byte, opts Options) (*Model, error) {
 		closeBackend(be)
 		return nil, err
 	}
-	if opts.NativeExperts {
+	if opts.NativeExperts || opts.NativeDense {
 		closeBackend(be)
-		return nil, fmt.Errorf("decoder: NativeExperts needs a GGUF loaded from its path (Load), not from bytes")
+		return nil, fmt.Errorf("decoder: NativeExperts and NativeDense need a GGUF loaded from its path (Load), not from bytes")
 	}
 	g, err := gguf.OpenGGUFBytes(raw)
 	if err != nil {
 		closeBackend(be)
 		return nil, err
 	}
-	w, err := buildGGUFWeights(g, quant, opts.EmbedInt4, wantsCanonicalInt4(opts.Backend, be), !wbuild.WantsRow4Fallback(opts.layoutBackend()), false, opts.Knobs.values()["GOINFER_AMD64_ROW4"] == "1", opts.LoadAbort, opts.seams, loadKnob(opts, knobMTP) != "", loadKnob(opts, knobQ4KNativeSSMOut) == "1")
+	w, err := buildGGUFWeights(g, quant, opts.EmbedInt4, wantsCanonicalInt4(opts.Backend, be), !wbuild.WantsRow4Fallback(opts.layoutBackend()), false, opts.Knobs.values()["GOINFER_AMD64_ROW4"] == "1", false, opts.LoadAbort, opts.seams, false, opts.SidecarFor != "", loadKnob(opts, knobMTP) != "", loadKnob(opts, knobQ4KNativeSSMOut) == "1")
 	g.Close()
 	if err != nil {
 		closeBackend(be)

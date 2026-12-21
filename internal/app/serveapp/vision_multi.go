@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"github.com/townsendmerino/goinfer/chat"
-	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/internal/app/serveapp/anthropicapi"
 	"github.com/townsendmerino/goinfer/internal/app/serveapp/towers"
 )
@@ -34,17 +33,6 @@ func (lm *loadedModel) imagesPrompt(tm *chat.Template, system string, turns []ch
 	})
 }
 
-func decoderSpans(spans []imageSpan) []decoder.ImageSpan {
-	if spans == nil {
-		return nil
-	}
-	out := make([]decoder.ImageSpan, len(spans))
-	for i, s := range spans {
-		out[i] = decoder.ImageSpan(s)
-	}
-	return out
-}
-
 func (lm *loadedModel) cachedFeatures(tower func() ([]float32, error), raw []byte, family string) func() ([]float32, error) {
 	return lm.visionFeatureCache().Wrap(raw, func() ([]float32, error) { return recoverDeviceTower(family, tower) })
 }
@@ -57,6 +45,11 @@ func (lm *loadedModel) visionPromptN(tm *chat.Template, system string, turns []c
 	}
 	if len(tools) > 0 && (len(imgs) > 0 && imgs[0].Audio || lm.glmOcr() != nil) {
 		return visionInput{}, fmt.Errorf("tools are supported beside images on a chat model only, not beside audio or on an OCR model")
+	}
+	for _, img := range imgs {
+		if img.Video != nil && (lm.glmOcr() != nil || lm.tmpl == nil) {
+			return visionInput{}, fmt.Errorf("this model does not take video (it needs a chat template and a family that reads video, such as Qwen2.5-VL)")
+		}
 	}
 	if len(imgs) == 1 && (imgs[0].Audio || lm.glmOcr() != nil || lm.tmpl == nil) {
 		return lm.visionPrompt(tm, system, turns, imgs[0])
@@ -102,7 +95,7 @@ func contentHasMedia(raw json.RawMessage) bool {
 		return false
 	}
 	for _, p := range parts {
-		if (p.Type == "image_url" && p.ImageURL != nil) || p.Type == "input_audio" {
+		if (p.Type == "image_url" && p.ImageURL != nil) || p.Type == "input_audio" || p.Type == "video" || p.Type == "video_url" {
 			return true
 		}
 	}

@@ -170,7 +170,7 @@ func Run(args []string) int {
 	for _, backend := range decoder.CompiledBackends() {
 		l := line{backend: backend}
 		if l.free, l.known = freeBytesFor(backend, hostFreeBeforeLoad); l.known {
-			src, err := sourceFor(path, *quant, explicitQuant, backend, *directLoad)
+			src, err := sourceFor(path, *quant, explicitQuant, backend, residentCtx, *directLoad)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "%s: %v\n", self(), err)
 				return 1
@@ -272,9 +272,10 @@ type fitSource struct {
 // whose sidecar the load would build first stands in for it (sidecarFor), priced as that bundle holds it. Elsewhere a fresh .gguf
 // sidecar is opened, a cpu-target one on "cpu" (it can be row4-only, which only that backend reads), a canonical GPU one with no
 // backend. Without one it is path: on "cpu", standing in for the sidecar the load builds first (sidecarFor); elsewhere
-// opened directly. directLoad (-direct-load) is the cpu line of the direct build: path, opened directly, sidecar or none.
-func sourceFor(path, quant, explicitQuant, backend string, directLoad bool) (fitSource, error) {
-	pl, err := modelload.Plan(modelload.Request{Spec: path, Opts: decoder.Options{Quant: quant, Backend: backend}, ExplicitQuant: explicitQuant,
+// opened directly. ctx is the pinned context, 0 for none: a .gguf that loads directly by default takes its sidecar where the
+// direct load does not fit at it. directLoad (-direct-load) is the cpu line of the direct build: path, opened directly, sidecar or none.
+func sourceFor(path, quant, explicitQuant, backend string, ctx int, directLoad bool) (fitSource, error) {
+	pl, err := modelload.Plan(modelload.Request{Spec: path, Opts: decoder.Options{Quant: quant, Backend: backend, ResidentContext: ctx}, ExplicitQuant: explicitQuant,
 		DirectLoad: directLoad && backend == "cpu"})
 	if err != nil {
 		return fitSource{}, err
@@ -561,9 +562,17 @@ type CUDALine struct {
 	KVSlots int
 }
 
+// pinnedCtx is the context a pins, 0 for none.
+func pinnedCtx(a Args) int {
+	if a.CtxPinned {
+		return a.Ctx
+	}
+	return 0
+}
+
 // PlanCUDA is fit's CUDA line for path under a, as Run prints it (planCUDA on sourceFor's source).
 func PlanCUDA(path string, a Args) (CUDALine, error) {
-	src, err := sourceFor(path, a.Quant, a.ExplicitQuant, "cuda", false)
+	src, err := sourceFor(path, a.Quant, a.ExplicitQuant, "cuda", pinnedCtx(a), false)
 	if err != nil {
 		return CUDALine{}, err
 	}
@@ -613,12 +622,22 @@ func planCUDA(src fitSource, a Args) (CUDALine, error) {
 	p.Placement, p.Ctx, p.DenseBytes, p.AllocSlackBytes, p.KVBytes, p.ExtraBytes, p.FreeBytes =
 		fit.PlacementResident, price.Ctx, rm.DenseBytes, rm.SlackBytes, rm.KVBytes, rm.ExtraBytes, rm.FreeBytes
 	extra := ""
+	if rm.ResidentExpertBytes > 0 {
+		extra += fmt.Sprintf(" + routed experts %s", mem.GiB(rm.ResidentExpertBytes))
+	}
 	if rm.ExtraBytes > 0 {
-		extra = fmt.Sprintf(" + companion %s", mem.GiB(rm.ExtraBytes))
+		extra += fmt.Sprintf(" + companion %s", mem.GiB(rm.ExtraBytes))
 	}
 	p.Reason = fmt.Sprintf("dense %s + allocation rounding %s + KV %s (%d slot(s) x %d positions, %s, as the device "+
 		"charges it)%s + margin %s fits %s free — the CUDA build's own plan", mem.GiB(rm.DenseBytes), mem.GiB(rm.SlackBytes),
 		mem.GiB(rm.KVBytes), rm.KVSlots, price.Ctx, rm.KVPrecision, extra, mem.GiB(rm.MarginBytes), mem.GiB(rm.FreeBytes))
+	if rm.ExpertCacheSlots > 0 {
+		p.Placement = fit.PlacementExpertCached
+		p.Reason += fmt.Sprintf("; the routed experts stay in host memory, %d a layer cached on the GPU", rm.ExpertCacheSlots)
+		if rm.ExpertCacheWhy != "" {
+			p.Reason += " (" + rm.ExpertCacheWhy + ")"
+		}
+	}
 	if rm.KVSlots < rm.KVSlotsAsked {
 		p.Reason += fmt.Sprintf("; keeps %d of the %d KV slots a serve load asks for (--kv-sessions)", rm.KVSlots, rm.KVSlotsAsked)
 	}

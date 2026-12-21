@@ -3,6 +3,8 @@ package chat
 import (
 	"errors"
 	"fmt"
+
+	"github.com/townsendmerino/goinfer/constrain"
 )
 
 // encodingOpts carries the per-request knobs a custom chat encoding reads when
@@ -10,6 +12,7 @@ import (
 type encodingOpts struct {
 	think  ThinkMode
 	effort string
+	has    func(string) bool // the vocabulary's tokens (Meta.HasToken); nil treats every marker as one
 }
 
 // chatEncoding is the narrow core contract for a model-specific chat protocol
@@ -54,6 +57,19 @@ type systemTurnsEncoding interface {
 	SystemTurnsInPlace() bool
 }
 
+// callGrammarEncoding is an encoding whose tool call is its own markup around a JSON arguments object, not
+// ToolCallWrapper's {"name", "arguments"} object. CallsGrammar is the grammar of one call to any of tools: from the
+// reply's first byte when fromStart, else from one of triggers, the texts that arm a lazy masker.
+type callGrammarEncoding interface {
+	CallsGrammar(tools []constrain.ToolSpec, fromStart bool) (g constrain.Grammar, triggers []string, err error)
+}
+
+// callTypingEncoding is an encoding whose reply splitter collects each call's parameter values as text, to be typed
+// against the offered tools once the turn settles (Template.TypeRoutedCalls).
+type callTypingEncoding interface {
+	TypeCalls(calls []ToolCall, tools []Tool) []ToolCall
+}
+
 type replySplitterEncoding interface {
 	NewReplySplitter(opts encodingOpts, turns []Turn) *ReplySplitter
 }
@@ -68,6 +84,12 @@ type encodingDetector struct {
 // shares control tokens (such as <|im_start|>) with a generic family.
 var customEncodings = []encodingDetector{
 	{match: isQwen4Meta, build: func() chatEncoding { return qwen4Encoding{} }},
+	{match: isDeepSeekV3Meta, build: func() chatEncoding { return deepseekEncoding{} }},
+	{match: isGLM45Meta, build: func() chatEncoding { return glm45Encoding{} }},
+	{match: isLlama4Meta, build: func() chatEncoding { return llama4Encoding{} }},
+	{match: isPhi4Meta, build: func() chatEncoding { return phi4Encoding{} }},
+	{match: isPhi4MiniMeta, build: func() chatEncoding { return phi4MiniEncoding{} }},
+	{match: isMuseGlimmer15Meta, build: func() chatEncoding { return museEncoding{} }},
 }
 
 func detectCustomEncoding(meta Meta) *Template {
@@ -99,7 +121,7 @@ func templateFromEncoding(enc chatEncoding) *Template {
 }
 
 func (t *Template) encOpts() encodingOpts {
-	return encodingOpts{think: t.think, effort: t.effort}
+	return encodingOpts{think: t.think, effort: t.effort, has: t.has}
 }
 
 // ErrRefused is wrapped by the errors CheckTurns and CheckReasoningEffort return: the request, not

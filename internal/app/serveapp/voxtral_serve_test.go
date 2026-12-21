@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/app/serveapp/towerload"
 	"github.com/townsendmerino/goinfer/internal/audio"
 	"github.com/townsendmerino/goinfer/multimodal"
 	"github.com/townsendmerino/goinfer/tokenizer"
@@ -141,7 +142,7 @@ func TestVoxtralPrompt_wiring(t *testing.T) {
 	}
 }
 
-// TestVoxtralPrompt_refusals: a clip over the cost bound, a non-WAV, and a model the tokenizer of which has no [AUDIO] (loadVoxtral) are refused by name.
+// TestVoxtralPrompt_refusals: a clip over the cost bound, a non-WAV, and a model the tokenizer of which has no [AUDIO] (towerload.LoadVoxtral) are refused by name.
 func TestVoxtralPrompt_refusals(t *testing.T) {
 	lm, _ := tinyVoxtralLM(t)
 	if _, err := lm.audio.(*voxtralAudio).ClipPrompt(lm.audioModel(), imageRef{Data: wavBytes((voxtralMaxSeconds+10)*16000, 16000), Audio: true}); err == nil || !strings.Contains(err.Error(), "over the") {
@@ -151,7 +152,7 @@ func TestVoxtralPrompt_refusals(t *testing.T) {
 		t.Error("a non-WAV was accepted")
 	}
 	s := &server{modelRegistry: modelRegistry{models: map[string]*loadedModel{"m": {modelIdentity: modelIdentity{name: "m", tk: lm.tk}}}}}
-	if err := s.loadVoxtral("dir", "cpu"); err != nil {
+	if err := towerload.LoadVoxtral(s.towerTargets(), "dir", "cpu"); err != nil {
 		t.Errorf("loadVoxtral with an [AUDIO] token: %v", err)
 	}
 	// a tokenizer without [AUDIO]: the tiny Tekken minus the name
@@ -161,7 +162,28 @@ func TestVoxtralPrompt_refusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	s = &server{modelRegistry: modelRegistry{models: map[string]*loadedModel{"m": {modelIdentity: modelIdentity{name: "m", tk: tk}}}}}
-	if err := s.loadVoxtral("dir", "cpu"); err == nil || !strings.Contains(err.Error(), "[AUDIO]") {
+	if err := towerload.LoadVoxtral(s.towerTargets(), "dir", "cpu"); err == nil || !strings.Contains(err.Error(), "[AUDIO]") {
 		t.Errorf("a tokenizer with no [AUDIO]: want a named refusal, got %v", err)
+	}
+}
+
+// TestMediaPathLine: an audio turn's log line names the side its prefill and decode ran on, with a declined prefill's reason and
+// a reused clip's rows; a Gemma 4 turn keeps its "vision:" line, and other image families log none.
+func TestMediaPathLine(t *testing.T) {
+	for _, c := range []struct {
+		vi   visionInput
+		rep  genReport
+		want string
+	}{
+		{visionInput{ASR: true}, genReport{ImgPrefillResident: true, DecodeResident: true}, "audio: decoded 7 tokens on the resident path (prefill resident)"},
+		{visionInput{ASR: true}, genReport{}, "audio: decoded 7 tokens on the cpu path (prefill cpu)"},
+		{visionInput{ASR: true}, genReport{DecodeResident: true, PrefillReused: 91}, "audio: decoded 7 tokens on the resident path (prefill resident, 91 rows reused)"},
+		{visionInput{ASR: true}, genReport{ImgPrefillDecline: "past the context"}, "audio: decoded 7 tokens on the cpu path (prefill cpu; the resident declined: past the context)"},
+		{visionInput{Gemma4: true}, genReport{DecodeResident: true}, "vision: decoded 7 tokens on the resident path (prefill cpu)"},
+		{visionInput{Causal: true}, genReport{DecodeResident: true}, ""},
+	} {
+		if got := mediaPathLine(c.vi, 7, &c.rep); got != c.want {
+			t.Errorf("%+v: %q, want %q", c.rep, got, c.want)
+		}
 	}
 }

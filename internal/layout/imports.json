@@ -398,6 +398,7 @@
           "internal/vision"
         ],
         "internal/vision": [
+          "internal/vision/imgdecode",
           "internal/vision/imgproc"
         ]
       },
@@ -407,7 +408,7 @@
         "github.com/townsendmerino/aikit/v2/safetensors",
         "github.com/townsendmerino/aikit/v2/tokenizer"
       ],
-      "why": "The towers moved from aikit (AX) as model semantics over aikit's kernels: no goinfer package, and from outside the standard library only aikit's linalg and embed. One exception: internal/audio may import internal/vision, whose tower program type the audio towers walk (Francis, 2026-10-29). A second: internal/vision may import internal/vision/imgproc, its own standard-library-only image math leaf, which this rule also covers (maintainer decision, 2026-11-27: the resize, normalization and patch math split out of the tower package without opening it to any other goinfer import)."
+      "why": "The towers moved from aikit (AX) as model semantics over aikit's kernels: no goinfer package, and from outside the standard library only aikit's linalg and embed. One exception: internal/audio may import internal/vision, whose tower program type the audio towers walk (Francis, 2026-10-29). A second: internal/vision may import internal/vision/imgproc, its own standard-library-only image math leaf, which this rule also covers (maintainer decision, 2026-11-27: the resize, normalization and patch math split out of the tower package without opening it to any other goinfer import). A third: internal/vision may import internal/vision/imgdecode, the image-format leaf every image entry point decodes through (maintainer decision, 2026-12-17: WebP and GIF input), so the tower package itself still imports nothing outside the standard library and aikit."
     },
     {
       "name": "gpudev-standalone",
@@ -580,22 +581,22 @@
       "why": "internal/app/serveapp/towerfit prices vision towers, routes vision and audio towers across CPU and GPU backends, checks WebGPU unified-memory fit, recovers or falls back on device OOM, and swaps Gemma 4's tower against the expert cache below serveapp (SA3)."
     },
     {
-      "name": "serveapp-embedders-leaf",
+      "name": "embedders-leaf",
       "from": [
-        "internal/app/serveapp/embedders"
+        "internal/embedders"
       ],
       "tests": true,
       "forbid_goinfer": [
         "*"
       ],
       "allow_goinfer": {
-        "internal/app/serveapp/embedders": [
+        "internal/embedders": [
           "decoder",
           "embeddinggemma2",
           "tokenizer"
         ]
       },
-      "why": "internal/app/serveapp/embedders adapts causal decoders into serialized last-token-pooling embedders and resolves EmbeddingGemma 2 device placement below serveapp (SA3). It never imports serveapp."
+      "why": "internal/embedders adapts causal decoders into serialized last-token-pooling embedders and resolves EmbeddingGemma 2 device placement, for serveapp and package infer. It never imports either."
     },
     {
       "name": "serveapp-adminsock-leaf",
@@ -660,6 +661,29 @@
         ]
       },
       "why": "internal/app/serveapp/towers holds per-family vision and audio tower implementations, device placement fallbacks, and multi-image block splicing and span assembly below serveapp (SA6). It never imports serveapp or decoder."
+    },
+    {
+      "name": "serveapp-towerload-leaf",
+      "from": [
+        "internal/app/serveapp/towerload"
+      ],
+      "tests": true,
+      "forbid_goinfer": [
+        "*"
+      ],
+      "allow_goinfer": {
+        "internal/app/serveapp/towerload": [
+          "decoder",
+          "embeddinggemma2",
+          "engine",
+          "internal/app/serveapp/towerfit",
+          "internal/app/serveapp/towers",
+          "internal/vision",
+          "multimodal",
+          "tokenizer"
+        ]
+      },
+      "why": "internal/app/serveapp/towerload attaches a checkpoint's vision or audio tower to the models that take its input, for goinfer-serve and goinfer-chat alike (IS-A6). It never imports serveapp or chatapp, so both binaries load towers through one loader."
     },
     {
       "name": "serveapp-wirecore-leaf",
@@ -913,6 +937,22 @@
       "why": "internal/chat/gemma4tools holds Gemma 4's non-JSON tool-calling micro-language renderers, O(N) control-marker sanitizer, schema formatter, and call parser below chat (CH3). It imports only internal/chat/chatcore and the standard library."
     },
     {
+      "name": "chat-muse-leaf",
+      "from": [
+        "internal/chat/muse"
+      ],
+      "tests": true,
+      "forbid_goinfer": [
+        "*"
+      ],
+      "allow_goinfer": {
+        "internal/chat/muse": [
+          "internal/chat/chatcore"
+        ]
+      },
+      "why": "internal/chat/muse holds Muse Glimmer 1.5's channel-message prompt and ATEM tool rendering, reply stream splitter, and call parser below chat. It imports only internal/chat/chatcore and the standard library."
+    },
+    {
       "name": "chat-inkling2-leaf",
       "from": [
         "internal/chat/inkling2"
@@ -1022,6 +1062,20 @@
       "why": "internal/vision/imgproc holds the pure image math under internal/vision: bilinear resize with normalization, torchvision's antialiased bicubic and bilinear resizes, aspect-ratio-preserving target sizes, and patch unfolding. It imports no goinfer package and nothing outside the standard library."
     },
     {
+      "name": "vision-imgdecode-leaf",
+      "from": [
+        "internal/vision/imgdecode"
+      ],
+      "tests": true,
+      "forbid_goinfer": [
+        "*"
+      ],
+      "allow_external": [
+        "golang.org/x/image/webp"
+      ],
+      "why": "internal/vision/imgdecode is the one place an uploaded image is decoded: it registers PNG, JPEG, GIF and WebP and checks a decoded image against its header. It imports no goinfer package, and from outside the standard library only the WebP decoder (maintainer decision, 2026-12-17: the root module may take golang.org/x/image for WebP input)."
+    },
+    {
       "name": "giwkv-leaf",
       "from": [
         "internal/runtime/giwkv"
@@ -1109,6 +1163,7 @@
           "internal/audio",
           "internal/runtime/f16",
           "internal/runtime/mem",
+          "internal/runtime/whisper",
           "internal/testgate",
           "internal/vision",
           "multimodal"
@@ -1137,6 +1192,10 @@
     }
   ],
   "arrows": {
+    "apps/examples/chat": [
+      "chat",
+      "infer"
+    ],
     "apps/examples/confidence": [
       "chat",
       "constrain",
@@ -1155,6 +1214,12 @@
       "multimodal",
       "tokenizer"
     ],
+    "apps/examples/search": [
+      "infer"
+    ],
+    "apps/examples/session": [
+      "infer"
+    ],
     "apps/examples/structured": [
       "chat",
       "constrain",
@@ -1162,6 +1227,9 @@
       "tokenizer"
     ],
     "apps/site/cmd/build": [
+      "site/internal/site"
+    ],
+    "apps/site/cmd/speed": [
       "site/internal/site"
     ],
     "backend/cuda": [
@@ -1248,8 +1316,10 @@
       "internal/runtime/nativetab",
       "internal/runtime/normact",
       "internal/runtime/program",
+      "internal/runtime/qwen4",
       "internal/runtime/residency",
       "internal/runtime/specdecode",
+      "internal/runtime/whisper",
       "internal/vision",
       "multimodal"
     ],
@@ -1268,6 +1338,7 @@
       "internal/audio",
       "internal/runtime/f16",
       "internal/runtime/mem",
+      "internal/runtime/whisper",
       "internal/vision"
     ],
     "backend/metal/kernels": [
@@ -1282,10 +1353,12 @@
       "decoder/resident",
       "internal/cost",
       "internal/runtime/adapter",
+      "internal/runtime/archparts",
       "internal/runtime/cpuengine",
       "internal/runtime/logs",
       "internal/runtime/mem",
       "internal/runtime/program",
+      "internal/runtime/qwen4",
       "internal/runtime/residency"
     ],
     "backend/webgpu/cmd/chat": [
@@ -1314,9 +1387,16 @@
     "chat": [
       "constrain",
       "internal/chat/chatcore",
+      "internal/chat/deepseek",
       "internal/chat/gemma4tools",
+      "internal/chat/glm4",
       "internal/chat/harmony",
       "internal/chat/inkling2",
+      "internal/chat/jinja",
+      "internal/chat/llama4",
+      "internal/chat/ministral3",
+      "internal/chat/muse",
+      "internal/chat/phi4",
       "internal/chat/qwen4",
       "internal/chat/reasoning",
       "internal/chat/toolwire",
@@ -1445,20 +1525,38 @@
     "engine": [
       "constrain",
       "decoder",
-      "internal/cost"
+      "internal/cost",
+      "internal/runtime/mtp",
+      "internal/runtime/normact"
     ],
     "engine/enginetest": [
       "engine"
+    ],
+    "infer": [
+      "chat",
+      "constrain",
+      "decoder",
+      "embeddinggemma2",
+      "internal/decide",
+      "internal/embedders",
+      "internal/runtime/modelload",
+      "pull",
+      "tokenizer"
     ],
     "internal/app/chatapp": [
       "chat",
       "constrain",
       "decoder",
+      "engine",
       "internal/app/cliutil",
       "internal/app/decidecmd",
       "internal/app/fitcmd",
       "internal/app/loadflags",
       "internal/app/pullcmd",
+      "internal/app/serveapp/media",
+      "internal/app/serveapp/towerfit",
+      "internal/app/serveapp/towerload",
+      "internal/app/serveapp/towers",
       "internal/batchio",
       "internal/codec",
       "internal/diag/hwreport",
@@ -1520,7 +1618,6 @@
       "internal/app/serveapp/banner",
       "internal/app/serveapp/batchapi",
       "internal/app/serveapp/carriedids",
-      "internal/app/serveapp/embedders",
       "internal/app/serveapp/jobs",
       "internal/app/serveapp/media",
       "internal/app/serveapp/netguard",
@@ -1530,22 +1627,29 @@
       "internal/app/serveapp/streamframe",
       "internal/app/serveapp/systemone",
       "internal/app/serveapp/towerfit",
+      "internal/app/serveapp/towerload",
       "internal/app/serveapp/towers",
       "internal/app/serveapp/wirecore",
       "internal/audio",
+      "internal/clairic",
       "internal/clef",
       "internal/codec",
       "internal/cost",
+      "internal/deberta",
       "internal/decide",
+      "internal/embedders",
       "internal/guard/servecheck",
       "internal/guard/swapguard",
+      "internal/modernbert",
+      "internal/nemotrondecision",
       "internal/runtime/mem",
       "internal/runtime/modelload",
+      "internal/runtime/mtp",
       "internal/runtime/prequant",
       "internal/runtime/sampling",
       "internal/runtime/scheduler",
+      "internal/runtime/vad",
       "internal/runtime/whisper",
-      "internal/vision",
       "multimodal",
       "pull",
       "tokenizer"
@@ -1574,11 +1678,6 @@
     "internal/app/serveapp/carriedids": [
       "chat",
       "internal/codec",
-      "tokenizer"
-    ],
-    "internal/app/serveapp/embedders": [
-      "decoder",
-      "embeddinggemma2",
       "tokenizer"
     ],
     "internal/app/serveapp/jobs": [
@@ -1619,6 +1718,16 @@
       "internal/vision",
       "multimodal"
     ],
+    "internal/app/serveapp/towerload": [
+      "decoder",
+      "embeddinggemma2",
+      "engine",
+      "internal/app/serveapp/towerfit",
+      "internal/app/serveapp/towers",
+      "internal/vision",
+      "multimodal",
+      "tokenizer"
+    ],
     "internal/app/serveapp/towers": [
       "chat",
       "embeddinggemma2",
@@ -1647,16 +1756,38 @@
     "internal/audio": [
       "internal/vision"
     ],
+    "internal/audioturntest": [
+      "decoder",
+      "engine"
+    ],
     "internal/chat/chatcore": [
       "tokenizer"
     ],
+    "internal/chat/deepseek": [
+      "internal/chat/chatcore"
+    ],
     "internal/chat/gemma4tools": [
+      "internal/chat/chatcore"
+    ],
+    "internal/chat/glm4": [
       "internal/chat/chatcore"
     ],
     "internal/chat/harmony": [
       "internal/chat/chatcore"
     ],
     "internal/chat/inkling2": [
+      "internal/chat/chatcore"
+    ],
+    "internal/chat/llama4": [
+      "internal/chat/chatcore"
+    ],
+    "internal/chat/ministral3": [
+      "internal/chat/chatcore"
+    ],
+    "internal/chat/muse": [
+      "internal/chat/chatcore"
+    ],
+    "internal/chat/phi4": [
       "internal/chat/chatcore"
     ],
     "internal/chat/qwen4": [
@@ -1679,6 +1810,9 @@
       "multimodal",
       "tokenizer"
     ],
+    "internal/deberta": [
+      "tokenizer"
+    ],
     "internal/decide": [
       "chat",
       "decoder",
@@ -1696,6 +1830,11 @@
       "internal/diag/kernelprint",
       "internal/vision",
       "multimodal"
+    ],
+    "internal/embedders": [
+      "decoder",
+      "embeddinggemma2",
+      "tokenizer"
     ],
     "internal/guard/gatecore": [
       "internal/runtime/mem/probe"
@@ -1733,6 +1872,13 @@
       "decoder",
       "internal/runtime/logs",
       "internal/runtime/mem/probe"
+    ],
+    "internal/modernbert": [
+      "tokenizer"
+    ],
+    "internal/nemotrondecision": [
+      "decoder",
+      "tokenizer"
     ],
     "internal/runtime/archparts": [
       "internal/runtime/hybridattn",
@@ -1829,6 +1975,11 @@
       "pull",
       "tokenizer"
     ],
+    "internal/runtime/mtp": [
+      "decoder/arch",
+      "internal/runtime/normact",
+      "internal/runtime/rope"
+    ],
     "internal/runtime/paging": [
       "decoder/arch",
       "internal/runtime/logs",
@@ -1886,7 +2037,12 @@
       "internal/audio",
       "tokenizer"
     ],
+    "internal/runtime/whisper/whisperclips": [
+      "internal/runtime/whisper",
+      "multimodal"
+    ],
     "internal/vision": [
+      "internal/vision/imgdecode",
       "internal/vision/imgproc"
     ],
     "internal/wrappedupload": [
@@ -1895,6 +2051,7 @@
     "multimodal": [
       "internal/audio",
       "internal/vision",
+      "internal/vision/imgdecode",
       "internal/vision/imgproc",
       "tokenizer"
     ],
@@ -1907,6 +2064,14 @@
     ]
   },
   "test_arrows": {
+    ".": [
+      "chat",
+      "decoder",
+      "tokenizer"
+    ],
+    "apps/examples/chat": [
+      "infer"
+    ],
     "apps/examples/embed": [
       "chat",
       "tokenizer"
@@ -1931,7 +2096,10 @@
       "internal/app/fitcmd",
       "internal/app/loadflags",
       "internal/app/serveapp",
+      "internal/app/serveapp/media",
+      "internal/app/serveapp/towers",
       "internal/audio",
+      "internal/audioturntest",
       "internal/clef",
       "internal/cost",
       "internal/diag/sb2census",
@@ -1949,6 +2117,9 @@
       "internal/runtime/program",
       "internal/runtime/qwen4",
       "internal/runtime/sampling",
+      "internal/runtime/vad",
+      "internal/runtime/whisper",
+      "internal/runtime/whisper/whisperclips",
       "internal/testassets",
       "internal/testgate",
       "internal/vision",
@@ -1984,6 +2155,7 @@
     ],
     "backend/metal": [
       "backend/metal/internal/gpudev",
+      "backend/metal/internal/towers",
       "backend/metal/kernels",
       "chat",
       "constrain",
@@ -1992,6 +2164,8 @@
       "decoder/fit",
       "embeddinggemma2",
       "internal/app/loadflags",
+      "internal/audio",
+      "internal/audioturntest",
       "internal/confidence",
       "internal/cost",
       "internal/diag/sb2census",
@@ -2009,6 +2183,8 @@
       "internal/runtime/moecache",
       "internal/runtime/prequant",
       "internal/runtime/program",
+      "internal/runtime/whisper",
+      "internal/runtime/whisper/whisperclips",
       "internal/testassets",
       "internal/testgate",
       "internal/vision",
@@ -2022,6 +2198,7 @@
       "embeddinggemma2",
       "internal/audio",
       "internal/runtime/mem",
+      "internal/runtime/whisper",
       "internal/testgate",
       "internal/vision",
       "multimodal"
@@ -2040,6 +2217,7 @@
       "chat",
       "decoder",
       "decoder/fit",
+      "internal/audioturntest",
       "internal/cost",
       "internal/diag/sb2census",
       "internal/diag/towerid",
@@ -2050,6 +2228,9 @@
       "internal/runtime/mem",
       "internal/runtime/mem/probe",
       "internal/runtime/program",
+      "internal/runtime/sampling",
+      "internal/runtime/whisper",
+      "internal/testassets",
       "internal/testgate",
       "internal/vision",
       "internal/wrappedupload",
@@ -2074,6 +2255,8 @@
       "multimodal"
     ],
     "chat": [
+      "constrain",
+      "internal/chat/jinja",
       "internal/codec",
       "multimodal",
       "tokenizer"
@@ -2127,6 +2310,7 @@
       "internal/runtime/mem",
       "internal/runtime/mem/probe",
       "internal/runtime/memprice",
+      "internal/runtime/mtp",
       "internal/runtime/normact",
       "internal/runtime/paging",
       "internal/runtime/program",
@@ -2160,10 +2344,17 @@
     "engine": [
       "constrain",
       "decoder",
-      "internal/cost"
+      "internal/cost",
+      "internal/runtime/mtp"
     ],
     "engine/enginetest": [
       "engine"
+    ],
+    "infer": [
+      "chat",
+      "decoder",
+      "embeddinggemma2",
+      "internal/decide"
     ],
     "internal/app/chatapp": [
       "chat",
@@ -2174,6 +2365,7 @@
       "internal/runtime/prequant",
       "internal/runtime/sidecar",
       "internal/testassets",
+      "internal/testgate",
       "internal/vision",
       "multimodal",
       "pull",
@@ -2220,14 +2412,18 @@
       "internal/app/serveapp/stores",
       "internal/app/serveapp/streamframe",
       "internal/app/serveapp/towerfit",
+      "internal/app/serveapp/towerload",
       "internal/app/serveapp/towers",
+      "internal/app/serveapp/wirecore",
       "internal/audio",
+      "internal/clairic",
       "internal/clef",
       "internal/codec",
       "internal/config",
       "internal/cost",
       "internal/decide",
       "internal/guard/swapguard",
+      "internal/nemotrondecision",
       "internal/runtime/giw",
       "internal/runtime/kvmgr",
       "internal/runtime/mem",
@@ -2235,6 +2431,7 @@
       "internal/runtime/prequant",
       "internal/runtime/scheduler",
       "internal/runtime/sidecar",
+      "internal/runtime/vad",
       "internal/runtime/whisper",
       "internal/testassets",
       "internal/testgate",
@@ -2251,10 +2448,6 @@
       "chat",
       "internal/codec",
       "tokenizer"
-    ],
-    "internal/app/serveapp/embedders": [
-      "decoder",
-      "embeddinggemma2"
     ],
     "internal/app/serveapp/responsesapi": [
       "chat"
@@ -2275,9 +2468,17 @@
     "internal/app/serveapp/towerfit": [
       "multimodal"
     ],
+    "internal/app/serveapp/towerload": [
+      "decoder",
+      "embeddinggemma2",
+      "engine",
+      "internal/app/serveapp/towers",
+      "tokenizer"
+    ],
     "internal/app/serveapp/towers": [
       "internal/app/serveapp/media",
-      "internal/vision"
+      "internal/vision",
+      "multimodal"
     ],
     "internal/app/serveapp/wirecore": [
       "chat"
@@ -2317,6 +2518,10 @@
     "internal/diag/towerid": [
       "internal/vision"
     ],
+    "internal/embedders": [
+      "decoder",
+      "embeddinggemma2"
+    ],
     "internal/guard/gatecore": [
       "internal/testgate",
       "internal/testpath"
@@ -2352,6 +2557,12 @@
       "decoder",
       "internal/runtime/mem/probe"
     ],
+    "internal/nemotrondecision": [
+      "decoder",
+      "decoder/arch",
+      "internal/testgate",
+      "tokenizer"
+    ],
     "internal/runtime/batchplan": [
       "decoder/resident"
     ],
@@ -2373,6 +2584,7 @@
       "decoder/arch",
       "decoder/config",
       "internal/runtime/archparts",
+      "internal/runtime/ggufconfig",
       "internal/runtime/rope"
     ],
     "internal/runtime/giwcodec": [
@@ -2410,7 +2622,12 @@
       "internal/runtime/sidecar",
       "internal/testassets",
       "internal/testpath",
+      "pull",
       "tokenizer"
+    ],
+    "internal/runtime/mtp": [
+      "decoder/arch",
+      "internal/runtime/archparts"
     ],
     "internal/runtime/qwen4": [
       "decoder/arch",
@@ -2428,6 +2645,12 @@
     "internal/runtime/specdecode": [
       "constrain"
     ],
+    "internal/runtime/vad": [
+      "internal/runtime/whisper",
+      "internal/testassets",
+      "internal/testgate",
+      "multimodal"
+    ],
     "internal/runtime/vlprep": [
       "decoder/arch",
       "internal/runtime/archparts",
@@ -2435,6 +2658,7 @@
       "internal/runtime/kvmgr"
     ],
     "internal/runtime/wbuild": [
+      "decoder/arch",
       "decoder/config",
       "internal/runtime/families"
     ],
@@ -2442,6 +2666,12 @@
       "internal/audio",
       "multimodal",
       "tokenizer"
+    ],
+    "internal/runtime/whisper/whisperclips": [
+      "internal/runtime/whisper",
+      "internal/testassets",
+      "internal/testgate",
+      "multimodal"
     ],
     "internal/vision": [
       "internal/vision/imgproc"

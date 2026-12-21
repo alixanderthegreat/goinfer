@@ -17,11 +17,12 @@ type decodeShape struct {
 	q4k                bool
 	qkWholeHD          int // the whole-vector qk_norm's width; 0 where the family has none
 	attnScale, normEps float32
-	act, addOne        uint32 // the gated MLP's activation and RMSNorm's (1 + w), as their uniforms hold them
-	window             uint32 // the model's sliding window, 0 for full causal attention
-	lnHasBias          uint32 // 1 where the family's LayerNorm carries a bias
-	gumbelNB           int    // the device sampler's blocks over the vocabulary
-	nL, pleP           int    // the layer count and Gemma 4's per-layer-embedding width; pleP 0 without the branch
+	postNormEps        float32 // the post-attention and post-MLP norms' epsilon; normEps unless the arch has its own
+	act, addOne        uint32  // the gated MLP's activation and RMSNorm's (1 + w), as their uniforms hold them
+	window             uint32  // the model's sliding window, 0 for full causal attention
+	lnHasBias          uint32  // 1 where the family's LayerNorm carries a bias
+	gumbelNB           int     // the device sampler's blocks over the vocabulary
+	nL, pleP           int     // the layer count and Gemma 4's per-layer-embedding width; pleP 0 without the branch
 	dnet               *dnetParams
 	sconv              *shortConvParams
 	mamba              *mambaParams
@@ -91,10 +92,14 @@ func (r *resident) decodeRowsCheck(declared map[string]int) error {
 		}
 		switch {
 		case L.moe != nil:
-			at("gate", r.moe.inter)
+			if !r.moe.isNemotron {
+				at("gate", r.moe.inter)
+			}
 			at("up", r.moe.inter)
 			if r.moe.sharedInter > 0 {
-				at("shared-gate", r.moe.sharedInter)
+				if !r.moe.isNemotron {
+					at("shared-gate", r.moe.sharedInter)
+				}
 				at("shared-up", r.moe.sharedInter)
 			}
 		case L.g4moe != nil:
@@ -103,6 +108,7 @@ func (r *resident) decodeRowsCheck(declared map[string]int) error {
 		case L.ink != nil:
 			at("gate", r.ink.moeInter)
 			at("up", r.ink.moeInter)
+		case L.q4 != nil:
 		case !L.ffn:
 		case r.nonGatedMLP:
 			at("up", s.I)
@@ -138,6 +144,10 @@ func (r *resident) decodeRowsCheck(declared map[string]int) error {
 		prefix := "moe"
 		if mo.isGptOss {
 			prefix = "gptoss"
+		} else if mo.isNemotron {
+			prefix = "nemotronmoe"
+		} else if mo.isLlama4 {
+			prefix = "llama4moe"
 		}
 		want[prefix+"-router"], want[prefix+"-experts"], want[prefix+"-weights"] = mo.nE, mo.k, mo.k
 	}
@@ -158,6 +168,9 @@ func (r *resident) decodeRowsCheck(declared map[string]int) error {
 		if ik.maxBank > 0 {
 			want["ink-prelude"], want["ink-bank"], want["ink-msgs"] = s.H, ik.maxBank*s.H, 4*s.H
 		}
+	}
+	if r.q4 != nil {
+		want["qwen4-hc"] = 4 * s.H
 	}
 	for _, n := range slices.Sorted(maps.Keys(declared)) {
 		w, ok := want[n]
@@ -239,6 +252,9 @@ func (s decodeShape) coreBuffers(l *scratchList, r *resident) {
 	u32(&r.uNH, uint32(s.nH))
 	f32Of(&r.uScale, s.attnScale)
 	f32Of(&r.uEps, s.normEps)
+	if s.postNormEps != s.normEps { // else buildResident binds uEps itself
+		f32Of(&r.uPostEps, s.postNormEps)
+	}
 	u32(&r.uPos, 0)
 	u32(&r.uNKeys, 1)
 	u32(&r.uRopePos, 0)
@@ -386,12 +402,13 @@ func (s decodeShape) mlaBuffers(l *scratchList, r *resident) {
 func (s decodeShape) layerUniforms(l *scratchList, r *resident) {
 	u32 := l.u32
 	for _, g := range s.geoms {
+		u32(&g.uNH, uint32(g.nH))
 		u32(&g.uHd, uint32(g.hd))
 		u32(&g.uKvDim, uint32(g.kvDim))
 		u32(&g.uNKV, uint32(g.nKV))
-		u32(&g.uNHhd, uint32(s.nH*g.hd))
+		u32(&g.uNHhd, uint32(g.nH*g.hd))
 		u32(&g.uHalf, uint32(g.half))
-		u32(&g.uQtotal, uint32(s.nH*g.half))
+		u32(&g.uQtotal, uint32(g.nH*g.half))
 		u32(&g.uKtotal, uint32(g.nKV*g.half))
 	}
 	for l := range r.layers { // the q4k lane's segments: each one's row count

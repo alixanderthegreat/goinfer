@@ -40,6 +40,7 @@
       ],
       "used_by": [
         "TestDecodeParityInt4",
+        "TestNativeGGUFDefault_onlyAQ4KGGUFOnAGPUAtTheDefaultQuant",
         "TestSerializeWeightsTo_matchesBuffer",
         "TestNgramSpecHarness"
       ],
@@ -166,6 +167,7 @@
       ],
       "used_by": [
         "TestPhi3GGUFReal_gate",
+        "TestPhi3GGUFWindow_real",
         "TestQ4KLane_realPhi3NonInferiority"
       ]
     },
@@ -616,6 +618,42 @@
       "note": "HuggingFaceTB/SmolLM3-3B (SmolLM3ForCausalLM), 2 f32-cast bf16 shards / ~5.8 GB \u2014 the smallest AND only released size in the family. Same prompt_ids-from-golden rule as GOINFER_COHERE_AYA."
     },
     {
+      "env": "GOINFER_SANTACODER",
+      "kind": "dir",
+      "members": ["config.json", "tokenizer.json"],
+      "members_any": ["model.safetensors.index.json", "model.safetensors"],
+      "candidates": ["$MODELS/gpt_bigcode-santacoder"],
+      "used_by": ["TestGPTBigCodeReal_gate"],
+      "note": "bigcode/gpt_bigcode-santacoder (GPTBigCodeForCausalLM, 1.1B, multi-query attention), ~2.1 GB. The prompt ids are read from the golden."
+    },
+    {
+      "env": "GOINFER_QWEN1_1_8B",
+      "kind": "dir",
+      "members": ["config.json", "qwen.tiktoken"],
+      "members_any": ["model.safetensors.index.json", "model.safetensors"],
+      "candidates": ["$MODELS/qwen-1_8b"],
+      "used_by": ["TestQwen1Real_gate"],
+      "note": "Qwen/Qwen-1_8B (QWenLMHeadModel, first-generation Qwen), ~3.5 GB. The prompt ids are read from the golden (whole-word tiktoken ranks)."
+    },
+    {
+      "env": "GOINFER_NSA_1B",
+      "kind": "dir",
+      "members": ["config.json", "tokenizer.json"],
+      "members_any": ["model.safetensors.index.json", "model.safetensors"],
+      "candidates": ["$MODELS/nsa-1b"],
+      "used_by": ["TestLlamaNSAReal_gate"],
+      "note": "zen-E/NSA-1B (LlamaNSAForCausalLM, native sparse attention), ~2.8 GB bf16. The prompt ids are read from the golden."
+    },
+    {
+      "env": "GOINFER_HELIUM_2B",
+      "kind": "dir",
+      "members": ["config.json", "tokenizer.json"],
+      "members_any": ["model.safetensors.index.json", "model.safetensors"],
+      "candidates": ["$MODELS/helium-1-preview-2b"],
+      "used_by": ["TestHeliumReal_gate"],
+      "note": "kyutai/helium-1-preview-2b (HeliumForCausalLM, 2B dense), ~4.1 GB bf16. The prompt ids are read from the golden."
+    },
+    {
       "env": "GOINFER_SPARK25_1_7B",
       "kind": "dir",
       "members": ["config.json"],
@@ -684,7 +722,7 @@
       "members": ["config.json"],
       "members_any": ["model.safetensors.index.json", "model.safetensors"],
       "candidates": ["$MODELS/qwen25vl-3b-instruct"],
-      "used_by": ["TestQwen25VLReal_gate"],
+      "used_by": ["TestQwen25VLReal_gate", "TestQwen25VLVideoReal"],
       "note": "Qwen/Qwen2.5-VL-3B-Instruct (Qwen2_5_VLForConditionalGeneration), ~7.1 GB. The T3 gate for this family runs a REAL image (testdata/qwen25vl_preprocess_image.png, pre-sized so resize is a no-op) through the real vision encoder + real decoder; scoped to the prefill forward only, not greedy continuation (see decoder/qwen25vl_real_test.go's own doc comment for why)."
     },
     {
@@ -693,7 +731,7 @@
       "members": ["config.json"],
       "members_any": ["model.safetensors.index.json", "model.safetensors"],
       "candidates": ["$MODELS/qwen3-vl-2b-instruct", "$MODELS/qwen3vl-2b-instruct"],
-      "used_by": ["TestQwen3VLReal_gate"],
+      "used_by": ["TestQwen3VLReal_gate", "TestQwen3VideoReal"],
       "note": "Qwen/Qwen3-VL-2B-Instruct (Qwen3VLForConditionalGeneration). P8 Phase 0 gate is TEXT-ONLY (no pixel_values, no vision tower, no DeepStack — docs/multimodal.md) — a real prompt through the real Qwen3-VL text decoder (qwen3_vlArchitecture: Qwen3's attention shape + interleaved m-RoPE degenerated to scalar RoPE on text). Not present on this box as of 2026-09-08; a real, named gap, not silently skipped-and-forgotten."
     },
     {
@@ -733,8 +771,16 @@
       "kind": "dir",
       "members": ["config.json", "preprocessor_config.json", "model.safetensors.index.json"],
       "candidates": ["$MODELS/qwen3.5-0.8b"],
-      "used_by": ["TestQwen35VLReal_G2"],
+      "used_by": ["TestQwen35VLReal_G2", "TestSessionQwenVLReal_resend", "TestQwen3VideoReal"],
       "note": "Qwen/Qwen3.5-0.8B (Qwen3_5ForConditionalGeneration, bf16, 24 layers, tower 12x768->1024). P8a's dev checkpoint for the image path: G0 (aikit tower), G2 (greedy tokens vs HF), G4 (serve). members names preprocessor_config.json because the loader must read size.* from it (LoadQwen3PreprocessConfig) \u2014 a text-only copy without it is not this asset."
+    },
+    {
+      "env": "GOINFER_GEMMA4_E2B_UNQ",
+      "kind": "dir",
+      "members": ["config.json", "model.safetensors"],
+      "candidates": ["$MODELS/gemma-4-E2B-unq"],
+      "used_by": ["TestSessionGemma4VLReal_resend"],
+      "note": "Gemma 4 E2B, unquantized safetensors (Gemma4ForConditionalGeneration: the E-model language model, vision and audio towers). IS-B1's tier-1 gate for a Gemma 4 image turn on a CPU session."
     },
     {
       "env": "GOINFER_QWEN35VL_G2",
@@ -765,7 +811,7 @@
       "kind": "dir",
       "members": ["config.json", "preprocessor_config.json", "tokenizer.json", "chat_template.jinja", "model.safetensors"],
       "candidates": ["$MODELS/glm-ocr"],
-      "used_by": ["TestGlmOcrE2E_f32", "TestGlmOcrE2E_f32_hfPixels", "TestServe_glmOcrImage_O3", "TestGlmOcrCUDAContextFit", "TestGlmOcrCUDAResidentRealImage", "TestGlmOcrCUDAResidentFullBudget"],
+      "used_by": ["TestGlmOcrReal_gate", "TestGlmOcrE2E_f32", "TestGlmOcrE2E_f32_hfPixels", "TestServe_glmOcrImage_O3", "TestGlmOcrCUDAContextFit", "TestGlmOcrCUDAResidentRealImage", "TestGlmOcrCUDAResidentFullBudget"],
       "note": "zai-org/GLM-OCR (GlmOcrForConditionalGeneration, bf16, 2.65 GB incl. the 218 M-parameter MTP layer the loader skips), revision 2e85a62840ccac27daa451df36c736c4636b8628. members names preprocessor_config.json because the loader reads size.* from it and HALVES it (multimodal.LoadGlmOcrPreprocessConfig). O3's gate: goinfer f32 vs transformers 5.12.0 f32, greedy 64 tokens, three procedurally rendered documents (testdata/glm_ocr; NOT real scans)."
     },
     {
@@ -775,6 +821,54 @@
       "candidates": ["$MODELS/glm-ocr-e2e"],
       "used_by": ["TestGlmOcrE2E_f32", "TestGlmOcrE2E_f32_hfPixels"],
       "note": "HF's OWN pixel_values for the three O3 documents (raw little-endian f32, [n_patches,1176], 26-31 MB each), dumped by scripts/pin_glm_ocr_e2e.py. NOT committed. TestGlmOcrE2E_f32_hfPixels feeds them to goinfer's tower to tell a preprocessing divergence from a model-path one; TestGlmOcrE2E_f32 uses them (when present) only to REPORT the pixel difference. The goldens themselves are committed: testdata/glm_ocr/golden_*.json.gz."
+    },
+    {
+      "env": "GOINFER_WHISPER_SMALL",
+      "kind": "dir",
+      "members": ["config.json", "generation_config.json", "tokenizer.json", "model.safetensors"],
+      "candidates": ["$MODELS/whisper-small"],
+      "used_by": ["TestWhisperCheckpoints_clips", "TestWhisperSmall_encoderOnMetal", "TestWhisperSmall_clipsOnMetal", "TestWhisperSmall_longFormOnMetal"],
+      "note": "openai/whisper-small (float32, 80 mels, 12+12 layers). The golden is G-S14f3's transformers 5.15.0 float32 arm: internal/runtime/whisper/whisperclips/testdata/whisper-small.json."
+    },
+    {
+      "env": "GOINFER_WHISPER_LARGE_V3_TURBO",
+      "kind": "dir",
+      "members": ["config.json", "generation_config.json", "tokenizer.json", "model.safetensors"],
+      "candidates": ["$MODELS/whisper-large-v3-turbo"],
+      "used_by": ["TestWhisperCheckpoints_clips", "TestWhisperCheckpoints_clipsOnDevice", "TestWhisperTurbo_tokensOnMetal", "TestWhisperTurbo_longFormOnMetal"],
+      "note": "openai/whisper-large-v3-turbo (published float16, 128 mels, 32 encoder + 4 decoder layers, adds yue). Golden: transformers 5.15.0 float32, docs/measurements/is-b3-whisper-2026-12/."
+    },
+    {
+      "env": "GOINFER_VOXTRAL_TOWER",
+      "kind": "dir",
+      "members": ["config.json", "model.safetensors"],
+      "candidates": ["$MODELS/voxtral-mini-3b-2507-tower"],
+      "used_by": ["TestVoxtral_encoderOnMetal"],
+      "note": "The audio tower and projector of mistralai/Voxtral-Mini-3B-2507 in one file (bfloat16, 128 mels, 32 layers, 1.33 GB), built by docs/measurements/is-d2-metal-audio-2026-12/voxtral_tower_fetch.py. Not the language model."
+    },
+    {
+      "env": "GOINFER_WHISPER_LARGE_V3",
+      "kind": "dir",
+      "members": ["config.json", "generation_config.json", "tokenizer.json", "model.safetensors"],
+      "candidates": ["$MODELS/whisper-large-v3"],
+      "used_by": ["TestWhisperCheckpoints_clips"],
+      "note": "openai/whisper-large-v3 (published float16, 128 mels, 32+32 layers). Golden: transformers 5.15.0 float32, docs/measurements/is-b3-whisper-2026-12/."
+    },
+    {
+      "env": "GOINFER_DISTIL_LARGE_V3",
+      "kind": "dir",
+      "members": ["config.json", "generation_config.json", "tokenizer.json", "model.safetensors"],
+      "candidates": ["$MODELS/distil-large-v3"],
+      "used_by": ["TestWhisperCheckpoints_clips"],
+      "note": "distil-whisper/distil-large-v3 (published float16, 128 mels, 32 encoder + 2 decoder layers). Golden: transformers 5.15.0 float32, docs/measurements/is-b3-whisper-2026-12/."
+    },
+    {
+      "env": "GOINFER_WHISPER_CLIPS",
+      "kind": "dir",
+      "members": ["refs.json", "1272-128104-0000.wav", "1272-141231-0032.wav"],
+      "candidates": ["$MODELS/librispeech-dummy"],
+      "used_by": ["TestWhisperCheckpoints_clips", "TestWhisperCheckpoints_clipsOnDevice", "TestWhisperSmall_clipsOnMetal", "TestWhisperSmall_longFormOnMetal", "TestWhisperTurbo_tokensOnMetal", "TestWhisperTurbo_longFormOnMetal", "TestVoxtral_encoderOnMetal"],
+      "note": "G-S14c4's 73 clips: hf-internal-testing/librispeech_asr_dummy clean validation (CC BY 4.0) as 16 kHz mono 16-bit WAV, <id>.wav, plus refs.json {id: transcript}. Built by the removed scripts/s14c4_data.py (git history): the parquet's FLAC through ffmpeg -ar 16000 -ac 1 -c:a pcm_s16le. The first and last clip ids are members, so a partial copy is not this asset."
     }
   ]
 }

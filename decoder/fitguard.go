@@ -5,7 +5,6 @@ import (
 	"github.com/townsendmerino/goinfer/internal/runtime/wbuild"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -98,6 +97,12 @@ type fitCheck struct {
 	deviceKV  bool
 	packBytes int64
 
+	// deviceCopyBytes is what a Metal build of a direct q4k .gguf copies into Metal buffers beside weightBytes (metalDirectQ4K). Where the whole
+	// source is priced, srcFileBytes leaves out the Q4_K blocks such a load slices from the file, which weightBytes counts.
+	deviceCopyBytes int64
+	// promptBytes prices the prompt scratch of that build at a context (MetalDirectBytes.Prompt); nil for any other load.
+	promptBytes func(ctx int) int64
+
 	// snapshotBytes is the prefix-snapshot store's budget (Options.KVHostBytes) where the load will keep one: host memory the server holds once it is
 	// serving, beside what stays on the host (snapshotStoreBytes). 0 for a load with no store.
 	snapshotBytes int64
@@ -124,6 +129,9 @@ type fitCheck struct {
 	// isGGUF is true when the source that was priced is a .gguf FILE, false for a safetensors DIRECTORY; remedy() needs it because
 	// -stream-weights only has anything to do for a .gguf source.
 	isGGUF bool
+
+	// needCanonical is wantsCanonicalInt4 for this load, as far as the backend's name says (statesCPU): whether an int4 weight is priced with its canonical copy beside the repack.
+	needCanonical bool
 }
 
 func (f *fitCheck) need() int64   { return f.check().Need() }
@@ -142,10 +150,13 @@ func (f *fitCheck) ratio() float64 { return f.check().Ratio() }
 // load gets no KV curve: its host need does not depend on the context, so the guard refuses it rather than pin a context.
 func (f *fitCheck) check() mem.HostCheck {
 	l := mem.HostLoad{Name: f.name, Quant: f.quant, WeightBytes: f.weightBytes, KVBytes: f.kvBytes, SourceBytes: f.srcFileBytes,
-		CUDABuildBytes: f.cudaBuildBytes, ExpertBytes: f.expertBytes, PackBytes: f.packBytes, DeviceKV: f.deviceKV, SnapshotBytes: f.snapshotBytes,
+		CUDABuildBytes: f.cudaBuildBytes, ExpertBytes: f.expertBytes, PackBytes: f.packBytes, DeviceKV: f.deviceKV, DeviceCopyBytes: f.deviceCopyBytes, SnapshotBytes: f.snapshotBytes,
 		Ctx: f.effCtx, Pinned: f.pinned, NoGuard: f.noGuard, GGUF: f.isGGUF, DenseStreamable: f.denseStreamable, CPUMoE: f.cpuMoE}
 	if f.quant != "int4" && f.quant != "int4mix" {
-		l.Int4Smaller = quantBytesPerElem(quantInt4) < quantBytesPerElem(quantInt8)
+		l.Int4Smaller = quantBytesPerElemFor(quantInt4, f.needCanonical) < quantBytesPerElem(quantInt8)
+	}
+	if f.promptBytes != nil {
+		l.PromptBytes, l.Prompt = f.promptBytes(f.effCtx), f.promptBytes
 	}
 	if f.cfg != nil {
 		l.MaxCtx = f.cfg.MaxPositions
@@ -214,20 +225,20 @@ func fitDecline(d *mem.Decline) *FitDeclineError {
 }
 
 // guardFit runs the check. It returns the context to PIN (0 meaning leave the caller's request alone, nonzero meaning the guard chose this
-// smaller one, apply it) and the refusal, or (0, nil) to proceed unchanged. It prints the arithmetic to stderr when the load is within
-// fitWarnRatio of refusing, or when it auto-pins.
+// smaller one, apply it) and the refusal, or (0, nil) to proceed unchanged. With report, it prints the arithmetic when the load is within
+// fitWarnRatio of refusing, or when it auto-pins; a load that only prices residency (planResidency) does not, as its caller reports its own plan.
 //
 // Three outcomes, in order: an explicit pin that does not fit is refused (an explicit request that cannot be honoured is refused, not
 // silently downgraded); an unpinned load that does not fit at the model's maximum but does fit at some smaller context >= ctxFloor is
 // auto-pinned to it, reported, and proceeds; an unpinned load that does not fit even at ctxFloor is refused. KV is always priced, at the
 // model's own maximum when nothing is pinned, because nothing else bounds the CPU cache's growth.
-func guardFit(f *fitCheck) (int, error) {
+func guardFit(f *fitCheck, report bool) (int, error) {
 	c := f.check()
 	fit := mem.SolveHost(c.HostLoad, mem.HostMachine(c.Available), c.Policy)
 	if fit.Decline != nil {
 		return 0, fitDecline(fit.Decline)
 	}
-	if fit.Line != "" {
+	if report && fit.Line != "" {
 		logs.Infof("%s", fit.Line)
 	}
 	return fit.PinCtx, nil
@@ -348,37 +359,47 @@ func resolveWeightCacheBudget(requested int64) int64 {
 	return 0
 }
 
-// quantBytesPerElem is the resident cost of one weight ELEMENT of a 2-D matmul matrix under each quant mode, MEASURED by running a probe
-// matrix through the loader's own quantization, not derived from the nominal bit width. The loader repacks (repackW4A8Row4IfEligible on
-// arm64, repackW4A8SplitHalfIfEligible on AVX2-without-VNNI amd64) and keeps the canonical nibbles beside the repacked buffer, so an int4
-// weight can cost about twice its encoding; wmBytes counts both. A constant tuned on one box is wrong exactly where the guard matters
-// (Apple Silicon); measuring through the real path tracks the arch, the CPU features and any repack added later.
-// TestFitEstimate_agreesWithResidentWeightBytes pins the estimate against the loader's own accounting.
+// quantBytesPerElem is quantBytesPerElemFor for a load that keeps canonical int4 bytes: every backend but a stated "cpu".
+func quantBytesPerElem(q quantMode) float64 { return quantBytesPerElemFor(q, true) }
+
+// quantBytesPerElemFor is the resident cost of one weight ELEMENT of a 2-D matmul matrix under each quant mode, MEASURED by running a probe
+// matrix through the loader's own quantization, not derived from the nominal bit width. needCanonical is the load's own answer
+// (wantsCanonicalInt4): on arm64 an int4 weight is held as canonical nibbles beside a row4 repack, about twice its encoding, when the load
+// keeps canonical bytes, and as the one row4 copy when it does not; wmBytes counts what is there. A constant tuned on one box is wrong
+// exactly where the guard matters (Apple Silicon); measuring through the real path tracks the arch, the CPU features and any repack added
+// later. TestFitEstimate_agreesWithResidentWeightBytes pins the estimate against the loader's own accounting.
 //
 // The residual, stated rather than hidden: the probe is 256x256, which the repacks accept (rows a multiple of 4, cols a multiple of
-// int4GroupSize). A model built entirely from matrices the repack rejects would be over-priced, the direction that can refuse a model
-// that would have fit. Real transformer matrices are multiples of 4 and 32, the 70% budget has slack of its own, and
-// GOINFER_NO_FIT_GUARD is named in the refusal: taken deliberately, because the alternative under-reports by ~2x on the platform the guard
-// was written for.
-func quantBytesPerElem(q quantMode) float64 {
+// int4GroupSize). A model built entirely from matrices the repack rejects would be over-priced where both copies are kept, the direction
+// that can refuse a model that would have fit. Real transformer matrices are multiples of 4 and 32, the 70% budget has slack of its own,
+// and GOINFER_NO_FIT_GUARD is named in the refusal: taken deliberately, because the alternative under-reports by ~2x on the platform the
+// guard was written for. Where one copy is kept a rejected matrix costs the same: its canonical bytes alone.
+func quantBytesPerElemFor(q quantMode, needCanonical bool) float64 {
 	bpeMu.Lock()
 	defer bpeMu.Unlock()
-	if v, ok := bpeCache[q]; ok {
+	k := bpeKey{q, needCanonical}
+	if v, ok := bpeCache[k]; ok {
 		return v
 	}
-	v := measureBytesPerElem(q)
-	bpeCache[q] = v
+	v := measureBytesPerElem(wbuildHooks(nil), q, needCanonical)
+	bpeCache[k] = v
 	return v
+}
+
+// bpeKey is what a measured cost depends on within one process.
+type bpeKey struct {
+	q             quantMode
+	needCanonical bool
 }
 
 var (
 	bpeMu    sync.Mutex
-	bpeCache = map[quantMode]float64{}
+	bpeCache = map[bpeKey]float64{}
 )
 
-// measureBytesPerElem quantizes a probe matrix through quantizeWM — the loader's own path,
+// measureBytesPerElem quantizes a probe matrix through h.QuantizeLayerWM — the loader's own path,
 // repacks included — and asks wmBytes what it costs. Sub-millisecond, and cached per mode.
-func measureBytesPerElem(q quantMode) float64 {
+func measureBytesPerElem(h wbuild.Hooks, q quantMode, needCanonical bool) float64 {
 	const n = 256 // rows and cols: a multiple of 4 and of int4GroupSize, so the repacks apply
 	f32 := make([]float32, n*n)
 	for i := range f32 {
@@ -395,8 +416,7 @@ func measureBytesPerElem(q quantMode) float64 {
 		// q4k: Q4_K tensors are 4.5 bpw like int4, the rest int8 — int4 is its lower bound too.
 		probe = quantInt4
 	}
-	h := wbuildHooks(nil)
-	wm := h.QuantizeWM(linalg.WrapF32(f32, n, n), probe)
+	wm := h.QuantizeLayerWM(linalg.WrapF32(f32, n, n), probe, needCanonical, false)
 	if b := wbuild.WMBytes(&wm); b > 0 {
 		return float64(b) / float64(n*n)
 	}
@@ -417,33 +437,82 @@ func estimateGGUFWeightBytes(path string, q quantMode) int64 {
 // estimateGGUFWeightBreakdown is estimateGGUFWeightBytes plus the share of it that is routed-expert
 // weight (GGUF names carry "_exps"; the small per-expert bias tables are left out).
 func estimateGGUFWeightBreakdown(path string, q quantMode) (total, experts int64) {
-	total, experts, _ = estimateGGUFWeightBreakdownWith(path, q, false, false, nil)
+	total, experts, _ = estimateGGUFWeightBreakdownWith(path, q, ggufPricing{needCanonical: true}, nil)
 	return total, experts
 }
 
-// estimateGGUFWeightBreakdownWith: under native (Options.NativeExperts) an expert tensor kept as stored is priced at its stored
-// bytes, and native is that share of experts; a CUDA expert cache fills its slots from the mapping and pins no copy of it.
-func estimateGGUFWeightBreakdownWith(path string, q quantMode, q4kAsInt4, nativeExp bool, seams *loadSeams) (total, experts, native int64) {
+// ggufPricing is how a load keeps a GGUF's matrices, where that changes their price.
+type ggufPricing struct {
+	needCanonical bool // quantBytesPerElemFor's
+	q4kAsInt4     bool // price every layer matrix of a q4k load at int4
+	embedInt4     bool // EmbedInt4For's: the embedding and head at int4 under int4, not int8
+	metalHead     bool // metalInt8Head's
+	// native (Options.NativeExperts) prices an expert tensor kept as stored at its stored bytes. A CUDA expert cache fills its slots
+	// from the mapping and pins no copy of it.
+	native bool
+	// nativeDense (Options.NativeDense) prices a dense projection kept as stored at its stored bytes.
+	nativeDense bool
+	// keepQ8_0 prices a q4k load's dense Q8_0 projections at their stored bytes: a CPU load from the file keeps them where linalg has a kernel.
+	keepQ8_0 bool
+}
+
+// estimateGGUFWeightBreakdownWith is estimateGGUFWeightBreakdown under p and a load's seams; native is the share of experts kept as stored.
+func estimateGGUFWeightBreakdownWith(path string, q quantMode, p ggufPricing, seams *loadSeams) (total, experts, native int64) {
 	g, err := OpenGGUFMmap(path)
 	if err != nil {
 		return 0, 0, 0 // unknown ⇒ proceed
 	}
 	defer g.Close()
-	// q4k prices each tensor at what its load keeps: a dense projection stored as Q4_K at its own super-blocks
-	// (q4kKeptBytes), every other matrix at int8 W8A8, which q4k makes of them (streamQuantizedRow4).
+	// q4k prices each tensor at what its load keeps: a dense projection stored as Q4_K, or as Q8_0 under p.keepQ8_0, at its own
+	// blocks (wbuild.Q4KKeptBytes), every other matrix at int8 W8A8, which q4k makes of them (streamQuantizedRow4).
 	r := fitRates(q, seams)
 	price := q
-	if q == quantQ4K && !q4kAsInt4 {
+	if q == quantQ4K && !p.q4kAsInt4 {
 		price = quantInt8I8
-		r.Kept = func(name string, dims []int) (float64, bool) { return q4kKeptBytes(g, name, dims) }
+		r.Kept = func(name string, dims []int) (float64, bool) {
+			return wbuild.Q4KKeptBytes(g, name, dims, p.keepQ8_0 && linalg.Q8_0Native())
+		}
 	}
-	r.Matrix = quantBytesPerElem(price)
+	r.Matrix = quantBytesPerElemFor(price, p.needCanonical)
+	// Never below Matrix: where int4 is priced at two copies (arm64, canonical bytes kept), int8 is the lower rate.
+	r.Embedding = max(r.Matrix, quantBytesPerElemFor(q.EmbeddingWith(p.embedInt4), p.needCanonical))
+	if p.metalHead {
+		r.Embedding = quantBytesPerElem(q.Embedding())
+		r.Head = 2 * r.Embedding
+	}
+	if q == quantInt4Mix {
+		int4, int8 := r.Matrix, max(r.Matrix, quantBytesPerElemFor(quantInt8, p.needCanonical))
+		r.Layer = func(name string) float64 {
+			if wbuild.MatmulQuant(q, name) == quantInt4 {
+				return int4
+			}
+			return int8
+		}
+	}
 	ggufArch, _ := g.Str("general.architecture")
-	if k := wbuild.NativeExpertPricer(g, ggufArch, &native); nativeExp && k != nil {
-		r.Kept = k
+	if p.native {
+		r.Kept = wbuild.NativeExpertPricer(g, &native)
+	}
+	if p.nativeDense {
+		r.Kept = wbuild.NativeDensePricer(g, r.Kept)
 	}
 	total, experts = fit.GGUFWeightBytes(g.Names(), g.Dims, ggufArch, r)
 	return total, experts, native
+}
+
+// metalInt8Head reports whether a load of path will be an int4 Metal resident, which uploads the int8 LM head (the embedding, when
+// tied) to a buffer of its own while the loader's table stays on the heap: the same memory, held twice.
+func metalInt8Head(path string, q quantMode, opts Options) bool {
+	if opts.Backend != "metal" || q != quantInt4 || EmbedInt4For(path, opts) {
+		return false
+	}
+	g, err := OpenGGUFMmap(path)
+	if err != nil {
+		return false
+	}
+	defer g.Close()
+	cfg, err := ggufConfig(g)
+	return err == nil && buildDemandFor(cfg, opts, 0, 0, false).Resident
 }
 
 // fitRates are the per-element prices of q's load under seams (nil in production), measured through the loader's quantizer.
@@ -457,23 +526,6 @@ func fitRates(q quantMode, seams *loadSeams) fit.Rates {
 	return r
 }
 
-// q4kDenseProj matches the dense layer projections a q4k load keeps as Q4_K when the GGUF stores them so (q4kMat's load
-// sites); the embedding, the head, the router and expert stacks are not among them.
-var q4kDenseProj = regexp.MustCompile(`^blk\.\d+\.(attn_q|attn_k|attn_v|attn_qkv|attn_output|ffn_gate|ffn_up|ffn_down)\.weight$`)
-
-// q4kKeptBytes is a dense projection's resident bytes under q4k when the GGUF stores it as Q4_K: its super-blocks, copied as
-// they are. ok is false for any other tensor. Q4KRaw only slices the mapping, so no tensor data is read.
-func q4kKeptBytes(g *gguf.GGUFFile, name string, dims []int) (float64, bool) {
-	if len(dims) != 2 || dims[0]%256 != 0 || !q4kDenseProj.MatchString(name) {
-		return 0, false
-	}
-	_, raw, ok, err := g.Q4KRaw(name)
-	if err != nil || !ok {
-		return 0, false
-	}
-	return float64(len(raw)), true
-}
-
 // estimateSafetensorsWeightBytes is estimateGGUFWeightBytes's safetensors twin: shape-only, quant-independent accounting (sum every
 // tensor's element count, price 2-D+ tensors at the target quant, 1-D norms/biases at f32), reusing openCheckpointMmap so single-file and
 // sharded (model.safetensors.index.json) checkpoints are handled as a real load handles them.
@@ -483,33 +535,27 @@ func q4kKeptBytes(g *gguf.GGUFFile, name string, dims []int) (float64, bool) {
 // design treats as worse than not pricing at all. Element counts do not depend on the on-disk dtype, and are priced at the REQUESTED load
 // quant, as estimateGGUFWeightBytes does.
 func estimateSafetensorsWeightBytes(dir string, q quantMode) int64 {
-	return estimateSafetensorsWeightBytesWith(dir, q, nil)
+	return estimateSafetensorsWeightBytesWith(dir, q, true, nil)
 }
 
 // estimateSafetensorsWeightBytesWith is estimateSafetensorsWeightBytes priced under a load's seams.
-func estimateSafetensorsWeightBytesWith(dir string, q quantMode, seams *loadSeams) int64 {
+func estimateSafetensorsWeightBytesWith(dir string, q quantMode, needCanonical bool, seams *loadSeams) int64 {
 	st, err := openCheckpointMmap(dir)
 	if err != nil {
 		return 0 // unknown ⇒ proceed
 	}
 	defer st.Close()
 	r := fitRates(q, seams)
-	r.Matrix = quantBytesPerElem(q)
+	r.Matrix = quantBytesPerElemFor(q, needCanonical)
 	// The token embedding and LM head are held at q.Embedding() (int8 under int4), not at q.
-	r.Embedding = quantBytesPerElem(q.Embedding())
+	r.Embedding = quantBytesPerElemFor(q.Embedding(), needCanonical)
 	if cfg, cerr := loadConfig(os.DirFS(dir), "config.json"); cerr == nil {
 		if qc, qerr := wbuild.ParseCheckpointQuantConfig(cfg); qerr == nil && qc != nil && qc.Method == "mlx" {
 			r.MLXBits = qc.Bits
 		}
 		r.Kept = wbuild.Qwen4NgramKept(cfg)
 	}
-	return fit.SafetensorsWeightBytes(st.Names(), func(name string) ([]int, bool) {
-		t, err := st.Tensor(name)
-		if err != nil {
-			return nil, false
-		}
-		return t.Shape, true
-	}, r)
+	return fit.SafetensorsWeightBytes(st.Names(), wbuild.TensorShapes(st), r)
 }
 
 // kvBytesPerPosition is the KV cost of ONE position, so estimateKVBytes and smallerFittingContext share the identical per-position rate.
@@ -556,10 +602,11 @@ func fitCheckForAt(path, quantName string, quant quantMode, opts Options, read f
 		quantName = "f32"
 	}
 	f := &fitCheck{
-		name:       filepath.Base(path),
-		quant:      quantName,
-		availBytes: read(),
-		noGuard:    loadKnob(opts, knobNoFitGuard) != "",
+		name:          filepath.Base(path),
+		quant:         quantName,
+		availBytes:    read(),
+		noGuard:       loadKnob(opts, knobNoFitGuard) != "",
+		needCanonical: !statesCPU(opts.Backend),
 	}
 	f.kvF16 = opts.KVPrecision == "f16"
 	f.kvI8 = opts.KVQuant == "i8"
@@ -567,7 +614,9 @@ func fitCheckForAt(path, quantName string, quant quantMode, opts Options, read f
 		f.isGGUF = true
 		opts.NativeExperts, opts.NativeExpertsDefault = NativeExpertsFor(path, opts), false
 		var expertBytes, native int64
-		f.weightBytes, expertBytes, native = estimateGGUFWeightBreakdownWith(path, quant, false, opts.NativeExperts, opts.seams)
+		f.weightBytes, expertBytes, native = estimateGGUFWeightBreakdownWith(path, quant, ggufPricing{needCanonical: f.needCanonical,
+			embedInt4: EmbedInt4For(path, opts), metalHead: metalInt8Head(path, quant, opts), native: opts.NativeExperts, nativeDense: opts.NativeDense,
+			keepQ8_0: opts.SidecarFor == "" && !f.needCanonical}, opts.seams)
 		expertBytes -= native // the cache pins a copy of the re-packed experts only
 		if peak := buildDemandFor(nil, opts, f.weightBytes, expertBytes, true).HostBuildPeak; peak > 0 {
 			f.expertBytes = expertBytes
@@ -578,11 +627,12 @@ func fitCheckForAt(path, quantName string, quant quantMode, opts Options, read f
 		// resident load: StreamWeights means this path is transcoded to a .giw and re-loaded by a different Load call that never reaches
 		// fitCheckFor.
 		g, err := OpenGGUFMmap(path)
+		wholeFile := false
 		if !opts.StreamWeights {
 			if n, ok := GGUFFileBytes(path); ok { // a split set's whole size, not its first shard's
-				f.srcFileBytes = n
+				f.srcFileBytes, wholeFile = n, true
 				if w := buildWorkers(); err == nil && w > 0 && reclaimsReleasedPages() {
-					f.srcFileBytes = min(n, ggufInFlightSourceBytes(g, w))
+					f.srcFileBytes, wholeFile = min(n, ggufInFlightSourceBytes(g, w)), false
 				}
 			}
 		}
@@ -594,12 +644,17 @@ func fitCheckForAt(path, quantName string, quant quantMode, opts Options, read f
 		if cerr != nil {
 			return f
 		}
+		direct := metalDirectQ4K(path, g, cfg, quant, opts)
+		f.deviceCopyBytes, f.promptBytes = direct.Copied, direct.Prompt
+		if wholeFile {
+			f.srcFileBytes -= direct.InPlace
+		}
 		return f.priceCtxAndKV(cfg, opts)
 	}
 	// A safetensors directory (or any other non-.gguf path — .giw streamed-weights included):
 	// openCheckpointMmap/loadConfig fail cleanly on anything that is not a plain safetensors
 	// checkpoint, which is "unknown ⇒ proceed", same as every other unreadable source here.
-	f.weightBytes = estimateSafetensorsWeightBytesWith(path, quant, opts.seams)
+	f.weightBytes = estimateSafetensorsWeightBytesWith(path, quant, f.needCanonical, opts.seams)
 	cfg, cerr := loadConfig(os.DirFS(path), "config.json")
 	if cerr != nil {
 		return f

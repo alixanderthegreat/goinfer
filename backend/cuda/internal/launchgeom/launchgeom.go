@@ -385,8 +385,8 @@ func Qwen4GemmGrid(N, M int) (x, y uint32) {
 }
 
 // PTXSourceName is the .cu a shipped module is built from, and whether it is the attention-softcap twin, whose kernels take a
-// trailing float attnCap parameter: <k>.ptx, <k>_kv16.ptx (-DKV_F16), <k>_cap.ptx and <k>_kv16_cap.ptx (-DATTN_SOFTCAP) all
-// come from <k>.cu (build_ptx.sh).
+// trailing float attnCap parameter: <k>.ptx, <k>_kv16.ptx (-DKV_F16), <k>_cap.ptx and <k>_kv16_cap.ptx (-DATTN_SOFTCAP), and
+// <k>_sm75.ptx (built at compute_75) all come from <k>.cu (build_ptx.sh).
 func PTXSourceName(mod string) (src string, capped bool) {
 	if s, ok := strings.CutSuffix(mod, "_kv16_cap"); ok {
 		return s, true
@@ -395,6 +395,9 @@ func PTXSourceName(mod string) (src string, capped bool) {
 		return s, true
 	}
 	if s, ok := strings.CutSuffix(mod, "_kv8"); ok {
+		return s, false
+	}
+	if s, ok := strings.CutSuffix(mod, "_sm75"); ok {
 		return s, false
 	}
 	return strings.TrimSuffix(mod, "_kv16"), false

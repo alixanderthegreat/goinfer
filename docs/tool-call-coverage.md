@@ -8,21 +8,29 @@ Which families get **constrained** tool calls (a call cannot be malformed or nam
 ## How a family gets its tool behaviour
 
 goinfer does not assign a chat template per family. It fingerprints the **checkpoint's own template** (`chat.Detect`, `chat/chat.go`)
-into one of ten renderers, and the renderer decides tools:
+into one of its renderers, and the renderer decides tools:
 
 | renderer | tools | call form | `required` / named | `auto` |
 |---|---|---|---|---|
 | chatml, mellum2 | yes | `<tool_call>{…}</tool_call>` | constrained from token 1 | constrained from the opener |
 | mistral (v0.3) | yes | `[TOOL_CALLS] [{…}]` | constrained from token 1 | constrained from the opener |
 | llama3 | yes | bare `{…}` | constrained from token 1 | constrained when the reply begins `{"name": "`; a call after prose is parsed only |
-| gemma4 | yes | its own call syntax | named: 400; `required` / `any`: unconstrained, and a reply with no call is an error | parsed only |
-| harmony (gpt-oss) | yes | a Harmony message to `functions.NAME` (`chat/harmony_tools.go`) | named: 400; `required` / `any`: unconstrained, and a reply with no call is an error | parsed only |
+| llama4 (Llama 4, the first release's template) | yes | bare `{"name", "parameters"}`, after optional `<\|python_start\|>` / `<\|python_end\|>` markers | constrained from token 1 | as llama3 |
+| gemma4 | yes | `<\|tool_call>call:NAME{key:value,…}<tool_call\|>`, strings between `<\|"\|>` markers | constrained from token 1 (name and arguments schema) | constrained from `<\|tool_call>` |
+| harmony (gpt-oss) | yes | a Harmony message to `functions.NAME` with a JSON body | constrained from token 1 (name and arguments schema), with no analysis message before the call | constrained from `to=functions.` in a message header |
+| deepseek_v3 (DeepSeek-V2.5, V3) | yes; the template writes no tool list, so the tools go in the system prompt | `<｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME` then the arguments fenced as JSON | constrained from token 1 (name and arguments schema) | constrained from `<｜tool▁call▁begin｜>` |
+| glm45 (GLM-4.5) | yes | `<tool_call>NAME` with `<arg_key>` / `<arg_value>` pairs, string values unquoted | named: 400; `required` / `any`: unconstrained, and a reply with no call is an error | parsed only |
+| ministral (Ministral 3) | yes, when the template writes `[ARGS]` and no `[CALL_ID]` | `[TOOL_CALLS]NAME[ARGS]{…}` | constrained from token 1 (name and arguments schema) | constrained from `[TOOL_CALLS]` |
+| phi4_mini (Phi-4-mini) | yes; the tools go in the system turn as `<\|tool\|>[…]<\|/tool\|>`, the model card's form | `<\|tool_call\|>[{…}]<\|/tool_call\|>` | constrained from token 1 | constrained from `<\|tool_call\|>` |
 | qwen4 | yes | its own XML form, `<tool_call>\n<function=NAME>…</function>\n</tool_call>` (`internal/chat/toolwire/qwen4.go`) | named: 400; `required` / `any`: unconstrained, and a reply with no call is an error | parsed only |
-| gemma3, ministral, phi3, phi3_orig | no | — | 400 on a named choice | — |
+| gemma3, phi3, phi3_orig, phi4 (phi-4 14B) | no: the released template defines no tool form | — | 400 on a named choice | — |
 | none recognised | no | — | raw completion | — |
 
 On chatml/mellum2 an unwrapped call that names a supplied tool is also accepted (Qwen2.5-Coder writes calls without the wrapper).
-A ChatML model under `-tool-format template` takes its own XML form and is parsed only, as gemma4 and harmony are. Each
+A ChatML model under `-tool-format template` takes its own XML form and is parsed only, as glm45 is: in both, a string argument
+is bare text whose type the parser infers, so no grammar can promise the parsed value fits the schema. On gemma4, a tool whose
+property names or string literals its form cannot write (a name with a colon, a value holding the marker) is not constrained: a
+named choice is a 400 and `required` / `any` is checked after the reply. Each
 model's `/v1/models` entry says how a forced call is enforced on it (`forced_tool_call`: `grammar`, `post-check` or `off`;
 `docs/server.md`).
 Under `auto` the constraint is off on a server running speculative decoding, which keeps its drafter.
@@ -32,8 +40,7 @@ and a lone tool under `auto` on a turn that may think, keep their thinking.
 
 ## Census, 2026-09-24
 
-> **Superseded in two rows since the census (checked 2026-10-18 at main `0de92cd9`):** gpt-oss (harmony) now has tools,
-> parsed and post-checked, not none; Phi-3 is now recognised (`phi3`, `phi3_orig`), still without tools. The rows below
+> **Superseded in two rows since the census (checked 2026-10-18 at main `0de92cd9`):** gpt-oss (harmony) now has tools, not none; Phi-3 is now recognised (`phi3`, `phi3_orig`), still without tools. The rows below
 > keep the census's own reading, with the change noted.
 
 **Method.** Every checkpoint on `nobara-pc` (`~/models` and the `/srv/models` archive; metadata read only) loaded through the same
@@ -54,22 +61,22 @@ pruned copies without their released template, the row says so instead of guessi
 | Nemotron-H | Nemotron-3-Nano-30B (bf16, GGUF) | chatml | **constrained** | Nemotron-Nano-9B-v2 (HF and Q8_0): not recognised → none |
 | Mellum2 | mellum2-unq | mellum2 | **constrained** | template is only in `chat_template.jinja`; resolved as generic chatml until finding 1 was fixed (same call form) |
 | Llama (3.x) | llama-3.2-1b-instruct Q4_K_M | llama3 | **constrained** under `required`; under `auto` **when the reply begins as a call** | option (c), 2026-09-24: of the calls that armed, 0 invented names / broken bodies / invalid arguments; unusable calls 12/185 → 4/185 overall, the rest are prose-then-JSON or a non-`name`-first shape |
-| Gemma 4 | E2B, 12B, 26B-A4B (HF and GGUF) | gemma4 | **parsed only** | bespoke call syntax, no JSON form |
+| Gemma 4 | E2B, 12B, 26B-A4B (HF and GGUF) | gemma4 | **parsed only** | bespoke call syntax, no JSON form. **Since then:** constrained (finding 7) |
 | Gemma 3 | gemma-3-4b-it, gemma3-1b | gemma3 | none | template has no tool form in goinfer |
-| gpt-oss | gpt-oss-20b (HF, MXFP4 GGUF), 120b partial | harmony | none | harmony had no tool support at the census. **Since then:** parsed only, `required` / `any` post-checked (`chat/harmony_tools.go`) |
+| gpt-oss | gpt-oss-20b (HF, MXFP4 GGUF), 120b partial | harmony | none | harmony had no tool support at the census. **Since then:** has tools, constrained (finding 7) |
 | Granite 4.2 | granite-4.2-3b + the released template (`ibm-granite/granite-4.2-3b` @ `e459acceac`) | chatml | **constrained** | released template verified 2026-09-24: chatml turns, Hermes `<tool_call>` JSON — the form goinfer renders, parses and constrains |
 | SmolLM3 | smollm3-3b + the released template (`HuggingFaceTB/SmolLM3-3B` @ `a07cc9a04f`) | none (declined) | none | the released template carries `## Metadata`; `chat.Detect` declines it on purpose (M-36). The local copy has no template and resolves to chatml by the vocab fallback — serve the released checkpoint, not a pruned one |
 | Olmo 3 | olmo3-7b-think + the released templates (`allenai/Olmo-3-7B-Think` @ `d97e442d7c`, `allenai/Olmo-3-7B-Instruct` @ main) | none (declined) | none | both released templates use `<functions>`/`<function_calls>` XML; declined on purpose (M-36). Same pruned-local-copy caveat as SmolLM3 |
-| LFM2.5 | lfm25-2.6b + the released template (`LiquidAI/LFM2.5-2.6B` @ `654f9463ce`) | chatml | **mismatched — not constrained in practice** | the released template has chatml turns but its tool calls are `<|tool_call_start|>[pythonic calls]<|tool_call_end|>`, not Hermes JSON. goinfer renders the tool list and parses/constrains calls in the Hermes form, so the model's real calls are neither parsed nor armed on (finding 4) |
+| LFM2.5 | lfm25-2.6b + the released template (`LiquidAI/LFM2.5-2.6B` @ `654f9463ce`) | chatml | **mismatched — not constrained in practice** | the released template has chatml turns but its tool calls are `<|tool_call_start|>[pythonic calls]<|tool_call_end|>`, not Hermes JSON. goinfer renders the tool list and parses/constrains calls in the Hermes form, so the model's real calls are neither parsed nor armed on (finding 4). **Since then:** a ChatML template that writes `<|tool_call_start|>` keeps its native turns and supports no tools, so nothing Hermes-shaped is prompted, parsed or constrained; `--chat-template jinja` renders its own tool list, with calls returned as text |
 | Olmo Hybrid | olmo-hybrid-7b + `allenai/Olmo-Hybrid-7B` @ `4f1cc566f9` | chatml (vocab fallback) | not meaningful | the released checkpoint ships no chat template at all; it resolves to chatml only through the vocab fallback, so any tool behaviour is goinfer's guess, not the model's trained format |
 | Granite-4.0-H | granite-hf, granite-4.0-h-tiny Q8_0 | none | none | template (in `chat_template.jinja`, read since finding 1's fix) not recognised: Hermes-style `<tools>` inside `<|start_of_role|>` turns — needs its own renderer |
 | Laguna | laguna-xs2, laguna-xs21 (HF, GGUF) | none | none | template not recognised (xs2's is in `chat_template.jinja`, read since finding 1's fix) |
 | Command-R, Command-R7B | aya-expanse-8b, command-r7b | none | none | list-form `chat_template` (named templates) is ignored by design (finding 2) |
-| DeepSeek-V2 | deepseek-v2-lite (HF, GGUF) | none | none | template not recognised |
-| GLM-4.5/4.6 | GLM-4.5-Air Q2_K | none | none | template not recognised |
-| Llama 4 | Llama-4-Scout GGUF | none | none | template not recognised |
-| Phi-3 / Phi-4 | Phi-3-mini-4k Q4 GGUF | none | none | template not recognised at the census. **Since then:** recognised as `phi3` / `phi3_orig`, still no tools |
-| Ministral 3 | ministral3-3b-bf16 | none | none | local copy has no template; the released one routes to `ministral` (no tools) |
+| DeepSeek-V2 | deepseek-v2-lite (HF, GGUF) | none | none | template not recognised. **Since then:** DeepSeek-V3's released template (and V2.5's, the same form) resolves to `deepseek_v3`, constrained; V2-Lite's own template has no tool form and is still not recognised |
+| GLM-4.5/4.6 | GLM-4.5-Air Q2_K | none | none | template not recognised. **Since then:** GLM-4.5's released template resolves to `glm45`, parsed only |
+| Llama 4 | Llama-4-Scout GGUF | none | none | template not recognised. **Since then:** the first release's template resolves to `llama4`, constrained; the later one still has no tools (finding 7) |
+| Phi-3 / Phi-4 | Phi-3-mini-4k Q4 GGUF | none | none | template not recognised at the census. **Since then:** recognised as `phi3` / `phi3_orig`, still no tools; phi-4 as `phi4` and Phi-4-mini as `phi4_mini` (finding 6) |
+| Ministral 3 | ministral3-3b-bf16 | none | none | local copy has no template; the released one routes to `ministral` (no tools). **Since then:** the released template has tools, constrained; a copy without a template still has none |
 | Mistral | mistral-7b-instruct-v0.1 Q4_K_M | none | none | v0.1 has no tool form; v0.3 (`[TOOL_CALLS]`) would be constrained — no v0.3 checkpoint here |
 | DeepSeek-V3, Kimi K2, Ling 3.0, GPT-2, InternLM2, Qwen3-VL, Spark-X2.5, Mixtral | — | not checked | — | no local checkpoint with a loadable tokenizer.json/GGUF template |
 
@@ -100,3 +107,33 @@ and no wider.
 5. **Two census rows were wrong from pruned local copies.** SmolLM3 and Olmo 3 read as "constrained" from local checkpoints that
    carried no template; their released templates are declined by `chat.Detect`, as M-36 intends. Corrected above by fetching each
    released template at the revision the local copy was downloaded from.
+6. **Phi-4, Ministral 3 and Gemma 3, read from their released templates (2026-12-17).**
+   - `microsoft/phi-4` @ `2db69c1c3e` writes `<|im_start|>ROLE<|im_sep|>` turns and defines no tools. It had resolved to chatml, which
+     writes a newline where the template writes `<|im_sep|>` and offered Hermes tools; it now has its own renderer, without tools.
+     Any other `<|im_sep|>` template (Phi-4-reasoning's writes its own system prompt) is not recognised, so the Jinja engine renders it.
+   - `microsoft/Phi-4-mini-instruct` @ `cfbefacb99` puts the system message's `tools` text between `<|tool|>` and `<|/tool|>`; the model
+     card gives that text as a JSON list of `name`, `description` and `parameters`. Neither says how the model writes a call. The form
+     goinfer parses and constrains, `<|tool_call|>[{"name", "arguments"}]<|/tool_call|>`, is the reply recorded in Microsoft's own
+     `PhiCookBook` notebook (`Phi_4_mini_multiagent.ipynb`), in tokens the model's vocabulary holds. The `functools[…]` form other
+     servers parse is one their own prompt asks for. goinfer sends each tool's JSON Schema as `parameters`, where the card's example has
+     a flat map of properties.
+   - `mistralai/Ministral-3-8B-Instruct-2512` @ `d2ff65a33f` defines its tools and calls in full. Mistral Small 3.1 and 3.2 share its
+     turns and not its call form, so they keep the turns and have no tools.
+   - Gemma 3's released template (`gemma-3-4b-it`) reads no `tools` and writes no call, so goinfer offers none.
+
+   No checkpoint of these families was run for this: the renderers are held to the released templates under the Jinja engine, and the
+   call grammars to their own parsers (`chat/ministral3_phi4_test.go`). How often each model writes a usable call is not measured.
+7. **Gemma 4, gpt-oss and Llama 4 (2026-12-18).**
+   - Gemma 4's and gpt-oss's own call markup is now held by a grammar (`constrain.BareKeyToolCallsGrammar`,
+     `constrain.NamedToolCallsGrammar`). On both, `auto` with a single tool keeps the choice to answer in prose, as it does with
+     several; DeepSeek-V3, Ministral 3 and Phi-4-mini now do the same.
+   - A gpt-oss call forced from the first token is written without an analysis message, as a forced call on every thinking family
+     is written with thinking off. Under `auto` the model reasons first as before.
+   - Llama 4 has two released templates. The first (the copy in `unsloth/Llama-4-Scout-17B-16E-Instruct` @ `2ba6e9e4f1`) asks for
+     `{"name", "parameters"}` JSON calls and resolves to `llama4`. The later one (same repository @ `88f4013349`) asks for
+     `[name(key="value")]` calls, which goinfer does not parse: it stays on the Jinja engine, with calls returned as text.
+     `--chat-template llama4` renders such a checkpoint with the first template, and so constrains its calls. Meta's own
+     repository is gated; the copies above were not compared with it.
+
+   No checkpoint was run for this: the Llama 4 renderer is held to the released template under the Jinja engine, and each grammar
+   to the family's own parser (`chat/call_grammar_test.go`). How often each model writes a usable call is not measured.

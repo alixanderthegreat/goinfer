@@ -1,0 +1,141 @@
+24 passes; void or failed passes are listed, never averaged
+
+whisper-small on cuda
+  G1   goinfer      rtf 26.693 load 2.15 memavail 58922 MiB outside -0.24 hwm 1277 MiB gpu 1622 MiB ok
+  G4   goinfer      rtf 26.618 load 1.78 memavail 58963 MiB outside -0.22 hwm 1276 MiB gpu 1622 MiB ok
+  P2   whisper.cpp  rtf 72.18 load 2.19 memavail 58814 MiB outside 0.03 hwm 640 MiB gpu 892 MiB ok
+  P3   whisper.cpp  rtf 72.356 load 1.93 memavail 58837 MiB outside 0.01 hwm 639 MiB gpu 892 MiB ok
+  RTF goinfer 26.69 / 26.62, whisper.cpp 72.18 / 72.36; pass spread goinfer 0.3%, peer 0.2%
+  r = 0.369 -> BEHIND
+  WER goinfer 6.52%, whisper.cpp 6.70%, difference -0.17 points
+  texts identical across an engine's two passes: goinfer True, peer True
+  peak RSS MiB goinfer 1277, peer 640; peak device MiB goinfer 1622, peer 892
+
+whisper-large-v3-turbo on cuda
+  G1   goinfer      rtf 27.883 load 1.84 memavail 55718 MiB outside -0.15 hwm 5978 MiB gpu 2164 MiB ok
+  G4   goinfer      rtf 27.863 load 1.33 memavail 55713 MiB outside -0.16 hwm 5984 MiB gpu 2164 MiB ok
+  P2   whisper.cpp  rtf 41.059 load 1.6 memavail 58840 MiB outside 0.02 hwm 646 MiB gpu 1968 MiB ok
+  P3   whisper.cpp  rtf 40.977 load 1.47 memavail 58835 MiB outside 0.01 hwm 645 MiB gpu 1968 MiB ok
+  RTF goinfer 27.88 / 27.86, whisper.cpp 41.06 / 40.98; pass spread goinfer 0.1%, peer 0.2%
+  r = 0.680 -> BEHIND
+  WER goinfer 4.35%, whisper.cpp 4.00%, difference +0.35 points
+  texts identical across an engine's two passes: goinfer True, peer True
+  peak RSS MiB goinfer 5984, peer 646; peak device MiB goinfer 2164, peer 1968
+
+qwen3-asr-0.6b on cuda
+  G1   goinfer      rtf 54.587 load 1.46 memavail 58221 MiB outside -0.18 hwm 2436 MiB gpu 5182 MiB ok
+  G4   goinfer      rtf 55.036 load 1.49 memavail 58147 MiB outside -0.18 hwm 2464 MiB gpu 5166 MiB ok
+  P2   llama.cpp    rtf 31.879 load 1.28 memavail 58679 MiB outside -0.0 hwm 2102 MiB gpu 2722 MiB ok
+  P3   llama.cpp    rtf 31.86 load 1.35 memavail 58691 MiB outside -0.0 hwm 2098 MiB gpu 2722 MiB ok
+  RTF goinfer 54.59 / 55.04, llama.cpp 31.88 / 31.86; pass spread goinfer 0.8%, peer 0.1%
+  r = 1.720 -> AHEAD
+  WER goinfer 5.04%, llama.cpp 4.17%, difference +0.87 points
+  texts identical across an engine's two passes: goinfer True, peer True
+  peak RSS MiB goinfer 2464, peer 2102; peak device MiB goinfer 5182, peer 2722
+
+whisper-small on cpu
+  G1   goinfer      rtf 1.812 load 7.55 memavail 59162 MiB outside -0.66 hwm 1231 MiB gpu None MiB ok
+  G4   goinfer      rtf 1.86 load 3.04 memavail 59121 MiB outside -0.7 hwm 1265 MiB gpu None MiB ok
+  P2   whisper.cpp  rtf 3.36 load 7.47 memavail 58741 MiB outside 0.03 hwm 840 MiB gpu None MiB ok
+  P3   whisper.cpp  rtf 3.334 load 4.31 memavail 58725 MiB outside 0.03 hwm 813 MiB gpu None MiB ok
+  RTF goinfer 1.81 / 1.86, whisper.cpp 3.36 / 3.33; pass spread goinfer 2.6%, peer 0.8%
+  r = 0.549 -> BEHIND
+  WER goinfer 6.52%, whisper.cpp 6.70%, difference -0.17 points
+  texts identical across an engine's two passes: goinfer True, peer True
+  peak RSS MiB goinfer 1265, peer 840
+
+qwen3-asr-0.6b on cpu
+  G1   goinfer      rtf 3.715 load 7.63 memavail 58412 MiB outside -1.12 hwm 2345 MiB gpu None MiB ok
+  G4   goinfer      rtf 3.761 load 7.74 memavail 58436 MiB outside -1.12 hwm 2392 MiB gpu None MiB ok
+  P2   llama.cpp    rtf 3.689 load 7.86 memavail 58368 MiB outside 0.49 hwm 3604 MiB gpu None MiB ok
+  P3   llama.cpp    rtf 3.856 load 7.87 memavail 58378 MiB outside 0.45 hwm 3604 MiB gpu None MiB ok
+  RTF goinfer 3.71 / 3.76, llama.cpp 3.69 / 3.86; pass spread goinfer 1.2%, peer 4.5%
+  r = 0.991 -> AMBIGUOUS
+  WER goinfer 5.04%, llama.cpp 4.17%, difference +0.87 points
+  texts identical across an engine's two passes: goinfer True, peer True
+  peak RSS MiB goinfer 2392, peer 3604
+
+whisper-large-v3-turbo on cpu
+  G1   goinfer      rtf 0.641 load 7.52 memavail 55698 MiB outside -0.45 hwm 7970 MiB gpu None MiB ok
+  G4   goinfer      rtf 0.663 load 7.51 memavail 55682 MiB outside -0.5 hwm 7946 MiB gpu None MiB ok
+  P2   whisper.cpp  rtf 0.654 load 7.76 memavail 57628 MiB outside 0.04 hwm 1924 MiB gpu None MiB ok
+  P3   whisper.cpp  rtf 0.651 load 4.04 memavail 57605 MiB outside 0.04 hwm 1921 MiB gpu None MiB ok
+  RTF goinfer 0.64 / 0.66, whisper.cpp 0.65 / 0.65; pass spread goinfer 3.4%, peer 0.5%
+  r = 0.999 -> AMBIGUOUS
+  WER goinfer 4.35%, whisper.cpp 3.91%, difference +0.43 points
+  texts identical across an engine's two passes: goinfer True, peer True
+  peak RSS MiB goinfer 7970, peer 1924
+
+Every pass, word errors of 1150:
+  whisper-small-cuda-G1            RUN      rtf 26.693 wall 18.021 s, 73 clips, errors 75 (6.52%), 23:25:58-23:26:19, load 2.15, outside -0.24, hwm 1277 MiB, gpu 1622 MiB, VmSwap 0 MiB, system swap 3663 -> 3663 MiB
+      CPU 74-76 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [58.16, 1935.0] -> [60.75, 1935.0]
+      AS REGISTERED: encoder cuda (weights resident, f32), decoder cuda (weights resident, f32)
+  whisper-small-cuda-P2            RUN      rtf 72.18 wall 6.664 s, 73 clips, errors 77 (6.70%), 23:26:19-23:26:28, load 2.19, outside 0.03, hwm 640 MiB, gpu 892 MiB, VmSwap 0 MiB, system swap 3663 -> 3663 MiB
+      CPU 74-74 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [60.59, 1935.0] -> [61.66, 1935.0]
+  whisper-small-cuda-P3            RUN      rtf 72.356 wall 6.648 s, 73 clips, errors 77 (6.70%), 23:26:28-23:26:37, load 1.93, outside 0.01, hwm 639 MiB, gpu 892 MiB, VmSwap 0 MiB, system swap 3663 -> 3663 MiB
+      CPU 74-74 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [61.5, 1935.0] -> [62.12, 1935.0]
+  whisper-small-cuda-G4            RUN      rtf 26.618 wall 18.072 s, 73 clips, errors 75 (6.52%), 23:26:37-23:26:59, load 1.78, outside -0.22, hwm 1276 MiB, gpu 1622 MiB, VmSwap 0 MiB, system swap 3663 -> 3663 MiB
+      CPU 74-78 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [61.97, 1935.0] -> [62.34, 1920.0]
+      AS REGISTERED: encoder cuda (weights resident, f32), decoder cuda (weights resident, f32)
+  whisper-large-v3-turbo-cuda-G1   RUN      rtf 27.883 wall 17.252 s, 73 clips, errors 50 (4.35%), 23:26:59-23:27:25, load 1.84, outside -0.15, hwm 5978 MiB, gpu 2164 MiB, VmSwap 0 MiB, system swap 3663 -> 3663 MiB
+      CPU 78-83 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [62.19, 1920.0] -> [64.53, 1920.0]
+      AS REGISTERED: encoder cuda (weights resident, f16), decoder cuda (weights resident, f16)
+  whisper-large-v3-turbo-cuda-P2   RUN      rtf 41.059 wall 11.716 s, 73 clips, errors 46 (4.00%), 23:27:25-23:27:40, load 1.6, outside 0.02, hwm 646 MiB, gpu 1968 MiB, VmSwap 0 MiB, system swap 3663 -> 3663 MiB
+      CPU 78-79 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [64.22, 1920.0] -> [66.19, 1905.0]
+  whisper-large-v3-turbo-cuda-P3   RUN      rtf 40.977 wall 11.739 s, 73 clips, errors 46 (4.00%), 23:27:40-23:27:54, load 1.47, outside 0.01, hwm 645 MiB, gpu 1968 MiB, VmSwap 0 MiB, system swap 3663 -> 3663 MiB
+      CPU 78-79 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [65.34, 1920.0] -> [66.53, 1905.0]
+  whisper-large-v3-turbo-cuda-G4   RUN      rtf 27.863 wall 17.264 s, 73 clips, errors 50 (4.35%), 23:27:54-23:28:20, load 1.33, outside -0.16, hwm 5984 MiB, gpu 2164 MiB, VmSwap 0 MiB, system swap 3663 -> 3663 MiB
+      CPU 80-84 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [66.19, 1905.0] -> [65.53, 1920.0]
+      AS REGISTERED: encoder cuda (weights resident, f16), decoder cuda (weights resident, f16)
+  qwen3-asr-0.6b-cuda-G1           RUN      rtf 54.587 wall 8.812 s, 73 clips, errors 58 (5.04%), 23:28:20-23:28:34, load 1.46, outside -0.18, hwm 2436 MiB, gpu 5182 MiB, VmSwap 0 MiB, system swap 3663 -> 3663 MiB
+      CPU 76-79 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [64.78, 1920.0] -> [64.06, 1920.0]
+      AS REGISTERED: int8 head, encoder ['cuda (the front end and projector too)'], decode {'on the resident path (prefill resident)': 74}, encoder step 2.1 s of the timed clips
+  qwen3-asr-0.6b-cuda-P2           RUN      rtf 31.879 wall 15.089 s, 73 clips, errors 48 (4.17%), 23:28:34-23:28:51, load 1.28, outside -0.0, hwm 2102 MiB, gpu 2722 MiB, VmSwap 0 MiB, system swap 3663 -> 3663 MiB
+      CPU 79-81 C, median core clock 3779 MHz (its lowest sample 1740); GPU [C, MHz] [63.97, 1920.0] -> [64.62, 1920.0]
+  qwen3-asr-0.6b-cuda-P3           RUN      rtf 31.86 wall 15.099 s, 73 clips, errors 48 (4.17%), 23:28:51-23:29:09, load 1.35, outside -0.0, hwm 2098 MiB, gpu 2722 MiB, VmSwap 0 MiB, system swap 3663 -> 3663 MiB
+      CPU 80-81 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [64.53, 1920.0] -> [65.22, 1920.0]
+  qwen3-asr-0.6b-cuda-G4           RUN      rtf 55.036 wall 8.74 s, 73 clips, errors 58 (5.04%), 23:29:09-23:29:23, load 1.49, outside -0.18, hwm 2464 MiB, gpu 5166 MiB, VmSwap 0 MiB, system swap 3663 -> 3663 MiB
+      CPU 75-80 C, median core clock 2674 MHz (its lowest sample 1740); GPU [C, MHz] [65.0, 1920.0] -> [64.41, 1920.0]
+      AS REGISTERED: int8 head, encoder ['cuda (the front end and projector too)'], decode {'on the resident path (prefill resident)': 74}, encoder step 2.1 s of the timed clips
+  voxtral-mini-3b-cuda-V1          UNGRADED rtf 4.016 wall 119.77 s, 73 clips, errors 41 (3.57%), 23:29:23-23:31:37, load 1.44, outside -0.03, hwm 8360 MiB, gpu 6458 MiB, VmSwap 0 MiB, system swap 3663 -> 3663 MiB
+      CPU 78-83 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [64.31, 1920.0] -> [67.0, 1920.0]
+      AS REGISTERED: int8 head, encoder ['cuda (layers streamed from host, one at a time, f32)'], decode {'on the resident path (prefill resident)': 74}, encoder step 62.6 s of the timed clips
+  whisper-small-cpu-G1             RUN      rtf 1.812 wall 265.43 s, 73 clips, errors 75 (6.52%), 08:28:46-08:34:03, load 7.55, outside -0.66, hwm 1231 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3822 -> 3822 MiB
+      CPU 42-58 C, median core clock 1740 MHz (its lowest sample 546); GPU [C, MHz] [50.5, 300.0] -> [51.16, 300.0]
+      AS REGISTERED: CPU
+  whisper-small-cpu-P2             RUN      rtf 3.36 wall 143.178 s, 73 clips, errors 77 (6.70%), 08:34:03-08:37:20, load 7.47, outside 0.03, hwm 840 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3822 -> 3822 MiB
+      CPU 42-90 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [51.16, 300.0] -> [50.91, 300.0]
+  whisper-small-cpu-P3             RUN      rtf 3.334 wall 144.261 s, 73 clips, errors 77 (6.70%), 08:37:20-08:39:49, load 4.31, outside 0.03, hwm 813 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3821 -> 3821 MiB
+      CPU 86-90 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [50.91, 300.0] -> [50.94, 300.0]
+  whisper-small-cpu-G4             RUN      rtf 1.86 wall 258.555 s, 73 clips, errors 75 (6.52%), 08:39:49-08:44:35, load 3.04, outside -0.7, hwm 1265 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3821 -> 3821 MiB
+      CPU 57-76 C, median core clock 1183 MHz (its lowest sample 546); GPU [C, MHz] [50.91, 300.0] -> [51.53, 300.0]
+      AS REGISTERED: CPU
+  qwen3-asr-0.6b-cpu-G1            RUN      rtf 3.715 wall 129.471 s, 73 clips, errors 58 (5.04%), 08:44:35-08:47:48, load 7.63, outside -1.12, hwm 2345 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3821 -> 3821 MiB
+      CPU 42-60 C, median core clock 1740 MHz (its lowest sample 546); GPU [C, MHz] [51.59, 300.0] -> [51.69, 300.0]
+      AS REGISTERED: CPU, int4 head
+  qwen3-asr-0.6b-cpu-P2            RUN      rtf 3.689 wall 130.404 s, 73 clips, errors 48 (4.17%), 08:47:48-08:50:38, load 7.86, outside 0.49, hwm 3604 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3821 -> 3821 MiB
+      CPU 43-66 C, median core clock 3789 MHz (its lowest sample 546); GPU [C, MHz] [51.66, 300.0] -> [51.81, 300.0]
+  qwen3-asr-0.6b-cpu-P3            RUN      rtf 3.856 wall 124.744 s, 73 clips, errors 48 (4.17%), 08:50:38-08:53:23, load 7.87, outside 0.45, hwm 3604 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3821 -> 3821 MiB
+      CPU 45-65 C, median core clock 4365 MHz (its lowest sample 546); GPU [C, MHz] [51.75, 300.0] -> [51.81, 300.0]
+  qwen3-asr-0.6b-cpu-G4            RUN      rtf 3.761 wall 127.893 s, 73 clips, errors 58 (5.04%), 08:53:23-08:56:14, load 7.74, outside -1.12, hwm 2392 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3821 -> 3821 MiB
+      CPU 45-62 C, median core clock 2326 MHz (its lowest sample 546); GPU [C, MHz] [51.78, 300.0] -> [51.97, 300.0]
+      AS REGISTERED: CPU, int4 head
+  whisper-large-v3-turbo-cpu-G1    RUN      rtf 0.641 wall 750.975 s, 73 clips, errors 50 (4.35%), 08:56:14-09:10:06, load 7.52, outside -0.45, hwm 7970 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3821 -> 3821 MiB
+      CPU 42-68 C, median core clock 695 MHz (its lowest sample 546); GPU [C, MHz] [52.03, 300.0] -> [52.19, 300.0]
+      AS REGISTERED: CPU
+  whisper-large-v3-turbo-cpu-P2    RUN      rtf 0.654 wall 735.276 s, 73 clips, errors 45 (3.91%), 09:10:06-09:23:23, load 7.76, outside 0.04, hwm 1924 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3821 -> 3816 MiB
+      CPU 43-90 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [52.22, 300.0] -> [53.38, 300.0]
+  whisper-large-v3-turbo-cpu-P3    RUN      rtf 0.651 wall 739.262 s, 73 clips, errors 45 (3.91%), 09:23:23-09:35:55, load 4.04, outside 0.04, hwm 1921 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3816 -> 3816 MiB
+      CPU 89-90 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [53.34, 300.0] -> [53.81, 300.0]
+  whisper-large-v3-turbo-cpu-G4    RUN      rtf 0.663 wall 725.196 s, 73 clips, errors 50 (4.35%), 09:35:55-09:48:27, load 7.51, outside -0.5, hwm 7946 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3816 -> 3815 MiB
+      CPU 56-81 C, median core clock 1238 MHz (its lowest sample 546); GPU [C, MHz] [53.81, 300.0] -> [53.16, 300.0]
+      AS REGISTERED: CPU
+  whisper-small-cpu-T8             UNGRADED rtf 3.528 wall 136.36 s, 73 clips, errors 75 (6.52%), 09:48:27-09:51:53, load 7.62, outside -0.63, hwm 1211 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3815 -> 3815 MiB
+      CPU 43-82 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [53.16, 300.0] -> [52.78, 300.0]; GOMAXPROCS 8
+      AS REGISTERED: CPU
+  qwen3-asr-0.6b-cpu-T8            UNGRADED rtf 7.203 wall 66.782 s, 73 clips, errors 58 (5.04%), 09:51:53-09:53:02, load 4.27, outside -0.24, hwm 2363 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3815 -> 3815 MiB
+      CPU 74-78 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [52.75, 300.0] -> [52.69, 300.0]; GOMAXPROCS 8
+      AS REGISTERED: CPU, int4 head
+  whisper-large-v3-turbo-cpu-T8    UNGRADED rtf 1.116 wall 431.03 s, 73 clips, errors 50 (4.35%), 09:53:02-10:00:24, load 4.76, outside -0.39, hwm 7910 MiB, gpu None MiB, VmSwap 0 MiB, system swap 3815 -> 3815 MiB
+      CPU 77-90 C, median core clock 1740 MHz (its lowest sample 1740); GPU [C, MHz] [52.69, 300.0] -> [54.06, 300.0]; GOMAXPROCS 8
+      AS REGISTERED: CPU

@@ -52,7 +52,7 @@ func (p PlainTokenizer) DecodePlain(ids []int) (string, error) {
 // ids differ between Qwen vocabularies (decoder/dflash_accept_test.go's noThinkSuffix records why).
 func (p PlainTokenizer) EncodeChat(user string) ([]int, error) { return p.EncodeChatSystem("", user) }
 
-// EncodeChatSystem implements SystemChatTokenizer: EncodeChat with a system message ahead of the user's ("" for none).
+// EncodeChatSystem implements SystemChatTokenizer and RerankTokenizer: EncodeChat with a system message before the user's ("" for none).
 func (p PlainTokenizer) EncodeChatSystem(system, user string) ([]int, error) {
 	if p.tmpl == nil {
 		return nil, errors.New("decide: this model has no recognized chat template; use the bare-v1 template")

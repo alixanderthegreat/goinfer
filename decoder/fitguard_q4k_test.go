@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/townsendmerino/goinfer/decoder/fit"
+	"github.com/townsendmerino/goinfer/internal/runtime/wbuild"
 )
 
 // q4kFitModels are the real q4_k_m GGUFs the q4k price is checked on: the lane's own 0.5B, the 1.5B, and Phi-3 mini, the
@@ -51,7 +52,7 @@ func TestFitEstimate_q4kAgreesWithResidentWeightBytes(t *testing.T) {
 				t.Skipf("no model at %s", path)
 			}
 			est := estimateGGUFWeightBytes(path, quantQ4K)
-			old, _, _ := estimateGGUFWeightBreakdownWith(path, quantQ4K, true, false, nil)
+			old, _, _ := estimateGGUFWeightBreakdownWith(path, quantQ4K, ggufPricing{needCanonical: true, q4kAsInt4: true}, nil)
 			m, err := Load(path, Options{Quant: "q4k", ResidentContext: 64})
 			if _, ok := errors.AsType[*FitDeclineError](err); ok {
 				t.Fatalf("the fit guard refused the measuring load, so this row is unmeasured: %v", err)
@@ -77,8 +78,8 @@ func TestFitEstimate_q4kAgreesWithResidentWeightBytes(t *testing.T) {
 	}
 }
 
-// TestFitEstimate_otherQuantsUnchanged: every quant but q4k is still priced uniformly, each 2-D tensor at its mode's
-// measured cost and every 1-D or f32-pinned tensor at f32, recomputed here from the file's metadata.
+// TestFitEstimate_otherQuantsUnchanged: every quant but q4k is priced uniformly, each 2-D tensor at its mode's
+// measured cost (the embedding and head, and int4mix's attention, at their own mode's, where that is more) and every 1-D or f32-pinned tensor at f32, recomputed here from the file's metadata.
 func TestFitEstimate_otherQuantsUnchanged(t *testing.T) {
 	path := q4kFitPath(q4kFitModels[0].env, q4kFitModels[0].file)
 	if _, err := os.Stat(path); err != nil {
@@ -100,9 +101,14 @@ func TestFitEstimate_otherQuantsUnchanged(t *testing.T) {
 			for _, d := range dims {
 				n *= d
 			}
-			if len(dims) < 2 || fit.F32PinnedTensorName(name) {
+			switch {
+			case len(dims) < 2 || fit.F32PinnedTensorName(name):
 				want += 4 * float64(n)
-			} else {
+			case name == "token_embd.weight" || name == "output.weight":
+				want += max(quantBytesPerElem(q.mode), quantBytesPerElem(q.mode.Embedding())) * float64(n)
+			case q.mode == quantInt4Mix && wbuild.MatmulQuant(q.mode, name) != quantInt4:
+				want += max(quantBytesPerElem(quantInt4), quantBytesPerElem(quantInt8)) * float64(n)
+			default:
 				want += quantBytesPerElem(q.mode) * float64(n)
 			}
 		}

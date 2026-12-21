@@ -34,10 +34,12 @@ type residentModel interface {
 	LayerBuffers(l int) []program.Buf
 	MLALayerInt8(l int) (qA, qB, q, kvA, o *linalg.WeightMat)
 	MoECacheExperts() bool
+	MoECacheExpertsDefault() bool
 	MoECPUMisses() bool
 	MoECacheSlotsRequest() int
 	MoEExpertsUnpinned() bool
 	MmapByteOffset(b []byte) (int64, bool)
+	GiwPath() string
 	OpenKQuant() (*decoder.KQuantReader, error)
 	Plan(backend string, freeBytes int64, req fit.PlanRequest) fit.Plan
 	PlanSlack(backend string) int64

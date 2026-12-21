@@ -249,7 +249,7 @@ var cpuCacheLines = map[string]mem.LineID{"KeysBuf": mem.LineKV, "ValsBuf": mem.
 // lease on scratch beside the cache's own (kvDim, window, pos), so its K/V line is the arrays alone. A Qwen4-MoE state holds on scratch except
 // what the plan prices (program.Buffers, OpQwen4): DeltaNet's window and state, QSA's compressed keys and unfinished block, the n-gram ring.
 var cpuPathLines = map[string]mem.LineID{"Rings.W": mem.LineScratch, "Rings.Stride": mem.LineScratch, "Rings.Count": mem.LineScratch, "Rings.Quant": mem.LineScratch,
-	"Rings.HeadDim": mem.LineScratch, "Qwen4.Layers.convBuf": mem.LineState, "Qwen4.Layers.ssm": mem.LineState, "Qwen4.Layers.idxTail": mem.LineState,
+	"Rings.HeadDim": mem.LineScratch, "Rings.rewind.floor": mem.LineScratch, "Rings.rewind.n": mem.LineScratch, "Qwen4.Layers.convBuf": mem.LineState, "Qwen4.Layers.ssm": mem.LineState, "Qwen4.Layers.idxTail": mem.LineState,
 	"Qwen4.Layers.pleConvBuf": mem.LineState, "Qwen4.Layers.idxCompKeys": mem.LineKV}
 
 // cpuCacheIgnored is what KVCache points at and does not own: a request's counter, the adapter the model holds, a predicate, and the model's test seams.

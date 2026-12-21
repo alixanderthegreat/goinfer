@@ -10,11 +10,11 @@
     "internal/runtime/families/arch_muse_glimmer.go",
     "internal/runtime/ggufconfig/muse_glimmer.go"
   ],
-  "deps_hash": "sha256:c15533f9adb7ac41cbaec5d1bb22468b7f43ec6532d5a4906cefbadc9c510323",
+  "deps_hash": "sha256:79883f45cb157d6f51b94e31b153b342f0ccddfefb9c258ca5b75f4df785ffeb",
   "status": "validated",
-  "validated_at": "HEAD",
-  "date": "2026-12-14",
-  "reference": "refforward v0.27.0 f64 (MuseGlimmerForConditionalGeneration, tiny random), anchored to transformers 5.27.1 modeling_muse_glimmer.py (float64 eager); real-weight CPU Q4_K_M coherence on meta-models/Muse-Glimmer-30B-GGUF",
+  "validated_at": "5ed7efbdb",
+  "date": "2026-12-16",
+  "reference": "refforward v0.28.1 f64 (MuseGlimmerForConditionalGeneration, tiny random, final_logit_softcapping=1.0), anchored to transformers 5.27.1 modeling_muse_glimmer.py (float64 eager); real-weight CPU Q4_K_M coherence on meta-models/Muse-Glimmer-30B-GGUF",
   "machine": "darwin-arm64",
   "method": "full-forward-oracle",
   "metrics": {

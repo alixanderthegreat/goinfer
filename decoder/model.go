@@ -470,13 +470,13 @@ func modelFromOptions(w *darch.Weights, be Backend, opts Options) *Model {
 		kvSnaps: kvsnap.NewStore(opts.KVHostBytes), adapters: newAdapterRegistry(), extraBytes: opts.ExtraResidentBytes + recurrentSpecReserve(w.Arch, opts.Drafter)}
 }
 
-// Load loads a model from dir, which is a checkpoint directory (config.json and its safetensors shards), a.
-// gguf file, or a prequantized .giw bundle, for any supported family. opts chooses the backend, the
-// weight quantization and the rest. "cpu" is always available. "cuda", "metal" and "webgpu" become
-// available when their module is imported: github.com/townsendmerino/goinfer/backend/cuda (built with -tags cuda),
-// ../backend/metal (on darwin) and .../backend/webgpu (built with -tags gpu). As Options.Backend says, a name not compiled
-// into the binary falls back to cpu. A model that would not fit this machine's memory is refused with an
-// error wrapping ErrWontFitResident.
+// Load loads a model from dir, which is a checkpoint directory (config.json and its safetensors shards), a .gguf file, or a
+// prequantized .giw bundle, for any supported family. opts chooses the backend, the weight quantization and the rest. "cpu"
+// is always available. "cuda", "metal" and "webgpu" become available when their module is imported:
+// github.com/townsendmerino/goinfer/backend/cuda (built with -tags cuda), ../backend/metal (on darwin) and .../backend/webgpu
+// (built with -tags gpu). As Options.Backend says, a name not compiled into the binary falls back to cpu. A model that would
+// not fit this machine's memory is refused with an error wrapping ErrWontFitResident. On darwin and linux it writes a
+// sidecar .giw about the model's size beside a .gguf or safetensors source by default, and maps it; Options.DirectLoad skips it.
 func Load(dir string, opts Options) (*Model, error) {
 	loadCalls.Add(1)
 	ensureCPUSelfTest() // once per process, before any kernel runs concurrently: a CPU kernel tier that disagrees with its reference is stepped down, not trusted
@@ -544,7 +544,7 @@ func Load(dir string, opts Options) (*Model, error) {
 	// The guard may return a smaller context to pin than requested (0 = unrequested, the common case); it is applied to opts here,
 	// before opts.ResidentContext is read again below (resCtxReq) and by the banner, so the user gets a working server with a
 	// visible, honest limit instead of swap on the first big request.
-	pinnedCtx, err := guardFit(fitCheckFor(dir, opts.Quant, quant, opts))
+	pinnedCtx, err := guardFit(fitCheckFor(dir, opts.Quant, quant, opts), !opts.planResidency)
 	if err != nil {
 		closeBackend(be)
 		return nil, err
@@ -553,7 +553,7 @@ func Load(dir string, opts Options) (*Model, error) {
 		opts.ResidentContext = pinnedCtx
 	}
 
-	w, err := loadWeights(dir, weightLoadOpts{quant: quant, embedInt4: opts.EmbedInt4, nativeExperts: opts.NativeExperts, needCanonical: wantsCanonicalInt4(opts.Backend, be), skipRow4: !wbuild.WantsRow4Fallback(opts.layoutBackend()), amd64Row4: opts.Knobs.values()["GOINFER_AMD64_ROW4"] == "1", lora: lora, abort: opts.LoadAbort, loadMTP: loadKnob(opts, knobMTP) != "", q4kOut: loadKnob(opts, knobQ4KNativeSSMOut) == "1", seams: opts.seams})
+	w, err := loadWeights(dir, weightLoadOpts{quant: quant, embedInt4: opts.EmbedInt4, nativeExperts: opts.NativeExperts, nativeDense: opts.NativeDense, widenQ8_0: opts.SidecarFor != "", needCanonical: wantsCanonicalInt4(opts.Backend, be), skipRow4: !wbuild.WantsRow4Fallback(opts.layoutBackend()), amd64Row4: opts.Knobs.values()["GOINFER_AMD64_ROW4"] == "1", lora: lora, abort: opts.LoadAbort, loadMTP: loadKnob(opts, knobMTP) != "", q4kOut: loadKnob(opts, knobQ4KNativeSSMOut) == "1", seams: opts.seams})
 	if err != nil {
 		closeBackend(be)
 		return nil, err
@@ -700,9 +700,13 @@ func (m *Model) Close() error {
 		m.resident = nil
 	}
 	m.releaseKQuantFile()
-	if m.w != nil && m.w.GGUF != nil { // the native experts' mapping: unmapped only here, after every reader has ended
+	if m.w != nil && m.w.GGUF != nil { // the native experts' or direct K-quant mapping: unmapped only here, after every reader has ended
 		_ = m.w.GGUF.Close()
 		m.w.GGUF = nil
+	}
+	if m.mmap == nil && m.w.HasSharedGGUFMap() {
+		_ = unmapGIW(m.w.Backing)
+		m.w.Backing = nil
 	}
 	var err error
 	if m.be != nil {
@@ -1176,9 +1180,8 @@ type Generation struct {
 	// prompt passed the resident's context (ResidentContextCap), another generation held the resident, or an adapter failed
 	// to bind. "" when it ran on the resident, or the model has no resident.
 	ResidentDeclined string
-	// DecodeResident reports whether a multimodal turn's decode ran on the resident after its CPU prefill was uploaded
-	// (GenerateGemma4VL's bridge). Diagnostic, as ImgPrefillResident: a gate must show the image turn decoded resident, not on
-	// the CPU.
+	// DecodeResident reports whether a multimodal turn's decode ran on the resident, whichever side its prefill ran on.
+	// Diagnostic, as ImgPrefillResident: a gate must show the turn decoded resident, not on the CPU.
 	DecodeResident bool
 	Spec           *SpecStats
 	OptFwd         *OptFwdStats // non-nil when optFwdEligible held for this run; see spec_optfwd.go

@@ -10,12 +10,9 @@ import "testing"
 func TestSchema_M27_hardening(t *testing.T) {
 	// (a) unsupported assertion keywords → error.
 	for _, s := range []string{
-		`{"type":"string","pattern":"^x$"}`,
-		`{"type":"integer","minimum":3}`,
-		`{"type":"number","maximum":5}`,
-		`{"type":"string","minLength":2}`,
-		`{"type":"string","maxLength":8}`,
-		`{"allOf":[{"type":"string"}]}`,
+		`{"type":"number","multipleOf":5}`,
+		`{"type":"integer","multipleOf":3}`,
+		`{"allOf":[{"type":"string","contentEncoding":"base64"}]}`,
 		`{"not":{"type":"string"}}`,
 		`{"if":{"type":"string"},"then":{"minLength":1}}`,
 		`{"$ref":"https://example.com/x.json"}`,

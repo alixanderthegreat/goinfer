@@ -12,7 +12,7 @@
   "programs": [
     "testdata/granite-dense-tiny"
   ],
-  "deps_hash": "sha256:3a45013d84092008ad4e979043d17b7213d30a6c57bb144827fdcc4946b82a30",
+  "deps_hash": "sha256:8d868354f2e4562d10d1d679c6d76d835b9fa1d86081e00a55f105dd01c6082a",
   "status": "validated",
   "validated_at": "47e6915f0",
   "date": "2026-12-04",

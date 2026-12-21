@@ -148,10 +148,13 @@ func (srv *server) routes(cfg config, authKey string, stderr io.Writer) (*http.S
 		audioCap = 256 << 20
 	}
 	mux.HandleFunc("POST /v1/audio/transcriptions", rl(auth(srv.haltGate(inf(maxBytes(audioCap, srv.handleTranscriptions))))))
+	mux.HandleFunc("POST /v1/audio/translations", rl(auth(srv.haltGate(inf(maxBytes(audioCap, srv.handleTranslations))))))
 	mux.HandleFunc("POST /v1/messages/count_tokens", auth(srv.haltGate(inf(maxBytes(textCap, srv.handleCountTokens)))))
 	// POST /v1/systemone is TypeSafe's wire shape, served by label scoring (internal/decide), so jevx and the TypeSafe SDKs
 	// work against goinfer through their base-URL override.
 	mux.HandleFunc("POST /v1/systemone", auth(srv.haltGate(inf(maxBytes(textCap, srv.handleSystemOne)))))
+	// POST /v1/rerank is the shape Cohere, Jina and vLLM share, served by the same label scoring.
+	mux.HandleFunc("POST /v1/rerank", auth(srv.haltGate(inf(maxBytes(textCap, srv.handleRerank)))))
 	// Submitting a job starts new admission, so POST /v1/jobs gets the same haltGate/inf/maxBytes stack as every other POST
 	// above. Polling (GET), the event stream and cancel (DELETE) are not new inference work: haltGate would 503 a client
 	// trying to learn that its job was halted, and inf's cap bounds pre-queue decode and tokenization, which these do not
@@ -316,6 +319,7 @@ func dispatchSubcommand() bool {
 		// ../cmd/serve@latest` installs a binary called `serve`.
 		self := filepath.Base(os.Args[0])
 		fmt.Fprintf(out, `%[1]s — OpenAI/Anthropic-compatible local inference server.
+%[1]s -h prints the short help: the flags a first run needs.
 
   %[1]s --model <file.gguf|dir|hf:owner/repo:quant>     serve one model
   %[1]s --model m.gguf --web                            + browser UI at /

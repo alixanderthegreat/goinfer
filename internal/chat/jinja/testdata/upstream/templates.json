@@ -1,0 +1,74 @@
+{
+ "smollm3": {
+  "repo": "HuggingFaceTB/SmolLM3-3B",
+  "bos_token": "",
+  "eos_token": "<|im_end|>",
+  "revision": "fcdab600285a1a9288ed2b08a38e2499bb9cca79"
+ },
+ "olmo3": {
+  "repo": "allenai/Olmo-3-7B-Instruct",
+  "bos_token": "<|endoftext|>",
+  "eos_token": "<|endoftext|>",
+  "revision": "6e5971d9eba42665f5bd5a0fcf047f299ce1dccc"
+ },
+ "deepseek_v3": {
+  "repo": "deepseek-ai/DeepSeek-V3",
+  "bos_token": "<｜begin▁of▁sentence｜>",
+  "eos_token": "<｜end▁of▁sentence｜>",
+  "revision": "e815299b0bcbac849fa540c768ef21845365c9eb"
+ },
+ "glm45": {
+  "repo": "zai-org/GLM-4.5",
+  "bos_token": "",
+  "eos_token": "<|endoftext|>",
+  "revision": "cbb2c7cfb52fa128a9660cb1a7a78e017899e115"
+ },
+ "lfm25": {
+  "repo": "LiquidAI/LFM2.5-2.6B",
+  "bos_token": "<|startoftext|>",
+  "eos_token": "<|im_end|>",
+  "revision": "7141b56cd4650af95c7c7b86983443aed050c96a"
+ },
+ "phi4": {
+  "repo": "microsoft/phi-4",
+  "bos_token": "<|endoftext|>",
+  "eos_token": "<|im_end|>",
+  "revision": "2db69c1c3e91a05d2c64a3185acfbaf36f744e25"
+ },
+ "phi4_mini": {
+  "repo": "microsoft/Phi-4-mini-instruct",
+  "bos_token": "<|endoftext|>",
+  "eos_token": "<|endoftext|>",
+  "revision": "cfbefacb99257ffa30c83adab238a50856ac3083"
+ },
+ "ministral3": {
+  "repo": "mistralai/Ministral-3-8B-Instruct-2512",
+  "bos_token": "<s>",
+  "eos_token": "</s>",
+  "revision": "d2ff65a33fc5f72d77a65a2bc366feefd44ca320"
+ },
+ "llama4": {
+  "repo": "unsloth/Llama-4-Scout-17B-16E-Instruct",
+  "bos_token": "<|begin_of_text|>",
+  "eos_token": "<|eot|>",
+  "revision": "2ba6e9e4f111e0f0e01506ce7ee00acee1d0b0ee"
+ },
+ "llama4_pythonic": {
+  "repo": "unsloth/Llama-4-Scout-17B-16E-Instruct",
+  "bos_token": "<|begin_of_text|>",
+  "eos_token": "<|eot|>",
+  "revision": "88f4013349992612e167fd2b67f0ab2e40c40cc1"
+ },
+ "muse_glimmer": {
+  "repo": "meta-models/Muse-Glimmer-30B",
+  "bos_token": "<|begin_of_text|>",
+  "eos_token": "<|end_of_text|>",
+  "revision": "1b461a261934254dc8f8a1cdce71687c72498b50"
+ },
+ "muse_glimmer_1_5": {
+  "repo": "meta-models/Muse-Glimmer-1.5-30B",
+  "bos_token": "<|begin_of_text|>",
+  "eos_token": "<|end_of_text|>",
+  "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+ }
+}

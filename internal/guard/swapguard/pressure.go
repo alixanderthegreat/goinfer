@@ -152,6 +152,50 @@ func (w *swapWindow) add(p swapPoint, window time.Duration) (da, db int64) {
 	return max(p.a-pts[0].a, 0), max(p.b-pts[0].b, 0)
 }
 
+// psiWindow is the span the load guard judges PSI stall over, at avg10's thresholds: 30 s, so a trip needs sustained stall
+// (full 10% is 3 s of it) and a burst of a second or two during the build does not abort the load, while continuing stall
+// still trips within the window. docs/code-notes/guards.md has the rule and its evidence.
+const psiWindow = 30 * time.Second
+
+// psiPoint is one reading of the PSI stall totals, in microseconds: the system's, and the process's cgroup's when cg.
+type psiPoint struct {
+	t              time.Time
+	some, full     uint64
+	cgSome, cgFull uint64
+	cg             bool
+}
+
+// psiSinceArming records s's stall totals and returns the share of the last psiWindow spent stalled, counting only stall
+// after the first reading (the guard's arming): the larger of the system's and the cgroup's, in percent. A window shorter
+// than psiWindow, because the guard armed less than psiWindow ago, is still divided by psiWindow. ok is false where s
+// carries no totals.
+func (e *PressureEvaluator) psiSinceArming(now time.Time, s probe.PressureSample) (somePct, fullPct float64, ok bool) {
+	if !s.PSIKnown || (s.PSISomeTotalUS == 0 && s.PSIFullTotalUS == 0) {
+		return 0, 0, false
+	}
+	pts := append(e.psi, psiPoint{t: now, some: s.PSISomeTotalUS, full: s.PSIFullTotalUS,
+		cgSome: s.CgroupPSISomeTotalUS, cgFull: s.CgroupPSIFullTotalUS, cg: s.CgroupPSIKnown})
+	// Keep the newest reading at or before the window's start as its base, and everything after it.
+	cutoff, keep := now.Add(-psiWindow), 0
+	for keep+1 < len(pts) && !pts[keep+1].t.After(cutoff) {
+		keep++
+	}
+	e.psi = append(pts[:0], pts[keep:]...)
+	base, cur := e.psi[0], e.psi[len(e.psi)-1]
+	span := max(cur.t.Sub(base.t), psiWindow).Seconds() * 1e6
+	pct := func(a, b uint64) float64 {
+		if b < a {
+			return 0
+		}
+		return 100 * float64(b-a) / span
+	}
+	somePct, fullPct = pct(base.some, cur.some), pct(base.full, cur.full)
+	if base.cg && cur.cg {
+		somePct, fullPct = max(somePct, pct(base.cgSome, cur.cgSome)), max(fullPct, pct(base.cgFull, cur.cgFull))
+	}
+	return somePct, fullPct, true
+}
+
 // PressureEvaluator is the pure, deterministic state machine behind StartPressure. Conditions on how much swap is in use
 // (the backstop, a full swap device) trip on growth and never hold a trip: clearing is decided only by what is happening
 // now. The rules and their reasons: docs/code-notes/guards.md.
@@ -160,20 +204,27 @@ type PressureEvaluator struct {
 
 	hasBase    bool
 	swapBase   int64 // backstop baseline
+	hasLow     bool
 	swapLow    int64 // low-water mark for the full-swap trip
 	hasSelf    bool
 	selfBase   int64
 	warnStreak int
 	io, used   swapWindow
+	ioSource   string // the PressureSample.SwapIOSource that io's readings come from
 
 	// Which signals have ever answered: one that has and now does not blocks recovery.
-	seenLevel, seenIO, seenPSI, seenSwap bool
+	seenLevel, seenIO, seenPSI, seenSwap, seenDiskUsed bool
 
 	tripped      bool
 	tripReason   string
 	hasCalmSince bool
 	calmSince    time.Time
 	last         time.Time
+
+	// psi is the load guard's PSI readings since it armed (psiSinceArming), and psiSome/psiFull/psiJudged its latest verdict.
+	psi              []psiPoint
+	psiSome, psiFull float64
+	psiJudged        bool
 }
 
 // NewPressureEvaluator constructs a PressureEvaluator with cfg's defaults applied.
@@ -185,7 +236,7 @@ func NewPressureEvaluator(cfg PressureConfig) *PressureEvaluator {
 // Returns true if the evaluator was tripped (so the caller should fire OnResume once).
 func (e *PressureEvaluator) Rebaseline() bool {
 	was := e.tripped
-	*e = PressureEvaluator{cfg: e.cfg, seenLevel: e.seenLevel, seenIO: e.seenIO, seenPSI: e.seenPSI, seenSwap: e.seenSwap}
+	*e = PressureEvaluator{cfg: e.cfg, seenLevel: e.seenLevel, seenIO: e.seenIO, seenPSI: e.seenPSI, seenSwap: e.seenSwap, seenDiskUsed: e.seenDiskUsed}
 	return was
 }
 
@@ -205,17 +256,27 @@ func (e *PressureEvaluator) Observe(now time.Time, s probe.PressureSample) (Pres
 
 	var deltaIn, deltaOut, deltaUsed int64
 	if s.SwapIOKnown {
+		if s.SwapIOSource != e.ioSource { // another device's running totals: a difference across the change means nothing
+			e.io, e.ioSource = nil, s.SwapIOSource
+		}
 		deltaIn, deltaOut = e.io.add(swapPoint{t: now, a: s.SwapInBytes, b: s.SwapOutBytes}, e.cfg.RateWindow)
 	}
 	if s.SwapKnown {
 		deltaUsed, _ = e.used.add(swapPoint{t: now, a: s.SwapUsedBytes}, e.cfg.RateWindow)
-		if !e.hasBase {
-			e.swapBase, e.swapLow, e.hasBase = s.SwapUsedBytes, s.SwapUsedBytes, true
+		if !e.hasLow {
+			e.swapLow, e.hasLow = s.SwapUsedBytes, true
 		}
 		e.swapLow = min(e.swapLow, s.SwapUsedBytes)
 	}
+	if used, ok := e.backstopUsed(s); ok && !e.hasBase {
+		e.swapBase, e.hasBase = used, true
+	}
 	if s.SelfSwapKnown && !e.hasSelf {
 		e.selfBase, e.hasSelf = s.SelfSwapBytes, true
+	}
+	e.psiJudged = false
+	if e.cfg.Mode == PressureModeLoad {
+		e.psiSome, e.psiFull, e.psiJudged = e.psiSinceArming(now, s)
 	}
 	if s.Level == probe.PressureWarn || swapFullness(s) >= swapFullWarn {
 		e.warnStreak++
@@ -247,12 +308,28 @@ func (e *PressureEvaluator) Observe(now time.Time, s probe.PressureSample) (Pres
 	e.tripped, e.tripReason, e.hasCalmSince = false, "", false
 	// What is in swap now is the new zero: the next trip needs new growth.
 	if s.SwapKnown {
-		e.swapBase, e.swapLow = s.SwapUsedBytes, s.SwapUsedBytes
+		e.swapLow = s.SwapUsedBytes
+	}
+	if used, ok := e.backstopUsed(s); ok {
+		e.swapBase = used
 	}
 	if s.SelfSwapKnown {
 		e.selfBase = s.SelfSwapBytes
 	}
 	return EventResume, prev
+}
+
+// backstopUsed is the swap in use that the backstop measures growth of. Serving counts the disk devices alone where the probe
+// tells them apart, because zram is RAM; once it has, a poll that cannot is no reading, not a return to the larger total.
+// A load counts all of it.
+func (e *PressureEvaluator) backstopUsed(s probe.PressureSample) (int64, bool) {
+	if e.cfg.Mode == PressureModeServing {
+		e.seenDiskUsed = e.seenDiskUsed || s.DiskSwapUsedKnown
+		if e.seenDiskUsed {
+			return s.DiskSwapUsedBytes, s.DiskSwapUsedKnown
+		}
+	}
+	return s.SwapUsedBytes, s.SwapKnown
 }
 
 func swapFullness(s probe.PressureSample) float64 {
@@ -264,7 +341,11 @@ func swapFullness(s probe.PressureSample) float64 {
 
 // checkTrip says why s trips an untripped guard, or "".
 func (e *PressureEvaluator) checkTrip(s probe.PressureSample, deltaIn, deltaOut int64) string {
-	if s.Level == probe.PressureCritical {
+	if e.psiJudged {
+		if e.psiFull >= probe.PSICriticalFullPct || e.psiSome >= probe.PSICriticalSomePct {
+			return fmt.Sprintf("kernel memory pressure critical since the guard armed (PSI stall some %.1f%%, full %.1f%% of the last %s)", e.psiSome, e.psiFull, psiWindow)
+		}
+	} else if s.Level == probe.PressureCritical {
 		if s.PSIKnown {
 			return fmt.Sprintf("kernel memory pressure critical (PSI some avg10=%.1f%%, full avg10=%.1f%%)", s.PSISomeAvg10, s.PSIFullAvg10)
 		}
@@ -277,7 +358,7 @@ func (e *PressureEvaluator) checkTrip(s probe.PressureSample, deltaIn, deltaOut 
 		return ""
 	}
 	if !e.cfg.NoIORateTrips && s.SwapIOKnown {
-		if deltaIn > e.cfg.SwapInRateLimit {
+		if e.swapInHarm(s, deltaIn, deltaOut) {
 			return fmt.Sprintf("active disk swap-in thrashing (+%.1f MiB in %s)", float64(deltaIn)/(1<<20), e.cfg.RateWindow)
 		}
 		if deltaOut > e.cfg.SwapOutRateLimit {
@@ -292,12 +373,20 @@ func (e *PressureEvaluator) checkTrip(s probe.PressureSample, deltaIn, deltaOut 
 			return fmt.Sprintf("this process's swap (VmSwap, with descendants) grew +%.1f MiB over baseline", float64(growth)/(1<<20))
 		}
 	}
-	if s.SwapKnown && e.hasBase && e.cfg.BackstopLimit > 0 {
-		if growth := s.SwapUsedBytes - e.swapBase; growth > e.cfg.BackstopLimit {
-			return fmt.Sprintf("system disk swap grew +%.1f MiB over baseline (%.1f MiB used now)", float64(growth)/(1<<20), float64(s.SwapUsedBytes)/(1<<20))
+	if used, ok := e.backstopUsed(s); ok && e.hasBase && e.cfg.BackstopLimit > 0 {
+		if growth := used - e.swapBase; growth > e.cfg.BackstopLimit {
+			return fmt.Sprintf("system disk swap grew +%.1f MiB over baseline (%.1f MiB used now)", float64(growth)/(1<<20), float64(used)/(1<<20))
 		}
 	}
 	return ""
+}
+
+// swapInHarm reports whether disk swap-in in this window is evidence of harm, the one condition for it to trip and to break
+// calm: over the limit and, when serving, beside swap-out in the same window or kernel pressure at WARN or above. Swap-in
+// alone is also other processes reading their own pages back after memory was freed, and a serving guard tripped or held
+// shut on it refuses every request while nothing is short of memory. docs/code-notes/guards.md, "What trips".
+func (e *PressureEvaluator) swapInHarm(s probe.PressureSample, deltaIn, deltaOut int64) bool {
+	return deltaIn > e.cfg.SwapInRateLimit && (e.cfg.Mode != PressureModeServing || deltaOut > 0 || s.Level >= probe.PressureWarn)
 }
 
 // isCalm reports whether nothing is going wrong at this poll. WARN by itself is calm, as it does not trip by itself.
@@ -312,7 +401,7 @@ func (e *PressureEvaluator) isCalm(s probe.PressureSample, deltaIn, deltaOut, de
 		return false
 	case s.PSIKnown && (s.PSISomeAvg10 >= 5.0 || s.PSIFullAvg10 >= 1.0):
 		return false
-	case !s.ZramOnly && (deltaIn > 0 || deltaOut > 0):
+	case !s.ZramOnly && (deltaOut > 0 || e.swapInHarm(s, deltaIn, deltaOut)):
 		return false
 	case deltaUsed > swapGrowthActive:
 		return false
@@ -324,7 +413,10 @@ func (e *PressureEvaluator) isCalm(s probe.PressureSample, deltaIn, deltaOut, de
 func PressureBanner(cfg PressureConfig, first probe.PressureSample) string {
 	trips := "kernel pressure critical"
 	if first.PSIKnown {
-		trips = "PSI some>=25% or full>=10%"
+		trips = fmt.Sprintf("PSI some>=%g%% or full>=%g%%", probe.PSICriticalSomePct, probe.PSICriticalFullPct)
+		if cfg.Mode == PressureModeLoad {
+			trips += fmt.Sprintf(" of the last %s, counted from arming", psiWindow)
+		}
 	}
 	switch {
 	case first.ZramOnly:
@@ -334,7 +426,11 @@ func PressureBanner(cfg PressureConfig, first probe.PressureSample) string {
 	case cfg.NoIORateTrips:
 		trips += fmt.Sprintf(", or system swap +%d MiB over baseline (no per-process swap reading)", cfg.BackstopLimit>>20)
 	default:
-		trips += fmt.Sprintf(", active disk swap I/O, or system disk swap +%d MiB", cfg.BackstopLimit>>20)
+		on := ""
+		if first.SwapIOSource != "" {
+			on = " (on " + first.SwapIOSource + "; zram is not counted)"
+		}
+		trips += fmt.Sprintf(", active disk swap I/O%s, or system disk swap +%d MiB", on, cfg.BackstopLimit>>20)
 	}
 	if cfg.Mode == PressureModeLoad {
 		return fmt.Sprintf("%s (poll %s)", trips, LoadPollInterval)

@@ -12,11 +12,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/townsendmerino/aikit/v2/linalg"
 	"github.com/townsendmerino/goinfer/decoder"
+	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	dresident "github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/internal/runtime/logs"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
@@ -83,7 +85,7 @@ func (b *metalBackend) BuildResident(m *decoder.Model) (rf dresident.Forward, ok
 		b.resident = nil
 		return nil, false, decoder.DeclineResident("metal: resident takes %d-float embedding rows, the decoder builds %d", got, want)
 	}
-	if res.w8 || res.w8Attn || (res.ink != nil && res.ink.w8) {
+	if res.w8 || res.w8Attn || (res.ink != nil && res.ink.w8) || (res.q4 != nil && res.q4.w8) {
 		b.resident.quant = m.Quant()
 	}
 	if ctx, _ := resolveMetalCtxCap(m, plan); ctx < from || m.ExtraResidentBytes() > 0 {
@@ -118,7 +120,9 @@ func residentPreBuild(m residentModel) (plan metalCtxPlan, from int, err error) 
 	if err := program.Metal.Check(m.Program()); err != nil {
 		return plan, 0, decoder.DeclineResident("%v", err)
 	}
-	if missing := m.FeaturesOutsideProgram(); len(missing) > 0 {
+	if missing := slices.DeleteFunc(m.FeaturesOutsideProgram(), func(f decoder.ResidentFeature) bool {
+		return (program.Metal.PerLayerQueryHeads && f == darch.FeatPerLayerQueryHeads) || (program.Metal.LoopedLayers && f == darch.FeatLoopedLayers)
+	}); len(missing) > 0 {
 		return plan, 0, decoder.DeclineResident("metal does not implement %v, which this model needs", missing)
 	}
 	// An explicit -ctx above metalCtxCapMax cannot be honoured (a fixed-size kernel score buffer, not a tunable budget): refuse it
@@ -162,6 +166,8 @@ func expertCacheLine(m residentModel, plan metalCtxPlan, r *resident) string {
 		slots = r.g4moe.slots
 	case r.ink != nil && r.ink.paged:
 		slots = r.ink.slots
+	case r.q4 != nil && r.q4.paged:
+		slots = r.q4.slots
 	default:
 		return ""
 	}
@@ -348,6 +354,19 @@ func metalMemoryCeiling(ram uint64) int64 {
 		return live
 	}
 	return ceiling
+}
+
+// metalLimits is metalMemoryCeiling's two bounds, apart: what is already allocated comes off each differently (towers.Admission,
+// prefillBlockBudget).
+func metalLimits() (fixed, live int64, ok bool) {
+	ram, err := physicalRAM()
+	if err != nil || ram == 0 {
+		return 0, 0, false
+	}
+	if metalMemoryCeilingForTest > 0 {
+		return metalMemoryCeilingForTest, 0, true
+	}
+	return metalStaticCeiling(ram), metalLiveAvailable(), true
 }
 
 // metalMemoryCeilingForTest, when positive, is the ceiling metalMemoryCeiling returns, so a test can size a load against it to

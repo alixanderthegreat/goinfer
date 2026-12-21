@@ -69,21 +69,13 @@ func loadEmbedTable(st *safetensors.SafetensorsFile, name string, rows, cols int
 	})
 }
 
-// finishLayers runs a builder's per-layer loads. Resident (sink nil): in parallel. Streaming: the bundle head (every
-// global exists by now), then the layers through streamLayers, a window at a time, so the model is never resident at
-// once; the head records no quant label, as StreamTranscodeGGUF's does.
+// finishLayers runs a builder's per-layer loads. Resident (sink nil): in parallel (loadResidentLayers). Streaming: the bundle
+// head (every global exists by now), then the stored layers through streamLayers, a window at a time, so the model is never
+// resident at once; the head records no quant label, as StreamTranscodeGGUF's does.
 func finishLayers(w *darch.Weights, arch *darch.Architecture, loadLayer func(i int) error, sink *StreamWriter, id string, abort <-chan struct{}) (*darch.Weights, error) {
-	n := len(w.Layers)
 	if sink == nil {
-		loadN := n
-		if arch.LoopLayers > 0 && arch.LoopLayers < n {
-			loadN = arch.LoopLayers
-		}
-		if err := ParallelLayers(loadN, abort, loadLayer); err != nil {
+		if err := loadResidentLayers(w, arch, abort, loadLayer); err != nil {
 			return nil, err
-		}
-		for i := loadN; i < n; i++ {
-			w.Layers[i] = w.Layers[i%loadN]
 		}
 		return w, nil
 	}
@@ -93,6 +85,7 @@ func finishLayers(w *darch.Weights, arch *darch.Architecture, loadLayer func(i i
 	}
 	// The logit tables and Gemma 4's per-layer token table are written; nothing after the head reads them.
 	w.Embed, w.LMHead, w.PerLayerTokenEmbed = linalg.WeightMat{}, linalg.WeightMat{}, linalg.WeightMat{}
+	w.Layers = storedLayers(w, arch)
 	if err := StreamLayers(w, arch, sink, loadLayer); err != nil {
 		return nil, err
 	}
@@ -115,7 +108,7 @@ func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture,
 	if w, ok, err := buildOllamaSweepWeights(cfg, arch, st, quant, embedInt4, needCanonical, skipRow4, lora, sink, id, abort, &h); ok {
 		return w, err
 	}
-	if arch.Granite != nil {
+	if arch.Granite != nil && arch.Name != "granite" {
 		if lora != nil {
 			return nil, fmt.Errorf("decoder: LoRA merge unsupported for the granitemoehybrid (Mamba-2 + fused-MoE) layout")
 		}
@@ -183,31 +176,7 @@ func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture,
 	for _, n := range st.Names() {
 		have[n] = true
 	}
-	modelPrefix := ""
-	if have["model.language_model.embed_tokens.weight"] {
-		modelPrefix = "language_model."
-	}
-	// Gemma 3 VL (transformers ≥5.10) wraps the WHOLE text decoder as
-	// language_model.* — i.e. language_model.model.* + language_model.lm_head.* —
-	// rather than qwen35's model.language_model.*. A uniform top-level prefix on
-	// every requested name handles it; the vision_tower.* / multi_modal_projector.*
-	// tensors are simply never requested (that's vision/, not the text decoder).
-	topPrefix := ""
-	if have["language_model.model.embed_tokens.weight"] {
-		topPrefix = "language_model."
-	}
-	// Qwen3-ASR (and Qwen3-Omni) keep the whole text decoder under thinker.*: thinker.model.* and thinker.lm_head.weight, beside thinker.audio_tower.* (the audio encoder is audio/, not this).
-	if have["thinker.model.embed_tokens.weight"] {
-		topPrefix = "thinker."
-	}
-	// A decoder-as-embedder checkpoint (Qwen3-Embedding, and the same shape for embeddinggemma)
-	// ships the BASE model — Qwen3Model, no LM head — whose tensors carry NO "model." prefix at
-	// all: embed_tokens.weight, norm.weight, layers.N.*. (The config still says
-	// architectures: ["Qwen3ForCausalLM"], so the naming is the only tell.) Detect it from the
-	// index and strip the prefix off the canonical names. tie_word_embeddings is true on these, so
-	// the absent lm_head is expected — the embedding doubles as the head, which an embedder never
-	// runs anyway.
-	stripModel := !have["model.embed_tokens.weight"] && have["embed_tokens.weight"]
+	modelPrefix, topPrefix, stripModel := detectSafetensorsPrefixes(have)
 	mp := func(n string) string { // inject the prefix after the leading "model."
 		if modelPrefix != "" && strings.HasPrefix(n, "model.") {
 			n = "model." + modelPrefix + n[len("model."):]
@@ -218,8 +187,8 @@ func BuildWeightsFromSafetensorsTo(cfg *config.Config, arch *darch.Architecture,
 		return topPrefix + n
 	}
 	tn := func(i int, suf string) string {
-		if arch.LoopLayers > 0 {
-			i %= arch.LoopLayers
+		if arch.Loop != nil {
+			i = arch.WeightLayerOf(i)
 		}
 		if stripModel {
 			return topPrefix + fmt.Sprintf("%slayers.%d.%s", modelPrefix, i, suf)
@@ -431,4 +400,23 @@ func loadModelNorms(st *safetensors.SafetensorsFile, mp func(string) string, s *
 		}
 	}
 	return nil
+}
+
+// detectSafetensorsPrefixes identifies composite wrapper prefixes (model.language_model.*,
+// model.text_model.*, language_model.model.*, thinker.model.*) and base-model prefix
+// stripping from the safetensors tensor index.
+func detectSafetensorsPrefixes(have map[string]bool) (modelPrefix, topPrefix string, stripModel bool) {
+	if have["model.language_model.embed_tokens.weight"] {
+		modelPrefix = "language_model."
+	} else if have["model.text_model.embed_tokens.weight"] {
+		modelPrefix = "text_model."
+	}
+	if have["language_model.model.embed_tokens.weight"] {
+		topPrefix = "language_model."
+	}
+	if have["thinker.model.embed_tokens.weight"] {
+		topPrefix = "thinker."
+	}
+	stripModel = !have["model.embed_tokens.weight"] && have["embed_tokens.weight"]
+	return modelPrefix, topPrefix, stripModel
 }

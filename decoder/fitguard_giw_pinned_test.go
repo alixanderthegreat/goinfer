@@ -1,6 +1,7 @@
 package decoder
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -48,12 +49,26 @@ func TestGiwPinnedExpertBytes_onlyWhereTheCopyIsBuilt(t *testing.T) {
 	if got := giwPinnedExpertBytes(m35(), Options{Backend: "cuda", MoECacheExperts: true}); got == 0 {
 		t.Errorf("VOID: the control (cuda, cache requested, MoE) priced nothing, so the cases above prove nothing")
 	}
-	// A dense prefix is not MoE: DeepSeek-style first_k_dense layers carry no routed experts.
-	dense := m35()
-	dense.FirstKDenseReplace = 10
-	full := giwPinnedExpertBytes(m35(), Options{Backend: "cuda", MoECacheExperts: true})
-	if got := giwPinnedExpertBytes(dense, Options{Backend: "cuda", MoECacheExperts: true}); got != full*30/40 {
-		t.Errorf("10 dense-prefix layers: %d bytes, want 30/40 of %d", got, full)
+	// A dense prefix is not MoE: its layers carry no routed experts. The prefix is the one the family resolves: glm4_moe
+	// reads first_k_dense_replace, and qwen3_moe does not, so a qwen3_moe config carrying the field still loads, and is
+	// priced, with every layer routed.
+	opts := Options{Backend: "cuda", MoECacheExperts: true}
+	prefix := func(k int) *Config {
+		c := a3Config("glm4_moe")
+		c.NumLayers, c.FirstKDenseReplace = 40, k
+		return c
+	}
+	full := giwPinnedExpertBytes(prefix(0), opts)
+	if full == 0 {
+		t.Fatal("VOID: glm4_moe with no dense prefix priced nothing")
+	}
+	if got := giwPinnedExpertBytes(prefix(10), opts); got != full*30/40 {
+		t.Errorf("glm4_moe, 10 dense-prefix layers: %d bytes, want 30/40 of %d", got, full)
+	}
+	ignored := m35()
+	ignored.FirstKDenseReplace = 10
+	if got, want := giwPinnedExpertBytes(ignored, opts), giwPinnedExpertBytes(m35(), opts); got != want {
+		t.Errorf("qwen3_moe with first_k_dense_replace 10: %d bytes, want all 40 layers' %d (the family has no dense prefix)", got, want)
 	}
 }
 
@@ -112,5 +127,22 @@ func TestDecideGIWFit_withoutTheExpertCacheTheSameMemoryAdmits(t *testing.T) {
 	}
 	if d := decideGIWFit(cfg, Options{Backend: "cuda"}); d.err != nil || d.need != 0 {
 		t.Errorf("without --moe-cache-experts: err %v, need %d; want admitted with nothing priced", d.err, d.need)
+	}
+}
+
+// Nemotron 3's experts sit only in its MoE blocks, one block a layer, and each is an up and a down matrix (non-gated relu²): the pinned copy
+// of nemotron3nano-tiny (2 MoE blocks of 6 layers, 4 experts of 32x64) is 2 x 4 x 2 x 32 x 64 int4 weights with their scales.
+func TestGiwPinnedExpertBytes_nemotronMoEBlocksOnly(t *testing.T) {
+	withFakeCUDACompiled(t)
+	cfg, err := loadConfig(os.DirFS("../testdata/nemotron3nano-tiny"), "config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HiddenDim != 64 || cfg.MoeIntermediateSize != 32 {
+		t.Fatalf("VOID: the fixture's geometry moved (hidden %d, experts of %d)", cfg.HiddenDim, cfg.MoeIntermediateSize)
+	}
+	const want = 2 * 4 * 2 * 32 * 64 * 9 / 16
+	if got := giwPinnedExpertBytes(cfg, Options{Backend: "cuda", MoECacheExperts: true}); got != want {
+		t.Errorf("nemotron3nano-tiny pinned expert bytes %d, want %d", got, want)
 	}
 }
