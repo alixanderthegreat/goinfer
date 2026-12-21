@@ -181,6 +181,7 @@ func TestRender_language(t *testing.T) {
 		{"{{ {'a': [1]} | tojson(indent=2) }}", "{\n  \"a\": [\n    1\n  ]\n}"},
 		{"{% macro f(a, b='B') %}[{{ a }}{{ b }}]{% endmacro %}{{ f('A') }}{{ f('x', b='y') }}", "[AB][xy]"},
 		{"{{ missing | default('dflt') }} {{ '' | default('e', true) }}", "dflt e"},
+		{"{{ (missing | default(none)) is none }} {{ missing | default }}|", "True |"},
 		{"{{ 7 // 2 }} {{ -7 // 2 }} {{ 7 % 3 }} {{ 2 ** 3 }} {{ 7 / 2 }}", "3 -4 1 8 3.5"},
 		{"{{ 'AbC' | lower }}{{ 'ab cd' | title }}{{ 'ab' | upper }}", "abcAb CdAB"},
 		{"{{ 'aXbX' | replace('X', '-') }}", "a-b-"},

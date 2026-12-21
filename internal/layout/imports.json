@@ -1233,6 +1233,7 @@
       "site/internal/site"
     ],
     "backend/cuda": [
+      "backend/cuda/internal/eg2cuda",
       "backend/cuda/internal/fitdecide",
       "backend/cuda/internal/gpudev",
       "backend/cuda/internal/launchgeom",
@@ -1241,6 +1242,7 @@
       "decoder",
       "decoder/arch",
       "decoder/fit",
+      "decoder/mtp",
       "decoder/resident",
       "embeddinggemma2",
       "internal/audio",
@@ -1250,6 +1252,7 @@
       "internal/runtime/batchplan",
       "internal/runtime/blockdraft",
       "internal/runtime/cpuengine",
+      "internal/runtime/hostrelease",
       "internal/runtime/kvmgr",
       "internal/runtime/logs",
       "internal/runtime/mem",
@@ -1257,7 +1260,6 @@
       "internal/runtime/nativetab",
       "internal/runtime/normact",
       "internal/runtime/program",
-      "internal/runtime/qwen4",
       "internal/runtime/residency",
       "internal/runtime/sampling",
       "internal/runtime/whisper",
@@ -1268,9 +1270,17 @@
       "backend/cuda",
       "internal/app/chatapp"
     ],
+    "backend/cuda/cmd/kl": [
+      "backend/cuda",
+      "internal/app/klapp"
+    ],
     "backend/cuda/cmd/serve": [
       "backend/cuda",
       "internal/app/serveapp"
+    ],
+    "backend/cuda/internal/eg2cuda": [
+      "backend/cuda/internal/towers",
+      "embeddinggemma2"
     ],
     "backend/cuda/internal/fitdecide": [
       "internal/runtime/mem"
@@ -1402,6 +1412,18 @@
     "cmd/hostmem": [
       "internal/runtime/mem/probe"
     ],
+    "cmd/imatrix": [
+      "internal/runtime/imatrix"
+    ],
+    "cmd/kl": [
+      "internal/app/klapp"
+    ],
+    "cmd/nvfp4gguf": [
+      "decoder/quant",
+      "internal/runtime/f16",
+      "internal/runtime/ggufrw",
+      "internal/runtime/imatrix"
+    ],
     "cmd/prequant": [
       "decoder",
       "internal/runtime/prequant"
@@ -1432,6 +1454,7 @@
       "internal/runtime/f16",
       "internal/runtime/families",
       "internal/runtime/ggufconfig",
+      "internal/runtime/ggufrw",
       "internal/runtime/giw",
       "internal/runtime/giwcodec",
       "internal/runtime/giwkv",
@@ -1465,6 +1488,10 @@
     ],
     "decoder/fit": [
       "internal/runtime/mem"
+    ],
+    "decoder/mtp": [
+      "decoder/arch",
+      "decoder/resident"
     ],
     "decoder/resident": [
       "internal/cost",
@@ -1557,6 +1584,10 @@
       "internal/runtime/prequant",
       "pull"
     ],
+    "internal/app/klapp": [
+      "decoder",
+      "internal/kld"
+    ],
     "internal/app/loadflags": [
       "decoder",
       "internal/app/cliutil",
@@ -1575,6 +1606,7 @@
       "constrain",
       "decoder",
       "decoder/fit",
+      "decoder/mtp",
       "embeddinggemma2",
       "engine",
       "internal/app/cliutil",
@@ -1901,6 +1933,10 @@
       "internal/runtime/cpuengine",
       "internal/runtime/giwcodec"
     ],
+    "internal/runtime/hostrelease": [
+      "decoder/arch",
+      "internal/runtime/memprice"
+    ],
     "internal/runtime/inkling2": [
       "decoder/arch",
       "internal/runtime/normact",
@@ -2054,10 +2090,12 @@
       "chat",
       "decoder",
       "decoder/fit",
+      "decoder/mtp",
       "decoder/resident",
       "embeddinggemma2",
       "internal/app/fitcmd",
       "internal/app/loadflags",
+      "internal/app/serveapp",
       "internal/app/serveapp/media",
       "internal/app/serveapp/towers",
       "internal/audio",
@@ -2069,12 +2107,15 @@
       "internal/fidelity",
       "internal/guard/memgate",
       "internal/runtime/archparts",
+      "internal/runtime/cpuengine",
       "internal/runtime/giw",
+      "internal/runtime/hostrelease",
       "internal/runtime/mem",
       "internal/runtime/mem/probe",
       "internal/runtime/modelload",
       "internal/runtime/moecache",
       "internal/runtime/program",
+      "internal/runtime/qwen4",
       "internal/runtime/sampling",
       "internal/runtime/vad",
       "internal/runtime/whisper",
@@ -2085,6 +2126,10 @@
       "internal/wrappedupload",
       "multimodal",
       "tokenizer"
+    ],
+    "backend/cuda/internal/eg2cuda": [
+      "backend/cuda/internal/towers",
+      "embeddinggemma2"
     ],
     "backend/cuda/internal/towers": [
       "backend/cuda/internal/gpudev",
@@ -2103,6 +2148,8 @@
       "internal/runtime/mamba2",
       "internal/runtime/mem",
       "internal/runtime/nativetab",
+      "internal/runtime/normact",
+      "internal/runtime/rope",
       "internal/runtime/sampling",
       "internal/testgate"
     ],
@@ -2224,6 +2271,11 @@
     "cmd/hostmem": [
       "internal/runtime/mem/probe"
     ],
+    "cmd/nvfp4gguf": [
+      "decoder/quant",
+      "internal/runtime/ggufrw",
+      "internal/runtime/imatrix"
+    ],
     "constrain": [
       "tokenizer"
     ],
@@ -2246,6 +2298,7 @@
       "internal/runtime/cpuengine",
       "internal/runtime/families",
       "internal/runtime/ggufconfig",
+      "internal/runtime/ggufrw",
       "internal/runtime/giw",
       "internal/runtime/giwcodec",
       "internal/runtime/giwkv",
@@ -2326,6 +2379,11 @@
       "internal/testassets",
       "pull"
     ],
+    "internal/app/klapp": [
+      "decoder",
+      "internal/kld",
+      "internal/testpath"
+    ],
     "internal/app/loadflags": [
       "decoder",
       "internal/config"
@@ -2404,7 +2462,8 @@
       "chat"
     ],
     "internal/app/serveapp/systemone": [
-      "internal/clef"
+      "internal/clef",
+      "internal/decide"
     ],
     "internal/app/serveapp/towerfit": [
       "multimodal"
@@ -2537,6 +2596,10 @@
     "internal/runtime/giwkv": [
       "internal/runtime/cpuengine"
     ],
+    "internal/runtime/hostrelease": [
+      "decoder",
+      "internal/runtime/memprice"
+    ],
     "internal/runtime/kvsnap": [
       "decoder/resident",
       "internal/runtime/kvmgr"
@@ -2568,8 +2631,7 @@
     ],
     "internal/runtime/qwen4": [
       "decoder/arch",
-      "internal/runtime/archparts",
-      "internal/runtime/rope"
+      "internal/runtime/archparts"
     ],
     "internal/runtime/residency": [
       "internal/runtime/kvmgr"

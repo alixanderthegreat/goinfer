@@ -25442,6 +25442,28 @@
       "calls": null,
       "lead": ""
      }
+    },
+    {
+     "output": "muse_one",
+     "parse": {
+      "calls": null,
+      "lead": "to=self<|message|>Need weather.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"location\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+     },
+     "parse_for": {
+      "calls": null,
+      "lead": "to=self<|message|>Need weather.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"location\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+     }
+    },
+    {
+     "output": "muse_two",
+     "parse": {
+      "calls": null,
+      "lead": "to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"location\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=search_web<|message|><atem:function_calls>\n<atem:invoke name=\"search_web\">\n<atem:parameter name=\"query\">museums</atem:parameter>\n<atem:parameter name=\"max_results\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+     },
+     "parse_for": {
+      "calls": null,
+      "lead": "to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"location\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=search_web<|message|><atem:function_calls>\n<atem:invoke name=\"search_web\">\n<atem:parameter name=\"query\">museums</atem:parameter>\n<atem:parameter name=\"max_results\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+     }
     }
    ]
   },
@@ -26159,6 +26181,28 @@
       "calls": null,
       "lead": ""
      }
+    },
+    {
+     "output": "muse_one",
+     "parse": {
+      "calls": null,
+      "lead": "to=self<|message|>Need weather.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"location\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+     },
+     "parse_for": {
+      "calls": null,
+      "lead": "to=self<|message|>Need weather.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"location\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+     }
+    },
+    {
+     "output": "muse_two",
+     "parse": {
+      "calls": null,
+      "lead": "to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"location\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=search_web<|message|><atem:function_calls>\n<atem:invoke name=\"search_web\">\n<atem:parameter name=\"query\">museums</atem:parameter>\n<atem:parameter name=\"max_results\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+     },
+     "parse_for": {
+      "calls": null,
+      "lead": "to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"location\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=search_web<|message|><atem:function_calls>\n<atem:invoke name=\"search_web\">\n<atem:parameter name=\"query\">museums</atem:parameter>\n<atem:parameter name=\"max_results\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+     }
     }
    ]
   },
@@ -26875,6 +26919,28 @@
      "parse_for": {
       "calls": null,
       "lead": ""
+     }
+    },
+    {
+     "output": "muse_one",
+     "parse": {
+      "calls": null,
+      "lead": "to=self<|message|>Need weather.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"location\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+     },
+     "parse_for": {
+      "calls": null,
+      "lead": "to=self<|message|>Need weather.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"location\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+     }
+    },
+    {
+     "output": "muse_two",
+     "parse": {
+      "calls": null,
+      "lead": "to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"location\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=search_web<|message|><atem:function_calls>\n<atem:invoke name=\"search_web\">\n<atem:parameter name=\"query\">museums</atem:parameter>\n<atem:parameter name=\"max_results\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+     },
+     "parse_for": {
+      "calls": null,
+      "lead": "to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"location\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant to=search_web<|message|><atem:function_calls>\n<atem:invoke name=\"search_web\">\n<atem:parameter name=\"query\">museums</atem:parameter>\n<atem:parameter name=\"max_results\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
      }
     }
    ]

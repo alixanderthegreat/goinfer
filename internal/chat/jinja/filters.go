@@ -361,16 +361,16 @@ func (r *renderer) valueFilter(name string, obj any, args []any, kw map[string]a
 		}
 		return derive(pyTrimSpace(s.String()), s), nil
 	case "default", "d":
-		def, _ := arg(0, "default_value")
+		def, given := arg(0, "default_value")
 		boolean := false
 		if v, ok := arg(1, "boolean"); ok {
 			boolean = truthy(v)
 		}
 		if _, isUndef := obj.(undefined); isUndef || (boolean && !truthy(obj)) {
-			if def == nil {
+			if !given {
 				return trustedStr(""), nil
 			}
-			return def, nil
+			return def, nil // default(none) is None, not ""
 		}
 		return obj, nil
 	case "string":
