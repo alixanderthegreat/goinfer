@@ -90,6 +90,9 @@ func DetectChatML(tmpl string) *Spec {
 	if !strings.Contains(tail, "enable_thinking") {
 		return nil
 	}
+	if r := detectLFM3(tmpl, tail); r != nil {
+		return r
+	}
 	const closedLit = `'<think>\n\n</think>\n\n'`
 	const openLit = `'<think>\n'`
 	hasClosed := strings.Contains(tail, closedLit)
@@ -109,6 +112,28 @@ func DetectChatML(tmpl string) *Spec {
 	}
 	r.Hist = chatcore.DetectHistoryKind(tmpl)
 	return r
+}
+
+// LFM3 (LiquidAI/LFM3-*) writes its control differently from Qwen3: enable_thinking defaults on in a set at the top, and
+// the generation prompt opens a bare "<think>" (on) or writes an empty "<think></think>" (off), with no newlines.
+const (
+	lfm3Default = `enable_thinking = enable_thinking | default(true)`
+	lfm3On      = `{{- "<think>" -}}`
+	lfm3Off     = `{{- "<think></think>" -}}`
+)
+
+// detectLFM3 returns LFM3's thinking spec, or nil when tmpl is not its template. History stays HistNone: LFM3 writes an
+// empty "<think></think>" before each earlier answer, which no history kind renders yet, so a multi-turn prompt differs
+// from the template's there (TestLFM3_matchesTemplate pins which cases match).
+func detectLFM3(tmpl, tail string) *Spec {
+	if !strings.Contains(tmpl, lfm3Default) || !strings.Contains(tail, lfm3On) || !strings.Contains(tail, lfm3Off) {
+		return nil
+	}
+	return &Spec{OpenText: "<think>", CloseText: "</think>", OpenTok: "<think>", CloseTok: "</think>",
+		DefaultIsOn: true, OnOpens: true,
+		OnSuffix:  []tokenizer.Segment{special("<think>")},
+		OffSuffix: []tokenizer.Segment{special("<think>"), special("</think>")},
+		Hist:      chatcore.DetectHistoryKind(tmpl)}
 }
 
 // DetectGemma4 inspects a Gemma 4 template and returns its thinking spec, or nil if unmanaged.
