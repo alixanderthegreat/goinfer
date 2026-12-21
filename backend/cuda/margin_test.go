@@ -925,6 +925,11 @@ func TestExpertCacheChoice(t *testing.T) {
 	if _, auto, _, err := b.expertCacheChoice(def, p, false); err != nil || auto {
 		t.Errorf("no free-VRAM reading: auto %v err %v; want no choice made", auto, err)
 	}
+	// A layer split prices each range on its own device (checkRangeWeightsFit); one device's free figure says nothing about it.
+	split := load(decoder.Options{MoECacheExpertsDefault: true, Knobs: &decoder.Knobs{"GOINFER_CUDA_SPLIT": "2,1"}})
+	if chosen, auto, plan, err := b.expertCacheChoice(split, p/2, true); err != nil || auto || chosen != residentModel(split) || plan.Decline != "" {
+		t.Errorf("GOINFER_CUDA_SPLIT set, at %d B: auto %v decline %q err %v; want the model unchanged, no decline", p/2, auto, plan.Decline, err)
+	}
 
 	refused := func(name string, m residentModel, hint string) {
 		t.Helper()
