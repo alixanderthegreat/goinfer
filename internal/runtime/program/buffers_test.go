@@ -59,9 +59,9 @@ func eachOperationShape() LayerShape {
 func TestBuffers_eachOperation(t *testing.T) {
 	s := eachOperationShape()
 	kv := func(w int) []Buf {
-		return []Buf{{"k", PerPosition, PrecKV, 16, 2, w, false}, {"v", PerPosition, PrecKV, 16, 2, w, false}}
+		return []Buf{{"k", PerPosition, PrecKV, 16, 2, w, false, false}, {"v", PerPosition, PrecKV, 16, 2, w, false, false}}
 	}
-	st := func(name string, n int, ck bool) Buf { return Buf{name, PerSlot, PrecF32, n, 0, 0, ck} }
+	st := func(name string, n int, ck bool) Buf { return Buf{name, PerSlot, PrecF32, n, 0, 0, ck, false} }
 	rows := func(nameElems ...any) []Buf {
 		var out []Buf
 		for i := 0; i < len(nameElems); i += 2 {
@@ -90,7 +90,7 @@ func TestBuffers_eachOperation(t *testing.T) {
 			cat(kv(7), rows("q-gate", 64, "q", 32, "k", 16, "v", 16, "attn-gate", 32, "ctx", 32))},
 		{"gemma 4 owning", Op{Kind: OpGemma4Attn, G4: Gemma4AttnParams{OwnsKV: true, Window: 9}}, cat(kv(9), rows("q", 32, "k", 16, "v", 16, "ctx", 32))},
 		{"gemma 4 shared", Op{Kind: OpGemma4Attn, G4: Gemma4AttnParams{KVSrc: 1}}, rows("q", 32, "ctx", 32)},
-		{"mla", Op{Kind: OpMLA}, cat([]Buf{{"latent", PerPosition, PrecF32, 24, 0, 0, false}},
+		{"mla", Op{Kind: OpMLA}, cat([]Buf{{"latent", PerPosition, PrecF32, 24, 0, 0, false, false}},
 			rows("mla-qa", 12, "mla-q", 40, "mla-kv", 24, "mla-q-abs", 96, "mla-wsum", 64, "mla-ctx", 24))},
 		{"deltanet", Op{Kind: OpDeltaNet}, cat([]Buf{st("window", 3*(2*8+15), true), st("state", 3*4*5, true)},
 			rows("dn-mixed", 31, "dn-conv", 31, "dn-beta", 3, "dn-decay", 3, "dn-ba", 6, "dn-q", 8, "dn-k", 8, "dn-core", 15, "dn-z", 15, "dn-gated", 15))},
@@ -120,7 +120,7 @@ func TestBuffers_eachOperation(t *testing.T) {
 	}
 	wide := s // Gemma 4's experts wider than its dense branch: gate and up at the experts' width
 	wide.Gemma4MoE.ExpertFFN = 60
-	if got := Buffers(Op{Kind: OpGemma4MoE}, wide); got[0] != (Buf{"gate", PerRow, PrecF32, 60, 0, 0, false}) || got[1] != (Buf{"up", PerRow, PrecF32, 60, 0, 0, false}) {
+	if got := Buffers(Op{Kind: OpGemma4MoE}, wide); got[0] != (Buf{"gate", PerRow, PrecF32, 60, 0, 0, false, false}) || got[1] != (Buf{"up", PerRow, PrecF32, 60, 0, 0, false, false}) {
 		t.Errorf("gemma 4 moe with wider experts: %+v, want gate and up at 60", got[:2])
 	}
 	for _, k := range []OpKind{OpNorm, OpQKNorm, OpRope, OpAttnTemp, OpProjO, OpResidual, OpLayerScale} {

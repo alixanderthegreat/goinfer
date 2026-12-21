@@ -5,6 +5,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/goinfer/internal/runtime/wbuild"
 )
 
 // Pins that the fit guard refuses BEFORE anything is allocated and that the message names the flag that fixes it:
@@ -167,13 +170,13 @@ func TestFitGuard_pricesTheCUDAExpertCacheBuildPeak(t *testing.T) {
 	}
 	// The peak has no KV in it, so shrinking the context cannot fix it; guardFit must refuse
 	// instead of auto-pinning a smaller context and letting the load through.
-	if ctx, err := guardFit(f); err == nil {
+	if ctx, err := guardFit(f, true); err == nil {
 		t.Fatalf("guardFit passed (pinned ctx %d) although the CUDA expert-cache build peak exceeds the budget", ctx)
 	}
 	// And with headroom above the peak it is silent.
 	budgetGB = 80.0
 	f.availBytes = int64(budgetGB * fitGB / fitMemFraction)
-	if _, err := guardFit(f); err != nil {
+	if _, err := guardFit(f, true); err != nil {
 		t.Errorf("guardFit refused a machine with ample headroom: %v", err)
 	}
 }
@@ -281,7 +284,7 @@ func TestFitGuard_unknownRAMProceeds(t *testing.T) {
 	if !f.fits() {
 		t.Error("an unknown RAM figure produced a refusal — unknown must always proceed")
 	}
-	if _, err := guardFit(f); err != nil {
+	if _, err := guardFit(f, true); err != nil {
 		t.Errorf("guardFit refused on unknown RAM: %v", err)
 	}
 }
@@ -459,6 +462,90 @@ func TestFitEstimate_safetensorsAgreesWithResidentWeightBytes(t *testing.T) {
 	checkFitEstimateAgrees(t, "testdata/internlm2-tiny", estimateSafetensorsWeightBytes)
 }
 
+// TestFitCheckFor_cpuLoadAgreesWithResidentWeightBytes: for a stated cpu load the guard prices the one int4 copy the loader keeps, on
+// a core with the row4 layout too, where a load that keeps canonical bytes holds two.
+func TestFitCheckFor_cpuLoadAgreesWithResidentWeightBytes(t *testing.T) {
+	for _, path := range []string{"testdata/gptoss_tiny.gguf", "testdata/internlm2-tiny"} {
+		opts := Options{Backend: "cpu", Quant: "int4", Knobs: &Knobs{"GOINFER_AMD64_ROW4": "1"}}
+		est := fitCheckFor(path, "int4", quantInt4, opts).weightBytes
+		m, err := Load(path, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actual := m.ResidentWeightBytes()
+		_ = m.Close()
+		if ratio := float64(est) / float64(actual); est <= 0 || ratio < 0.85 || ratio > 1.25 {
+			t.Errorf("%s: the guard prices %d bytes, the load holds %d (ratio %.2f)", path, est, actual, ratio)
+		}
+	}
+}
+
+// TestFitCheckFor_ggufEmbeddingAtItsOwnPrecision: the int4 price of a GGUF follows the precision the load gives its embedding and head,
+// int8 by default and int4 under EmbedInt4, by about the bytes the load's own tables change by. The default head choice is resolved by
+// the model's size, as Load resolves it.
+func TestFitCheckFor_ggufEmbeddingAtItsOwnPrecision(t *testing.T) {
+	const path = "testdata/gptoss_tiny.gguf"
+	opts := Options{Backend: "cpu", Quant: "int4", Knobs: &Knobs{"GOINFER_AMD64_ROW4": "1"}}
+	int4Head, defaultHead := opts, opts
+	int4Head.EmbedInt4 = true
+	defaultHead.EmbedInt4, defaultHead.EmbedInt4Default = true, true
+	price := func(o Options) int64 { return fitCheckFor(path, "int4", quantInt4, o).weightBytes }
+	held := func(o Options) int64 {
+		m, err := Load(path, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		return m.ResidentWeightBytes()
+	}
+	priced, kept := price(opts)-price(int4Head), held(opts)-held(int4Head)
+	if kept <= 0 || float64(priced) < 0.85*float64(kept) || float64(priced) > 1.15*float64(kept) {
+		t.Errorf("an int8 head over an int4 one is priced at %d bytes and costs %d", priced, kept)
+	}
+	if got, want := price(defaultHead), price(int4Head); got != want {
+		t.Errorf("the default head of a small model is priced at %d, want the int4 head's %d", got, want)
+	}
+}
+
+// TestFitCheckFor_int4mixAttentionAtInt8: int4mix is priced above int4 by about the bytes its int8 attention holds above int4's.
+func TestFitCheckFor_int4mixAttentionAtInt8(t *testing.T) {
+	const path = "testdata/gptoss_tiny.gguf"
+	measure := func(quant string, q quantMode) (priced, held int64) {
+		opts := Options{Backend: "cpu", Quant: quant, Knobs: &Knobs{"GOINFER_AMD64_ROW4": "1"}}
+		m, err := Load(path, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		return fitCheckFor(path, quant, q, opts).weightBytes, m.ResidentWeightBytes()
+	}
+	p4, h4 := measure("int4", quantInt4)
+	pMix, hMix := measure("int4mix", quantInt4Mix)
+	priced, held := pMix-p4, hMix-h4
+	if held <= 0 || float64(priced) < 0.85*float64(held) || float64(priced) > 1.15*float64(held) {
+		t.Errorf("int4mix is priced %d bytes above int4 and holds %d more", priced, held)
+	}
+}
+
+// TestMeasureBytesPerElem_int4Copies: on a core that builds row4, an int4 element costs two copies where canonical bytes are kept and
+// one where they are not; a mode with no repack costs the same either way.
+func TestMeasureBytesPerElem_int4Copies(t *testing.T) {
+	h := wbuildHooks(nil).WithAMD64Row4(true)
+	one, two := measureBytesPerElem(h, quantInt4, false), measureBytesPerElem(h, quantInt4, true)
+	if one < 0.55 || one > 0.58 {
+		t.Errorf("one int4 copy costs %.4f bytes/elem, want about 0.5625", one)
+	}
+	if linalg.PreferredInt4Layout(256, 256, wbuild.Int4GroupSize) != linalg.LayoutRow4 {
+		t.Skip("this core has no row4 layout, so both loads keep one copy")
+	}
+	if two < 1.9*one || two > 2.1*one {
+		t.Errorf("canonical beside row4 costs %.4f bytes/elem, want about twice %.4f", two, one)
+	}
+	if a, b := measureBytesPerElem(h, quantInt8I8, false), measureBytesPerElem(h, quantInt8I8, true); a != b {
+		t.Errorf("int8int8 costs %.4f or %.4f by whether canonical int4 is kept", a, b)
+	}
+}
+
 // TestFitCheckFor_pricesSafetensorsNotJustGGUF pins that fitCheckFor no longer returns a zero-weight (always-fits)
 // check for a non-.gguf path: weightBytes and kvBytes are both non-zero for a real safetensors directory with a
 // resolvable context.
@@ -509,7 +596,7 @@ func TestFitGuard_remedyNamesPrequantNotStreamWeightsForDirectory(t *testing.T) 
 		t.Fatal("Load succeeded on a machine too small to hold the model — the guard did not fire")
 	}
 	msg := err.Error()
-	if strings.Contains(msg, "Re-run goinfer-serve with -stream-weights") {
+	if strings.Contains(msg, "with -stream-weights") {
 		t.Errorf("refusal for a safetensors DIRECTORY still RECOMMENDS -stream-weights (a no-op for it):\n%s", msg)
 	}
 	for _, want := range []string{"GOINFER_NO_FIT_GUARD", "cmd/prequant", "safetensors"} {
@@ -701,8 +788,8 @@ func checkFitEstimateAgrees(t *testing.T, path string, estimate func(string, qua
 // its Q4_K build). The way down it names is a smaller --quant, a smaller context or a different model. Driven through fitCheck, the
 // caller the loader uses.
 func TestFitCheck_declineNamesNoSmallerFile(t *testing.T) {
-	for _, quant := range []string{"int8", "int4", "q4k", "f32"} {
-		f := fitCheck{name: "m-IQ2_XXS.gguf", quant: quant, isGGUF: true,
+	for i, quant := range []string{"int8", "int4", "q4k", "f32", "int8", "q4k"} {
+		f := fitCheck{name: "m-IQ2_XXS.gguf", quant: quant, isGGUF: true, needCanonical: i < 4,
 			weightBytes: 21 << 30, srcFileBytes: 9 << 30, availBytes: 16 << 30}
 		msg := f.declineErr().Error()
 		var line string
@@ -720,8 +807,8 @@ func TestFitCheck_declineNamesNoSmallerFile(t *testing.T) {
 			}
 		}
 		// --quant int4 is named only where int4 measures smaller than int8 on this platform (fitCheck.check's Int4Smaller): where the
-		// loader keeps a repacked copy of the nibbles, as on arm64, the line names no quant.
-		want := quant != "int4" && quantBytesPerElem(quantInt4) < quantBytesPerElem(quantInt8)
+		// loader keeps a repacked copy of the nibbles, as on arm64 off a stated cpu backend, the line names no quant.
+		want := quant != "int4" && quantBytesPerElemFor(quantInt4, f.needCanonical) < quantBytesPerElem(quantInt8)
 		if got := strings.Contains(line, "--quant int4"); got != want {
 			t.Errorf("%s: the smaller-load line %q names --quant int4 = %v, want %v", quant, line, got, want)
 		}

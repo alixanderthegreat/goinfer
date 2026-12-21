@@ -24,7 +24,7 @@ func WMBytes(w *linalg.WeightMat) int64 {
 	if f, ok := w.F32(); ok {
 		n += 4 * int64(len(f))
 	}
-	for _, get := range []func() ([]byte, bool){w.Q4K, w.Q5K, w.Q6K} {
+	for _, get := range []func() ([]byte, bool){w.Q4K, w.Q5K, w.Q6K, w.Q8_0} {
 		if raw, ok := get(); ok {
 			n += int64(len(raw))
 		}
@@ -67,7 +67,7 @@ func MmapAliasedBytes(w *linalg.WeightMat, in func([]byte) bool) int64 {
 			n += int64(len(p4)) + 2*int64(len(sc))
 		}
 	}
-	for _, get := range []func() ([]byte, bool){w.Q4K, w.Q5K, w.Q6K} {
+	for _, get := range []func() ([]byte, bool){w.Q4K, w.Q5K, w.Q6K, w.Q8_0} {
 		if raw, ok := get(); ok && len(raw) > 0 && in(raw) {
 			n += int64(len(raw))
 		}
@@ -194,6 +194,12 @@ func WeightBytesSplit(w *darch.Weights, in func([]byte) bool) (dense, mmapDense 
 	count := func(mat *linalg.WeightMat) {
 		dense += WMBytes(mat)
 		mmapDense += MmapAliasedBytes(mat, in)
+		if _, raw, _, ok := mat.GGML(); ok { // Options.NativeDense
+			dense += int64(len(raw))
+			if in != nil && in(raw) {
+				mmapDense += int64(len(raw))
+			}
+		}
 	}
 	count(&w.Embed)
 	count(&w.LMHead)

@@ -221,6 +221,8 @@ func (lv ResidentLayerView) Ops() (mixer ResidentMixer, ffn bool) {
 		default: // nemoMLP, nemoMoE
 			return MixerNone, true
 		}
+	case a.Qwen4 != nil:
+		return MixerQwen4, true
 	case a.Qwen35 != nil && a.IsLinearLayer(i):
 		return MixerDeltaNet, true
 	case a.Granite != nil && a.IsMambaLayer(i):

@@ -9,7 +9,7 @@ cross-compile it like anything else. No Python, no llama.cpp, no C toolchain, no
 - **Output your types guarantee** — constrain generation to a Go struct or a JSON Schema; an
   invalid token is unreachable, not retried.
 - **One static binary** — and, if you want, the model baked into it.
-- **71 model families**, each behind a [logit-parity gate](docs/what-parity-gated-means.md) against a reference forward.
+- **71 model families**, each [validated on released weights](docs/capability-matrix.md) and behind a [logit-parity gate](docs/what-parity-gated-means.md) against a reference forward.
 - **CPU, CUDA and Metal**, cgo-free; **WebGPU** as an opt-in cgo build.
 - **Runs offline** — no telemetry, no update check, no account. The one thing that reaches the network is fetching a
   model when you ask for one, from HuggingFace: `pull`, an `hf:` or `demo:` model reference, or the web UI's search and
@@ -170,11 +170,15 @@ goinfer-serve -model hf:Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF:q4_k_m
 goinfer-chat  --model demo:0.5b
 ```
 
+The repository's `Dockerfile` builds the CPU server for a container, and releases after v0.27.0 publish it as `ghcr.io/townsendmerino/goinfer` ([how to run it](docs/server.md#running-in-a-container)).
+
 Interrupted transfers resume. Downloads land in your user cache dir and print the exact `--model`
 command to run them; `goinfer-chat cache` lists what is there, and `goinfer-chat cache prune-sidecars` the old-format `.giw` sidecars it can reclaim. A family that ships no GGUF (safetensors only) is fetched whole with
 `:safetensors` — `pull HuggingFaceTB/SmolLM3-3B:safetensors`, or `--model hf:…:safetensors` — as one verified set
-of config, tokenizer and weight shards; nothing lands until every file has checked out. Access is anonymous only; a gated repo is detected and named before the
-transfer starts. A plain path still means a plain path — only the `hf:` and `demo:` prefixes are
+of config, tokenizer and weight shards; nothing lands until every file has checked out. A gated or private repo needs a
+HuggingFace token: `pull --hf-token-file <file>` (or `--hf-token`, `HF_TOKEN`, or the token `huggingface-cli login` saved),
+sent only to `https://huggingface.co`, never to the download CDN. Without one, a gated repo is detected and named before
+the transfer starts. A plain path still means a plain path — only the `hf:` and `demo:` prefixes are
 special.
 
 To see the checkpoints this project has actually run:
@@ -207,9 +211,13 @@ with no `-api-key` set, any API key string is accepted.
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model": "qwen2.5-coder-1.5b-instruct-q4_k_m",
-  "messages": [{"role": "user", "content": "Write a Go function that reverses a string."}]
+  "messages": [{"role": "user", "content": "Write a Go function that reverses a string."}],
+  "temperature": 0
 }'
 ```
+
+`"temperature": 0` (greedy) makes the output repeatable. A request that sends no sampling fields samples at the model's
+`generation_config.json` values, or at temperature 1.0 when it has none.
 
 ```python
 from openai import OpenAI
@@ -228,8 +236,8 @@ The HTTP surface (OpenAI, Anthropic, multi-model, vision, embeddings, admin) is 
 7,169 tokens on 2026-12-12 ([record](docs/measurements/cold-user-2026-12-12-mbp2.md), scenario B), opencode 1.18.29's 11,137 on
 2026-10-01, and Claude Code 2.1.268's is 19,692, over 16384 ([its recipe](docs/integrations/claude-code.md) uses `-ctx 32768`). The default GPU context holds it when the model leaves room for 16384 positions
 in each KV slot (4 on CUDA, 2 on Metal); on a model too big for that the server picks less and says so at startup in a `harness:` line,
-so start the server for an agent with `-ctx 16384` as those recipes do; a longer prompt gets a 400 that names `-ctx`. `serve check` and the `tools:` line of
-`goinfer-chat models` report which checkpoints hold up under a real agent's tool schema. The one measured to: Qwen2.5-7B-Instruct `q4_k_m` on an 8 GB RTX 2070 SUPER (CUDA), the only card it has been tried on. Qwen2.5-Coder-7B-Instruct on the same card did not (opencode made no edits), so run `serve check` before trusting a checkpoint for an agent ([measured table](docs/integrations/opencode.md#picking-a-model)).
+so start the server for an agent with `-ctx 16384` as those recipes do; a longer prompt gets a 400 that names `-ctx`. `serve check`'s two harness rows and the `tools:` line of
+`goinfer-chat models` show only that a checkpoint calls a tool named in a short request among a dozen; an agent's request is thousands of tokens and names no tool, and the 1.5B demo made no tool call for opencode (it passes the harness rows only on a server started with `-lenient-tool-calls`; on a default server it makes no call). `serve check`'s `tools, selection` row asks for four coding jobs without naming a tool and fails unless each gets the right call with valid arguments (the 1.5B demo fails it, with and without that flag), `tools, forced call` says how the server enforces a required call on the model, and the `tools, agent request` row sends a request built from opencode v2.5.1's source, and is skipped with its estimated time where that prompt would take over a minute to read (`-agent-budget 0` runs it). The one checkpoint measured to hold up under an agent: Qwen2.5-7B-Instruct `q4_k_m` on an 8 GB RTX 2070 SUPER (CUDA), the only card it has been tried on. Qwen2.5-Coder-7B-Instruct on the same card did not (opencode made no edits), so run `serve check` before trusting a checkpoint for an agent ([measured table](docs/integrations/opencode.md#picking-a-model)).
 
 `POST /v1/systemone` answers TypeSafe's decisions wire shape, so clients such as jevx work against
 it ([recipe](docs/integrations/typesafe-jevx.md)). By default it scores the option labels with the
@@ -291,9 +299,8 @@ Microcontrollers and TinyGo are out of scope. Details: [docs/small-devices.md](d
 
 ## Which quantization
 
-`--quant int4` is the default. Use `--quant int8int8` when accuracy matters more than RAM, and on
-Apple Silicon when you want the smaller resident footprint (int4 is faster there but larger,
-because the NEON repack keeps a second copy of the weights).
+`--quant int4` is the default. Use `--quant int8int8` when accuracy matters more than RAM (on
+Metal, resident weights run as `int4` either way; see [docs/quantization.md](docs/quantization.md)).
 
 goinfer reads 15 GGUF types and computes in five precisions, and those are separate questions:
 a Q2_K file loaded at `--quant int8int8` gives Q2_K quality computed carefully, not int8 quality.
@@ -313,8 +320,9 @@ five seconds; with it, RSS peaked at 8.95 GB with zero swapouts.
 goinfer-chat pull gpt-oss-20b
 ```
 
-Before loading it, ask how this machine would place it. `fit` reads the checkpoint and loads nothing; for each backend it
-prints the plan, or a refusal that names the flag to use instead:
+Before loading it, ask how this machine would place it. For each backend `fit` prints the plan, or a refusal that names the flag to use instead.
+It is not free: each GPU line loads the model as that backend would, with the same memory and load time; only the cpu line of
+a `.gguf` whose sidecar is not built yet reads just the header:
 
 ```bash
 goinfer-chat fit ~/models/gpt-oss-20b-MXFP4.gguf
@@ -329,6 +337,8 @@ goinfer-serve -stream-weights -weight-cache 6 -model ~/models/gpt-oss-20b-MXFP4.
 either binary, with the flag or without it, loads a `.gguf` through a sidecar `.giw` it writes once beside it, about the
 model's size on disk: that is the default load path, so resident weights are mapped rather than copied (`-direct-load`
 skips it). The progress line reads `sidecar: transcoding …` either way: it is the sidecar build, not weight streaming.
+There is one sidecar per backend: loading the same model on another backend writes another; `goinfer-chat cache` lists them,
+and `goinfer-chat cache prune-sidecars` reclaims those in a format this build no longer reads ([one version at a time](docs/giw-bundles.md#one-version)).
 
 **GPU — `-moe-cache-experts`.** The non-expert core stays in VRAM and experts stream host→VRAM on
 demand: 50.2 tok/s at ctx 2048 for `gemma-4-26b-a4b` on an 8 GB RTX 2070 SUPER (2026-11-20;
@@ -361,19 +371,26 @@ Every row is a dated record on one machine, not a promise for yours.
 | Nothing → first answer, M1 Pro / 16 GB | 25 s against Ollama's 33 s, from that day's 8 MB binary with no daemon | 2026-09-06 | [cold-user run](docs/measurements/cold-user-2026-09-06.md), scenario E |
 | Greedy decode, CUDA (RTX 2070 SUPER), 0.5B / 1.5B / 7B, depth 128 to 8,000, every arm sent the same seed, context and sampling fields | ahead of Ollama in 10 of 11 graded cells, 1.04–1.94× (the 1.5B and 7B at the int8-head default); level on the 7B at 8,000 (0.98×); the 0.5B at 8,000 void | 2026-11-19/20 | [peer re-anchor](docs/measurements/peer-reanchor-2026-11-19/README.md) |
 | Greedy decode, CUDA, depth 128, gemma3-1b and phi3-mini | 1.91× Ollama on gemma3-1b, 0.91× on phi3-mini | 2026-11-19/20 | [peer re-anchor](docs/measurements/peer-reanchor-2026-11-19/README.md) |
-| Greedy decode, Apple Metal (M1 Pro), 0.5B / 1.5B / 7B, depth 128 / 2,048 / 3,900 | ahead of Ollama in all 12 cells, 1.05–1.40× | 2026-10-04 | [benchmarks, Apple Silicon Metal decode](docs/benchmarks.md) (the 2026-10-05 peer refresh) |
+| Greedy decode, Apple Metal (M1 Pro), 0.5B / 1.5B / 7B, depth 128 / 2,048 / 3,900 | ahead of Ollama in all 12 cells, 1.05–1.40×; at v0.27.0 against a newer Ollama (2026-12-15, 0.5B / 1.5B at 128 and 3,900), ahead in three of four, 1.03–1.26×, and level on the 0.5B at 3,900 (1.01×) | 2026-10-04 | [benchmarks, Apple Silicon Metal decode](docs/benchmarks.md) (the 2026-10-05 peer refresh) |
 | Greedy decode, Apple Metal (M1 Pro), depth 128, like for like | 1.37× / 1.10× / 1.20× Ollama on the 0.5B / 1.5B / 7B | 2026-10-17 | [benchmarks §B11](docs/benchmarks.md#b11--peer-decode-like-for-like-2026-10-1718) |
 
-Where it is behind: Phi-3 mini decode on CUDA (0.79–0.91× Ollama, 0.88× llama.cpp at depth 128), the 7B against llama.cpp on CUDA from
+Where it is behind: Phi-3 mini decode on CUDA (0.79–0.91× Ollama, 0.88× llama.cpp at depth 128), Phi-3 mini on Apple Metal (decode
+0.86–0.89× Ollama and 0.87–0.89× llama.cpp, first token after 512 tokens 0.70× / 0.71×; 2026-12-18, a build after v0.27.0,
+[benchmarks §B13](docs/benchmarks.md#b13--phi-3-mini-on-metal-against-ollama-and-llamacpp-2026-12-18)), the 7B against llama.cpp on CUDA from
 3,900 tokens (0.97× / 0.91×), and most of the CPU path on both machines.
-On x86 (Ryzen 9 5900XT, clock boost off, so a 3.3 GHz ceiling; goinfer on 32 threads, the peers on 16; [2026-12-03](docs/measurements/ks10-x86-peers-2026-12-03/README.md)) decode at depth 128 is 0.89× Ollama on the 0.5B, 0.82× on the 1.5B, 0.92× on the 7B,
-0.73× on phi3-mini and 0.90× on gpt-oss 20B, and 0.70–0.90× llama.cpp. Reading a prompt is further behind: at 512 tokens the first token comes at 0.64–0.73× Ollama's speed on the three Qwens and 0.23× on phi3-mini, and at 3,900 tokens at 0.27–0.43×.
-It is ahead of Ollama there only on the 0.5B's first token at 128 tokens (1.29×), and ahead of llama.cpp nowhere.
+On x86 (Ryzen 9 5900XT, clock boost off, so a 3.3 GHz ceiling), v0.27.0 decodes at depth 128 at 0.85× Ollama and 0.85× llama.cpp on the 1.5B and on phi3-mini, and at 0.93× llama.cpp on the 0.5B (0.97× Ollama, too close to grade).
+At 3,900 tokens it decodes at 0.82–0.90× Ollama on the three, and ahead of llama.cpp on the 0.5B (1.16×) and the 1.5B (1.04×), behind it on phi3-mini (0.93×). Its first token comes at 0.79–0.89× either peer's speed on the 1.5B and
+phi3-mini, at 512 and at 3,900 tokens; on the 0.5B it is ahead of both at 3,900 (1.07× / 1.06×), with no graded claim at 512 (2026-12-19, [benchmarks §B14](docs/benchmarks.md#b14--x86-cpu-against-ollama-and-llamacpp-05b-15b-and-phi-3-mini-2026-12-19)).
+The 7B and gpt-oss 20B, measured there the same day, decode at depth 128 at 0.96× and 0.94× either peer. At 512 tokens gpt-oss's first token comes at 0.53× Ollama's speed and 0.54× llama.cpp's; the 7B's reads 0.72× and 0.82×, behind in every pair but too spread to grade.
 On Metal it is behind mlx-lm's single-request path, 0.67× on the 1.5B and 0.75× on the 7B
 (2026-10-18). CPU decode on a Mac (M1 Pro, [2026-12-03](docs/measurements/ks0-m1pro-peers-2026-12-03/README.md)) at depth 128 is 0.79× llama.cpp on the 0.5B and 0.69× on the 1.5B; against Ollama it is 1.21× on the 0.5B and 0.82× on the 1.5B, and phi3-mini reads 0.37× llama.cpp and 0.47× Ollama. Long-prompt prefill on Metal read level with Ollama at a
 3,900-token prompt on 2026-10-06 (0.98×, 1.5B, [peer refresh](docs/measurements/peer-refresh-2026-10-06.md)) and 0.90× behind mlx-lm there. The Metal decode figures are for the resident GPU path. `--embed-int4` defaults off on
 Metal, because that path does not take an int4 embedding table yet
 ([docs/quantization.md](docs/quantization.md)).
+
+Phi-3-mini figures at prompts past 2,047 tokens were measured with full attention, on a file that omits the model's
+2,047-token window and whose replies break down at that length; they have not been re-measured with the window. In this section that is goinfer's
+CUDA decode at 0.79× Ollama, its Metal decode at 0.86× Ollama and 0.87× llama.cpp, and its x86 first token at 3,900 tokens.
 
 Steady-state results are mixed and machine-dependent. Every figure names its machine, checkpoint,
 quant and date in [docs/benchmarks.md](docs/benchmarks.md). To measure on your own hardware:
@@ -443,28 +460,31 @@ endpoints. Notes per model, and how fast each runs, are in [docs/multimodal.md](
 
 <!-- BEGIN images-and-audio support table: generated by `go test ./decoder -run SupportTable -update` (decoder/support_table_test.go); the cells are computed from code, edit the notes there -->
 
-Each cell: where the image or audio **tower** runs / where the **decoder** runs after the image.
+Each cell: where the image or audio **tower** runs / where the **decoder** runs after the image or clip.
 
 | family (`model_type`) | CPU | CUDA | Metal | WebGPU |
 |---|---|---|---|---|
 | Gemma 3 (`gemma3`) | CPU / CPU | GPU / GPU | GPU / GPU | GPU / GPU |
 | Gemma 4 E2B, E4B (`gemma4`) | CPU / CPU | GPU / GPU | GPU / GPU | GPU / GPU |
-| Gemma 4 E2B, E4B audio (`gemma4`) | CPU / CPU | CPU / GPU | GPU / GPU | CPU / GPU |
+| Gemma 4 E2B, E4B audio (`gemma4`) | CPU / CPU | GPU / GPU | GPU / GPU | CPU / GPU |
 | Gemma 4 26B (`gemma4`) | CPU / CPU | GPU / GPU | GPU / GPU | GPU / GPU |
 | Gemma 4 31B (`gemma4`) | CPU / CPU | GPU / GPU | GPU / GPU | GPU / GPU |
 | Qwen2.5-VL (`qwen2_5_vl`) | CPU / CPU | GPU / GPU | GPU / GPU | GPU / GPU |
-| Qwen3.5+ dense (`qwen3_5`) | CPU / CPU | GPU / GPU | GPU / CPU | GPU / CPU |
-| Qwen3.5+ MoE (`qwen3_5_moe`) | CPU / CPU | GPU / CPU | GPU / CPU | GPU / CPU |
+| Qwen3.5+ dense (`qwen3_5`) | CPU / CPU | GPU / GPU | GPU / GPU | GPU / CPU |
+| Qwen3.5+ MoE (`qwen3_5_moe`) | CPU / CPU | GPU / GPU | GPU / CPU | GPU / CPU |
 | Qwen3-VL (`qwen3_vl`) | CPU / CPU | GPU / GPU | GPU / GPU | GPU / GPU |
 | Qwen3-VL MoE (`qwen3_vl_moe`) | CPU / CPU | GPU / GPU | GPU / GPU | GPU / GPU |
 | GLM-OCR (`glm_ocr`) | CPU / CPU | GPU / GPU | GPU / GPU | GPU / GPU |
-| LFM2.5-VL (`lfm2_vl`) | CPU / CPU | CPU / GPU | CPU / CPU | CPU / CPU |
+| LFM2.5-VL (`lfm2_vl`) | CPU / CPU | CPU / GPU | CPU / GPU | CPU / CPU |
 | Ministral 3 (`mistral3`) | CPU / CPU | CPU / GPU | CPU / GPU | CPU / GPU |
+| Qwen3-ASR (`qwen3_asr`) | CPU / CPU | GPU / GPU | GPU / GPU | CPU / GPU |
+| Voxtral Mini (`voxtral`) | CPU / CPU | GPU / GPU | GPU / GPU | CPU / GPU |
+| Whisper (`whisper`) | CPU / CPU | GPU / GPU | GPU / GPU | CPU / CPU |
 
 <!-- END images-and-audio support table -->
 
-Not yet: video. Under `--backend webgpu` the Gemma 3, Gemma 4, Qwen2.5-VL, Qwen3.5+, Qwen3-VL and GLM-OCR towers run on the GPU by default on a unified-memory Mac (the table's WebGPU column; `--vision-device cpu` keeps them on the CPU). A discrete GPU keeps the CPU tower until `--vision-device gpu` asks, since WebGPU cannot price a card's memory, and a Qwen3.5+ `.gguf` mmproj tower likewise; the other families' towers have no WebGPU form.
-Qwen3-VL MoE (a 30B model, too large for a 16 GB Mac or an 8 GB card) has been checked against HuggingFace on the CPU; its served check on a GPU has not passed, because a two-image request on CUDA's paged path read as a fail and is still open.
+Video comes as a list of frames or an animated GIF on Qwen2.5-VL, Qwen3-VL, Qwen3.5+ and Gemma 4; no video file is decoded (docs/multimodal.md). Under `--backend webgpu` the Gemma 3, Gemma 4, Qwen2.5-VL, Qwen3.5+, Qwen3-VL and GLM-OCR towers run on the GPU by default on a unified-memory Mac (the table's WebGPU column; `--vision-device cpu` keeps them on the CPU). A discrete GPU keeps the CPU tower until `--vision-device gpu` asks, since WebGPU cannot price a card's memory, and a Qwen3.5+ `.gguf` mmproj tower likewise; the other families' towers have no WebGPU form.
+Qwen3-VL MoE (a 30B model, too large for a 16 GB Mac or an 8 GB card) has been checked against HuggingFace on the CPU and on CUDA's paged path: on an RTX 2070 SUPER (8 GB), int4 picks the same next token as HuggingFace's float32 model at 91.5% of 200 positions, against 92.5% for int4 on the CPU (2026-11-08). That comparison used one image per prompt; a two-image reply on that path has differed in wording from the CPU's, and has not itself been graded against HuggingFace.
 
 ## Docs
 

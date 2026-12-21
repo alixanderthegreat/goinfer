@@ -459,6 +459,10 @@ func SetMemoryProbeForTest(name string, freeBytes int64, ok bool) (restore func(
 // ProbeBackendForTest runs the resident self-test (selftest_gpu.go) for backend and quant, uncached and unrecorded, and returns its result.
 func ProbeBackendForTest(backend, quant string) SelfTestResult { return probeBackend(backend, quant) }
 
+// WriteSelfTestFixtureForTest writes the embedded self-test fixture name into dir, as the probe does, so a backend test loads
+// the checkpoint the probe runs (some have no testdata original).
+func WriteSelfTestFixtureForTest(dir, name string) error { return writeSelfTestFixture(dir, name, nil) }
+
 // SetProbeGPUConfigMutatorForTest makes the resident self-test hand each fixture's GPU model a config.json rewritten by mutate while the CPU reference keeps the true one, and returns
 // the restore. It is the mutation proof that the probe can go red: a wrong rope base or norm epsilon in the resident path looks exactly like this from the outside.
 func SetProbeGPUConfigMutatorForTest(mutate func(name string, cfg []byte) []byte) (restore func()) {
@@ -538,7 +542,7 @@ func (m *Model) QwenVLTeacherForcedLogitsForTest(ctx context.Context, ids, path 
 	if len(path) == 0 {
 		return nil, fmt.Errorf("decoder: an empty path")
 	}
-	mropePos, err := rope.MRoPEPositions(ids, imageToken, gridTHW, merge)
+	mropePos, err := vlprep.MRoPEPositions(ids, spans, gridTHW, merge, imageToken)
 	if err != nil {
 		return nil, err
 	}
@@ -582,6 +586,9 @@ func (m *Model) QwenVLTeacherForcedLogitsForTest(ctx context.Context, ids, path 
 // SetAttnSoftcapOffForTest makes a load with o drop the model's attention-score softcap, on the CPU and on a resident
 // alike (Options.attnSoftcapOff).
 func SetAttnSoftcapOffForTest(o *Options, on bool) { o.attnSoftcapOff = on }
+
+// SetKeepGGUFPagesForTest keeps a CUDA load's GGUF mapping resident after its resident build (Options.keepGGUFPages).
+func SetKeepGGUFPagesForTest(o *Options, on bool) { o.keepGGUFPages = on }
 
 // SetMoESlowFloorForTest makes a load under o refuse a paged or mapped CPU MoE whose predicted rate is under floor tok/s
 // instead of under the registered floor (Options.moeSlowFloor): a tiny fixture always predicts a fast rate.
@@ -825,4 +832,20 @@ func (m *Model) AttendInt8ForTest(layer, pos int, q []float32, kQ, vQ []int8, kS
 	pool := cache.c.Scr.HeadWorkerPool(nH, 1, nKeys, hd, false, true)
 	cpuengine.AttendBatchedHeadsP(slices.Clone(q), ctx, lk[:nKeys*kvDim], lv[:nKeys*kvDim], 0, &cache.c, layer, pos, 1, p, a, true, pool)
 	return ctx, nil
+}
+
+// MetalDirectQ4KBytesForTest is what the fit guard prices for a Metal load of the .gguf at path straight from the file: the
+// Q4_K bytes the weights slice from it, the weight bytes the build copies, and the scratch of the context's longest prompt.
+func MetalDirectQ4KBytesForTest(path string, opts Options) (inPlace, copied, prompt int64, err error) {
+	g, err := OpenGGUFMmap(path)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer g.Close()
+	cfg, err := ggufConfig(g)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	b := metalDirectQ4K(path, g, cfg, quantQ4K, opts)
+	return b.InPlace, b.Copied, b.Prompt(opts.ResidentContext), nil
 }

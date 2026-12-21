@@ -27,6 +27,8 @@ type Config struct {
 	Vocab     int `json:"vocab_size"`
 	MaxTarget int `json:"max_target_positions"`
 	MaxSource int `json:"max_source_positions"`
+	// MedianFilter is the width of the median filter word timestamps smooth the alignment heads with; 0 reads as 7, transformers' default.
+	MedianFilter int `json:"median_filter_width"`
 }
 
 func (c Config) validate() error {
@@ -64,6 +66,7 @@ type Decoder struct {
 	layers     []layer
 	lnW        []float32
 	lnB        []float32
+	storedF16  bool // DecoderWeights.StoredF16
 	defect     int
 	tsDefect   int // a planted timestamp or long-form defect (timestamps_test.go)
 	condDefect int // a planted conditioning defect (policy_test.go)
@@ -71,8 +74,7 @@ type Decoder struct {
 	// mapping's only release (aikit safetensors.SafetensorsFile.Close).
 	st     *safetensors.SafetensorsFile
 	closed bool
-	dev    DecoderDevice // nil: the CPU
-	devRun int           // counts the requests begun on dev; a State steps only while its own is the last
+	dev    *deviceSlot // nil: the CPU
 }
 
 // errDecoderClosed is what the decoder returns after Close.
@@ -91,7 +93,7 @@ func (d *Decoder) Close() error {
 	*d = Decoder{Cfg: d.Cfg, closed: true} // drop every view into the mapping before unmapping it
 	var err error
 	if dev != nil {
-		err = dev.Close()
+		err = dev.close()
 	}
 	if st != nil {
 		err = errors.Join(err, st.Close())
@@ -129,15 +131,18 @@ func Load(dir string) (*Decoder, error) {
 		}
 	}
 	D := cfg.D
+	d := &Decoder{Cfg: cfg, storedF16: true}
 	get := func(name string, want ...int) []float32 {
 		if err != nil {
 			return nil
 		}
 		var t []float32
 		t, err = st.TensorF32(prefix+name, want...)
+		if raw, terr := st.Tensor(prefix + name); terr != nil || raw.DType != "F16" {
+			d.storedF16 = false
+		}
 		return t
 	}
-	d := &Decoder{Cfg: cfg}
 	d.embed, d.pos = get("embed_tokens.weight", cfg.Vocab, D), get("embed_positions.weight", cfg.MaxTarget, D)
 	for i := range cfg.Layers {
 		p := fmt.Sprintf("layers.%d.", i)
@@ -172,7 +177,8 @@ type State struct {
 	crossVt        [][][]float32 // per layer, per head, [hd][nSrc]: the cross values, transposed, so the weighted sum is the same product
 	selfK, selfV   [][]float32   // per layer, [pos][D], grown as tokens arrive
 	pos            int
-	devRun         int // the device request this state steps; 0 on the CPU
+	dev            *deviceSlot // the device this state steps on; nil on the CPU
+	devRun         int         // its request there
 }
 
 // NewState starts a request over the encoder's last hidden state enc ([nSrc][D], aikit's WhisperEncoder.Forward output).
@@ -186,11 +192,11 @@ func (d *Decoder) NewState(enc []float32) (*State, error) {
 	}
 	nSrc := len(enc) / D
 	if d.dev != nil && d.defect == defectNone {
-		d.devRun++
-		if err := d.dev.Begin(enc); err != nil {
+		run, err := d.dev.begin(enc)
+		if err != nil {
 			return nil, err
 		}
-		return &State{d: d, nSrc: nSrc, devRun: d.devRun}, nil
+		return &State{d: d, nSrc: nSrc, dev: d.dev, devRun: run}, nil
 	}
 	s := &State{d: d, nSrc: nSrc, selfK: make([][]float32, len(d.layers)), selfV: make([][]float32, len(d.layers))}
 	for i := range d.layers {
@@ -214,9 +220,7 @@ func (s *State) Pos() int { return s.pos }
 // Clone copies the state so a caller can branch (language detection runs over one token and the prompt then starts from scratch, so a fresh State is the usual choice; this exists for a test). A state on a device has no copy: its clone returns an error when stepped.
 func (s *State) Clone() *State {
 	c := *s
-	if s.devRun != 0 {
-		c.devRun = -1
-	}
+	c.devRun = -1 // no request of a device's
 	c.selfK, c.selfV = make([][]float32, len(s.selfK)), make([][]float32, len(s.selfV))
 	for i := range s.selfK {
 		c.selfK[i], c.selfV[i] = slices.Clone(s.selfK[i]), slices.Clone(s.selfV[i])
@@ -253,11 +257,8 @@ func (s *State) Forward(tokens []int, all bool) ([][]float32, error) {
 			x[i*D+j] = e[j] + pe[j]
 		}
 	}
-	if s.devRun != 0 {
-		if d.dev == nil || s.devRun != d.devRun {
-			return nil, errStateReplaced
-		}
-		flat, err := d.dev.Forward(x, s.pos, all)
+	if s.dev != nil {
+		flat, err := s.dev.forward(s.devRun, x, s.pos, all)
 		if err != nil {
 			return nil, err
 		}
@@ -297,7 +298,7 @@ func (s *State) forwardEmbedded(x []float32, all bool) ([][]float32, error) {
 		if d.defect == defectCrossFromX {
 			att = attend(q, linear(h, l.ckW, nil, m, D, D), linear(h, l.cvW, l.cvB, m, D, D), m, m, c.Heads, hd, 0, false)
 		} else {
-			att = attendCross(q, s.crossKh[li], s.crossVt[li], m, s.nSrc, c.Heads, hd)
+			att = attendCross(q, s.crossKh[li], s.crossVt[li], m, s.nSrc, c.Heads, hd, nil)
 		}
 		add(x, linear(att, l.coW, l.coB, m, D, D))
 		// feed-forward
@@ -356,7 +357,8 @@ func headLayouts(k, v []float32, n, heads, hd int) (kh, vt [][]float32) {
 
 // attendCross is attend over the fixed cross keys and values in headLayouts' form, with no mask: per head one product for the scores, aikit's contract softmax per row, one product for the weighted sum, the heads on
 // separate goroutines (each head's products are far under MatmulBT's own fan-out threshold at one query row). q arrives already multiplied by head_dim^-0.5, as in attend.
-func attendCross(q []float32, kh, vt [][]float32, m, n, heads, hd int) []float32 {
+// probs, when not nil, has an entry per head: a non-nil entry ([m][n]) receives that head's attention probabilities.
+func attendCross(q []float32, kh, vt [][]float32, m, n, heads, hd int, probs [][]float32) []float32 {
 	D := heads * hd
 	out := make([]float32, m*D)
 	var wg sync.WaitGroup
@@ -375,6 +377,9 @@ func attendCross(q []float32, kh, vt [][]float32, m, n, heads, hd int) []float32
 			for i := range m {
 				row := sc[i*n : (i+1)*n]
 				elem.SoftmaxRowContractInto(row, row)
+			}
+			if probs != nil && probs[h] != nil {
+				copy(probs[h], sc)
 			}
 			ctx := make([]float32, m*hd)
 			linalg.MatmulBT(sc, vt[h], ctx, m, n, hd)

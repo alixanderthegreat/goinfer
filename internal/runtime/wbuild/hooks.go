@@ -71,14 +71,22 @@ func LoadSeamsOf(ctx context.Context) *LoadSeams {
 // Its zero value is the production default.
 type Hooks struct {
 	LoadSeams
-	FakeQuantScheme        string
-	FakeQuantF32Act        bool
-	FakeQuantExpertsOnly   bool
-	FakeQuantPerRow        bool
-	DisableStreamTables    bool
-	StreamTableBlockBytes  int
-	DisableRow4Repack      bool
-	EnableAMD64Row4        bool
+	FakeQuantScheme       string
+	FakeQuantF32Act       bool
+	FakeQuantExpertsOnly  bool
+	FakeQuantPerRow       bool
+	DisableStreamTables   bool
+	StreamTableBlockBytes int
+	DisableRow4Repack     bool
+	EnableAMD64Row4       bool
+	// AliasGGUF lets a heap build keep a GGUF's contiguous K-quant tensors as slices of its mapping (q4kMat) instead of
+	// copying them; the caller keeps the mapping open while the weights live (Weights.GGUF). Only for a mapping that
+	// outlives the build: not for a byte slice the caller frees or an image the binary embeds.
+	AliasGGUF bool
+	// NativeDense keeps the dense projections a GGUF stores in a native low-bit kind as the file's blocks (nativeDenseMat).
+	NativeDense bool
+	// WidenQ8_0 builds a q4k load's Q8_0 projections at int8, as a .giw holds them: for a load that stands in for one.
+	WidenQ8_0              bool
 	GGUFRowFilter          func(name string, row []float32)
 	SplitHalfRepackEnabled bool
 	SplitHalfRepacked      *atomic.Int64
@@ -111,6 +119,15 @@ func (h *Hooks) streamTableBlockBytes() int {
 }
 
 func (h Hooks) WithAMD64Row4(on bool) Hooks { h.EnableAMD64Row4 = on; return h }
+
+// WithAliasGGUF returns h with AliasGGUF set to on.
+func (h Hooks) WithAliasGGUF(on bool) Hooks { h.AliasGGUF = on; return h }
+
+// WithNativeDense returns h with NativeDense set to on.
+func (h Hooks) WithNativeDense(on bool) Hooks { h.NativeDense = on; return h }
+
+// WithWidenQ8_0 returns h with WidenQ8_0 set to on.
+func (h Hooks) WithWidenQ8_0(on bool) Hooks { h.WidenQ8_0 = on; return h }
 
 func (h *Hooks) row4Allowed() bool {
 	if h != nil && h.DisableRow4Repack {

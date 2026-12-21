@@ -5,6 +5,7 @@ package towers
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/townsendmerino/aikit/v2/linalg"
@@ -18,7 +19,7 @@ import (
 // float32 on the SigLIP tower's machinery: the two Conv1d stems as im2col + GEMM (audio_encoder.cu), the learned positions added, pre-LayerNorm layers (biased q, v and out; no bias
 // on k) with the fused attention kernel, an exact-GELU MLP, a final LayerNorm. Nothing is quantized: the result is held to the CPU encoder by cosine, not by bits.
 //
-// When f16 holds every projection weight exactly (a checkpoint published in float16, as Whisper large-v3-turbo is) and the device has the tensor cores
+// When f16 holds every projection weight exactly (as it does Whisper large-v3-turbo's, published in float16) and towerOps.loadHalf finds the kernels
 // for it, the layers' projections are kept as f16 and run on them, and so does the attention: half the memory, with the activations rounded to f16 and the
 // products summed in f32.
 
@@ -57,16 +58,16 @@ type AudioTower struct {
 	mu              sync.Mutex
 }
 
-// Placement says where the weights live, for the one line serve prints about the encoder.
+// Placement says where the weights live and which precision the layers compute in, for the one line serve prints about the encoder.
 func (t *AudioTower) Placement() string {
 	where := "weights resident"
 	if t.streamed {
 		where = "layers streamed from host, one at a time"
 	}
 	if t.half {
-		where += ", f16"
+		return where + ", f16"
 	}
-	return where
+	return where + ", f32"
 }
 
 // NewAudioTower holds every layer's weights on the device.
@@ -109,14 +110,14 @@ func audioTowerFrom(w audio.WhisperWeights, streamed bool, ptx PTX) (*AudioTower
 		}
 		t.conv1, t.conv2 = p(w.Conv1W, w.Conv1B, D, c.MelBins*3), p(w.Conv2W, w.Conv2B, D, D*3)
 		t.posB = o.up(w.Pos)
-		t.half = halfHolds(w.Layers) && o.loadHalf(ptx.GemmF16TC80)
+		t.half = halfHolds(w.Layers) && o.loadHalf(ptx, w.StoredF16)
 		if streamed {
 			t.layers = []audioLayer{t.emptyLayer()}
 		} else {
 			p := p
 			if t.half {
 				p = func(wt, b []float32, out, in int) gridProj {
-					return gridProj{w: gpu.NewBufferOfOn(o.dev, mem.LineCompanion, toHalf(wt)), b: o.up(b), out: out, in: in, half: true}
+					return gridProj{w: o.upHalf(wt), b: o.up(b), out: out, in: in, half: true}
 				}
 			}
 			for _, l := range w.Layers {
@@ -176,7 +177,7 @@ func (t *AudioTower) fillLayer(dst *audioLayer, h *audio.WhisperLayerWeights) er
 	}{{&dst.q, h.QW}, {&dst.k, h.KW}, {&dst.v, h.VW}, {&dst.o, h.OW}, {&dst.fc1, h.FC1W}, {&dst.fc2, h.FC2W}} {
 		var err error
 		if u.p.half {
-			err = gpu.Upload(u.p.w, toHalf(u.x))
+			err = t.g.ops.putHalf(u.p.w, u.x)
 		} else {
 			err = gpu.Upload(u.p.w, u.x)
 		}
@@ -185,12 +186,6 @@ func (t *AudioTower) fillLayer(dst *audioLayer, h *audio.WhisperLayerWeights) er
 		}
 	}
 	return nil
-}
-
-func toHalf(x []float32) []uint16 {
-	h := make([]uint16, len(x))
-	linalg.F32ToF16Slice(h, x)
-	return h
 }
 
 // halfHolds reports whether f16 holds every projection weight exactly: each comes back with its own bits.
@@ -205,12 +200,16 @@ func halfHolds(layers []audio.WhisperLayerWeights) bool {
 
 // halfExact reports whether f16 holds every value of ws exactly.
 func halfExact(ws ...[]float32) bool {
+	var h [1024]uint16
+	var back [1024]float32
 	for _, w := range ws {
-		back := make([]float32, len(w))
-		linalg.F16ToF32Slice(back, toHalf(w))
-		for i, v := range w {
-			if math.Float32bits(v) != math.Float32bits(back[i]) {
-				return false
+		for c := range slices.Chunk(w, len(h)) {
+			linalg.F32ToF16Slice(h[:len(c)], c)
+			linalg.F16ToF32Slice(back[:len(c)], h[:len(c)])
+			for i, v := range c {
+				if math.Float32bits(v) != math.Float32bits(back[i]) {
+					return false
+				}
 			}
 		}
 	}

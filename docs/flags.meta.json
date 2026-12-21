@@ -44,7 +44,7 @@
   {
    "name": "vision-device",
    "group": "Choosing models",
-   "summary": "Where the vision towers, the Whisper-style audio encoder (Whisper, Voxtral) and the Whisper decoder run: `auto` (on the `--backend` GPU when this binary has a tower there; under `--backend webgpu` a discrete GPU and a Qwen3.5+ `.gguf` mmproj tower keep the CPU), `cpu` (the model keeps its own backend) or `gpu` (as `auto`, and it also puts those on the device).",
+   "summary": "Where the vision towers, the audio towers (Gemma 4's conformer blocks, Qwen3-ASR's encoder layers, the Whisper and Voxtral encoders) and the Whisper decoder run: `auto` (on the `--backend` GPU when this binary has a tower there; under `--backend webgpu` a discrete GPU and a Qwen3.5+ `.gguf` mmproj tower keep the CPU), `cpu` (the model keeps its own backend) or `gpu` (as `auto`, and it also puts those on the device).",
    "type": "auto | cpu | gpu"
   },
   {
@@ -131,10 +131,16 @@
    "summary": "With `--moe-cache-experts` on CUDA, compute the experts that miss the expert cache on the host CPU while their copies run behind, instead of waiting for them: faster decode where that wait dominates, at the cost of CPU cores. Tokens can differ from the card's own, and between two runs at temperature 0. int4 SiLU experts only. Off by default."
   },
   {
+   "name": "native-dense",
+   "group": "Memory and swap safety",
+   "type": "bool",
+   "summary": "Keep a GGUF's dense attention and MLP tensors stored as `Q2_0`, `MXFP4`, `NVFP4`, `IQ1_S` or `IQ2_*` as the file's own blocks, mapped in place, instead of re-quantizing them to `--quant`. Less memory and the file's exact weights, at slower decode and prefill than `int8` or `int4`. CPU only (`--backend cpu`), read from the `.gguf` itself; a file with no such tensor is refused."
+  },
+  {
    "name": "native-experts",
    "group": "Memory and swap safety",
    "type": "bool",
-   "summary": "Keep a GGUF's low-bit MoE expert tensors (`Q2_0`, `MXFP4`, `NVFP4`, `IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`) as the file's own blocks on CPU, CUDA and Metal instead of re-quantizing them to `--quant`. On by default for GGUFs carrying supported native low-bit experts (skipped quietly for other sources); pass `--native-experts=false` to force re-quantization."
+   "summary": "Keep a GGUF's low-bit MoE expert tensors (`Q2_0`, `MXFP4`, `NVFP4`, `IQ1_S`, `IQ2_*`) as the file's own blocks instead of re-quantizing them to `--quant`. On by default for Inkling 2 (CPU, CUDA, Metal). Another MoE family needs an explicit `--native-experts=true` and runs on the CPU."
   },
   {
    "name": "moe-cache-slots",
@@ -194,7 +200,7 @@
   {
    "name": "direct-load",
    "group": "Backend, precision and context",
-   "summary": "Load a plain `.gguf` straight into memory instead of through its sidecar `.giw` cache. Also enabled by setting `GOINFER_GGUF_DIRECT`.",
+   "summary": "Load a plain `.gguf` straight into memory instead of through its sidecar `.giw` cache. Also enabled by setting `GOINFER_GGUF_DIRECT`. On Metal and CUDA a `.gguf` with Q4_K layers already loads directly at `--quant q4k` when no `--quant` is given and the memory check allows it (else through its sidecar, if that fits); `--quant int4` takes the int4 sidecar instead.",
    "default": "off (on when `GOINFER_GGUF_DIRECT` is set)"
   },
   {
@@ -253,9 +259,14 @@
    "see": "docs/completed/task-forward-architecture-2026-10.md"
   },
   {
+   "name": "speech-concurrent",
+   "group": "Concurrency and queues",
+   "summary": "How many transcriptions and translations one Whisper model runs at once on the CPU (default 1). Each one past the first holds its own encoder activations and decoder caches, about 240 MB for whisper-small; a single transcription already uses every core, so more at once mostly trades memory for latency. A Whisper on a GPU runs one. Four more requests may wait; past that they get a 429."
+  },
+  {
    "name": "max-concurrent",
    "group": "Concurrency and queues",
-   "summary": "How many generations of one model run at once, capped by `--kv-sessions`. GPU-resident models run several only where the backend can batch their decode; vision models, and `--spec` without `--spec-adaptive`, run one."
+   "summary": "How many generations of one model run at once, capped by `--kv-sessions`. GPU-resident models run several only where the backend can batch their decode; vision models, and a model that uses `--spec` without `--spec-adaptive`, run one."
   },
   {
    "name": "max-queue",
@@ -336,7 +347,7 @@
   {
    "name": "spec",
    "group": "Speculative decoding",
-   "summary": "Lossless n-gram (prompt-lookup) speculative decoding. Wins on copy-heavy traffic such as code edits, RAG and agent loops. Serves one generation at a time unless `--spec-adaptive` is also set.",
+   "summary": "Lossless n-gram (prompt-lookup) speculative decoding. Wins on copy-heavy traffic such as code edits, RAG and agent loops. Serves one generation at a time unless `--spec-adaptive` is also set. A model or backend that cannot use it runs as if the flag were not given, and the startup features line says why.",
    "type": "ngram",
    "see": "docs/spec/02-cache-ngram.md"
   },
@@ -356,11 +367,6 @@
    "group": "Speculative decoding",
    "summary": "The verify width for `--drafter`: block positions the target checks per round (0 keeps the default of 8; the drafter's block caps it). The best width depends on the pairing and the box. Widths under 4 are refused: the acceptance guard would turn most turns back to plain decode.",
    "see": "docs/measurements/sp2-2026-10/README.md"
-  },
-  {
-    "name": "mtp-depth",
-    "group": "Speculative decoding",
-    "summary": "Draft with the model's own multi-token-prediction head (a checkpoint's NextN/MTP block, as Qwen3.5, Qwen3.8 and Qwen4-MoE carry), this many tokens per verify: block speculation with no separate drafter checkpoint, on the path `--drafter` takes, for greedy and sampled requests. 0 (the default) is off. Needs a resident GPU backend and a checkpoint with the head; refused beside `--drafter`."
   },
   {
    "name": "addr",
@@ -405,11 +411,6 @@
    "summary": "Serve `/admin/*` on a Unix socket (mode 0600, no key check: file permissions are the auth) instead of TCP. Refused in a directory its group or everyone can write, unless it is sticky like `/tmp`. The same binary controls it with `status`, `ls`, `cancel`, `halt` and `resume`."
   },
   {
-   "name": "pprof-socket",
-   "group": "Admin and halt",
-   "summary": "Serve Go's runtime profiles (`net/http/pprof`: CPU, heap, goroutines, trace) on a Unix socket, mode 0600, with no key check (file permissions are the auth), never on TCP: profile a running server under its real traffic without a restart or a port. The same directory rules as `--admin-socket`."
-  },
-  {
    "name": "halt-file",
    "group": "Admin and halt",
    "summary": "Poll this path every 250 ms: present halts the server (inference routes return 503 and in-flight generations are cancelled), absent resumes it. A supervisor halts with `touch` and resumes with `rm`."
@@ -423,6 +424,11 @@
    "name": "unload-drain-wait",
    "group": "Admin and halt",
    "summary": "How long `POST /admin/models/unload` waits for in-flight requests to drain before returning 202."
+  },
+  {
+   "name": "keep-alive",
+   "group": "Admin and halt",
+   "summary": "Unload a model once no request has used it for this long, and load it again when the next request names it. 0 keeps every model loaded. See [`docs/server.md`](server.md)."
   },
   {
    "name": "version",
@@ -455,7 +461,7 @@
   {
    "name": "reasoning-budget",
    "group": "Reasoning models",
-   "summary": "A ceiling on how long a thinking reply may think before serve forces the block closed, so the reply always has room to answer: `auto` (the default: at most three quarters of the request's `max_tokens`), `unlimited`, or `N` tokens. A request's `thinking_token_budget` / Anthropic `budget_tokens` applies too. Off under `-spec` / `-drafter`.",
+   "summary": "A ceiling on how long a thinking reply may think before serve forces the block closed, so the reply always has room to answer: `auto` (the default: at most three quarters of the request's `max_tokens`), `unlimited`, or `N` tokens. A request's `thinking_token_budget` / Anthropic `budget_tokens` applies too. Off where `--spec` is in use and under `--drafter`.",
    "type": "auto | unlimited | N"
   },
   {
@@ -463,6 +469,12 @@
    "group": "Reasoning models",
    "summary": "Also read a tool call written as ONE fenced JSON block at the end of a reply as a call, on the `<tool_call>` families (Qwen2.5-Coder under an agent writes its calls this way and otherwise makes none). Exactly one fence, schema-valid arguments for a supplied tool. Off by default: a demonstration ending on one valid call looks the same, so use it where the client confirms before it acts (`--help` has the full rule).",
    "type": ""
+  },
+  {
+   "name": "chat-template",
+   "group": "Reasoning models",
+   "summary": "Which renderer writes the prompt: `auto` (the default: the native renderer when goinfer recognizes the template, else the checkpoint's own Jinja template, else raw completion), `native`, `jinja`, a family name, `@FILE` (a Jinja template) or `raw`. Tool calls are parsed only on a native renderer. Per model: `chat-template=`.",
+   "type": "auto | native | jinja | FAMILY | @FILE | raw"
   },
   {
    "name": "tool-format",

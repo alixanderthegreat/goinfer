@@ -71,6 +71,33 @@ func validateDecodeModel(m RunModel, hd int) error {
 	if m.Pairwise && m.Mla != nil {
 		return fmt.Errorf("gpu: newDecodeRunner: pairwise RoPE on the MLA path is not implemented")
 	}
+	if m.GatedGELU && m.GatedGELUErf {
+		return fmt.Errorf("gpu: newDecodeRunner: GatedGELU and GatedGELUErf cannot both be set")
+	}
+	if m.NonGatedMLP && m.GatedGELUErf {
+		return fmt.Errorf("gpu: newDecodeRunner: GatedGELUErf is invalid on a non-gated MLP")
+	}
+	if slices.ContainsFunc(m.Layers, func(l RunLayer) bool { return l.QGate && l.AttnGate != nil }) {
+		return fmt.Errorf("gpu: newDecodeRunner: a layer cannot set both QGate and AttnGate")
+	}
+	if m.Mla == nil {
+		baseHalf := hd / 2
+		if m.RopeHalf > 0 {
+			baseHalf = m.RopeHalf
+		}
+		for i, l := range m.Layers {
+			if l.InvFreq == nil || l.IsMamba || l.IsDeltaNet || l.IsShortConv || l.NemoKind != nemoNone {
+				continue
+			}
+			ghalf := baseHalf
+			if l.Ghd != 0 {
+				ghalf = l.Ghalf
+			}
+			if ghalf <= 0 || l.InvFreq.GetSize() < uint64(ghalf*4) {
+				return fmt.Errorf("gpu: newDecodeRunner: layer %d invFreq buffer (%d B) smaller than rotary half %d", i, l.InvFreq.GetSize(), ghalf)
+			}
+		}
+	}
 	return nil
 }
 
@@ -112,6 +139,8 @@ func (c *Context) ensureDecodePipelines(m RunModel, hd int) error {
 		// layers, which are part of the same admission and so are compiled unconditionally with it.
 		ensures = append(ensures, c.ensureMambaConv, c.ensureDeltaRule, c.ensureDeltaNorm,
 			c.ensureDeltaGates, c.ensureDeltaGNorm, c.ensureDeltaQSplit, c.ensureDeltaAttnGate)
+	} else if slices.ContainsFunc(m.Layers, func(l RunLayer) bool { return l.AttnGate != nil || l.QGate }) {
+		ensures = append(ensures, c.ensureDeltaAttnGate)
 	}
 	if m.ShortConv != nil {
 		ensures = append(ensures, c.ensureShortConv)
@@ -126,6 +155,9 @@ func (c *Context) ensureDecodePipelines(m RunModel, hd int) error {
 	}
 	if m.NonGatedMLP && m.NonGatedGELUTanh {
 		ensures = append(ensures, c.ensureGeluTanhQuant)
+	}
+	if m.GatedGELUErf {
+		ensures = append(ensures, c.ensureGegluErfQuant)
 	}
 	if m.ActG32 {
 		ensures = append(ensures, c.ensureActG32)
@@ -149,7 +181,7 @@ type decodeRunnerBuild struct {
 	r *DecodeRunner
 
 	hidden, nH, nKV, hd, inter, start int
-	eps, scale                        float32
+	eps, postEps, scale               float32
 	addOne                            bool
 	half                              int
 	tempOff                           bool
@@ -301,13 +333,17 @@ func (b *decodeRunnerBuild) rmsQuant(in, w *wgpu.Buffer, K int) (*wgpu.Buffer, *
 	return q, s
 }
 
-func (b *decodeRunnerBuild) gatedQuantPipe(gelu bool) (*wgpu.ComputePipeline, *wgpu.BindGroupLayout) {
+func (b *decodeRunnerBuild) gatedQuantPipe() (*wgpu.ComputePipeline, *wgpu.BindGroupLayout) {
 	switch {
-	case b.m.ActG32 && gelu:
+	case b.m.ActG32 && b.m.GatedGELUErf:
+		return b.c.actG32.gegluErfQuant.pl, b.c.actG32.gegluErfQuant.ly
+	case b.m.ActG32 && b.m.GatedGELU:
 		return b.c.actG32.gegluQuant.pl, b.c.actG32.gegluQuant.ly
 	case b.m.ActG32:
 		return b.c.actG32.swigluQuant.pl, b.c.actG32.swigluQuant.ly
-	case gelu:
+	case b.m.GatedGELUErf:
+		return b.c.gegluErfQuant.pl, b.c.gegluErfQuant.ly
+	case b.m.GatedGELU:
 		return b.c.gegluQuantPipeline, b.c.gegluQuantLayout
 	}
 	return b.c.swigluQuantPipeline, b.c.swigluQuantLayout
@@ -317,7 +353,7 @@ func (b *decodeRunnerBuild) actQuantPad(gate, up *wgpu.Buffer, K, kp int) (*wgpu
 	defer b.inRole("actQuantPad")()
 	q, s := b.storF(kp/4), b.scaleBuf(kp)
 	p := b.uni([]uint32{uint32(K), uint32(kp), 0, 0})
-	pl, ly := b.gatedQuantPipe(b.m.GatedGELU)
+	pl, ly := b.gatedQuantPipe()
 	b.add(pl, b.bind(ly, gate, up, q, s, p), 1, 1)
 	return q, s
 }
@@ -327,7 +363,7 @@ func (b *decodeRunnerBuild) swigluQuant(gate, up *wgpu.Buffer, K int) (*wgpu.Buf
 	kp := PadK32(K)
 	q, s := b.storF(kp/4), b.scaleBuf(kp)
 	p := b.uni([]uint32{uint32(K), uint32(kp), 0, 0})
-	pl, ly := b.gatedQuantPipe(b.m.GatedGELU)
+	pl, ly := b.gatedQuantPipe()
 	b.add(pl, b.bind(ly, gate, up, q, s, p), 1, 1)
 	return q, s
 }
@@ -433,18 +469,26 @@ func (b *decodeRunnerBuild) qSplit(qg *wgpu.Buffer, n, headDim int) (*wgpu.Buffe
 	return q, gate
 }
 
-func (b *decodeRunnerBuild) attnGate(ctxv, gate *wgpu.Buffer, n int) {
+func (b *decodeRunnerBuild) attnGate(ctxv, gate *wgpu.Buffer, n, hd int) {
 	defer b.inRole("attnGate")()
-	p := b.uni([]uint32{uint32(n), 0, 0, 0})
+	p := b.uni([]uint32{uint32(n), uint32(hd), 0, 0})
 	b.add(b.c.deltaAttnGatePipeline, b.bind(b.c.deltaAttnGateLayout, ctxv, gate, p), uint32(n+63)/64, 1)
 }
 
-func (b *decodeRunnerBuild) rmsnormF32(in, weight *wgpu.Buffer, n int) *wgpu.Buffer {
+func (b *decodeRunnerBuild) rmsnormF32Eps(in, weight *wgpu.Buffer, n int, eps float32) *wgpu.Buffer {
 	defer b.inRole("rmsnormF32")()
 	out := b.storF(n)
-	p := b.uni([]uint32{uint32(n), F32bits(b.eps), BoolU32(b.addOne), 0})
+	p := b.uni([]uint32{uint32(n), F32bits(eps), BoolU32(b.addOne), 0})
 	b.add(b.c.rmsnormPipeline, b.bind(b.c.rmsnormLayout, in, weight, out, p), 1, 1)
 	return out
+}
+
+func (b *decodeRunnerBuild) rmsnormF32(in, weight *wgpu.Buffer, n int) *wgpu.Buffer {
+	return b.rmsnormF32Eps(in, weight, n, b.eps)
+}
+
+func (b *decodeRunnerBuild) postRmsnormF32(in, weight *wgpu.Buffer, n int) *wgpu.Buffer {
+	return b.rmsnormF32Eps(in, weight, n, b.postEps)
 }
 
 func (b *decodeRunnerBuild) biasAdd(vec, bias *wgpu.Buffer, n int) {
@@ -991,7 +1035,13 @@ func (b *decodeRunnerBuild) emitDeltaNetMixer(lw *RunLayer) {
 	gated := b.storF(dp.ValueDim)
 	b.add(b.c.deltaGNormPipeline, b.bind(b.c.deltaGNormLayout, core, b.gemv(aq, as, lw.DnZ), lw.DnNormW, gated, b.dnDGN), uint32(dp.Nv+63)/64, 1)
 	gq, gs := b.quant(gated, dp.ValueDim)
-	b.gemvAdd(gq, gs, lw.DnOut, b.r.xd)
+	if lw.PostAttnNorm != nil {
+		out := b.gemv(gq, gs, lw.DnOut)
+		out = b.postRmsnormF32(out, lw.PostAttnNorm, b.hidden)
+		b.biasAdd(b.r.xd, out, b.hidden)
+	} else {
+		b.gemvAdd(gq, gs, lw.DnOut, b.r.xd)
+	}
 }
 
 func (b *decodeRunnerBuild) emitShortConvMixer(lw *RunLayer) {
@@ -1004,7 +1054,7 @@ func (b *decodeRunnerBuild) emitShortConvMixer(lw *RunLayer) {
 	yq, ys := b.quant(y, sp.ConvDim)
 	if lw.PostAttnNorm != nil {
 		out := b.gemv(yq, ys, lw.ScOutProj)
-		out = b.rmsnormF32(out, lw.PostAttnNorm, b.hidden)
+		out = b.postRmsnormF32(out, lw.PostAttnNorm, b.hidden)
 		b.biasAdd(b.r.xd, out, b.hidden)
 	} else {
 		b.gemvAdd(yq, ys, lw.ScOutProj, b.r.xd)
@@ -1131,6 +1181,8 @@ func (b *decodeRunnerBuild) emitAttnMixer(i int, lw *RunLayer) (parAq, parAs *wg
 	}
 	if lw.QGate {
 		q, aGate = b.qSplit(q, b.nH*g.hd, g.hd)
+	} else if lw.AttnGate != nil {
+		aGate = b.gemv(aq, as, lw.AttnGate)
 	}
 	applyQKNorm := func() {
 		if b.m.QKNormWhole {
@@ -1185,7 +1237,11 @@ func (b *decodeRunnerBuild) emitAttnMixer(i int, lw *RunLayer) (parAq, parAs *wg
 		b.add(attnPl, b.bind(attnLy, q, lw.KCache, lw.VCache, ctxv, attnSinks, aUni, hasSinkUni), uint32(b.nH), 1)
 	}
 	if aGate != nil {
-		b.attnGate(ctxv, aGate, b.nH*g.hd)
+		gateHD := 0
+		if lw.AttnGate != nil && lw.AttnGate.nRows() == b.nH && g.hd > 1 {
+			gateHD = g.hd
+		}
+		b.attnGate(ctxv, aGate, b.nH*g.hd, gateHD)
 	}
 	if b.captureOn {
 		b.r.capCtx = append(b.r.capCtx, b.capStep(ctxv, b.nH*g.hd))
@@ -1200,7 +1256,7 @@ func (b *decodeRunnerBuild) emitAttnMixer(i int, lw *RunLayer) (parAq, parAs *wg
 			b.biasAdd(attnOut, lw.OBias, b.hidden)
 		}
 		if lw.PostAttnNorm != nil {
-			attnOut = b.rmsnormF32(attnOut, lw.PostAttnNorm, b.hidden)
+			attnOut = b.postRmsnormF32(attnOut, lw.PostAttnNorm, b.hidden)
 		}
 		b.biasAdd(b.r.xd, attnOut, b.hidden)
 	} else {
@@ -1326,7 +1382,7 @@ func (b *decodeRunnerBuild) emitDenseFFN(i int, lw *RunLayer, mq, ms *wgpu.Buffe
 				b.biasAdd(downOut, lw.MlpDownBias, b.hidden)
 			}
 			if lw.PostMLPNorm != nil {
-				downOut = b.rmsnormF32(downOut, lw.PostMLPNorm, b.hidden)
+				downOut = b.postRmsnormF32(downOut, lw.PostMLPNorm, b.hidden)
 			}
 			b.biasAdd(b.r.xd, downOut, b.hidden)
 		} else {
@@ -1351,7 +1407,7 @@ func (b *decodeRunnerBuild) emitDenseFFN(i int, lw *RunLayer, mq, ms *wgpu.Buffe
 		downOut := b.gemv(dq, ds, lw.Down)
 		b.r.loraHooks = append(b.r.loraHooks,
 			loraHook{afterIdx: len(b.r.steps) - 1, layer: i, kind: loraDown, aq: dq, ascale: ds, dst: downOut, k: ffn})
-		downOut = b.rmsnormF32(downOut, lw.PostMLPNorm, b.hidden)
+		downOut = b.postRmsnormF32(downOut, lw.PostMLPNorm, b.hidden)
 		b.biasAdd(b.r.xd, downOut, b.hidden)
 	} else {
 		b.gemvAdd(dq, ds, lw.Down, b.r.xd)

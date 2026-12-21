@@ -27,7 +27,7 @@ var (
 )
 
 func (s *server) handleChatTools(w http.ResponseWriter, r *http.Request, req chatReq, imgs []imageRef) {
-	s.withModel(w, req.Model, func(lm *loadedModel) { s.serveChatToolsWith(w, r, req, imgs, lm) })
+	s.withModelFor(w, req.Model, req.KeepAlive, func(lm *loadedModel) { s.serveChatToolsWith(w, r, req, imgs, lm) })
 }
 
 // serveChatToolsWith runs one chat turn with tools declared, and with imgs, the images of its last message, when there are any.
@@ -221,7 +221,7 @@ func (lm *loadedModel) openAIToolTurn(ts thinkSettings, toolChoice json.RawMessa
 		union:  openAIUnionMode(toolChoice),
 	}
 	if toolsConstrainedFromStart(tm, tc.forced, tc.named, tc.union, tools) {
-		tm = lm.constrainedTemplate(ts)
+		tm = lm.constrainedToolTemplate(ts)
 	}
 	return tm, tc
 }

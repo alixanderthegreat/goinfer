@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/townsendmerino/aikit/v2/linalg"
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/internal/app/loadflags"
 	"github.com/townsendmerino/goinfer/internal/runtime/modelload"
@@ -514,5 +515,254 @@ func TestForwardSample_surfacesExecErr(t *testing.T) {
 	_, err := res.ForwardSample(m.EmbedResidentForTest(1), 0, 1.0, 42, 0)
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("ForwardSample error = %v, want %v", err, sentinel)
+	}
+}
+
+// TestWeightAlias_directQ4KGGUF verifies that a direct q4k .gguf load on Metal binds 16-byte-aligned Q4_K projections
+// (including Phi-3's contiguous fused attn_qkv and ffn_up runs, and Llama's un-permuted projections) in place via
+// newBufferWithBytesNoCopy, and produces bit-identical float32 logits to GOINFER_METAL_ALIAS=0.
+func TestWeightAlias_directQ4KGGUF(t *testing.T) {
+	requireMetal(t)
+
+	for _, tc := range []struct {
+		name       string
+		writeGGUF  func(string) error
+		minTensors int
+		wantQ5K    int
+	}{
+		{"phi3_fused", decoder.WritePhi3Q4KTinyGGUFForTest, 14, 0},
+		{"phi3_kmix", decoder.WritePhi3KMixTinyGGUFForTest, 6, 6},
+		{"llama_split", decoder.WriteLlamaQ4KTinyGGUFForTest, 8, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.name+".gguf")
+			if err := tc.writeGGUF(path); err != nil {
+				t.Fatalf("writeGGUF: %v", err)
+			}
+
+			const prefillLen, nSteps = 12, 4
+			type run struct {
+				logits     [][]float32
+				q4kTensors int
+				q4kBytes   int64
+				q5kTensors int
+				q5kBytes   int64
+				summary    string
+			}
+			runOne := func(alias string) run {
+				t.Helper()
+				t.Setenv("GOINFER_METAL_ALIAS", alias)
+				m, err := decoder.Load(path, decoder.Options{
+					Backend:         "metal",
+					Quant:           "q4k",
+					DirectLoad:      true,
+					ResidentContext: 64,
+					ResidentKVSlots: 1,
+				})
+				if err != nil {
+					t.Fatalf("Load: %v", err)
+				}
+				mr, ok := m.ResidentForwardForTest().(*metalResident)
+				if !ok || mr == nil {
+					m.Close()
+					t.Fatalf("expected metalResident, got %T (decode path %q)", m.ResidentForwardForTest(), m.DecodePath())
+				}
+				r := mr.r
+				var out run
+				if r.alias != nil {
+					out.q4kTensors = r.alias.q4kTensors
+					out.q4kBytes = r.alias.q4kBytes
+					out.q5kTensors = r.alias.q5kTensors
+					out.q5kBytes = r.alias.q5kBytes
+					out.summary = r.alias.summary()
+				}
+				embAt := func(step int) []float32 {
+					e := make([]float32, r.H)
+					for j := range e {
+						e[j] = float32((step*37+j*13)%29-14) * 0.01
+					}
+					return e
+				}
+				embs := make([][]float32, prefillLen)
+				for i := range embs {
+					embs[i] = embAt(i)
+				}
+				if _, err := r.ForwardBatch(embs, 0); err != nil {
+					t.Fatalf("ForwardBatch: %v", err)
+				}
+				for s := range nSteps {
+					l := r.ForwardEmb(embAt(prefillLen+s), prefillLen+s)
+					out.logits = append(out.logits, slices.Clone(l))
+				}
+				m.Close()
+				return out
+			}
+
+			copied := runOne("0")
+			aliased := runOne("1")
+			if copied.q4kTensors != 0 || copied.q4kBytes != 0 || copied.q5kTensors != 0 || copied.q5kBytes != 0 {
+				t.Fatalf("alias=0 arm aliased q4k=%d (%d B) q5k=%d (%d B), want 0", copied.q4kTensors, copied.q4kBytes, copied.q5kTensors, copied.q5kBytes)
+			}
+			if aliased.q4kTensors < tc.minTensors || aliased.q4kBytes <= 0 {
+				t.Fatalf("alias=1 arm aliased %d q4k tensors (%d bytes), want >= %d tensors", aliased.q4kTensors, aliased.q4kBytes, tc.minTensors)
+			}
+			if tc.wantQ5K > 0 && (aliased.q5kTensors < tc.wantQ5K || aliased.q5kBytes <= 0) {
+				t.Fatalf("alias=1 arm aliased %d q5k tensors (%d bytes), want >= %d tensors", aliased.q5kTensors, aliased.q5kBytes, tc.wantQ5K)
+			}
+			if !strings.Contains(aliased.summary, filepath.Base(path)) {
+				t.Errorf("summary %q does not name %s", aliased.summary, filepath.Base(path))
+			}
+
+			for s := range copied.logits {
+				a, c := aliased.logits[s], copied.logits[s]
+				diff, maxAbs := 0, 0.0
+				for i := range a {
+					if math.Float32bits(a[i]) != math.Float32bits(c[i]) {
+						diff++
+						maxAbs = math.Max(maxAbs, math.Abs(float64(a[i]-c[i])))
+					}
+				}
+				if diff > 0 {
+					t.Errorf("step %d: aliased logits differ from copied in %d/%d positions (max |diff| %g)", s, diff, len(a), maxAbs)
+				}
+			}
+		})
+	}
+}
+
+// TestMetalDirectQ4K_pricesWhatTheBuildCopies: for a direct q4k load, the bytes the fit guard takes as sliced from the file and
+// as copied into Metal buffers are the ones the build's aliaser counts, with binding on and off, over Phi-3's fused tensors, its
+// Q4_K_M mix of Q5_K and Q6_K, and llama's separate ones, whose q and k are un-permuted into the heap. The prompt scratch priced is
+// the build's own figure for the most rows it passes at once when memory is not short, at a context of one pass and of many.
+func TestMetalDirectQ4K_pricesWhatTheBuildCopies(t *testing.T) {
+	requireMetal(t)
+	for _, tc := range []struct {
+		name  string
+		write func(string) error
+	}{
+		{"phi3_fused", decoder.WritePhi3Q4KTinyGGUFForTest},
+		{"phi3_kmix", decoder.WritePhi3KMixTinyGGUFForTest},
+		{"llama_split", decoder.WriteLlamaQ4KTinyGGUFForTest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.name+".gguf")
+			if err := tc.write(path); err != nil {
+				t.Fatal(err)
+			}
+			opts := decoder.Options{Backend: "metal", Quant: "q4k", DirectLoad: true, ResidentContext: 64, ResidentKVSlots: 1}
+			inPlace, copied, _, err := decoder.MetalDirectQ4KBytesForTest(path, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := decoder.Load(path, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			mr, ok := m.ResidentForwardForTest().(*metalResident)
+			if !ok {
+				t.Fatalf("not resident on Metal: %q", m.DecodePath())
+			}
+			a := mr.r.alias
+			if copied != a.copyB || a.copyB == 0 {
+				t.Errorf("priced %d bytes copied, the build copied %d", copied, a.copyB)
+			}
+			var sliced int64
+			w := m.Weights()
+			for l := range w.Layers {
+				lw := &w.Layers[l]
+				for _, wm := range []*linalg.WeightMat{&lw.QProj, &lw.KProj, &lw.VProj, &lw.OProj, &lw.GateProj, &lw.UpProj, &lw.DownProj} {
+					if raw, ok := wm.Q4K(); ok {
+						if _, in := w.GGUFByteOffset(raw); in {
+							sliced += int64(len(raw))
+						}
+					}
+				}
+			}
+			if inPlace != sliced || sliced == 0 {
+				t.Errorf("priced %d Q4_K bytes as sliced from the file, the load sliced %d", inPlace, sliced)
+			}
+
+			full := &metalResident{r: mr.r} // no need function: prefillBlockBudget is the whole budget
+			rows := full.PrefillBlockRows()
+			if rows == 0 || full.PrefillScratchBytes(rows) > prefillBlockScratch || full.PrefillScratchBytes(rows+64) <= prefillBlockScratch {
+				t.Fatalf("VOID: %d rows is not the block that fills the budget", rows)
+			}
+			for _, ctx := range []int{64, 1000, rows - 1, rows, rows + 64, 4 * rows} {
+				o := opts
+				o.ResidentContext = ctx
+				_, _, prompt, err := decoder.MetalDirectQ4KBytesForTest(path, o)
+				if want := full.PrefillScratchBytes(min(ctx, rows)); err != nil || prompt != want || want == 0 {
+					t.Errorf("context %d: priced %d bytes of prompt scratch (%v), the build takes %d", ctx, prompt, err, want)
+				}
+			}
+
+			opts.Knobs = &decoder.Knobs{"GOINFER_METAL_ALIAS": "0"}
+			_, off, _, err := decoder.MetalDirectQ4KBytesForTest(path, opts)
+			if want := a.copyB + a.q4kBytes + a.q5kBytes; err != nil || off != want {
+				t.Errorf("with binding off: priced %d bytes copied (%v), want the copied and the bound together, %d", off, err, want)
+			}
+		})
+	}
+}
+
+// TestMetalDirectQ4K_slotCheckPricesTheLoad: for a q4k load built straight from its .gguf, the need metalKVSlots starts from
+// (residentNeedBytes) covers the loader's heap weights, every weight byte the build copied and every one it bound in the file,
+// beside one slot's KV; and a build through decoder.Load grants the default second slot only where live memory has room for it.
+func TestMetalDirectQ4K_slotCheckPricesTheLoad(t *testing.T) {
+	requireMetal(t)
+	if os.Getenv("GOINFER_NO_RESIDENT_MEM_GUARD") != "" {
+		t.Skip("GOINFER_NO_RESIDENT_MEM_GUARD is set: the slot check is off")
+	}
+	live := metalLiveAvailable
+	t.Cleanup(func() { metalLiveAvailable = live })
+	for _, tc := range []struct {
+		name  string
+		write func(string) error
+	}{
+		{"phi3_fused", decoder.WritePhi3Q4KTinyGGUFForTest},
+		{"phi3_kmix", decoder.WritePhi3KMixTinyGGUFForTest},
+		{"llama_split", decoder.WriteLlamaQ4KTinyGGUFForTest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.name+".gguf")
+			if err := tc.write(path); err != nil {
+				t.Fatal(err)
+			}
+			load := func(free int64) (*decoder.Model, *resident) {
+				t.Helper()
+				metalLiveAvailable = func() int64 { return free }
+				m, err := decoder.Load(path, decoder.Options{Backend: "metal", Quant: "q4k", DirectLoad: true, ResidentContext: 64,
+					ResidentKVSlots: 4, ResidentKVSlotsDefault: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { m.Close() })
+				mr, ok := m.ResidentForwardForTest().(*metalResident)
+				if !ok {
+					t.Fatalf("not resident on Metal: %q", m.DecodePath())
+				}
+				return m, mr.r
+			}
+			m, r := load(0) // 0: no live reading, so the static ceiling
+			if got := r.kvSlotCount(); got != metalDefaultKVSlots {
+				t.Fatalf("with room, %d slots, want %d", got, metalDefaultKVSlots)
+			}
+			plan := metalCtxPlan{}
+			need, slot := residentNeedBytes(m, plan), metalSlotBytes(m, plan)
+			a := r.alias
+			held := m.ResidentHostCopyBytes(0) + a.copyB + a.q4kBytes + a.q5kBytes + residentKVBytes(m, plan)
+			t.Logf("need %d, held %d (heap %d, copied %d, bound %d), slot %d", need, held, m.ResidentHostCopyBytes(0), a.copyB, a.q4kBytes+a.q5kBytes, slot)
+			if need < held {
+				t.Errorf("the slot check prices %d bytes, the build holds %d", need, held)
+			}
+			need += metalRaisedTableBytes(m, plan, metalDefaultKVSlots)
+			if _, r := load(need + slot - 1); r.kvSlotCount() != 1 {
+				t.Errorf("one byte short of a second slot: %d slots, want 1", r.kvSlotCount())
+			}
+			if _, r := load(need + slot + metalStepScratchReserve(m, plan)); r.kvSlotCount() != metalDefaultKVSlots {
+				t.Errorf("with room for a second slot: %d slots, want %d", r.kvSlotCount(), metalDefaultKVSlots)
+			}
+		})
 	}
 }

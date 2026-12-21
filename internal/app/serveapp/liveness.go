@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"reflect"
 	"sync"
+
+	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/app/serveapp/wirecore"
 )
 
 // Model liveness and the drain-based unload path ( has the design; reciprocal
@@ -89,7 +92,7 @@ func (s *server) releaseLocked(c io.Closer) (*modelLiveness, bool) {
 // RLock before unload decides (unload's drain then waits for it) or finds the model already gone. It
 // returns the entry and a release func (a no-op when nothing was locked). PRIVATE: the release
 // discipline lives only in the withModel wrappers below, which defer it around fn — no handler ever
-// sees the release, so none can skip it. This is the sole place a request resolves a model.
+// sees the release, so none can skip it. Requests come through resolveModel (keepalive.go), which loads a dormant model first.
 func (s *server) resolveAndLock(name string) (*loadedModel, func()) {
 	s.regMu.RLock()
 	lm := s.lookupLocked(name)
@@ -116,7 +119,16 @@ func (s *server) resolveAndLock(name string) (*loadedModel, func()) {
 // (early return, panic, disconnect), so no handler can leak the read-lock (which would hang unload's drain forever) or skip
 // it.
 func (s *server) withModel(w http.ResponseWriter, name string, fn func(*loadedModel)) {
-	lm, release := s.resolveAndLock(name)
+	s.withModelFor(w, name, nil, fn)
+}
+
+// withModelFor is withModel for a request that names how long to keep the model afterwards (nil: the server's -keep-alive).
+func (s *server) withModelFor(w http.ResponseWriter, name string, keep *wirecore.KeepAlive, fn func(*loadedModel)) {
+	lm, release, err := s.resolveModel(name, keep)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
 	if lm == nil {
 		s.modelNotFound(w, name)
 		return
@@ -129,7 +141,11 @@ func (s *server) withModel(w http.ResponseWriter, name string, fn func(*loadedMo
 // withModelAnthropic is withModel with the Anthropic-dialect not-found error shape (/v1/messages,
 // /v1/messages/count_tokens). Same lock discipline.
 func (s *server) withModelAnthropic(w http.ResponseWriter, name string, fn func(*loadedModel)) {
-	lm, release := s.resolveAndLock(name)
+	lm, release, err := s.resolveModel(name, nil)
+	if err != nil {
+		writeAnthropicErr(w, http.StatusServiceUnavailable, "api_error", err.Error())
+		return
+	}
 	if lm == nil {
 		s.anthropicModelNotFound(w, name)
 		return
@@ -152,6 +168,10 @@ func (lm *loadedModel) closeEntryNatives() {
 	lm.vision = nil
 	if lm.audio != nil {
 		lm.audio.Close()
+	}
+	if lm.mtpHead != nil {
+		_ = lm.mtpHead.Close()
+		lm.mtpHead = nil
 	}
 }
 
@@ -183,17 +203,19 @@ func (v *visionShare) release() bool {
 // draining). ml may be nil only if the model was never retained (defensive) — then there is nothing
 // to drain and we skip Close (leak-not-crash).
 func (s *server) startDrain(lm *loadedModel, ml *modelLiveness, last bool) <-chan struct{} {
+	name := lm.name
+	lm.residence.idle.arm(keepNever, nil)
 	done := make(chan struct{})
 	s.regMu.Lock()
 	if s.draining == nil {
 		s.draining = map[string]int{}
 	}
-	s.draining[lm.name]++
+	s.draining[name]++
 	s.regMu.Unlock()
 
 	go func() {
 		defer close(done)
-		defer recoverDrain(lm.name)
+		defer recoverDrain(name)
 		// Deferred before the drain lock, so it runs after that lock is released: resolveAndLock takes ml.rw.RLock
 		// while holding regMu.RLock, so taking regMu while holding ml.rw would deadlock against a sibling entry's
 		// request (a base unloaded while its adapter still serves). A drain that panicked stays marked (recoverDrain).
@@ -203,8 +225,8 @@ func (s *server) startDrain(lm *loadedModel, ml *modelLiveness, last bool) <-cha
 				return
 			}
 			s.regMu.Lock()
-			if s.draining[lm.name]--; s.draining[lm.name] <= 0 {
-				delete(s.draining, lm.name)
+			if s.draining[name]--; s.draining[name] <= 0 {
+				delete(s.draining, name)
 			}
 			s.regMu.Unlock()
 		}()
@@ -229,10 +251,17 @@ func (s *server) startDrain(lm *loadedModel, ml *modelLiveness, last bool) <-cha
 			}()
 		}
 		lm.closeEntryNatives()
+		c := lm.livenessKey()
+		lm.sessions = nil
+		lm.caches = modelCaches{}
+		lm.tk = nil
+		lm = nil
 		if last {
-			if c := lm.livenessKey(); c != nil {
+			if c != nil {
 				_ = c.Close()
+				c = nil
 			}
+			decoder.ReturnFreedMemory()
 		}
 		freed = true
 	}()

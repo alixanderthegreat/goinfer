@@ -64,6 +64,7 @@ type QwenASREncoder struct {
 	proj1W, proj1B, proj2W, proj2B []float32
 	hf                             int // frequency rows after the three convs
 	defect                         int
+	device                         QwenASRDevice                // the layer stack's device (SetDevice); nil is the CPU
 	st                             *safetensors.SafetensorsFile // held until Close: F32 weights are views into its mapping (see WhisperEncoder.st)
 	closed                         bool
 }
@@ -196,6 +197,19 @@ func postCNN(l int) int {
 
 // Forward runs the encoder and projector over feats [128][T] (T a multiple of 100) with `valid` real frames, and returns the audio embeddings [n][OutputDim] and n.
 func (e *QwenASREncoder) Forward(feats []float32, T, valid int) ([]float32, int, error) {
+	if d, ok := e.device.(QwenASRClipDevice); ok && d.WholeClip() && e.defect == qwenASREncDefectNone {
+		if err := e.checkClip(feats, T, valid); err != nil {
+			return nil, 0, err
+		}
+		n, window := e.Cfg.packing(valid)
+		h, err := d.Encode(feats, T, n, window)
+		if err == nil {
+			return h, n, nil
+		}
+		if d.WholeClip() {
+			return nil, 0, err
+		}
+	}
 	h, n, err := e.Tower(feats, T, valid)
 	if err != nil {
 		return nil, 0, err
@@ -203,21 +217,38 @@ func (e *QwenASREncoder) Forward(feats []float32, T, valid int) ([]float32, int,
 	return e.project(h, n), n, nil
 }
 
-// Tower is the encoder without the projector (the reference's audio_tower output): [n][DModel].
-func (e *QwenASREncoder) Tower(feats []float32, T, valid int) ([]float32, int, error) {
-	if e.closed {
-		return nil, 0, errEncoderClosed
-	}
+// packing is the number of positions a clip of valid real frames packs, and the attention window over them. Only the last chunk with a real frame can
+// be short, so the packed rows are the first n of the chunks' rows in order.
+func (c QwenASRConfig) packing(valid int) (n, window int) {
+	chunk := 2 * c.NWindow
+	n = valid/chunk*postCNN(chunk) + postCNN(valid%chunk)
+	return n, postCNN(min(valid, chunk)) * (c.NWindowInfer / chunk)
+}
+
+// checkClip refuses a closed encoder and a clip whose shape the encoder does not take.
+func (e *QwenASREncoder) checkClip(feats []float32, T, valid int) error {
 	c := e.Cfg
 	chunk := 2 * c.NWindow
 	switch {
+	case e.closed:
+		return errEncoderClosed
 	case T <= 0 || T%chunk != 0:
-		return nil, 0, fmt.Errorf("audio: %d frames is not a positive multiple of %d", T, chunk)
+		return fmt.Errorf("audio: %d frames is not a positive multiple of %d", T, chunk)
 	case len(feats) != c.MelBins*T:
-		return nil, 0, fmt.Errorf("audio: %d feature values for %d mels x %d frames", len(feats), c.MelBins, T)
+		return fmt.Errorf("audio: %d feature values for %d mels x %d frames", len(feats), c.MelBins, T)
 	case valid <= 0 || valid > T:
-		return nil, 0, fmt.Errorf("audio: %d valid frames of %d", valid, T)
+		return fmt.Errorf("audio: %d valid frames of %d", valid, T)
 	}
+	return nil
+}
+
+// Tower is the encoder without the projector (the reference's audio_tower output): [n][DModel].
+func (e *QwenASREncoder) Tower(feats []float32, T, valid int) ([]float32, int, error) {
+	if err := e.checkClip(feats, T, valid); err != nil {
+		return nil, 0, err
+	}
+	c := e.Cfg
+	chunk := 2 * c.NWindow
 	D := c.DModel
 	nChunks := T / chunk
 	steps := postCNN(chunk) // 13
@@ -278,6 +309,13 @@ func (e *QwenASREncoder) Tower(feats []float32, T, valid int) ([]float32, int, e
 	if e.defect == qwenASREncDefectFullAttention || window <= 0 {
 		window = n
 	}
+	if e.device != nil && e.defect == qwenASREncDefectNone {
+		h, err := e.device.Layers(packed, n, window)
+		if err != nil {
+			return nil, 0, err
+		}
+		return h, n, nil
+	}
 	h := packed
 	prog := QwenASRProgram(c)
 	regs := &qwenASRRegs{x: h, xn: make([]float32, n*D), q: make([]float32, n*D), k: make([]float32, n*D),
@@ -299,15 +337,16 @@ func (e *QwenASREncoder) gelu(v float32) float32 {
 	return float32(0.5 * float64(v) * (1 + math.Erf(float64(v)/math.Sqrt2)))
 }
 
-// conv3x3s2 is Conv2d(k=3, s=2, p=1) with bias and an exact GELU over x [H][W][cin] (HWC) with the conv i's weights [cout, cin, 3, 3]: output [Ho][Wo][cout].
+// conv3x3s2 is Conv2d(k=3, s=2, p=1) with bias and an exact GELU, its positions spread over the cores, over x [H][W][cin] (HWC) with the conv i's weights [cout, cin, 3, 3]: output [Ho][Wo][cout].
 func (e *QwenASREncoder) conv3x3s2(x []float32, cin, H, W, i int) ([]float32, int, int) {
 	cout := e.Cfg.Downsample
 	Ho, Wo := (H+1)/2, (W+1)/2
 	K := cin * 9
 	col := make([]float32, Ho*Wo*K)
-	for hh := range Ho {
-		for ww := range Wo {
-			dst := col[(hh*Wo+ww)*K : (hh*Wo+ww+1)*K]
+	parallelRows(Ho*Wo, func(r0, r1 int) {
+		for r := r0; r < r1; r++ {
+			hh, ww := r/Wo, r%Wo
+			dst := col[r*K : (r+1)*K]
 			for kh := range 3 {
 				hi := 2*hh - 1 + kh
 				if hi < 0 || hi >= H {
@@ -325,16 +364,18 @@ func (e *QwenASREncoder) conv3x3s2(x []float32, cin, H, W, i int) ([]float32, in
 				}
 			}
 		}
-	}
+	})
 	out := make([]float32, Ho*Wo*cout)
 	linalg.MatmulBT(col, e.conv[i].w, out, Ho*Wo, K, cout)
 	b := e.conv[i].b
-	for r := range Ho * Wo {
-		row := out[r*cout : (r+1)*cout]
-		for j := range row {
-			row[j] = e.gelu(row[j] + b[j])
+	parallelRows(Ho*Wo, func(r0, r1 int) {
+		for r := r0; r < r1; r++ {
+			row := out[r*cout : (r+1)*cout]
+			for j := range row {
+				row[j] = e.gelu(row[j] + b[j])
+			}
 		}
-	}
+	})
 	return out, Ho, Wo
 }
 
@@ -354,8 +395,12 @@ func sinusoid(pos, channels int) []float32 {
 
 func layerNorm(x, w, b []float32, rows, dim int) { layerNormEps(x, w, b, rows, dim, 1e-5) }
 
-// layerNormEps is layerNorm in place at epsilon eps.
+// layerNormEps is layerNorm in place at epsilon eps, the rows spread over the cores.
 func layerNormEps(x, w, b []float32, rows, dim int, eps float64) {
+	parallelRows(rows, func(r0, r1 int) { layerNormRows(x[r0*dim:r1*dim], w, b, r1-r0, dim, eps) })
+}
+
+func layerNormRows(x, w, b []float32, rows, dim int, eps float64) {
 	for r := range rows {
 		row := x[r*dim : (r+1)*dim]
 		var mean float64
@@ -377,30 +422,39 @@ func layerNormEps(x, w, b []float32, rows, dim int, eps float64) {
 
 func linear(x, w, b []float32, rows, in, out int) []float32 {
 	y := make([]float32, rows*out)
-	linalg.MatmulBT(x, w, y, rows, in, out)
-	for r := range rows {
-		row := y[r*out : (r+1)*out]
-		for j := range row {
-			row[j] += b[j]
-		}
-	}
+	linearInto(y, x, w, b, rows, in, out)
 	return y
 }
 
+// linearInto is linear into y [rows][out], which it overwrites and which must not overlap x.
+func linearInto(y, x, w, b []float32, rows, in, out int) {
+	linalg.MatmulBT(x, w, y, rows, in, out)
+	parallelRows(rows, func(r0, r1 int) {
+		for r := r0; r < r1; r++ {
+			row := y[r*out : (r+1)*out]
+			for j := range row {
+				row[j] += b[j]
+			}
+		}
+	})
+}
+
 // attendWindowed is the encoder's attention over q, k and v [n][D] into att: each query attends to the keys of its own
-// window of `window` consecutive positions, scores scaled by scale, then softmax.
+// window of `window` consecutive positions, scores scaled by scale, then softmax. The query rows are spread over the cores;
+// a row's arithmetic does not depend on the split.
 func (e *QwenASREncoder) attendWindowed(q, k, v, att []float32, n, window int, scale float32) {
 	c := e.Cfg
 	D := c.DModel
 	hd := D / c.Heads
 	clear(att)
-	for lo := 0; lo < n; lo += window {
-		hi := min(lo+window, n)
-		m := hi - lo
-		sc := make([]float32, m)
-		for hh := range c.Heads {
-			off := hh * hd
-			for i := lo; i < hi; i++ {
+	parallelRows(n, func(r0, r1 int) {
+		sc := make([]float32, min(window, n))
+		for i := r0; i < r1; i++ {
+			lo := i / window * window
+			hi := min(lo+window, n)
+			m := hi - lo
+			for hh := range c.Heads {
+				off := hh * hd
 				qi := q[i*D+off : i*D+off+hd]
 				mx := float32(math.Inf(-1))
 				for j := lo; j < hi; j++ {
@@ -430,7 +484,17 @@ func (e *QwenASREncoder) attendWindowed(q, k, v, att []float32, n, window int, s
 				}
 			}
 		}
-	}
+	})
+}
+
+// geluInto applies e.gelu to buf in place, spread over the cores.
+func (e *QwenASREncoder) geluInto(buf []float32) {
+	const chunk = 1 << 10
+	parallelRows((len(buf)+chunk-1)/chunk, func(c0, c1 int) {
+		for i := c0 * chunk; i < min(c1*chunk, len(buf)); i++ {
+			buf[i] = e.gelu(buf[i])
+		}
+	})
 }
 
 // project is the multimodal projector: Linear, GELU, Linear.
@@ -438,9 +502,7 @@ func (e *QwenASREncoder) project(h []float32, n int) []float32 {
 	D := e.Cfg.DModel
 	p := linear(h, e.proj1W, e.proj1B, n, D, D)
 	if e.defect != qwenASREncDefectNoProjGELU {
-		for i, v := range p {
-			p[i] = e.gelu(v)
-		}
+		e.geluInto(p)
 	}
 	return linear(p, e.proj2W, e.proj2B, n, D, e.Cfg.OutputDim)
 }

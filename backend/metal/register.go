@@ -8,6 +8,7 @@ import (
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/embeddinggemma2"
 	"github.com/townsendmerino/goinfer/internal/audio"
+	"github.com/townsendmerino/goinfer/internal/runtime/whisper"
 	"github.com/townsendmerino/goinfer/internal/vision"
 	"github.com/townsendmerino/goinfer/multimodal"
 )
@@ -37,6 +38,10 @@ func init() {
 	embeddinggemma2.RegisterAudioAccelerator("metal", func(enc *audio.Gemma4AudioEncoder) (embeddinggemma2.AudioAccelerator, error) {
 		return towers.NewG4AAccel(enc)
 	})
+	admit := towers.NewAdmission(metalLimits)
+	multimodal.RegisterWhisperDevice("metal", admit.WhisperEncoder)
+	whisper.RegisterDevice("metal", admit.WhisperDecoder)
+	multimodal.RegisterQwenASRDevice("metal", admit.QwenASREncoder)
 	multimodal.RegisterGemma4Tower("metal", func(enc *vision.Gemma4Encoder) (multimodal.Gemma4TowerAccelerator, error) {
 		return towers.NewG4VAccel(enc)
 	})

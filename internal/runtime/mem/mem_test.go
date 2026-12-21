@@ -227,7 +227,7 @@ func TestHostCheck_notOfferedStreamingWhereItCannotPage(t *testing.T) {
 		if got := check(quant).CapNote(2048); strings.Contains(got, flag) != pages {
 			t.Errorf("%s cap note: %q", quant, got)
 		}
-		if got := check(quant).Remedy(); strings.Contains(got, "Re-run goinfer-serve with -stream-weights") != pages {
+		if got := check(quant).Remedy(); strings.Contains(got, "with -stream-weights") != pages {
 			t.Errorf("%s remedy: %q", quant, got)
 		}
 		if got := QuantPages(quant); got != pages {
@@ -247,7 +247,7 @@ func TestHostCheck_notOfferedStreamingWhereItCannotPage(t *testing.T) {
 func TestHostCheck_cpuMoEIsNotOfferedStreaming(t *testing.T) {
 	for _, moe := range []bool{false, true} {
 		c := HostCheck{Name: "m", Quant: "int8", GGUF: true, MaxCtx: 4096, CPUMoE: moe}
-		if got := c.Remedy(); strings.Contains(got, "Re-run goinfer-serve with -stream-weights") == moe ||
+		if got := c.Remedy(); strings.Contains(got, "with -stream-weights") == moe ||
 			moe && !strings.Contains(got, "mixture-of-experts") {
 			t.Errorf("CPUMoE %v remedy: %q", moe, got)
 		}
@@ -331,6 +331,64 @@ func TestHostCheck_heapSlackBesideTheSource(t *testing.T) {
 	c.Available = w + src + w/100 + 1000
 	if got, ok := c.SmallerFittingContext(); !ok || got != 1000 {
 		t.Errorf("SmallerFittingContext = %d, %v; want 1000 positions once the slack is out of the budget", got, ok)
+	}
+}
+
+// TestHostCheck_promptScratchCounts: a device's prompt scratch counts in the build's peak and in the serving state beside a full
+// snapshot store, both lines name it, and a smaller context is chosen with the scratch it would take, not the one asked for.
+func TestHostCheck_promptScratchCounts(t *testing.T) {
+	const GB = int64(1) << 30
+	l := HostLoad{Name: "m", Quant: "q4k", GGUF: true, WeightBytes: 100 * GB, SourceBytes: 50 * GB, PromptBytes: 3 * GB}
+	for snapshots, want := range map[int64]int64{0: 154 * GB, 80 * GB: 183 * GB} {
+		l.SnapshotBytes = snapshots
+		c := NewHostCheck(l, HostMachine(400*GB), DefaultPolicy())
+		if c.Need() != want {
+			t.Errorf("snapshots %d: need %d, want %d", snapshots, c.Need(), want)
+		}
+		if !strings.Contains(c.Arithmetic(), "3.00 GiB of GPU scratch for a prompt") {
+			t.Errorf("snapshots %d: the arithmetic does not name the scratch: %q", snapshots, c.Arithmetic())
+		}
+	}
+	l.SnapshotBytes, l.PromptBytes, l.Ctx = 0, 0, 1<<20
+	l.KV = func(ctx int) int64 { return int64(ctx) }
+	l.Prompt = func(ctx int) int64 { return 3 * int64(min(ctx, 200)) }
+	c := HostCheck{HostLoad: l, Policy: Policy{WeightsFraction: 1, CtxFloor: 1}}
+	for room, want := range map[int64]int{400: 100, 1600: 1000} { // inside one block, and past it
+		c.Available = c.WeightBytes + c.SourceBytes + c.WeightBytes/100 + room
+		if got, ok := c.SmallerFittingContext(); !ok || got != want {
+			t.Errorf("%d bytes left: context %d, %v; want %d", room, got, ok, want)
+		}
+	}
+}
+
+// TestHostCheck_deviceCopyIsHeldFromTheBuildOn: the weight bytes a unified-memory build copies count in the build's peak, in the
+// serving state beside a full snapshot store, in the arithmetic both lines print, and against the context an auto-pin leaves.
+func TestHostCheck_deviceCopyIsHeldFromTheBuildOn(t *testing.T) {
+	const GB = int64(1) << 30
+	m, p := HostMachine(400*GB), DefaultPolicy()
+	l := HostLoad{Name: "m", Quant: "q4k", GGUF: true, WeightBytes: 100 * GB, SourceBytes: 50 * GB, DeviceCopyBytes: 7 * GB}
+	c := NewHostCheck(l, m, p)
+	if got, want := c.Need(), 158*GB; got != want { // 100 + 50 + 1 of heap slack + 7
+		t.Errorf("build: need %d, want %d", got, want)
+	}
+	if !strings.Contains(c.Arithmetic(), "7.00 GiB of weights copied into GPU buffers") {
+		t.Errorf("the arithmetic does not name the copy: %q", c.Arithmetic())
+	}
+	l.SnapshotBytes = 80 * GB
+	c = NewHostCheck(l, m, p)
+	if got, want := c.Need(), 187*GB; got != want {
+		t.Errorf("serving: need %d, want weights + copy + snapshots = %d", got, want)
+	}
+	if !strings.Contains(c.Arithmetic(), "7.00 GiB of weights copied into GPU buffers") {
+		t.Errorf("the serving arithmetic does not name the copy: %q", c.Arithmetic())
+	}
+	for _, snapshots := range []int64{0, 80 * GB} { // the build binds, then the snapshot store
+		l.SnapshotBytes, l.KV, l.Ctx = snapshots, func(ctx int) int64 { return int64(ctx) }, 1<<20
+		c = HostCheck{HostLoad: l, Policy: Policy{WeightsFraction: 1, CtxFloor: 1}}
+		c.Available = c.Need() + 1000
+		if got, ok := c.SmallerFittingContext(); !ok || got != 1000 {
+			t.Errorf("snapshots %d: SmallerFittingContext = %d, %v; want the 1000 positions left", snapshots, got, ok)
+		}
 	}
 }
 

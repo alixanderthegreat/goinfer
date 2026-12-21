@@ -1,6 +1,9 @@
 package cpuengine
 
 import (
+	"fmt"
+	"slices"
+
 	"github.com/townsendmerino/goinfer/internal/runtime/inkling2"
 	"github.com/townsendmerino/goinfer/internal/runtime/qwen4"
 )
@@ -111,4 +114,115 @@ func (r *CacheRecurrent) ResetRecurrent() {
 			st.Reset()
 		}
 	}
+}
+
+// RecurrentCheckpoint is a copy of a cache's recurrent state, taken by SaveRecurrent: the Gated DeltaNet states (conv windows
+// and matrix states) or the LFM2 short-conv windows. It is never run forward, so one copy serves any number of
+// RestoreRecurrent calls.
+type RecurrentCheckpoint struct {
+	delta []*DeltaState
+	conv  []*ShortConvState
+}
+
+// Checkpointable reports whether r's recurrent state is of the kinds SaveRecurrent copies and of no other: a copy that left
+// one kind out would restore a state the cache never held.
+func (r *CacheRecurrent) Checkpointable() bool {
+	return (r.Delta != nil || r.Conv != nil) && r.Mamba == nil && r.KDA == nil && r.Ink == nil && r.Qwen4 == nil && r.MLALatent == nil
+}
+
+// SaveRecurrent copies r's recurrent state; nil when r is not Checkpointable.
+func (r *CacheRecurrent) SaveRecurrent() *RecurrentCheckpoint {
+	if !r.Checkpointable() {
+		return nil
+	}
+	cp := &RecurrentCheckpoint{delta: make([]*DeltaState, len(r.Delta)), conv: make([]*ShortConvState, len(r.Conv))}
+	for l, st := range r.Delta {
+		if st != nil {
+			cp.delta[l] = &DeltaState{}
+		}
+	}
+	for l, st := range r.Conv {
+		if st != nil {
+			cp.conv[l] = NewShortConvState()
+		}
+	}
+	if CopyDeltaStates(cp.delta, r.Delta) != nil || copyConvStates(cp.conv, r.Conv) != nil {
+		return nil
+	}
+	return cp
+}
+
+// RestoreRecurrent makes r's recurrent state cp's, by copy. After an error r's state is not usable: the caller goes cold.
+func (r *CacheRecurrent) RestoreRecurrent(cp *RecurrentCheckpoint) error {
+	if cp == nil || !r.Checkpointable() {
+		return fmt.Errorf("decoder: no recurrent checkpoint to restore into this cache")
+	}
+	if err := CopyDeltaStates(r.Delta, cp.delta); err != nil {
+		return err
+	}
+	return copyConvStates(r.Conv, cp.conv)
+}
+
+// Bytes is the host memory cp holds: every layer's matrix state and conv window.
+func (cp *RecurrentCheckpoint) Bytes() int64 {
+	var n int64
+	for _, st := range cp.delta {
+		if st != nil {
+			n += int64(len(st.S))*4 + windowBytes(st.ConvWin)
+		}
+	}
+	for _, st := range cp.conv {
+		if st != nil {
+			n += windowBytes(st.ConvWin)
+		}
+	}
+	return n
+}
+
+func windowBytes(win [][]float32) int64 {
+	var n int64
+	for _, row := range win {
+		n += int64(len(row)) * 4
+	}
+	return n
+}
+
+// cloneWindow is a deep copy of a conv window, so neither copy can reach the other's rows.
+func cloneWindow(win [][]float32) [][]float32 {
+	out := make([][]float32, len(win))
+	for i, row := range win {
+		out[i] = slices.Clone(row)
+	}
+	return out
+}
+
+// copyConvStates is CopyDeltaStates for LFM2's short-conv windows.
+func copyConvStates(dst, src []*ShortConvState) error {
+	for l, st := range src {
+		if st == nil {
+			continue
+		}
+		if l >= len(dst) || dst[l] == nil {
+			return fmt.Errorf("decoder: layer %d has a conv window in the checkpoint and none in the target", l)
+		}
+		dst[l].ConvWin = cloneWindow(st.ConvWin)
+	}
+	return nil
+}
+
+// CopyDeltaStates copies every Gated DeltaNet state of src (conv window and matrix state) into dst's state for the same layer,
+// deep, so neither can reach the other's memory. A layer with a state in src and none in dst is an error.
+func CopyDeltaStates(dst, src []*DeltaState) error {
+	for l, st := range src {
+		if st == nil {
+			continue
+		}
+		if l >= len(dst) || dst[l] == nil {
+			return fmt.Errorf("decoder: layer %d has a recurrent state in the checkpoint and none in the target", l)
+		}
+		d := dst[l]
+		d.ConvWin = cloneWindow(st.ConvWin)
+		d.S = append(d.S[:0], st.S...)
+	}
+	return nil
 }

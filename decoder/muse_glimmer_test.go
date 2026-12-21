@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-//go:generate go run github.com/townsendmerino/refforward/cmd/refforward@v0.27.0 decode -ckpt testdata/muse-glimmer-tiny -inputs testdata/muse_glimmer_tiny_text_inputs.json -out testdata/muse_glimmer_tiny_text_golden.json -emit argmax=argmax,last_logits=last_logits,n_new=n_new,continuation_ids=continuation_ids -n-new 6
+//go:generate go run github.com/townsendmerino/refforward/cmd/refforward@v0.28.1 decode -ckpt testdata/muse-glimmer-tiny -inputs testdata/muse_glimmer_tiny_text_inputs.json -out testdata/muse_glimmer_tiny_text_golden.json -emit argmax=argmax,last_logits=last_logits,n_new=n_new,continuation_ids=continuation_ids -n-new 6
 
 func TestMuseGlimmerTiny_textParity(t *testing.T) {
 	raw, err := os.ReadFile("testdata/muse_glimmer_tiny_text_golden.json")
@@ -57,7 +57,7 @@ func TestMuseGlimmerTiny_textParity(t *testing.T) {
 		}
 	}
 	t.Logf("muse_glimmer tiny (safetensors): argmax=%d cosine=%.8f maxAbs=%.3e", gotArgmax, cos, maxAbs)
-	if cos < 0.99999 || maxAbs > 1e-4 {
+	if cos < 0.99999 || maxAbs > 1e-6 {
 		t.Fatalf("parity miss: cosine=%.8f maxAbs=%.3e", cos, maxAbs)
 	}
 
@@ -85,8 +85,12 @@ func TestMuseGlimmerTiny_textParity(t *testing.T) {
 	bLast := rows[len(rows)-1]
 	bArgmax := argmaxF32(bLast)
 	bCos := cosine(bLast, g.LastLogits)
-	if bArgmax != g.Argmax || bCos < 0.99999 {
-		t.Fatalf("ForwardN parity miss: argmax=%d (want %d) cosine=%.8f", bArgmax, g.Argmax, bCos)
+	var bMaxAbs float64
+	for i := range bLast {
+		bMaxAbs = max(bMaxAbs, math.Abs(float64(bLast[i]-g.LastLogits[i])))
+	}
+	if bArgmax != g.Argmax || bCos < 0.99999 || bMaxAbs > 1e-6 {
+		t.Fatalf("ForwardN parity miss: argmax=%d (want %d) cosine=%.8f maxAbs=%.3e", bArgmax, g.Argmax, bCos, bMaxAbs)
 	}
 }
 
@@ -128,7 +132,7 @@ func TestMuseGlimmerGGUF_tinyParity(t *testing.T) {
 		kvU32("muse-glimmer.attention.value_length", uint32(hd)),
 		kvF32("muse-glimmer.rope.freq_base", 500000),
 		kvF32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5),
-		kvF32("muse-glimmer.final_logit_softcapping", 20),
+		kvF32("muse-glimmer.final_logit_softcapping", float32(a.FinalLogitSoftcap)),
 		kvF32("muse-glimmer.logit_scale", 0.19611613513818404),
 		kvU32("muse-glimmer.attention.sliding_window", 4),
 		kvBoolArr("muse-glimmer.attention.sliding_window_pattern", []bool{true, true, true, false}),
@@ -163,8 +167,8 @@ func TestMuseGlimmerGGUF_tinyParity(t *testing.T) {
 			ggufDataTensor{gp + "post_attention_norm.weight", u(hidden), l.PostAttnNorm},
 			ggufDataTensor{gp + "ffn_norm.weight", u(hidden), l.PreMLPNorm},
 			ggufDataTensor{gp + "post_ffw_norm.weight", u(hidden), l.PostMLPNorm},
-			ggufDataTensor{gp + "attn_q.weight", u(hidden, heads*hd), wmF32(l.QProj)},
-			ggufDataTensor{gp + "attn_k.weight", u(hidden, kvH*hd), wmF32(l.KProj)},
+			ggufDataTensor{gp + "attn_q.weight", u(hidden, heads*hd), llamaCppPermute(wmF32(l.QProj), heads*hd, hidden, heads)},
+			ggufDataTensor{gp + "attn_k.weight", u(hidden, kvH*hd), llamaCppPermute(wmF32(l.KProj), kvH*hd, hidden, kvH)},
 			ggufDataTensor{gp + "attn_v.weight", u(hidden, kvH*hd), wmF32(l.VProj)},
 			ggufDataTensor{gp + "attn_output.weight", u(heads*hd, hidden), wmF32(l.OProj)},
 			ggufDataTensor{gp + "attn_gate.weight", u(hidden, heads*hd), wmF32(l.GProj)},
@@ -204,7 +208,7 @@ func TestMuseGlimmerGGUF_tinyParity(t *testing.T) {
 		}
 	}
 	t.Logf("muse_glimmer tiny (GGUF): argmax=%d cosine=%.8f maxAbs=%.3e", gotArgmax, cos, maxAbs)
-	if gotArgmax != g.Argmax || cos < 0.99999 || maxAbs > 1e-4 {
+	if gotArgmax != g.Argmax || cos < 0.99999 || maxAbs > 1e-6 {
 		t.Fatalf("GGUF parity miss: argmax=%d (want %d) cosine=%.8f maxAbs=%.3e", gotArgmax, g.Argmax, cos, maxAbs)
 	}
 }

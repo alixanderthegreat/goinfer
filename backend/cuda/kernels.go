@@ -134,11 +134,23 @@ var moeRowsPTX []byte
 //go:embed testdata/audio_encoder.ptx
 var audioEncoderPTX []byte
 
+// gemma4AudioPTX: the Gemma 4 audio tower's own kernels (SiLU, the scaled residual add, the GLU, the causal depthwise conv, the q/k scales
+// and the local attention with relative-position keys). See cuda/gemma4_audio.cu.
+//
+//go:embed testdata/gemma4_audio.ptx
+var gemma4AudioPTX []byte
+
 // whisperDecoderPTX: whisper_linear and whisper_attn, the Whisper decoder's projections and attention at a decode step's one query row. See
 // cuda/whisper_decoder.cu.
 //
 //go:embed testdata/whisper_decoder.ptx
 var whisperDecoderPTX []byte
+
+// qwenASRFrontPTX: qwenasr_im2col_k3s2 and qwenasr_flatten, the data movement of Qwen3-ASR's three Conv2d as GEMMs. See
+// cuda/qwenasr_front.cu.
+//
+//go:embed testdata/qwenasr_front.ptx
+var qwenASRFrontPTX []byte
 
 // topkPTX: topk_compact / topk_finish / topk_z, the device-side bounded top-K the sampled-decode fast path reads instead of the full logits row.
 // Built at the ambient NVRTC (12.9.86). See cuda/topk.cu.
@@ -343,11 +355,21 @@ var gemvBF16RowsPTX []byte
 //go:embed testdata/gemm_bf16_tc80.ptx
 var gemmBF16TC80PTX []byte
 
+// gemmF32WidePTX: gemm_f32_wide, the towers' f32 projection in 128x128 output tiles. See cuda/gemm_f32_wide.cu.
+//
+//go:embed testdata/gemm_f32_wide.ptx
+var gemmF32WidePTX []byte
+
 // gemmF16TC80PTX: gemm_f16f32_tc80 and attn_f16_hd64_tc80, the towers' projection and attention in f16, for the Whisper encoder of a checkpoint that f16 holds exactly.
-// compute_80 PTX: an older device fails to load it and the tower keeps its f32 weights and GEMM. See cuda/gemm_f16_tc80.cu.
+// compute_80 PTX: an older device fails to load it and takes gemmF16SM75PTX. See cuda/gemm_f16_tc80.cu.
 //
 //go:embed testdata/gemm_f16_tc80.ptx
 var gemmF16TC80PTX []byte
+
+// gemmF16SM75PTX: gemm_f16_tc80.cu built at compute_75, where its tensor-core product is two m16n8k8.
+//
+//go:embed testdata/gemm_f16_tc80_sm75.ptx
+var gemmF16SM75PTX []byte
 
 // fusedQKVPTX: the fused QKV super-kernel: rmsnorm+quant folded into the Q/K/V GEMV by redundant per-block recompute, removing
 // a GridX:1 glue kernel and 3 launches.

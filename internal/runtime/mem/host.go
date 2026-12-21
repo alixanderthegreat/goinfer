@@ -2,6 +2,8 @@ package mem
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -20,6 +22,13 @@ type HostLoad struct {
 	// PackBytes is what a CUDA-resident build adds beside the weights when there is no source term (one packed layer and staging).
 	PackBytes int64
 	DeviceKV  bool // the KV is allocated on a device, which a context plan sizes
+	// DeviceCopyBytes is what a unified-memory device build copies of the weights into its own buffers: host memory beside
+	// WeightBytes from the build on.
+	DeviceCopyBytes int64
+	// PromptBytes is the scratch a unified-memory device takes for the longest prompt Ctx allows, beside the weights and the KV; Prompt is
+	// that figure at a smaller context, nil where none is priced.
+	PromptBytes int64
+	Prompt      KVCurve
 	// SnapshotBytes is the prefix-snapshot store's budget (-kv-host-bytes), 0 where the load keeps no store. The store fills after the build, beside what
 	// stays on the host once the server is up: the weights and KV of a load that is not device-resident, the pinned expert copy of one that is.
 	SnapshotBytes int64
@@ -63,9 +72,10 @@ func HeapSlackBytes(weights, source int64) int64 {
 	return weights / heapSlackDen
 }
 
-// loadTerm is the load's own peak: the weights, the KV, the mapped source and the heap slack beside them (HeapSlackBytes).
+// loadTerm is the load's own peak: the weights and a device's copy of them, the KV, the mapped source and the heap slack beside
+// them (HeapSlackBytes), and a device's prompt scratch.
 func (c HostCheck) loadTerm() int64 {
-	return c.WeightBytes + c.KVBytes + c.SourceBytes + HeapSlackBytes(c.WeightBytes, c.SourceBytes)
+	return c.WeightBytes + c.DeviceCopyBytes + c.KVBytes + c.PromptBytes + c.SourceBytes + HeapSlackBytes(c.WeightBytes, c.SourceBytes)
 }
 
 // Need is the host memory the load takes at its peak: the build's, or the serving state's with the snapshot store full, whichever is larger.
@@ -90,7 +100,7 @@ func (c HostCheck) servingNeed() int64 {
 	if c.DeviceKV {
 		return c.ExpertBytes + c.SnapshotBytes
 	}
-	return c.WeightBytes + c.KVBytes + c.SnapshotBytes
+	return c.WeightBytes + c.DeviceCopyBytes + c.KVBytes + c.PromptBytes + c.SnapshotBytes
 }
 
 // snapshotBinds reports whether the snapshot store, not the build, sets Need: the case whose refusal names -kv-host-bytes.
@@ -150,8 +160,14 @@ func (c HostCheck) Arithmetic() string {
 	if c.DeviceKV {
 		b.WriteString(" (its KV is in VRAM, which the context plan sizes)")
 	}
+	if c.DeviceCopyBytes > 0 {
+		b.WriteString(" + " + c.copiedPart())
+	}
 	if c.KVBytes > 0 {
 		fmt.Fprintf(&b, " + %s KV", GiB(c.KVBytes))
+	}
+	if c.PromptBytes > 0 {
+		b.WriteString(" + " + c.promptPart())
 	}
 	if c.SourceBytes > 0 {
 		// The source pages the build holds mapped beside the weights it builds (the whole file, or one tensor per worker where
@@ -159,12 +175,22 @@ func (c HostCheck) Arithmetic() string {
 		fmt.Fprintf(&b, " + %s reading the checkpoint (the .gguf pages the build holds mapped at once) + %s heap beside it",
 			GiB(c.SourceBytes), GiB(HeapSlackBytes(c.WeightBytes, c.SourceBytes)))
 	}
-	if c.KVBytes > 0 || c.SourceBytes > 0 {
+	if c.KVBytes > 0 || c.SourceBytes > 0 || c.DeviceCopyBytes > 0 {
 		fmt.Fprintf(&b, " = %s", GiB(c.Need()))
 	}
 	fmt.Fprintf(&b, "; this machine currently has %s of memory available (budget %s = %.0f%% of that)",
 		GiB(c.Available), GiB(c.Budget()), c.Policy.WeightsFraction*100)
 	return b.String()
+}
+
+// copiedPart names DeviceCopyBytes in a line's sum.
+func (c HostCheck) copiedPart() string {
+	return GiB(c.DeviceCopyBytes) + " of weights copied into GPU buffers"
+}
+
+// promptPart names PromptBytes in a line's sum.
+func (c HostCheck) promptPart() string {
+	return GiB(c.PromptBytes) + " of GPU scratch for a prompt that fills the context"
 }
 
 // stays names what the serving state holds beside the snapshot store.
@@ -174,10 +200,18 @@ func (c HostCheck) stays() string {
 		return fmt.Sprintf("%s pinned expert copy", GiB(c.ExpertBytes))
 	case c.DeviceKV:
 		return "nothing else, its weights and KV are on the device"
-	case c.KVBytes > 0:
-		return fmt.Sprintf("%s weights + %s KV", GiB(c.WeightBytes), GiB(c.KVBytes))
 	}
-	return fmt.Sprintf("%s weights", GiB(c.WeightBytes))
+	s := GiB(c.WeightBytes) + " weights"
+	if c.DeviceCopyBytes > 0 {
+		s += " + " + c.copiedPart()
+	}
+	if c.KVBytes > 0 {
+		s += fmt.Sprintf(" + %s KV", GiB(c.KVBytes))
+	}
+	if c.PromptBytes > 0 {
+		s += " + " + c.promptPart()
+	}
+	return s
 }
 
 // Warning is what the banner prints when the load fits but only just.
@@ -214,8 +248,7 @@ func (c HostCheck) Remedy() string {
 			"or cached on the device instead."
 	}
 	if c.GGUF {
-		return "Re-run goinfer-serve with -stream-weights: it caches the model as a sidecar .giw once, " +
-			"then pages weights out of it on demand instead of holding them all resident."
+		return streamRemedy(runningBinary())
 	}
 	return "This is a safetensors checkpoint — -stream-weights only helps a .gguf source. Build a .giw " +
 		"from it once with cmd/prequant (-quant <q> -o <name>.giw <dir>), which streams one layer at a time " +
@@ -231,6 +264,24 @@ func (c HostCheck) smallerLoad() string {
 		return "Or run a smaller model, or --quant int4, which is smaller on this machine"
 	}
 	return "Or run a smaller model"
+}
+
+// streamRemedy is the -stream-weights way out, addressed to bin: a goinfer binary is named, so the advice is to re-run the
+// command the user started; any other caller is a program using the library, which sets Options.StreamWeights.
+func streamRemedy(bin string) string {
+	how := "Re-run with -stream-weights (decoder.Options.StreamWeights)"
+	if strings.HasPrefix(bin, "goinfer") {
+		how = "Re-run " + bin + " with -stream-weights"
+	}
+	return how + ": it caches the model as a sidecar .giw once, then pages weights out of it on demand instead of holding them all resident."
+}
+
+// runningBinary is the base name of the program this process runs.
+func runningBinary() string {
+	if len(os.Args) == 0 {
+		return ""
+	}
+	return filepath.Base(os.Args[0])
 }
 
 // Decline is a refusal: its message, and whether an automatic -stream-weights retry is sound.
@@ -275,11 +326,17 @@ func (c HostCheck) SmallerFittingContext() (int, bool) {
 	if !c.DeviceKV {
 		fixed = max(fixed, c.SnapshotBytes)
 	}
-	room := c.Budget() - c.WeightBytes - fixed
+	room := c.Budget() - c.WeightBytes - c.DeviceCopyBytes - fixed
 	if room <= 0 {
 		return 0, false
 	}
-	fits := func(ctx int) bool { return c.KV(ctx) <= room }
+	fits := func(ctx int) bool {
+		n := c.KV(ctx)
+		if c.Prompt != nil {
+			n += c.Prompt(ctx)
+		}
+		return n <= room
+	}
 	floor := c.Policy.CtxFloor
 	if !fits(floor) {
 		return 0, false

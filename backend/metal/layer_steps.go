@@ -27,7 +27,9 @@ const (
 	stepDenseFFN    = program.SublayerDenseFFN
 	stepPLE         = program.SublayerPLE
 	stepLayerScale  = program.SublayerLayerScale
+	stepLoopNorm    = program.SublayerLoopNorm
 	stepInkling2    = program.SublayerInkling2
+	stepQwen4       = program.SublayerQwen4
 )
 
 // layerStepsOf and checkStepClaims are program.SublayersOf and program.CheckSublayerClaims, whose declines name Metal.
@@ -68,6 +70,9 @@ func (r *resident) buildLayerSteps(p *program.Program) error {
 			if err := r.checkInkling2Walk(l, L, s.Kind, stepOps[i]); err != nil {
 				return fmt.Errorf("layer %d: %w", l, err)
 			}
+			if err := r.checkQwen4Walk(l, L, s.Kind, stepOps[i]); err != nil {
+				return fmt.Errorf("layer %d: %w", l, err)
+			}
 		}
 		if want := r.loadedSteps(L); !slices.Equal(steps, want) {
 			return fmt.Errorf("layer %d: the program's steps are %v and the layer's build loaded %v", l, steps, want)
@@ -85,6 +90,9 @@ func (r *resident) buildLayerSteps(p *program.Program) error {
 func (r *resident) loadedSteps(L *residLayer) []layerStep {
 	if L.ink != nil {
 		return []layerStep{stepInkling2}
+	}
+	if L.q4 != nil {
+		return []layerStep{stepQwen4}
 	}
 	var s []layerStep
 	switch {
@@ -118,11 +126,14 @@ func (r *resident) loadedSteps(L *residLayer) []layerStep {
 	if L.layerScaleRead {
 		s = append(s, stepLayerScale)
 	}
+	if L.loopNorm {
+		s = append(s, stepLoopNorm)
+	}
 	return s
 }
 
 // prefillBlocks is the steps Metal's batched prefill has a block for (resident.prefillLastImgSrc).
-var prefillBlocks = []layerStep{stepAttention, stepDeltaNet, stepMamba, stepMoE, stepDenseFFN, stepNonGatedFFN, stepPLE, stepLayerScale}
+var prefillBlocks = []layerStep{stepAttention, stepDeltaNet, stepMamba, stepMoE, stepDenseFFN, stepNonGatedFFN, stepPLE, stepLayerScale, stepLoopNorm}
 
 // prefillStepsDecline is why the batched prefill cannot run p, or "": a layer whose operations match no step, or a step the
 // pass has no block for (MLA's latent attention, Gemma 4's MoE block), named with its layer.

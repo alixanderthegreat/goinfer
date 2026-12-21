@@ -146,7 +146,7 @@ type Weights struct {
 	PerLayerProjNorm   []float32        // [HiddenSizePerLayerInput] (per_layer_proj_norm)
 
 	ST      *safetensors.SafetensorsFile // retained so alias-backed slices stay valid
-	Backing []byte                       // serialized-weights blob aliased by q8/q4 arrays (LoadSerializedWeights); keeps it reachable
+	Backing []byte                       // mapped file bytes aliased by weights (.giw weights blob, or darwin's MAP_SHARED .gguf when GGUFPath != "")
 
 	Schema *archparts.TensorSchema // resolved tensor-name schema (safetensors loads); used by compute-time LoRA to map projections → adapter deltas. nil for GGUF/serialized loads.
 
@@ -157,8 +157,8 @@ type Weights struct {
 	GGUFPath   string
 	KQuantFile *gguf.GGUFFile
 
-	// GGUF is the load's mapping when weights alias it (Options.NativeExperts's native-kind experts), held until Model.Close;
-	// nil for any other load.
+	// GGUF is the load's mapping when weights alias it (Options.NativeExperts's native-kind experts, a q4k heap load's
+	// contiguous K-quant projections), held until Model.Close; nil for any other load.
 	GGUF *gguf.GGUFFile
 
 	// MTP is the checkpoint's multi-token-prediction (NextN) draft head, loaded only when the load asks for it (GOINFER_MTP)

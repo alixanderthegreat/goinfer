@@ -73,8 +73,12 @@ Other systems load as before; none is measured. The measurements and gates are i
 
 ## One version
 
-A `.giw` is a cache of its source, so the format has **one version at a time**. This build writes weights format
-**v19** in bundle frame **v3**, and reads only those. There is no compatibility window in either direction.
+A `.giw` bundle and a `.giw-kv` session snapshot are disposable caches of a source checkpoint or conversation, so each
+format has **one version at a time** — this build writes and reads `.giw` weights format **v19** in bundle frame **v3**
+and `.giw-kv` format **v4**, with no backward- or forward-compatibility window. Any other version is rejected on its
+header (`*decoder.SerializeError` / `*decoder.SnapshotError`): a sidecar beside a source checkpoint rebuilds itself once,
+a stale `.giw-kv` snapshot falls back to a cold prefill, and a standalone or embedded `.giw` without a source must be
+rebuilt with `cmd/prequant`.
 
 - **A sidecar rebuilds itself.** A sidecar from another version fails its freshness check on the first load (the
   reader refuses it on its header, before reading the rest of the file) and is transcoded again from the source
@@ -87,7 +91,9 @@ A `.giw` is a cache of its source, so the format has **one version at a time**. 
   sidecar**, because another build may be using it; each is as large as the model, so remove the ones for versions you no
   longer run (`ls <model>.*.giw`; `goinfer-chat cache prune-sidecars` lists those under the pull cache, and `-apply`
   deletes them, each with the files written beside it under its name: `.verified`, `.lora.json`, `.wscales` and any
-  moved-aside `.replaced-*` copy, including ones whose sidecar is already gone).
+  moved-aside `.replaced-*` copy, including ones whose sidecar is already gone). A load that has just written a sidecar
+  in the pull cache says so when the old-version ones there take more than 1 GiB. It only says so: deleting them stays
+  your call.
 - **A hand-built or embedded bundle is refused.** A `.giw` named with `--model`, or built into a binary, has no
   source for the loader to rebuild from. It fails with `format vN, this build reads v19 — delete the sidecar (it
   rebuilds) or rebuild with go run ./cmd/prequant …`, and has to be rebuilt with `cmd/prequant`.
@@ -116,13 +122,15 @@ missing, has another shape or holds other values. Such a bundle cannot be embedd
 ### From v17: a new encoding needs no new version
 
 - **Every tensor record starts with its encoding.** A weight matrix starts with its kind byte (1 f32 copied, 10 f32 aliased, 2 int8, 3 and 5
-  int4, 6 a fused int4 group, 8 Q4_K super-blocks, 9 bf16, 11 and 12 Q5_K and Q6_K super-blocks). A standalone array (a norm, a bias, an f32 Mamba projection) starts with encoding 1, f32.
+  int4, 6 and 13 a fused int4 or int8 group, 8 Q4_K super-blocks, 9 bf16, 11 and 12 Q5_K and Q6_K super-blocks). A standalone array (a norm, a bias, an f32 Mamba projection) starts with encoding 1, f32.
 - **A reader refuses only the encoding it does not read.** That tensor's encoding is named in a `*SerializeError`, and a
   sidecar is rebuilt as for a version mismatch. A bundle that never uses the new encoding still loads.
 - **So a new encoding is added at v17,** without a v18. q4k's form is that case: kind 8, a `--quant q4k` load's Q4_K
   tensors as their raw super-blocks, aliased from the mapping (D8b-build, `docs/completed/task-memory-campaign-2026-10.md`).
   - An older build refuses a sidecar that uses it and writes its own in place, under the same name.
   - The newer build reads that one, since it reads every older encoding.
+  - Kind 13 is the same case: an int8 fused group, written only into a `metal` bundle. A bundle from before it loads as it did, with
+    those groups copied, until it is rebuilt.
   - Kinds 11 and 12 are the same case: a q4k load's Q5_K and Q6_K tensors, written only into a cpu-amd64 bundle and only
     where linalg has their kernels (`internal/runtime/wbuild/gguf.go:q4kNative56`). That sidecar's name carries `.k56`
     (`internal/runtime/sidecar/sidecar.go:KQuantTag`), so a q4k sidecar written before them, which widened those tensors to int8, is never
@@ -178,18 +186,18 @@ promised to. The target changes only which int4 kind a tensor takes:
 
 Metal's fused kernels read one buffer holding q‖k‖v (or gate‖up) rows back to back, and a mapped file can be bound
 into such a buffer only if those rows are adjacent in the file. So for `-target metal` each such tuple is written as
-a group: one kind-6 header per member (shape only), then two blocks with no length prefixes, each starting on a
+a group: one header per member (shape only; kind 6 for int4, 13 for int8), then two blocks with no length prefixes, each starting on a
 16-byte boundary:
 
-1. every member's nibbles, one after another;
-2. every member's binary16 scales, one after another.
+1. every member's nibbles (int8: its codes), one after another;
+2. every member's binary16 group scales (int8: its f32 row scales), one after another.
 
 The lengths follow from the shapes, so a prefix between members is not needed, and would be exactly the gap this
-layout removes. Members are group-32 int4 with the same K, a multiple of 32. A tuple with an int8 member, an absent
-member (a K=V layer has no V) or a mixed K is written as ordinary records.
+layout removes. Members are all group-32 int4 with one K, a multiple of 32, or all int8 with one K, a multiple
+of 16. A tuple that mixes the two, or has an absent member (a K=V layer has no V) or a mixed K, is written as ordinary records.
 
 The Metal build (`backend/metal/alias.go`; aliasing is on by default, `GOINFER_METAL_ALIAS=0` turns it off) checks whether a
-tuple's nibbles and scales are each one contiguous run in the mapping and binds them in place if so. It is detected,
+tuple's nibbles and scales are each one contiguous run in the mapping and binds them in place if so (an int8 tuple's codes; its few KB of row scales are copied). It is detected,
 not assumed:
 
 - A single int4 tensor's nibbles and scales bind in place from **any** bundle, because each is one aligned run.

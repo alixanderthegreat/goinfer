@@ -28,13 +28,10 @@ go run ./cmd/serve --model ~/models/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf
 > there was int8int8 with per-32 scales, which Metal declines, so it ran on the CPU. An explicit `--quant` is kept, and WebGPU
 > loads int8int8 with per-32 scales, on the CPU.
 >
-> **`int4` is not the smallest option everywhere.** On Apple Silicon and non-VNNI amd64 hosts, the
-> loader keeps a second, repacked copy of the int4 nibbles beside the canonical ones (the layout
-> the fast NEON/AVX2 kernels need), so `int4` measures ~1.25 bytes/element resident against
-> `int8int8`'s ~1.02 — **more** RAM, not less, on exactly those platforms (`decoder/fitguard.go`).
-> `int4` is still the default there, for speed, not for RAM: if RAM is the constraint on Apple
-> Silicon, `int8int8` is the smaller choice, not the fallback for "more accuracy, more RAM" its
-> name suggests.
+> **`int4` is the smallest of the usual quants on `--backend cpu`.** The loader keeps one copy of each int4 matrix, in the layout
+> the CPU's kernel reads: about 0.56 bytes per element, against `int8int8`'s ~1.02. A load for another backend on an arm64 host
+> can keep the original nibbles beside that layout, for a CPU fallback, and then holds about 1.1 bytes per element, more than
+> `int8int8`. The memory check prices whichever the load will keep (`decoder/fitguard.go:quantBytesPerElemFor`).
 >
 > **On `--backend cpu` on Apple Silicon, `int4` is now the right default for speed, not the wrong
 > one.** A 2026-08-22 measurement (below, kept for the record) found `int8int8` ~60% faster than
@@ -44,8 +41,32 @@ go run ./cmd/serve --model ~/models/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf
 > shipped (`docs/completed/task-w4a8-neon-bandwidth.md`) and the ranking flipped: measured on the same M1 Pro,
 > goinfer commit `a11c56b` (2026-08-24), `int4` now decodes **at or above `int8int8`'s speed** (1.5B:
 > 39.1-40.7 vs 37.56 tok/s; 0.5B: 81.9-83.75 vs 85.25 tok/s) — see `docs/benchmarks.md` for the full
-> table. `int8int8` is still the higher-accuracy AND (on this platform) lower-RAM choice if either
-> matters more than speed.
+> table. `int8int8` is still the higher-accuracy choice; on `--backend cpu` it is no longer the
+> smaller one (above).
+
+### Running in a container
+
+The [`Dockerfile`](../Dockerfile) at the repository root builds the CPU `goinfer-serve` and `goinfer-chat` as static binaries and runs
+the server as an unprivileged user. Releases after v0.27.0 publish it as `ghcr.io/townsendmerino/goinfer:<tag>`, for linux on amd64
+and arm64; use that name in place of `goinfer` below and skip the build. To build it from a checkout:
+
+```bash
+docker build -t goinfer --build-arg VERSION="$(git describe --tags)" .
+docker run -d --name goinfer -p 127.0.0.1:8080:8080 -e GOINFER_API_KEY=change-me -v goinfer-models:/models \
+  goinfer -model hf:Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF:q4_k_m
+docker exec goinfer goinfer-serve check -api-key change-me
+```
+
+- **The API key is required.** Inside the container the server listens on every interface, and it refuses that without a key.
+  `-p 127.0.0.1:…` keeps the port on your machine; publish it wider only behind TLS (`-tls-cert`, or a proxy).
+- **`/models` is the volume to keep.** Pulled models and the `.giw` sidecars built from them land there. A model of your own is
+  mounted: `-v ~/models:/data:ro`, then `-model /data/<file>.gguf -direct-load`, since a sidecar cannot be written to a read-only
+  mount. A host directory mounted at `/models` must be writable by uid 10001.
+- **`docker ps` reports the health of `GET /health`.** The port opens once the model has loaded, so a first run shows `starting`
+  while it downloads.
+- **`--memory` is respected:** the load check reads the container's cgroup v2 limit and refuses a model that does not fit under it.
+- **`goinfer-chat`** is in the image too: `docker run --rm -it -v goinfer-models:/models --entrypoint goinfer-chat goinfer --model demo:0.5b`.
+- **There is no GPU in this image.** For CUDA, use the release binary on the host.
 
 **Where a model comes from.** `--model` takes a `.gguf` or `.giw` file, a checkpoint directory
 (`config.json`, the tokenizer and safetensors weights), or a HuggingFace reference. `hf:<owner>/<repo>:<quant>`
@@ -66,7 +87,8 @@ finished, and loads any complete one; `goinfer-chat cache` prints the same list.
 
 Each load of a `.gguf` (and of a safetensors directory, by default) writes a `.giw` sidecar beside the model, named with
 the format version (`<model>.<quant>.<target>.v<N>.giw`). A build that reads a newer format writes a new one and never
-opens the old, which stays on disk. `goinfer-chat cache prune-sidecars` lists those older versions under the pull cache
+opens the old, which stays on disk; a load that has just written a sidecar in the pull cache logs how much the old ones
+there take, when that is over 1 GiB. `goinfer-chat cache prune-sidecars` lists those older versions under the pull cache
 and the space they hold; `-apply` deletes them with their companion files (`.verified`, `.lora.json`, `.wscales`, a
 moved-aside `.replaced-*` copy), and those companions too where their old sidecar is already gone; `-dir <dir>` looks
 under another models directory instead. It never touches this build's version or a newer one, a legacy name without a
@@ -89,7 +111,11 @@ streaming (SSE); the sampling knobs (`temperature`/`top_p`/`top_k`/`seed`/
 `frequency_penalty`/`presence_penalty`/`stop`/`logprobs`/`logit_bias`); and **`response_format`**
 — `{"type":"json_schema", …}` or `{"type":"json_object"}` gives schema-constrained
 output the model cannot violate (the same grammar as above). The chat template is
-auto-detected per model.
+auto-detected per model: goinfer's native renderer when it recognizes the checkpoint's template, else the checkpoint's own
+Jinja template through goinfer's Jinja engine (banner `[chat: jinja]`), else raw completion. `--chat-template` (per model:
+`chat-template=`) chooses instead: `native`, `jinja` (the checkpoint's own template, even where a native renderer matches;
+`--thinking on`/`off` sets its `enable_thinking`), a family name, `@FILE` or `raw`. Tool calls are parsed and constrained
+only on a native renderer.
 
 **Sampling defaults.** A sampling field a request leaves out takes the model's own recommended value, when the checkpoint
 carries one; a field the request sends always wins. The values come from a Hugging Face directory's
@@ -115,9 +141,27 @@ explicit flag (`--temp`, `--top-p`, …) wins over the model.
 (`response_format`, `/v1/responses`' `text.format` and `/v1/messages`' `output_config.format`). A keyword or shape outside
 the subset is a 400 that names it, never a constraint dropped in silence:
 
-- **Values:** objects (`properties` and `required`, held to the keys they declare, up to 64 of them), arrays (`items`,
-  `minItems`, `maxItems`), `string`, `number`, `integer`, `boolean`, `null`, `enum` and `const` (up to 64 values),
-  `minimum` for the value 0 only, and a string's `format` for `date`, `time`, `date-time`, `uuid`, `ipv4` and `email`.
+- **Values:** objects (`properties` and `required`, held to the keys they declare, up to 256 of them), arrays (`items`,
+  `minItems`, `maxItems`), `string`, `number`, `integer`, `boolean`, `null`, `enum` and `const` (up to 1,024 values),
+  and a string's `format` for `date`, `time`, `date-time`, `uuid`, `ipv4` and `email`.
+- **Bounds:** an integer's `minimum`, `maximum`, `exclusiveMinimum` and `exclusiveMaximum` (each within ±10^18), the same
+  four on a `number` (below), and a string's `minLength` and `maxLength`, counted in characters, and `pattern`: a
+  regular expression in the RE2 syntax, matching anywhere in the string unless anchored with `^` and `$`. A string held
+  to one of these is written as valid UTF-8 with the short escapes only (`\n`, `\"`, …, never `\u`). A `pattern` is
+  refused when RE2 cannot parse it (lookaround, a backreference), when it uses `\b` or a multi-line anchor, when its
+  automaton passes 1,024 states, and beside a `format`.
+- **A `number`'s bounds:** a number with a bound other than `minimum: 0` alone is written as a plain decimal, with no
+  exponent and at most 15 digits counting those of the larger bound's integer part, so what is under an exclusive bound
+  stays under it when read as a 64-bit float: between 0 and 1 it has up to 14 decimals. Bounds that need more than those
+  15 digits together are refused.
+- **`allOf`:** the branches, and the assertions beside them, are merged into one schema when the request is compiled:
+  objects take every branch's `properties` and `required`, a property two branches declare has to fit both, types and
+  enums are intersected, and the tighter of two bounds or lengths holds. A branch may be a `$ref`, a recursive one
+  included, which is how an OpenAPI document extends a base schema. Branches no value can fit are a 400 that says which
+  assertions clash.
+- **`not`** with a `type`, an `enum` or a `const` inside: it takes those values out of the `enum`, or those types out of
+  the `type` list, of the schema it stands in or of an `allOf` around it. Out of a type, it can take `null`, the empty
+  string and one of the two booleans.
 - **References:** `$defs` or `definitions` with a `$ref` into the same document (`#/$defs/Name`), which is how Pydantic
   writes a nested model. A reference may be recursive (a tree, a linked list): the grammar follows it down to its nesting
   limit, 64 levels, so a reply nests no deeper than that. Only the recursion is cut there: a schema whose own nesting
@@ -131,8 +175,11 @@ the subset is a 400 that names it, never a constraint dropped in silence:
 
 Still refused:
 
-- `allOf`, `not`, `if`/`then`/`else`, `pattern`, `minLength`/`maxLength`, `maximum` and the other numeric bounds, and
-  `additionalProperties` as anything but `false`;
+- `if`/`then`/`else`, `multipleOf`, and `additionalProperties` as anything but `false`;
+- in an `allOf`: an `anyOf` or `oneOf` beside another assertion, two different `pattern`s or enforced `format`s, and a
+  branch with `additionalProperties: false` beside one that declares a property it does not (no object with that property
+  could fit both);
+- a `not` around anything but a type or literals, and one that takes a single string or number out of a whole type;
 - a `$ref` out of the document or to an anchor, and an assertion written beside a `$ref`, `anyOf` or `oneOf` instead of
   inside it;
 - a union whose alternatives neither a first character nor an object's keys tell apart: two arrays with different `items`
@@ -229,22 +276,24 @@ backend does not count is listed in that operation's `unmeasured`, never reporte
   cached prefix at token `match`.
 
 **The server refuses new work while the machine is short of memory.** At startup it prints `swap guard: armed — …`
-with what it watches: kernel memory pressure (PSI on Linux), the rate of disk swap I/O, a Linux swap device that is nearly
+with what it watches: kernel memory pressure (PSI on Linux), the rate of disk swap I/O (swap to zram is not counted), a Linux swap device that is nearly
 full and still filling, and system disk swap growing 4 GB past its baseline. While one of those holds, every generation
-route answers **503** with `{"error":"halted","reason":"swap guard tripped: …"}` (the same shape as an admin halt);
+route answers **503** with `{"error":"halted","reason":"swap guard tripped: …"}` (the same shape as an admin halt; the
+reason is what tripped it);
 requests already running are left to finish. It reopens by itself after 30 s with none of it happening. Memory that is
 merely compressed, or swap left full from earlier, does not keep it shut. A load is guarded too, for a `.gguf` built
 directly and for every `.giw` load, the default sidecar included: it aborts with a message naming the reason and the
-model's priced memory terms. A `-stream-weights` load and a safetensors directory loaded without a sidecar are not watched
-while they load, and the server prints `swap guard (load): not armed for <path>` for them. After a model loaded through
+model's priced memory terms; a `-stream-weights` load of a `.giw` is watched like any other. A streamed `.gguf` and a
+safetensors directory loaded without a sidecar are not watched while they load, and the server prints `swap guard (load): not armed for <path>` for them. After a model loaded through
 the admin endpoint or the web UI finishes loading, the serving watch takes a new baseline. `GOINFER_SWAP_GUARD` sets the
 swap limit in MB or `off` (`docs/env-vars.md`); `goinfer-chat` has the load-time half only.
 
 **`GET /health` says whether the server is taking work.** Its `status` is `ok` while the generation routes accept
-requests and `halted` while they answer 503 `{"error":"halted",…}`: after an admin halt, which `halted`, `halt_reason`
-and `halt_at` describe, or while the swap guard is tripped, which `swap_guard_tripped` reports. `/health` itself answers
-200 in every state, so a probe reads `status`, not the status code. `GET /admin/status` carries `halted` and
-`swap_guard_tripped` too.
+requests and `halted` while they answer 503 `{"error":"halted",…}`, after an admin halt or while the swap guard is tripped.
+`halted` is true in either case, `halt_reason` gives the reason the 503 gives and `halt_at` when it began;
+`swap_guard_tripped` says the swap guard is one cause (an admin resume does not clear it: it reopens by itself). `/health`
+itself answers 200 in every state, so a probe reads `status`, not the status code. `GET /admin/status` carries `halted`,
+`halt_reason`, `halt_at` and `swap_guard_tripped` too, and `halt_trigger` is `swap guard` for a guard trip.
 
 On the OpenAI-compatible routes, **`role: "developer"` is accepted as an alias for
 `role: "system"`**. OpenAI's newer APIs send the system prompt under that role for
@@ -298,6 +347,23 @@ it ahead of them. No line waits past its batch's completion window, counted from
 message batch. A line still waiting then ends expired: on `/v1/batches` it goes to the error file with code
 `batch_expired` and the batch ends `"expired"`; on `/v1/messages/batches` its result is `{"type": "expired"}` and
 `request_counts.expired` counts it. A line already admitted runs to its end.
+
+**Unload an idle model: `--keep-alive`.** With `--keep-alive 10m`, a model no request has used for ten minutes is drained and
+its memory freed, as an unload does. Its name stays served: `/v1/models` and `/health` still list it, with
+`"dormant": true` and `resident_bytes` 0, and the next request that names it loads it again with the settings it first had.
+That request waits for the load, and so do any others that arrive meanwhile; there is one load, not one each. The default,
+`0`, keeps every model loaded.
+
+- A chat request (`/v1/chat/completions`, `/v1/jobs`) may carry `"keep_alive"`, a duration string (`"5m"`) or a number of
+  seconds. It sets how long the model stays after that request: `0` unloads it as soon as it is idle, a negative value keeps it
+  until a later request says otherwise. It is honored when `--keep-alive` is set, and for a model loaded through
+  `/admin/models/load` or the web UI; otherwise it is ignored.
+- Conversations kept in memory go with the model, so the first turn after a reload prefills from the start. With
+  `--session-dir` they are saved and restored.
+- A reload runs the same memory check as any load. If it is refused, the request gets a `503`, the server's log says why, and a
+  later request tries again. Nothing else is unloaded to make room.
+- A base model with an `--adapter` on it stays loaded, as do the embedding and speech models.
+- `POST /admin/models/unload` on a dormant model stops serving it.
 
 **Admin: would this load fit?** `POST /admin/models/fit` takes the load's body (`path`, and `quant` / `lora` when the load
 would name them) and answers what `POST /admin/models/load` would do with it, without loading anything. It resolves the
@@ -391,7 +457,9 @@ that conversation alone. *(Established per decode step and on 4x3-turn tests. En
   - Replies are unchanged, because Metal's prefill is chunk-invariant (`measurements/chunked-prefill-2026-09-27.md`).
   - `0` prefills whole.
 - A newcomer's prefill runs between steps, in chunks when it is long (below).
-- A model serving `--spec`, a `--drafter` or an adapter keeps one generation at a time, as does any non-dense family.
+- A model that uses `--spec`, a `--drafter` or an adapter keeps one generation at a time, as does any non-dense family. Where the
+  startup features line says `n-gram asked for, not used`, `--spec` changes nothing else: the model batches, and has its reasoning
+  budget, as without the flag.
   - On Metal, `--spec ngram` verifies its drafts on the batched step's kernels (since 2026-09-27), bit-identically.
     A lone greedy request measured 2.08× plain decode on verbatim-copy requests and 1.07× on chat (1.5B); the 7B
     measured 1.85× and 1.01× (`measurements/metal-spec-step-verify-2026-09-27.md`).
@@ -508,8 +576,9 @@ reports the whole prompt as `input_tokens` and no `cache_read_input_tokens`. Its
 whole-message total that replaces `message_start`'s, which is how the Anthropic SDKs accumulate it. The vision route and
 message batches report it the same way. Until 2026-10-16, `input_tokens` was the whole prompt and no reuse was reported.
 
-**What `tool_choice` actually constrains** (N-18, closed 2026-09-24): on the families with a JSON call form — chatml and mellum2
-(`<tool_call>`), mistral (`[TOOL_CALLS]`) and llama3 (bare JSON) — a tool call cannot be malformed and cannot name a tool you did not
+**What `tool_choice` actually constrains** (N-18, closed 2026-09-24): on the families whose call form a grammar holds — chatml and mellum2
+(`<tool_call>`), mistral and ministral (`[TOOL_CALLS]`), llama3 and llama4 (bare JSON), deepseek_v3, phi4_mini, gemma4 and gpt-oss
+(each its own markup) — a tool call cannot be malformed and cannot name a tool you did not
 supply, with any number of tools:
 - a NAMED tool (`{"type":"tool","name":…}`, OpenAI's `{"type":"function",…}`) is constrained to that tool from the first token, and
   naming a function that is not in `tools` is a 400;
@@ -524,14 +593,14 @@ supply, with any number of tools:
   until the call's opener and then takes the constrained path a non-speculating server takes (plain constrained decoding, which on
   a GPU-resident server does not speculate) for the rest of the turn: a prose answer keeps its drafter and comes back unchanged.
 
-**On a family with no JSON call form** (Gemma 4, gpt-oss, Qwen4, a ChatML model under `-tool-format template`), a call is parsed, not
+**On a family with no such form** (GLM-4.5, Qwen4, a ChatML model under `-tool-format template`), a call is parsed, not
 constrained. A named tool is a 400. `required` / `any` runs unconstrained and is checked once the reply is parsed: a reply with no
 call is an error (a 500, or an error event on a stream), never prose, and no prose streams before the check. Nothing constrains the
 first token there, so such a turn keeps its thinking, whatever `tool_choice` and however many tools.
 
 **How each model enforces a forced call** is in its `/v1/models` entry (and `/health`) as `forced_tool_call`:
-- `grammar`: chatml, mellum2, mistral and llama3, as above;
-- `post-check`: a family with no JSON call form;
+- `grammar`: the families listed above;
+- `post-check`: a family whose call is only parsed;
 - `off`: `GOINFER_TOOL_UNION=0`, where `required` / `any` over several tools is neither constrained nor checked.
 The field is absent for a model whose template takes no tools.
 
@@ -539,7 +608,8 @@ The field is absent for a model whose template takes no tools.
 opener), its form, the tool's name and the argument keys a tool declares always are; an unwrapped call under `auto` is parsed
 and not constrained (below). Within the arguments, a value is held to the type the schema gives it, and what the grammar cannot
 check is the tool's to validate:
-- numeric bounds other than `minimum: 0`, string length and pattern, and similar assertions are not enforced;
+- an integer's bounds and a string's length and `pattern` are enforced as they are for `response_format` (above); a
+  `number`'s bounds other than `minimum: 0`, a pattern the grammar refuses, `multipleOf` and similar assertions are not;
 - a value with no type, or under a composite keyword the grammar does not follow (`allOf`, `not`, `if`, …), may be any
   JSON value;
 - a `type` list, `anyOf`, `oneOf` and a `$ref` into the tool's own schema are followed as they are for `response_format`
@@ -553,7 +623,7 @@ So an agent's real tool list (opencode's tools use `maximum` and `exclusiveMinim
 tool list that still cannot be constrained is reported on stderr, once per reason, and those calls are parsed only.
 `response_format: json_schema` stays strict: an unsupported keyword there is a 400.
 
-Families without a JSON call form (Gemma 4's own call syntax, gpt-oss's channel message, and families with no tool template) are parsed only. This constrains the
+Families without a constrainable call form (GLM-4.5's XML, Qwen3.5's own XML form) are parsed only. This constrains the
 call's FORM, not the model's choice of tool. `GOINFER_TOOL_UNION=0` turns the multi-tool constraint off. Measured in
 `docs/measurements/tool-union-2026-09-24.md`: on the Qwen2.5-7B agent transcript that produced 14 unusable calls and 10 calls with
 invalid arguments in 111, it produced none. (This paragraph previously said that with two or more tools the output was not
@@ -617,18 +687,35 @@ Compatible, not full-spec (llama.cpp's bar): `thinking` / `cache_control` /
 (≥32k).
 
 **Vision (image→text), pure Go.** With a vision-capable checkpoint loaded behind
-`--vision <dir>` (auto-discovered when `--model` is a VL directory: `internal/app/serveapp/main.go`'s
-`loadVisionTower` detects Gemma 3's SigLIP projector, Qwen2.5-VL's own ViT, Gemma 4's vision
-tower, a Qwen3.5+ checkpoint and a GLM-OCR checkpoint, and routes each to its own loader),
+`--vision <dir>` (auto-discovered when `--model` is a VL directory: `internal/app/serveapp/towerload/towerload.go:Discover`
+detects Gemma 3's SigLIP projector, Qwen2.5-VL's own ViT, Gemma 4's vision
+tower, a Qwen3.5+ checkpoint and a GLM-OCR checkpoint, and `internal/app/serveapp/towerload/towerload.go:Attach` routes each
+to its own loader; goinfer-chat's `--image` and `--audio` load through the same two),
 `cmd/serve` accepts images on both surfaces — OpenAI `image_url` content parts and Anthropic
 `image` blocks — **base64 / `data:` URIs only** (a remote URL is never fetched: an SSRF guard,
 returns 400). Images in the newest message are taken, up to 8, each its own block where its part sat among the text
 (S11; `/v1/responses` `input_image` parts too). Images in earlier messages are replaced by a visible note and an
 `X-Goinfer-Images-Omitted` header. GLM-OCR takes one image per request, and an audio clip must be the only media in its
-request. An image runs through the matching pure-Go vision tower into the
+request. An audio clip is an OpenAI `input_audio` part, on `/v1/chat/completions` and `/v1/responses` alike
+(Responses also takes the flat `audio_url` base64 `data:` URI form), for a model with an audio tower (Gemma 4 E2B/E4B,
+Qwen3-ASR, Voxtral). An image runs through the matching pure-Go vision tower into the
 decoder's embed-by-vector seam; image tokens count in `usage`. `demo/agent`'s web UI takes a
 dropped/pasted image too, for Gemma 3 only. Qwen3-VL is its text decoder only (no tower), and a
 `mistral3` checkpoint's tower is ignored: an image on either is a 400 "this model has no vision tower".
+
+**Video (Qwen2.5-VL, Qwen3-VL, Qwen3.5+, Gemma 4), as frames.** A clip is sent as its frames, in the shape Alibaba Model Studio's OpenAI-compatible
+API documents for Qwen-VL: `{"type": "video", "video": ["data:image/jpeg;base64,...", ...], "fps": 2}` on
+`/v1/chat/completions`. Every frame is a base64 `data:` URI and all share one size; at most 64 frames; `fps` (default 2,
+above 0 and at most 60) is the rate they were taken at, and sets the video's time positions (Qwen2.5-VL) or the
+timestamps written before each frame pair (Qwen3-VL, Qwen3.5+) or each frame (Gemma 4, as `MM:SS`). Every frame sent is used, as transformers' video
+processors do by default, so sample the clip before sending it; on Qwen3-VL and Qwen3.5+ the frames share the
+processor's pixel budget, so a longer clip is seen at a lower resolution, and take at least 2 frames; on Gemma 4 each
+frame is at most 70 soft tokens. An animated GIF in an
+`image_url` part is taken as a video on the same models: its frames composited as a viewer shows them, sampled to 2 fps
+by their delays (at least 4, at most 64). goinfer decodes no video file: a `video_url` part, or a `"video"` holding one
+data URI, is a 400 that names the frames shape (vLLM's and SGLang's `video_url` carry an encoded file). A model whose
+tower takes no video refuses the part with a 400, and keeps a GIF's first frame. A video counts as one of the 8 media
+parts, and earlier messages' videos are replaced by a note as images are.
 
 **GGUF `mmproj` (Qwen3.5+).** `--vision` also takes a llama.cpp vision projector file beside a Qwen3.5 or 3.6 GGUF
 model: one of unsloth's mmproj files (F32, F16 or BF16), or the `projector` layer Ollama ships with every `qwen3.5` and `qwen3.6`
@@ -827,6 +914,36 @@ recognised by its tokens, not by who sent it. The design is a private task doc.
   - An explicit `--ctx` is never shrunk: it keeps that context and the slots that fit beside it.
 - **One slot:** a recurrent family on a backend that keeps its state once per layer rather than once per slot (`RecurrentSlots` in
   `internal/runtime/program/support.go`), and a CUDA load with expert streaming on.
+
+**Reranking (`POST /v1/rerank`).** Orders documents by how well each answers a query, in the request and reply shape Cohere,
+Jina and vLLM share. It runs on the generative model being served; there is no separate reranking model to load. The numbers below only show the shape.
+
+```json
+{"model": "local", "query": "What is the capital of France?", "top_n": 2, "return_documents": true,
+ "documents": ["Bread needs flour.", {"text": "Paris is the capital of France."}, "It rained."]}
+```
+
+```json
+{"id": "rerank-…", "model": "local",
+ "results": [{"index": 1, "relevance_score": 0.93, "document": {"text": "Paris is the capital of France."}},
+             {"index": 2, "relevance_score": 0.08, "document": {"text": "It rained."}}],
+ "usage": {"prompt_tokens": 251, "total_tokens": 251},
+ "goinfer": {"route": "label", "template": "rerank-v1", "labels": ["yes", "no"], "calibrated": false}}
+```
+
+- **How a score is made.** Each document is put to the model with the query and the question whether it answers it. The score is
+  the model's probability of `yes` against `no` as the next token: one prefill per document and no decode, as `/v1/systemone`
+  does. Results are in descending order, `index` is the document's place in the request, and `top_n` keeps the first N.
+- **What it is not: a trained reranker's score.** A general chat model's scores order the documents; they are not calibrated
+  probabilities, and how good the order is depends on the model. No retrieval benchmark has been run on this route. The prompt is
+  the wording published for Qwen3-Reranker, which is trained to answer it; that model has not been tested here either.
+- **Cost.** Everything before the document (the instructions and the query) is prefilled once where the model can keep it, and
+  each document is prefilled in full. `usage.prompt_tokens` counts every prompt whole.
+- **Conversations.** On the CPU the conversations kept prefilled are untouched. On a GPU-resident model the prompts pass through
+  its KV slots, so they can displace a conversation's, which then prefills again on its next turn.
+- **Refused with a `400`:** more than 1,000 documents; a document that does not fit the context with the query (nothing is cut);
+  a model with no recognized chat template, or whose tokenizer has neither `yes`/`no` nor `true`/`false` as single tokens; and an
+  `--adapter` entry.
 
 **Decisions (`POST /v1/systemone`).** This is TypeSafe's decisions wire shape: a state and named questions with a
 closed answer set, returning a probability distribution per question. goinfer answers it by **label scoring on the
@@ -1146,10 +1263,17 @@ to ignore.**
   `template`, as serve; `/think <mode>` changes it mid-session) and `--show-thinking` (default true): the reasoning prints dimmed
   before the answer, the answer in cyan, and only the answer enters the conversation history; `--show-thinking=false` prints a
   `(thinking…)` marker instead. The reasoning budget applies (three quarters of `--max`), except under `--schema` / JSON mode (whose
-  prompt is rendered thinking-off), `--draft` and `--spec ngram`. The demo agent takes the same `-thinking` flag; its DECIDE phase
+  prompt is rendered thinking-off), `--draft`, and `--spec ngram` on a model that uses it. The demo agent takes the same `-thinking` flag; its DECIDE phase
   (a JSON grammar) is always thinking-off; `stdlib-agent` prints the reasoning dimmed, `agent-web` drops it (its page keeps its own
   "Thinking…" indicator).
 - **Jobs and batches** apply the same split; a job's result and a batch line's `content` are the clean answer.
+- **Muse Glimmer 1.5.** Its reply is channel messages too: `to=self` is `reasoning_content`, `to=commentary` and `to=user` are
+  `content` (several are joined by a blank line), and a message addressed to a tool is a tool call, its ATEM parameters typed
+  by the tool's schema. It always reasons; `reasoning_effort` takes `"low"`, `"medium"`, `"high"` or `"xhigh"` (the default,
+  as the model's template has it) and any other value is a 400. Its calls have no grammar: under `tool_choice` `"auto"` they
+  are parsed from the reply, a named or `"required"` choice is checked after generation, and prose is buffered on a
+  tool-capable request. The reasoning budget does not apply to it. Muse Glimmer 1.0 has no native renderer: it runs its own
+  template through the Jinja engine, with no reasoning split and no tool calls.
 - **gpt-oss (Harmony).** Its reply is not one `<think>` span but channel messages — `analysis`, then `final`, and `commentary`
   when it acts — and the same rule holds: `content` is the answer, `reasoning_content` the `analysis` channel, no `<|channel|>`
   markup in either. `final` and a `commentary` preamble are content (several messages are joined by a blank line); a message
@@ -1166,16 +1290,16 @@ to ignore.**
   `thinking_token_budget`, on by default): once the analysis has used its share, serve forces `<|end|><|start|>assistant<|channel|>
   final<|message|>` — the whole sequence, not one token, or the model could open another channel and still never answer — so a
   small `max_tokens` returns an answer instead of an empty `content`. For gpt-oss the budget counts the channel headers too (about
-  nine tokens), because the answer starts only after them. It is off under speculative decoding and JSON grammars, as for the
+  nine tokens), because the answer starts only after them. It is off where speculative decoding is in use and under JSON grammars, as for the
   others. `-reasoning-format none` restores the raw text, markers included. A conversation's earlier
   assistant turns are replayed on the `final` channel, as the model's own template does, with their reasoning dropped.
 - **gpt-oss tool calls** work on `/v1/chat/completions`, `/v1/responses` and `/v1/messages` with the same request and response shapes as
   every other family. Tools are declared in the developer message the way the model's own template writes them — a TypeScript-like
   `namespace functions { … }` — and a call and its result replay as the template renders them; both are pinned byte for byte against
   HuggingFace's rendering of the template from the GGUF, quirks included. Limits, stated plainly:
-  - **A call's form is parsed, not constrained.** gpt-oss's call is a channel message, not a JSON wrapper a grammar can govern, so a
-    named `tool_choice` is a 400 (as for Gemma 4) and `required` / `auto` run unconstrained. A `required` reply that holds no call
-    is an error (`forced_tool_call` `post-check`). An argument object that is not valid JSON is left out rather than passed on.
+  - **A forced call skips the reasoning.** A named `tool_choice` or `required` holds the reply to the call message from its first
+    token, so there is no analysis before it. Under `auto` the model reasons first, and the call is constrained from
+    `to=functions.` in its header (the name to an offered tool, the body to its schema).
   - **Prose is buffered, not streamed** on a tool-capable request; the reasoning still streams as `reasoning_content`.
   - Only `functions.NAME` recipients are calls: gpt-oss's built-in `browser` and `python` are never declared and are ignored if the
     model reaches for them. The model stops at the first call, so parallel calls in one turn do not occur; a history that carries
@@ -1222,24 +1346,35 @@ the replies are identical, line for line.
   the estimate appears after ten lines and is a mean — lines differ in cost) and a `… still running` line each minute inside a
   slow one. The exit status is 0 when every line produced a response, 1 when some failed, 130 when interrupted.
 
-**Speech to text.** Point `--model` at an OpenAI Whisper checkpoint in Hugging Face's layout (`config.json` with `model_type: whisper`, `tokenizer.json`, `generation_config.json`, the safetensors: `openai/whisper-small` and its siblings; a 128-mel
-checkpoint such as large-v3 loads the same way, but only whisper-small is checked) and the server answers OpenAI's `POST /v1/audio/transcriptions`. It is a pure-Go Whisper in float32, held on the CPU to transformers' own generation token for
-token (docs/completed/task-multimodal-support-2026-10.md, G-S14f to G-S14i). A Whisper model is served beside decoders, listed in `GET /v1/models` with `"capabilities": ["audio.transcriptions"]`, and has no chat route.
-Under `--backend cuda` the encoder and the decoder both run on the GPU, also in float32, except that weights float16 holds exactly (large-v3-turbo's) are kept in float16 where the card has the tensor cores for it; each falls back to the CPU on its own if the card has no room, and the load line says where each one is. `--vision-device cpu` keeps both on the CPU.
+**Speech to text.** Point `--model` at an OpenAI Whisper checkpoint in Hugging Face's layout (`config.json` with `model_type: whisper`, `tokenizer.json`, `generation_config.json`, the safetensors: `openai/whisper-small` and its siblings; the 128-mel
+large ones load the same way) and the server answers OpenAI's `POST /v1/audio/transcriptions` and `POST /v1/audio/translations`. It is a pure-Go Whisper in float32, held on the CPU to transformers' own generation token for
+token (docs/completed/task-multimodal-support-2026-10.md, G-S14f to G-S14i). Checked against transformers on 73 LibriSpeech clips, texts byte-equal on all 73: `whisper-small`,
+`whisper-large-v3-turbo`, `whisper-large-v3` and `distil-large-v3` on the CPU, and turbo with both halves on CUDA (docs/measurements/is-b3-whisper-2026-12/RESULTS.md); turbo with both halves on Metal gives the CPU's tokens on ten of those clips and one long one (docs/measurements/is-d2-metal-audio-2026-12/README.md); other checkpoints load but are not checked.
+When a request names no `language`, the checkpoint's `generation_config.json` `language` is used if it sets one (distil-large-v3 sets English), as transformers does, and the language is detected otherwise. A Whisper model is served beside decoders, listed in `GET /v1/models` with `"capabilities": ["audio.transcriptions", "audio.translations"]` (an English-only checkpoint, which has no translate task, lists only the first), and has no chat route.
+Under `--backend cuda` the encoder and the decoder both run on the GPU, also in float32, except that weights float16 holds exactly are kept and computed in float16: on a card of compute 8.0 or newer whatever type the file stores, and on a compute 7.5 card when the file stores float16 (large-v3-turbo's and large-v3's do; small's does not); each falls back to the CPU on its own if the card has no room, and the load line says where each one is. `--vision-device cpu` keeps both on the CPU.
 
 ```bash
 go run ./cmd/serve --model ~/models/whisper-small
 curl http://127.0.0.1:8080/v1/audio/transcriptions -F file=@clip.wav -F response_format=verbose_json
 ```
 
-`file` is a 16-bit PCM WAV at any sample rate and channel count (other formats are a 400; mp3 and m4a are not decoded here), at most 600 s. Longer than 30 s is transcribed window by window, each window from the end of the last
+`file` is a 16-bit PCM WAV, an MP3 or a FLAC (16- or 24-bit) at any sample rate and channel count, at most 600 s; the length is read from the headers before anything is decoded. M4A/AAC, Ogg (Opus, Vorbis) and WebM are a 400 that names the format and gives an `ffmpeg` line to convert it; other bytes are a 400. Longer than 30 s is transcribed window by window, each window from the end of the last
 segment, as Whisper does. Fields: `model` (optional when one speech model is served), `language` (a code such as `en` or the English name; absent means detected), `response_format` (`json`, `text`, `srt`, `vtt`, `verbose_json`),
 `temperature`. With `temperature` absent or 0 the request runs OpenAI's decode policy: the temperature ladder 0 to 1.0, a window falling back when its compression ratio is over 2.4 or its average log-probability under -1.0, a silent
 window skipped, each window conditioned on the earlier text. Whisper also writes text for silence that those thresholds let through, so the server skips a window whose audio holds no sound (no 90 ms that is over -60 dBFS and over the lower of two levels: 35 dB under the
 clip's loud parts, and 10 dB over the window's own background) and keeps no text timed after the clip's end. A window with nothing within 20 dB of the clip's loud parts is decoded without the earlier text, which Whisper otherwise repeats there; one with
 nothing within 35 dB is also skipped when it holds under half a second of sound, and dropped when its text has under one token a second of sound; a `temperature` above 0 is one attempt at that temperature. `verbose_json` carries each segment's `seek`, `start`, `end`, `text`, `tokens`, `temperature`,
-`avg_logprob`, `compression_ratio` and `no_speech_prob`. `prompt` is text the clip follows, its last 223 tokens at most for a released checkpoint: Whisper keeps its spellings and names. Not supported, and refused by name: `stream`, word-level `timestamp_granularities[]`. Sampling above temperature 0 draws from a seeded stream of this server's, not transformers';
-greedy decoding is what the checks compare. The request body is capped by `--max-body-bytes`, else 256 MiB; one transcription runs at a time per model.
+`avg_logprob`, `compression_ratio` and `no_speech_prob`. `prompt` is text the clip follows, its last 223 tokens at most for a released checkpoint: Whisper keeps its spellings and names. `timestamp_granularities[]=word` (with `verbose_json` only, as OpenAI's) adds `words`, each `{word, start, end}`, timed from the checkpoint's alignment heads as transformers' `return_token_timestamps` does, at one extra decoder pass on the CPU a 30 s window; `word` alone leaves `segments` out, `word` and `segment` return both, and a checkpoint with no `alignment_heads` refuses it. `chunking_strategy` (OpenAI's field; off when absent) runs Silero VAD v5, in pure Go with its weights embedded, and transcribes only the speech it finds, every time mapped back to the clip's: `auto` takes threshold 0.5, 300 ms padding, 100 ms of silence to end speech, and keeps up to 1 s of the silence between two stretches (the settings `docs/measurements/is-c1-vad-final-2026-12/RESULTS.md` checked), and `{"type": "server_vad", "threshold", "prefix_padding_ms", "silence_duration_ms"}` sets them, each absent field at OpenAI's default (0.5, 300 ms, 200 ms); the padding is kept on both sides of each stretch of speech, and `server_vad` keeps no other silence between them. With no `language` it is detected once, from the clip before it is cut, as without `chunking_strategy`; that costs one more encoder pass. Where 2 s or more of the clip is cut between two stretches, the second starts a new Whisper window, so speech after a long pause is not lost with the rest of the window before it; that can cost one more window a pause. Where Whisper's text stops with more than 3 s of that speech left in its window, the next window goes on from there. A window with more than 1 s of that speech is never dropped as silent by Whisper's no-speech rule, so speech that is hard to make out comes back as Whisper's best guess. It removes the text Whisper invents over long noise that the energy guard counts as sound (`docs/measurements/is-c1-silero-vad-2026-12/RESULTS.md`). Sampling above temperature 0 draws from a seeded stream of this server's, not transformers';
+greedy decoding is what the checks compare. The request body is capped by `--max-body-bytes`, else 256 MiB. One transcription runs at a time per model unless `--speech-concurrent N` says more (CPU only: a Whisper on a GPU runs one); four more requests wait, and past that a request gets a 429.
+
+`stream=true` answers with OpenAI's server-sent events (https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create): one `data: {"type":"transcript.text.delta","delta":"..."}` as each window's
+segments are decoded, then `data: {"type":"transcript.text.done","text":"..."}`, whose text is the deltas joined and the non-stream response's. There is no `event:` line and no `[DONE]`; the optional `logprobs`, `usage` and `languages` are
+not sent. It takes `response_format` `json` or `text` (other formats are a 400). A client that disconnects stops the decode at its next token. An error after the first event is a `data: {"error": ...}` frame.
+
+`POST /v1/audio/translations` is OpenAI's translation route: English text from speech in any language the checkpoint knows, by Whisper's own translate task. It takes the transcription route's form and decode policy, and answers in
+the same five formats (`verbose_json` says `"task": "translate"`, and its `language` is the language detected in the clip), with the fields OpenAI documents for it: `file`, `model`, `prompt` (English text, as OpenAI asks), `response_format`
+and `temperature`, and with `chunking_strategy`, which OpenAI does not document there. `language`, `stream` and `timestamp_granularities[]` are refused by name; so is an English-only checkpoint (`whisper-small.en` and the like), which has no translate task. It shares the transcription route's queue
+and `--speech-concurrent` bound. On whisper-small, a French clip's greedy translation is transformers' `generate(task="translate")` token for token (`TestWhisperSmall_translate`).
 
 **Embeddings.** Point `--embed-model` at a [CodeRankEmbed](https://huggingface.co/nomic-ai/CodeRankEmbed)
 HF snapshot to serve `/v1/embeddings` (`--embed-quant f32|q8`). `--model` and
@@ -1307,14 +1442,14 @@ the gate's 12 cases (`docs/completed/task-embeddinggemma2.md`, Phase V). `--embe
 bilinear resize instead (0.9992 to 0.9999 from the reference); `bicubic` is the default.
 
 **Audio.** EmbeddingGemma 2 embeds audio into the same space too. An `input` element may be `{"audio": "<data:
-URI or bare base64 of a WAV>", "text": "optional text after it"}`, or the OpenAI part
-`{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}` (alone, or before a text part):
+URI or bare base64 of a WAV, MP3 or FLAC>", "text": "optional text after it"}`, or the OpenAI part
+`{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}` (`format` `wav`, `mp3` or `flac`; the bytes decide) (alone, or before a text part):
 
 ```json
 {"input": [{"audio": "data:audio/wav;base64,UklGR..."}, "a dog barking"]}
 ```
 
-The WAV must be 16-bit PCM, mono, at 16 kHz, and at most 30 s. Anything else is a 400; nothing is resampled or cut.
+The clip is a 16-bit PCM WAV, an MP3 or a FLAC, at most 30 s; it is averaged to mono and resampled to 16 kHz. Anything else is a 400; nothing is cut.
 One image or one audio clip per input, at most 16 clips per request. `usage` counts the clip's soft tokens, 25 a
 second. The audio tower loads on the first audio request, and runs on Metal with the encoder when the encoder is on Metal, on the CPU otherwise. On the gate's nine cases the embeddings
 match sentence-transformers' to cosine 1.000000000 (`docs/completed/task-embeddinggemma2.md`, Phase A).
@@ -1332,16 +1467,16 @@ again, so a bad tier degrades to the next one instead of producing wrong numbers
 `GET /health` under `selftest` (always an array: `backend`, `status` of `pass`, `repaired`, `declined` or `skipped`, `elapsed_ms`, and `mismatches` and `stepped_down` when there are any). `-no-selftest` skips it (on `goinfer-chat`
 too) for a machine it misjudges; `check --hardware` says what it found.
 
-A GPU backend gets the same treatment at model level: once per process and quant, right after the first resident is built (so the device context is already held), four tiny committed checkpoints (a dense Llama,
-Gemma 3's GELU-tanh and QK-norm, and two Qwen3.5 hybrids with DeltaNet layers, one a MoE; one reaches past 256 keys) run through the resident path and through the CPU path in the same binary. Every position's logits
+A GPU backend gets the same treatment at model level: once per process and quant, right after the first resident is built (so the device context is already held), five tiny committed checkpoints (a dense Llama,
+Gemma 3's GELU-tanh and QK-norm, two Qwen3.5 hybrids with DeltaNet layers, one a MoE, one reaching past 256 keys, and a dense head-dim-64 Llama over a 512-position prompt) run through the resident path and through the CPU path in the same binary. Every position's logits
 must agree with the CPU's to cosine 0.995 and relative L2 0.10 (the bars the resident-versus-CPU parity gates already hold), and a batched prefill is held to the same. **On a mismatch or non-finite logits that model's
 resident is dropped and it continues on the CPU path**, with the reason on its decode path and one `WARN: self-test:` line; nothing crashes. A checkpoint that cannot go resident on that backend at that quant (Phi-3 on CUDA, a
 MoE at int8 on CUDA) is named in the result and counts as unchecked, never as passed. **Cost: about 0.9 s once per process and quant** on an RTX 2070 SUPER (0.6 s of it the 264-position Qwen3.5 fixture), and about 1.8 s
 when `check --hardware` runs it cold, because the device context is then created for it; the first figure is far over the 5 ms the plan hoped for, and `-no-selftest` skips it. On that card the margins are cosine 0.9994
-and relative L2 0.035 (int4), and 0.9999 and 0.017 (int8int8): the report prints the observed worst figures beside the bars. **CUDA, WebGPU and Metal are covered,
-up to the fixtures' length.** The longest fixture prompt is 264 positions, and CUDA's fast prefill starts at a prompt of 512, so the kernels a prompt that long
-takes (the fused attention, and the tensor-core GEMMs `gemm_w4a8_mma` and, on compute capability 8.0 and newer, `gemm_w4a8_tc80`) are not checked at start;
-`gemm_w4a8_tc80` has never run on a machine of this project's (`docs/hardware-matrix.md`). On Metal the same four checkpoints take about 0.5 s at int4 and 0.2 s at int8int8 once per process and quant (about 1.4 s cold in `check --hardware`), with margins on an
+and relative L2 0.035 (int4), and 0.9999 and 0.017 (int8int8): the report prints the observed worst figures beside the bars. **CUDA, WebGPU and Metal are covered.** The fifth checkpoint's prompt is 512 positions, CUDA's fast prefill floor, so its batched prefill takes the kernels a
+prompt that long takes (the fused attention, and the tensor-core GEMMs `gemm_w4a8_mma` and, on compute capability 8.0 and newer, `gemm_w4a8_tc80`); a test holds
+the longest probe at that floor. The cost and margin figures in this paragraph were measured with the first four checkpoints; on the CPU side the fifth adds about
+0.1 s to about 0.2 s (an Intel MacBook Pro running Linux). `gemm_w4a8_tc80` has never run on a machine of this project's (`docs/hardware-matrix.md`). On Metal the same four checkpoints take about 0.5 s at int4 and 0.2 s at int8int8 once per process and quant (about 1.4 s cold in `check --hardware`), with margins on an
 M1 Pro of cosine 0.99937 and relative L2 0.0358 (int4, all four checkpoints) and 0.99971 and 0.0243 (int8int8). At int8int8 Metal re-quantizes the two Qwen3.5 hybrids to int4 (it has no native int8 path
 for DeltaNet), so those two are named as re-quantized and not compared: judging an int4 resident against the CPU at int8int8 would decline a healthy Mac. int4mix is not probed (it is GGUF-only and the
 checkpoints are not). **Those bars were measured on that one Mac**; other Apple GPUs (M2, M3, M4) are held to them unmeasured, with the same risk of a false decline as below. On WebGPU the same four checkpoints take 1.2-1.4 s once per process and quant,

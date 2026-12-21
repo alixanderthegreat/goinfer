@@ -3,6 +3,7 @@ package decoder
 import (
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
+	"github.com/townsendmerino/goinfer/internal/runtime/wbuild"
 )
 
 // AdmitFacts is everything the decoder's resident admission reads. Admit reads nothing else: no device, no Model and no
@@ -16,6 +17,7 @@ type AdmitFacts struct {
 	BackendAuto bool   // the backend was chosen by -backend auto
 	ActGroup    int    // Options.ActQuantGroup
 	ProjsInt4   bool   // the resident projections load as int4 (Model.residentProjsInt4)
+	GGMLExperts bool   // routed experts are held in a native GGUF kind (Options.NativeExperts)
 	SSMResident bool   // the GOINFER_SSM_RESIDENT knob is set for this load: Granite's bring-up gate, Nemotron-H's int8 opt-in
 
 	program *layerProgram // Arch's program when the caller has it (Model.admitProgram); nil, Admit builds it
@@ -43,7 +45,7 @@ func Admit(f AdmitFacts) Admission {
 		key = "webgpu"
 	}
 	ad := Admission{Shape: f.Arch.RunnerShapeDeclineSSM(f.SSMResident)}
-	if ad.Shape == archparts.RunnerShapeRoPE && (f.Backend == "metal" || f.Backend == "cuda") {
+	if ad.Shape == archparts.RunnerShapeRoPE && (key == "metal" || key == "cuda" || key == "webgpu") {
 		ad.Shape = ""
 	}
 	if residentDeclared(key) {
@@ -75,12 +77,18 @@ func admitWhy(f AdmitFacts, ad Admission) string {
 	if why := autoMetalPrecision(f.BackendAuto, f.Backend, f.QuantLabel); why != "" {
 		return why
 	}
-	if a := f.Arch; a.Nemotron != nil && a.MoE != nil && !isWebGPUBackend(f.Backend) {
-		// Nemotron 3's MoE FFN block has no GPU resident implementation on cuda/metal. The runner-shape gate below declines it too,
-		// but only generically; this names the gap (webgpu implements the block).
-		return "Nemotron-H MoE FFN block has no GPU resident implementation on cuda/metal (dense Nemotron-H/Nano-9B-v2 is unaffected; webgpu implements it)"
+	if a := f.Arch; a.Nemotron != nil && a.MoE != nil && !nemotronMoEResident(f.Backend) {
+		// Nemotron 3's MoE FFN block has no GPU resident implementation here. The runner-shape gate below declines it too,
+		// but only generically; this names the gap.
+		return "Nemotron-H MoE FFN block has no GPU resident implementation on " + f.Backend + " (dense Nemotron-H/Nano-9B-v2 is unaffected; cuda, metal and webgpu implement it)"
 	}
 	return admitResident(f, ad)
+}
+
+// nemotronMoEResident reports whether backend's resident implements Nemotron 3's MoE FFN block, whose runner-shape decline it
+// overrides.
+func nemotronMoEResident(backend string) bool {
+	return backend == "cuda" || backend == "metal" || isWebGPUBackend(backend)
 }
 
 // admitResident is the admission after the backend and precision checks: the runner shape and its precision policy, then, for a
@@ -100,6 +108,9 @@ func admitResident(f AdmitFacts, ad Admission) string {
 	if why := actGroupResidentDecline(key, f.ActGroup, f.QuantLabel); why != "" {
 		return why
 	}
+	if why := ggmlExpertsDecline(key, f); why != "" {
+		return why
+	}
 	if why := webgpuActGroupShapeDecline(key, f.ActGroup, f.Arch); why != "" {
 		return why
 	}
@@ -109,11 +120,20 @@ func admitResident(f AdmitFacts, ad Admission) string {
 	return ""
 }
 
+// ggmlExpertsDecline is why a load with native GGUF experts cannot run resident on backend, "" when it can: CUDA and Metal read
+// the blocks in Inkling 2's MoE kernels only, and every other family's build uploads int8 or int4 experts.
+func ggmlExpertsDecline(backend string, f AdmitFacts) string {
+	if !f.GGMLExperts || f.Arch.Inkling2 != nil && backend != "webgpu" {
+		return ""
+	}
+	return "NativeExperts: " + backend + " has no resident kernels for this family's experts as the GGUF stores them, so the load runs on the CPU; load without NativeExperts to run resident"
+}
+
 // admitRunner is the runner-shape gate with its precision policy, given the arch's shape decline: "" when the uniform-layer resident
 // runner can express the arch and the load-time precision policy admits it.
 func admitRunner(f AdmitFacts, shape string) string {
 	a := f.Arch
-	if shape != "" && !(a.Nemotron != nil && a.MoE != nil && isWebGPUBackend(f.Backend)) {
+	if shape != "" && !(a.Nemotron != nil && a.MoE != nil && nemotronMoEResident(f.Backend)) && !(a.Llama4 != nil && f.Backend == "metal") && !(shape == archparts.RunnerShapeRoPE && (f.Backend == "metal" || f.Backend == "cuda" || isWebGPUBackend(f.Backend))) {
 		return "arch is not eligible for the resident decode runner: " + shape
 	}
 	// Nemotron-H resident is default-on at int4 only: its int4 disagreements with f32 are all at near-tied positions.
@@ -133,7 +153,7 @@ func archAdmitFacts(a *darch.Architecture, backend string) AdmitFacts {
 // admitFacts gathers the facts Admit reads from a loaded model.
 func (m *Model) admitFacts() AdmitFacts {
 	f := AdmitFacts{Arch: m.w.Arch, QuantLabel: m.Quant(), BackendAuto: m.opts.BackendAuto, ActGroup: m.opts.ActQuantGroup,
-		ProjsInt4: m.residentProjsInt4(), SSMResident: m.knobs.get(knobSSMResident) != ""}
+		ProjsInt4: m.residentProjsInt4(), GGMLExperts: wbuild.CountNativeGGML(m.w) > 0, SSMResident: m.knobs.get(knobSSMResident) != ""}
 	if m.be != nil {
 		f.Backend = m.be.Name()
 		_, f.Residency = m.be.(ResidencyBackend)

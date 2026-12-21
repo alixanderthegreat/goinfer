@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The reference for a transcription's prompt (#168): transformers' generate with prompt_ids (prompt_condition_type "first-segment") on the tiny random-weight
+"""The reference for a transcription's prompt: transformers' generate with prompt_ids (prompt_condition_type "first-segment") on the tiny random-weight
 Whisper of testdata/whisper-tiny-ts, temperature=(0.0,), on two clips. The first result, "none", passes no prompt: it must equal policy_golden.json's "cond",
 which ties this run to the older golden's. Writes testdata/whisper-tiny-ts/prompt_golden.json.
 Run (repo root), with torch and transformers: python -I docs/measurements/s14-whisper/prompt_ref.py testdata/whisper-tiny-ts"""

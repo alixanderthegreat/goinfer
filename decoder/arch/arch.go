@@ -1,6 +1,8 @@
 package arch
 
 import (
+	"cmp"
+
 	"github.com/townsendmerino/goinfer/internal/runtime/archparts"
 	"github.com/townsendmerino/goinfer/internal/runtime/program"
 	"github.com/townsendmerino/goinfer/internal/runtime/rope"
@@ -15,10 +17,9 @@ type Architecture struct {
 
 	// Dims (mirrors config.json; the loader also reads these for tensor shapes).
 	HiddenDim, NumLayers, NumHeads, NumKVHeads, HeadDim int
-	LoopLayers                                          int  // >0 ⇒ physical layer count for a looped decoder (nanbeige: NumLayers = LoopLayers * numLoops)
-	SkipLoopFinalNorm                                   bool // nanbeige: when false, apply FinalNorm between loops as well as before LMHead
 	IntermediateDim, VocabSize                          int
-	MaxPositions                                        int // learned-position table size (GPT-2 wpe); 0 for RoPE families
+	MaxPositions                                        int   // learned-position table size (GPT-2 wpe); 0 for RoPE families
+	Loop                                                *Loop // non-nil ⇒ a looped decoder (nanbeige): NumLayers visits of Loop.PhysLayers layers
 
 	// Norm.
 	Norm          NormKind
@@ -66,6 +67,7 @@ type Architecture struct {
 	AttnTempBeta       float64
 	AttnTempOrigMaxPos float64
 	SlidingWindow      int // 0 = none
+	TrainedPositions   int // the config's context length, for a KV policy keyed on it (KVFacts); 0 where the adapter does not record it
 	// kvRowPadAlign is the CPU KV cache's row-pad alignment in bytes (kvRowPad): a row that is a multiple of it is padded by 64 B.
 	// resolveArchitecture sets kvRowPadAlignDefault; 0 never pads (a test's unpadded arm).
 	KVRowPadAlign int
@@ -99,9 +101,14 @@ type Architecture struct {
 	// ropeInterleave selects GPT-J pairwise rotation (dims 2d,2d+1) over the NeoX split-half layout (dims d,d+half) in the
 	// generic scalar RoPE path. (DeepSeek's MLA carries its own ropeInterleave on mlaParams.)
 	RoPEInterleave bool
+	// QKPairs reports that this load kept the q/k projections in llama.cpp's order, rotary pairs in adjacent rows, and set
+	// RoPEInterleave to match, on a family whose weights are otherwise half-split. Keys cached by such a model have that
+	// order too. Weights.HalfSplitQK undoes it.
+	QKPairs bool
 	// RoPEZeroTail selects zero-tail partial RoPE (lfm3): the first RotaryDim/2 frequencies follow the full HeadDim
 	// progression and the remaining HeadDim/2 - RotaryDim/2 entries are zero, leaving pairs (i, i+HeadDim/2) unrotated.
-	RoPEZeroTail bool
+	RoPEZeroTail  bool
+	Bidirectional bool // true when config sets is_causal=false (e.g. Nemotron 3.5 Decision 8B): full non-causal prompt attention.
 
 	// Precomputed inverse-frequency tables (base + scaling baked in), built by
 	// finalizeRoPE at resolve time so the forward pass never recomputes pow/scaling
@@ -206,6 +213,12 @@ type Architecture struct {
 	// Qwen4MTP is a Qwen4-MoE checkpoint's MTP draft head, when the load asked for it (GOINFER_MTP) and the checkpoint carries
 	// one; nil otherwise. It is kept here rather than in Weights.MTP, whose readers expect the NextN head of the Qwen3.5 shape.
 	Qwen4MTP *Qwen4MTPWeights
+}
+
+// PostEps is the epsilon of the sandwich norms on a sublayer's output (post-attention, post-MLP): PostNormEps, else
+// normEps, as the program emits them.
+func (a *Architecture) PostEps(normEps float32) float32 {
+	return cmp.Or(float32(a.PostNormEps), normEps)
 }
 
 // ApplyEmbedScaleNorm applies any embedding scale (EffectiveEmbedScale) and optional post-scale RMSNorm (EmbedNorm) to h.
@@ -606,10 +619,13 @@ func (a *Architecture) KVRowPad(elemBytes int) int {
 	return archparts.KVRowPadElems(kvDim, elemBytes, a.KVRowPadAlign)
 }
 
-// WeightLayerOf is the first layer whose weights layer i shares: i itself, except on an Inkling 2 loop model, where a later
-// visit of a core layer holds a copy of its first visit's LayerWeights. A sum over the weights counts only layers it returns
+// WeightLayerOf is the first layer whose weights layer i shares: i itself, except on a looped decoder (Loop: i mod
+// PhysLayers) and an Inkling 2 loop model, where a later visit of a layer holds a copy of its first visit's LayerWeights. A sum over the weights counts only layers it returns
 // themselves for.
 func (a *Architecture) WeightLayerOf(i int) int {
+	if l := a.Loop; l != nil {
+		return i % l.PhysLayers
+	}
 	p := a.Inkling2
 	if p == nil || p.LoopPasses <= 1 {
 		return i

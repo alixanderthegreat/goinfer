@@ -49,12 +49,16 @@ func (g *Gemma3Vision) Prep(hiddenDim int, img media.ImageRef) (ImagePrep, error
 	return p, nil
 }
 
-// Qwen25Vision holds Qwen2.5-VL's ViT encoder and preprocessing grid.
+// Qwen25Vision holds Qwen2.5-VL's ViT encoder and preprocessing grid. It takes video (VideoTower): VideoPad is the
+// <|video_pad|> id (0 when the tokenizer has none, and then no video) and TokensPerSecond the vision config's
+// tokens_per_second, which scales a video's m-RoPE time step.
 type Qwen25Vision struct {
 	QwenGrid
-	Enc     *vision.QwenVisionEncoder
-	devMu   sync.Mutex
-	Require bool
+	Enc             *vision.QwenVisionEncoder
+	devMu           sync.Mutex
+	Require         bool
+	VideoPad        int
+	TokensPerSecond int
 }
 
 func (q *Qwen25Vision) Family() string  { return "Qwen2.5-VL" }
@@ -64,7 +68,13 @@ func (q *Qwen25Vision) Grid() *QwenGrid { return &q.QwenGrid }
 func (q *Qwen25Vision) DeepSets() int   { return 0 }
 func (q *Qwen25Vision) Close()          { q.Enc.Close() }
 
+// Prep preprocesses one image; an animated GIF becomes a video (gifVideo) when the tokenizer has the video token.
 func (q *Qwen25Vision) Prep(hiddenDim int, img media.ImageRef) (ImagePrep, error) {
+	if q.VideoPad > 0 {
+		if p, ok, err := q.gifVideo(hiddenDim, img); ok || err != nil {
+			return p, err
+		}
+	}
 	return qwenPrep(hiddenDim, q, img)
 }
 
@@ -74,10 +84,13 @@ func (q *Qwen25Vision) Features(pv []float32, grid [3]int) ([]float32, error) {
 	return QwenDeviceForward(q.Enc, q.Require, func() ([]float32, error) { return q.Enc.Forward(pv, [][3]int{grid}) })
 }
 
-// Qwen3Vision binds a lazy Qwen3Tower to one model entry's preprocessing grid and placeholder token.
+// Qwen3Vision binds a lazy Qwen3Tower to one model entry's preprocessing grid and placeholder token. It takes video
+// (VideoTower) when VideoPad is the tokenizer's <|video_pad|> id (0: none) and VideoPP the video processor's config.
 type Qwen3Vision struct {
 	QwenGrid
 	*Qwen3Tower
+	VideoPad int
+	VideoPP  multimodal.QwenPreprocessConfig
 }
 
 func (q *Qwen3Vision) Family() string  { return "Qwen3.5+ vision" }
@@ -86,7 +99,13 @@ func (q *Qwen3Vision) ImageTok() int   { return q.ImgTok }
 func (q *Qwen3Vision) Grid() *QwenGrid { return &q.QwenGrid }
 func (q *Qwen3Vision) DeepSets() int   { return q.Deep }
 
+// Prep preprocesses one image; an animated GIF becomes a video (gifVideo) when the tokenizer has the video token.
 func (q *Qwen3Vision) Prep(hiddenDim int, img media.ImageRef) (ImagePrep, error) {
+	if q.VideoPad > 0 {
+		if p, ok, err := q.gifVideo(hiddenDim, img); ok || err != nil {
+			return p, err
+		}
+	}
 	return qwenPrep(hiddenDim, q, img)
 }
 
@@ -148,13 +167,15 @@ func qwenPrep(hiddenDim int, t QwenGridTower, img media.ImageRef) (ImagePrep, er
 	return p, nil
 }
 
-// Gemma4Vision holds Gemma 4's vision encoder and optional device accelerator or swapper.
+// Gemma4Vision holds Gemma 4's vision encoder and optional device accelerator or swapper. VideoSoft is the <|video|>
+// id, or 0 when the tokenizer has none: then the tower takes no video, and an animated GIF is its first frame.
 type Gemma4Vision struct {
-	Enc     *vision.Gemma4Encoder
-	Tower   multimodal.Gemma4TowerAccelerator
-	Swap    *towerfit.TowerSwap
-	MaxSoft int
-	ImgTok  int
+	Enc       *vision.Gemma4Encoder
+	Tower     multimodal.Gemma4TowerAccelerator
+	Swap      *towerfit.TowerSwap
+	MaxSoft   int
+	ImgTok    int
+	VideoSoft int
 }
 
 func (g *Gemma4Vision) Family() string { return "Gemma 4 vision" }
@@ -171,6 +192,11 @@ func (g *Gemma4Vision) Close() {
 }
 
 func (g *Gemma4Vision) Prep(hiddenDim int, img media.ImageRef) (ImagePrep, error) {
+	if g.VideoSoft > 0 {
+		if p, ok, err := g.gifVideo(hiddenDim, img); ok || err != nil {
+			return p, err
+		}
+	}
 	p := ImagePrep{Hash: multimodal.HashImageBytes(img.Data)}
 	patches, positionIDs, err := vision.Gemma4Preprocess(img.Data, g.MaxSoft)
 	if err != nil {
@@ -179,13 +205,7 @@ func (g *Gemma4Vision) Prep(hiddenDim int, img media.ImageRef) (ImagePrep, error
 	n := multimodal.Gemma4PooledTokens(positionIDs, g.Enc.Cfg.PoolingKernelSize)
 	p.N = n
 	p.Features = func() ([]float32, error) {
-		var feats []float32
-		var err error
-		if g.Swap != nil {
-			feats, err = g.Swap.Features(patches, positionIDs)
-		} else {
-			feats, err = multimodal.Gemma4TowerFeatures(g.Enc, g.Tower, patches, positionIDs)
-		}
+		feats, err := g.features(patches, positionIDs)
 		if err != nil {
 			return nil, fmt.Errorf("gemma4 vision encoder: %w", err)
 		}
@@ -196,4 +216,12 @@ func (g *Gemma4Vision) Prep(hiddenDim int, img media.ImageRef) (ImagePrep, error
 	}
 	p.Block = multimodal.Gemma4ImageBlock(n)
 	return p, nil
+}
+
+// features runs one image's patches through the swapper, else the encoder and its accelerator.
+func (g *Gemma4Vision) features(patches []float32, positionIDs [][2]int) ([]float32, error) {
+	if g.Swap != nil {
+		return g.Swap.Features(patches, positionIDs)
+	}
+	return multimodal.Gemma4TowerFeatures(g.Enc, g.Tower, patches, positionIDs)
 }

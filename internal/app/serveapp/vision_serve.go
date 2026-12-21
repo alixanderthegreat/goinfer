@@ -155,7 +155,7 @@ func (lm *loadedModel) mediaRefusal(imgs []imageRef) string {
 }
 
 func (s *server) serveVisionChat(w http.ResponseWriter, r *http.Request, req chatReq, imgs []imageRef) {
-	s.withModel(w, req.Model, func(lm *loadedModel) { s.serveVisionChatWith(w, r, req, imgs, lm) })
+	s.withModelFor(w, req.Model, req.KeepAlive, func(lm *loadedModel) { s.serveVisionChatWith(w, r, req, imgs, lm) })
 }
 
 func (s *server) serveVisionChatWith(w http.ResponseWriter, r *http.Request, req chatReq, imgs []imageRef, lm *loadedModel) {

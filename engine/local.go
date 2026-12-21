@@ -5,6 +5,7 @@ import (
 
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/internal/cost"
+	"github.com/townsendmerino/goinfer/internal/runtime/mtp"
 )
 
 // SessionPool hands out the CPU sessions a Local engine generates on: Acquire checks out the session that best extends
@@ -49,15 +50,24 @@ type Local struct {
 	Model        *decoder.Model     // the loaded model; nil answers as decoder's methods do for a nil *Model
 	Pool         SessionPool        // the CPU sessions
 	Drafter      *decoder.BlockSpec // an attached pretrained block drafter, or nil
+	MTP          *mtp.Head          // an attached built-in MTP draft head (Qwen3.5 / DeepSeek-V3), or nil
+	MTPDraftK    int                // tokens drafted per MTP round (0 defaults to 2)
 	Speculative  bool               // n-gram speculative decoding is on
 	AdapterBound bool               // a compute-time LoRA adapter is bound, so generation goes through a session
 	Encode       func(string) []int // the tokenizer, for the grammar drafter's forced runs
+
+	// GrammarSpeculative is grammar-fused speculation without the n-gram kind, for a constrained greedy request on a session: the
+	// grammar's forced tokens can pay for a verify that n-gram drafts do not. Speculative includes it.
+	GrammarSpeculative bool
 
 	media mediaModel // a test's fake for Media requests; nil means Model
 }
 
 // Start begins one generation on d.
 func (d Local) Start(ctx context.Context, req Request) *Stream {
+	if d.MTP != nil && req.Masker == nil && req.Media == nil && !req.NoSpeculation && req.Sampling.Temperature == 0 && d.Model != nil && !d.Model.ResidentActive() && !d.AdapterBound {
+		return d.startMTP(ctx, req)
+	}
 	if req.Lazy != nil && req.Masker == nil && req.Media == nil && !req.NoSpeculation && (d.Drafter != nil || d.Speculative) {
 		lctx := withPoolReadOnly(decoder.WithKVScope(ctx, req.Scope), req.Scope.ReadOnly)
 		return lazyTurn(lctx, req, req.Lazy, d.lazyFree, d.lazyConstrained) // the scope plain resident Generate takes
@@ -105,11 +115,18 @@ func (d Local) lazyConstrained(ctx context.Context, prompt []int, max int, sp de
 // the media, drafted and speculative paths get it turned off, so the request's report is empty there, never partial.
 func (d Local) generate(ctx context.Context, req Request) (stream <-chan int, gen *decoder.Generation, done func()) {
 	if req.Media != nil {
+		mctx := cost.Off(decoder.WithKVScope(ctx, req.Scope))
+		if req.Media.Kind != MediaAudio && d.media == nil && d.Pool != nil && !d.Model.ResidentActive() && !d.AdapterBound {
+			// A CPU image turn takes a session, whose prefix reuse knows images and keeps a hybrid's recurrent checkpoint.
+			sess := acquireSession(d.Pool, req.PromptIDs, req.Scope.ReadOnly)
+			stream, gen = generateMedia(mctx, sessionMedia{sess, d.Model}, req)
+			return stream, gen, func() { d.Pool.Checkin(sess) }
+		}
 		var m mediaModel = d.Model
 		if d.media != nil {
 			m = d.media
 		}
-		stream, gen = generateMedia(cost.Off(decoder.WithKVScope(ctx, req.Scope)), m, req)
+		stream, gen = generateMedia(mctx, m, req)
 		return stream, gen, nil
 	}
 	// GPU-resident models take the stateless path. Generate engages the resident DecodeRunner only with no session
@@ -162,13 +179,16 @@ func (d Local) generate(ctx context.Context, req Request) (stream <-chan int, ge
 	// consistent session.
 	sess := acquireSession(d.Pool, req.PromptIDs, req.Scope.ReadOnly)
 	done = func() { d.Pool.Checkin(sess) }
+	if !d.Model.ResidentActive() { // an adapter's turn on a resident runs under the zero scope
+		ctx = decoder.WithKVScope(ctx, req.Scope) // where a windowed session keeps its way back to
+	}
 	switch {
 	case req.NoSpeculation:
 		// goinfer_confidence needs plain constrained decode: the speculative paths below drive the masker without
 		// Process (grammar-fused) or batch verify positions past what is accepted (n-gram), and the capture records
 		// in Process, one call per emitted position.
 		stream, gen = sess.Generate(ctx, req.PromptIDs, req.MaxTokens, req.Sampling)
-	case d.Speculative && req.Masker != nil && req.Sampling.Temperature == 0:
+	case (d.Speculative || d.GrammarSpeculative) && req.Masker != nil && req.Sampling.Temperature == 0:
 		// Constrained request (response_format or tool grammar), greedy: grammar-fused speculative decode. A
 		// RouterDrafter fuses the grammar's forced byte-run (structural tokens) with an n-gram copy of free values
 		// that echo the context; the masked verify keeps output identical to constrained Generate, and a miss costs

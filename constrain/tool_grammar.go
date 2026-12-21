@@ -16,9 +16,19 @@ import (
 // Used "tight when unambiguous": one candidate tool ⇒ the JSON is constrained to
 // {"name": const, <argsKey>: <that tool's parameter schema>}.
 
+// stepGrammar is a grammar toolGrammar can wrap: it advances a byte at a time, and snapshot and restore undo the steps
+// between them, one level deep.
+type stepGrammar interface {
+	Grammar
+	plainStringGrammar
+	step(b byte) bool
+	snapshot()
+	restore()
+}
+
 type toolGrammar struct {
 	prefix, suffix string
-	inner          *schemaGrammar
+	inner          stepGrammar
 	phase          int // 0 prefix, 1 json, 2 suffix, 3 done
 	ppos, spos     int
 
@@ -30,10 +40,6 @@ type toolGrammar struct {
 // "arguments" or "parameters"; array wraps the call object in a one-element array
 // (Mistral). paramSchema is the tool's JSON-Schema for its arguments.
 func ToolCallGrammar(prefix, suffix, argsKey, toolName string, array bool, paramSchema []byte) (Grammar, error) {
-	if len(paramSchema) == 0 {
-		paramSchema = []byte(`{"type":"object","properties":{},"additionalProperties":false}`)
-	}
-	paramSchema = closeEmptyToolObject(paramSchema)
 	// encodeLiteral, not json.Marshal: the tool name becomes a `const` literal in the
 	// grammar, so HTML-escaping it would make a name containing < or & unreachable.
 	name, err := encodeLiteral(toolName)
@@ -43,25 +49,34 @@ func ToolCallGrammar(prefix, suffix, argsKey, toolName string, array bool, param
 	if err := validPropertyName(argsKey); err != nil {
 		return nil, fmt.Errorf("constrain: tool grammar: %w", err)
 	}
-	// The parameters compile leniently (compiler): an assertion the grammar cannot check is the tool's to validate, and a
-	// shape it cannot express is any JSON value. The call's form, its name and its keys stay constrained either way.
 	depth := 1
 	if array {
 		depth = 2
 	}
-	args, _ := compileDocument(mustMap(string(paramSchema)), true, depth)
-	if args.kind == kAny {
-		args = anyObjNode // a call's arguments are an object, whatever the schema could not say
-	}
-	props := []propNode{{name: "name", schema: &node{kind: kEnum, enum: [][]byte{name}}}, {name: argsKey, schema: args}}
+	args := toolArgsNode(paramSchema, depth)
+	props := []propNode{{name: "name", schema: enumNode([][]byte{name})}, {name: argsKey, schema: args}}
 	slices.SortFunc(props, func(a, b propNode) int { return cmp.Compare(a.name, b.name) })
-	n := &node{kind: kObject, props: props, requiredMask: 0b11}
+	n := &node{kind: kObject, props: props, requiredMask: firstN(2)}
 	if array {
 		n = &node{kind: kArray, items: n, minItems: 1, maxItems: 1}
 	}
 	g := &toolGrammar{prefix: prefix, suffix: suffix, inner: &schemaGrammar{root: n}}
 	g.Reset()
 	return g, nil
+}
+
+// toolArgsNode compiles a tool's parameter schema, its value depth levels down in the call. It compiles leniently
+// (compiler): an assertion the grammar cannot check is the tool's to validate, and a shape it cannot express is any
+// object, since a call's arguments are one. The call's form, its name and its keys stay constrained either way.
+func toolArgsNode(paramSchema []byte, depth int) *node {
+	if len(paramSchema) == 0 {
+		paramSchema = []byte(`{"type":"object","properties":{},"additionalProperties":false}`)
+	}
+	args, _ := compileDocument(mustMap(string(closeEmptyToolObject(paramSchema))), true, depth)
+	if args.kind == kAny {
+		return anyObjNode
+	}
+	return args
 }
 
 // mustMap decodes a schema document built above. UseNumber for the same reason JSONSchema
@@ -89,7 +104,7 @@ func (g *toolGrammar) Reset() {
 // inner schema grammar; prefix/suffix are immutable strings).
 func (g *toolGrammar) Clone() Grammar {
 	c := *g
-	c.inner = g.inner.Clone().(*schemaGrammar)
+	c.inner = g.inner.Clone().(stepGrammar)
 	return &c
 }
 

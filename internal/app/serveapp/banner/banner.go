@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
@@ -26,6 +27,7 @@ type Facts struct {
 	HasTemplate  bool
 	ToolCallForm bool
 	Spec         bool
+	SpecDecline  string // why this load never uses the n-gram speculation Spec asks for; "" = it can
 	BlockDrafter bool
 
 	FitKnown       bool
@@ -33,6 +35,8 @@ type Facts struct {
 	FitKVBytes     int64
 	FitWeightBytes int64
 	FitBudgetBytes int64
+
+	Rewind decoder.SessionRewind // what a CPU session's next turn can reuse
 
 	CtxWindow    int
 	MaxPositions int
@@ -80,6 +84,7 @@ type ServerConfig struct {
 	AllowAdmin  bool
 	LogRequests bool
 	LoadSummary string
+	KeepAlive   time.Duration // -keep-alive; 0 keeps every model loaded
 }
 
 // ModelLines formats the startup banner lines for one loaded model.
@@ -178,7 +183,7 @@ func ModelLines(f Facts, cfg Config) []string {
 		out = append(out, "session reuse: on the GPU cache, one conversation — the most recent one's prefix is reused; "+
 			"switching to another conversation re-prefills its whole prompt ("+why+")")
 	case cfg.KVSessions > 0:
-		out = append(out, fmt.Sprintf("session reuse: on (%d conversations kept prefilled)", cfg.KVSessions))
+		out = append(out, fmt.Sprintf("session reuse: on (%d conversations kept prefilled%s)", cfg.KVSessions, rewindNote(f.Rewind)))
 	default:
 		out = append(out, "session reuse: OFF (--kv-sessions 0)")
 	}
@@ -219,7 +224,10 @@ func ModelLines(f Facts, cfg Config) []string {
 		feats = append(feats, "tools: parse-only (a named tool_choice cannot be constrained on this template)")
 	}
 	feats = append(feats, "structured output")
-	if f.Spec {
+	switch {
+	case f.Spec && f.SpecDecline != "":
+		feats = append(feats, "speculative: n-gram asked for, not used ("+f.SpecDecline+")")
+	case f.Spec:
 		feats = append(feats, "speculative: n-gram")
 	}
 	if f.BlockDrafter {
@@ -237,7 +245,7 @@ func ServerLines(cfg ServerConfig) []string {
 	}
 	routes := []string{gen, "/v1/embeddings"}
 	if cfg.HasSpeech {
-		routes = append(routes, "/v1/audio/transcriptions")
+		routes = append(routes, "/v1/audio/transcriptions", "/v1/audio/translations")
 	}
 	if cfg.Web {
 		routes = append(routes, "/ (web UI)")
@@ -248,6 +256,9 @@ func ServerLines(cfg ServerConfig) []string {
 	out := []string{"routes: " + strings.Join(routes, " ")}
 	if cfg.LoadSummary != "" {
 		out = append(out, cfg.LoadSummary)
+	}
+	if cfg.KeepAlive > 0 {
+		out = append(out, fmt.Sprintf("keep-alive: a model idle for %s is unloaded, and the next request for it waits while it loads again", cfg.KeepAlive))
 	}
 	if !cfg.Web {
 		out = append(out, "web UI: off (-web enables a browser UI at / for chat and model pulls)")
@@ -283,7 +294,7 @@ func ConcurrencyLine(f Facts, cfg Config) string {
 		return line
 	case cfg.MaxConcurrent > 1 && f.Resident:
 		return fmt.Sprintf("concurrency: one generation at a time — -max-concurrent %d needs a resident that "+
-			"batches decode (a dense family on 2+ resident KV slots, no speculation or adapter)", cfg.MaxConcurrent)
+			"batches decode (a dense family on 2+ resident KV slots, no --drafter or adapter, and no --spec in use)", cfg.MaxConcurrent)
 	case cfg.MaxConcurrent > 1:
 		return fmt.Sprintf("concurrency: one generation at a time — -max-concurrent %d applies to CPU models "+
 			"and to GPU-resident models that batch decode (a vision model runs one)", cfg.MaxConcurrent)
@@ -429,4 +440,26 @@ func KVBannerPart(reps []decoder.KVPrecisionReport, cudaResident bool) string {
 		s.WriteString(" · " + label + " " + r.Delivered + " (" + note + ")")
 	}
 	return s.String()
+}
+
+// rewindNote says what a CPU conversation's next turn reuses when a family cannot go back to any earlier row; "" when it can.
+func rewindNote(r decoder.SessionRewind) string {
+	switch {
+	case r.Recurrent:
+		return "; a turn that does not repeat the last one and its reply exactly is read whole: this model's recurrent state cannot go back"
+	case r.Window > 0 && r.Fits:
+		return fmt.Sprintf("; past the model's %d-token window a conversation can go back to the end of its last prompt, not earlier, "+
+			"and keeps up to %s more for it", r.Window, rewindSize(r.Bytes))
+	case r.Window > 0:
+		return fmt.Sprintf("; past the model's %d-token window a turn that does not repeat the last one and its reply exactly is read whole: "+
+			"the %s to go back to the last prompt does not fit in free memory", r.Window, rewindSize(r.Bytes))
+	}
+	return ""
+}
+
+func rewindSize(b int64) string {
+	if b < 1<<30 {
+		return fmt.Sprintf("%.1f MiB", float64(b)/(1<<20))
+	}
+	return mem.GiB(b)
 }

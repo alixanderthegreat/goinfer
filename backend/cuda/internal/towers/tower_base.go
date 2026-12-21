@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 
+	"github.com/townsendmerino/aikit/v2/linalg"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
 )
@@ -28,10 +29,13 @@ type towerOps struct {
 
 	posAdd, clamp, clampCopy, ropeAxial, ropeHalf, mul, scale Pipeline
 
-	gemmHalf Pipeline // gemm_f16_tc80.cu's, when loadHalf found the device runs it: the projections whose weights are f16
+	gemmWide Pipeline // gemm_f32_wide.cu's: the f32 projections in tiles of gemmWideTile, where gemmWideTakes says so
+	sms      int      // the device's multiprocessors, 0 when it does not say
+	gemmHalf Pipeline // gemm_f16_tc80.cu's, when loadHalf found a build the device runs: the projections whose weights are f16
 	attnHalf Pipeline // the same module's attention at head dim 64, taken once half is set
 	rowsHalf Pipeline // the same module's one-row projection over f16 weights, for the Whisper decoder
 	half     bool
+	halfBuf  []uint16 // putHalf's
 
 	zeroBias Buffer // zeros, as long as the widest bias-free projection: lets gemm run the register-blocked bias kernel at any M
 
@@ -77,6 +81,14 @@ func newTowerOps(maxN int, ptx PTX) (t *towerOps, err error) {
 				return fmt.Errorf("cuda tower: pipeline %s: %w", b.name, e)
 			}
 		}
+		wide, e := t.dev.CompileLibrary(ptx.GemmF32Wide)
+		if e != nil {
+			return fmt.Errorf("cuda tower: compile gemm_f32_wide: %w", e)
+		}
+		if t.gemmWide, e = t.dev.NewComputePipeline(wide, "gemm_f32_wide"); e != nil {
+			return fmt.Errorf("cuda tower: pipeline gemm_f32_wide: %w", e)
+		}
+		t.sms = t.dev.SMCount()
 		t.ownAttn = map[int]Pipeline{}
 		for _, hd := range []int{64, 72, 80} {
 			p, e := t.dev.NewComputePipeline(lib, fmt.Sprintf("tower_attn_hd%d", hd))
@@ -140,6 +152,33 @@ func (t *towerOps) up(x []float32) Buffer {
 	return gpu.NewBufferOfOn(t.dev, mem.LineCompanion, x)
 }
 
+// halfChunk is how many values putHalf converts at a time.
+const halfChunk = 1 << 20
+
+// upHalf uploads weights as f16, a persistent buffer.
+func (t *towerOps) upHalf(x []float32) Buffer {
+	b := gpu.NewBufferLenOfOn[uint16](t.dev, mem.LineCompanion, len(x))
+	if err := t.putHalf(b, x); err != nil {
+		panic(fmt.Sprintf("cuda tower: f16 weight upload: %v", err))
+	}
+	return b
+}
+
+// putHalf fills dst with x as f16, a chunk at a time through one host buffer, so a load makes no second host copy of the weights.
+func (t *towerOps) putHalf(dst Buffer, x []float32) error {
+	if t.halfBuf == nil {
+		t.halfBuf = make([]uint16, halfChunk)
+	}
+	for at := 0; at < len(x); at += halfChunk {
+		c := x[at:min(at+halfChunk, len(x))]
+		linalg.F32ToF16Slice(t.halfBuf[:len(c)], c)
+		if err := gpu.Upload(dst.At(at*2), t.halfBuf[:len(c)]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // af allocates a float32 scratch buffer of n elements, released by releaseScratch.
 func (t *towerOps) af(n int) Buffer {
 	b := gpu.NewBufferLenOfOn[float32](t.dev, mem.LineCompanion, max(n, 1))
@@ -184,12 +223,39 @@ var i32 = gpu.ArgValue[int32]
 var f32v = gpu.ArgValue[float32]
 var i64 = gpu.ArgValue[int64]
 
+// gemmWideTile is the side of gemm_f32_wide's output tile (GW_T in gemm_f32_wide.cu).
+const gemmWideTile = 128
+
+// gemmWideTakes reports whether the wide kernel takes a projection on a device of sms multiprocessors: K a multiple of its step; M and N rounding up to no
+// more than they do at the narrow kernels' tile, so a short side computes no more padding than it did; and more tiles than half the multiprocessors. With
+// fewer, the idle ones cost more than the shared reads save. An unknown sms (0) takes the narrow kernels.
+func gemmWideTakes(M, N, K, sms int) bool {
+	tiles := func(n, side int) int { return (n + side - 1) / side }
+	const ratio = gemmWideTile / gpu.RegBlock
+	tm, tn := tiles(M, gemmWideTile), tiles(N, gemmWideTile)
+	return K%gpu.RegK == 0 && tm*ratio == tiles(M, gpu.RegBlock) && tn*ratio == tiles(N, gpu.RegBlock) && sms > 0 && 2*tm*tn > sms
+}
+
+// gemmWideTo is out[M,N] = a[M,K] · w[N,K]ᵀ + bias[N], added to out instead with add set, bit for bit the narrow kernels' result. K is a multiple of gpu.RegK.
+func (t *towerOps) gemmWideTo(a, w, bias, out Buffer, M, N, K int, add bool) {
+	acc := int32(0)
+	if add {
+		acc = 1
+	}
+	cfg := LaunchConfig{GridX: uint32((N + gemmWideTile - 1) / gemmWideTile), GridY: uint32((M + gemmWideTile - 1) / gemmWideTile), GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
+	t.launch(t.gemmWide, cfg, Arg(a), Arg(w), Arg(bias), Arg(out), i32(int32(M)), i32(int32(N)), i32(int32(K)), i32(acc))
+}
+
 // gemm is out[M,N] = a[M,K] · w[N,K]ᵀ. With K a multiple of 16 it runs the bias kernel with a zero bias, which takes any M and N at the register-blocked
 // speed; otherwise aikit's plan (the register kernel when M and N are multiples of 64, else the tiled one).
 func (t *towerOps) gemm(a, w, out Buffer, M, N, K int) {
 	t.cls(clsGEMM)
 	t.profGEMM(M, N, K)
 	if K%16 == 0 && N <= t.zeroBias.Len() {
+		if gemmWideTakes(M, N, K, t.sms) {
+			t.gemmWideTo(a, w, t.zeroBias, out, M, N, K, false)
+			return
+		}
 		p, cfg := t.vit.GEMMF32BiasPlan(M, N, K)
 		t.launch(p, cfg, Arg(a), Arg(w), Arg(t.zeroBias), Arg(out), i32(int32(M)), i32(int32(N)), i32(int32(K)))
 		return
@@ -202,6 +268,10 @@ func (t *towerOps) gemm(a, w, out Buffer, M, N, K int) {
 func (t *towerOps) gemmBias(a, w, bias, out Buffer, M, N, K int) {
 	t.cls(clsGEMM)
 	t.profGEMM(M, N, K)
+	if gemmWideTakes(M, N, K, t.sms) {
+		t.gemmWideTo(a, w, bias, out, M, N, K, false)
+		return
+	}
 	if K%16 == 0 {
 		p, cfg := t.vit.GEMMF32BiasPlan(M, N, K)
 		t.launch(p, cfg, Arg(a), Arg(w), Arg(bias), Arg(out), i32(int32(M)), i32(int32(N)), i32(int32(K)))
@@ -216,6 +286,10 @@ func (t *towerOps) gemmBias(a, w, bias, out Buffer, M, N, K int) {
 func (t *towerOps) gemmBiasAdd(a, w, bias, resid, tmp Buffer, M, N, K int) {
 	t.cls(clsGEMM)
 	t.profGEMM(M, N, K)
+	if gemmWideTakes(M, N, K, t.sms) {
+		t.gemmWideTo(a, w, bias, resid, M, N, K, true)
+		return
+	}
 	if K%16 == 0 {
 		p, cfg := t.vit.GEMMF32BiasAddPlan(M, N, K)
 		t.launch(p, cfg, Arg(a), Arg(w), Arg(bias), Arg(resid), i32(int32(M)), i32(int32(N)), i32(int32(K)))
@@ -225,12 +299,19 @@ func (t *towerOps) gemmBiasAdd(a, w, bias, resid, tmp Buffer, M, N, K int) {
 	t.addVec(resid, tmp, M*N)
 }
 
-// loadHalf binds the f16 module's kernels and reports whether this device runs it (its PTX targets compute_80, which an older device's JIT refuses).
-func (t *towerOps) loadHalf(ptx []byte) bool {
-	if len(ptx) == 0 {
+// loadHalf binds the f16 kernels for weights f16 holds exactly and reports whether this device runs them: the compute_80 build, which an older device's JIT
+// refuses, else the compute_75 one. The older device takes it only for a checkpoint stored as F16 (stored): another whose values happen to fit, as
+// whisper-small's and Voxtral's do, stays f32 there until its transcripts are gated (docs/measurements/is-p53-whisper-f16-cc75-2026-12/).
+func (t *towerOps) loadHalf(ptx PTX, stored bool) bool {
+	t.half = t.bindHalf(ptx.GemmF16TC80) || stored && t.bindHalf(ptx.GemmF16SM75)
+	return t.half
+}
+
+func (t *towerOps) bindHalf(mod []byte) bool {
+	if len(mod) == 0 {
 		return false
 	}
-	lib, err := t.dev.CompileLibrary(ptx)
+	lib, err := t.dev.CompileLibrary(mod)
 	if err != nil {
 		return false
 	}
@@ -241,8 +322,7 @@ func (t *towerOps) loadHalf(ptx []byte) bool {
 		return false
 	}
 	t.attnHalf, err = t.dev.NewComputePipeline(lib, "attn_f16_hd64_tc80")
-	t.half = err == nil
-	return t.half
+	return err == nil
 }
 
 // gemmHalfTo is out[M,N] = a[M,K] · w[N,K]ᵀ + bias[N] over f16 weights, each activation rounded to f16 and every product accumulated in f32; with add set it

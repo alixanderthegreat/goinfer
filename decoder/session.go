@@ -7,9 +7,17 @@ import (
 	"time"
 
 	"github.com/townsendmerino/goinfer/constrain"
+	"github.com/townsendmerino/goinfer/internal/runtime/cpuengine"
 	"github.com/townsendmerino/goinfer/internal/runtime/kvmgr"
 	"github.com/townsendmerino/goinfer/internal/runtime/specdecode"
 )
+
+// SaveRecurrent copies c's recurrent state for lossless speculative rollback (nil when not checkpointable).
+func (c *KVCache) SaveRecurrent() any { return c.c.SaveRecurrent() }
+func (c *KVCache) RestoreRecurrent(cp any) error {
+	r, _ := cp.(*cpuengine.RecurrentCheckpoint)
+	return c.c.RestoreRecurrent(r)
+}
 
 // Session couples a KVCache with the token sequence currently materialized in
 // it, so successive generations that share a leading token prefix reuse the
@@ -53,6 +61,9 @@ type Session struct {
 	// Generate (Generation.PrefillShared, KVCopy).
 	shared  int
 	copyDur time.Duration
+
+	// vl is the image spans among tokens and the recurrent checkpoint an image turn saved (GenerateQwenVLDeepstackSpans).
+	vl sessionImages
 }
 
 // NewSession allocates an empty session. capHint pre-sizes the KV cache for an
@@ -88,15 +99,19 @@ func (s *Session) Reset() {
 	s.cache.TruncateTo(0)
 	s.tokens = s.tokens[:0]
 	s.classes = nil
+	s.vl = sessionImages{}
 	s.cleanCache = true
 }
 
 // rewindForReuse rewinds the cache to the longest reusable prefix shared with prompt and returns how many tokens to reuse.
-// On an inexact rewind (a wrapped sliding-window ring cannot restore the positions it dropped) it resets and returns 0, so
-// prefix reuse never reads stale history. Callers must skip it, and reconcile, for an empty prompt so a rejected call
+// A wrapped sliding-window ring cannot restore every position it dropped: it goes back to the row the last turn kept
+// (keepRewind) when the prefix reaches it, and otherwise the cache resets and 0 is returned, so reuse never reads stale history. Callers must skip it, and reconcile, for an empty prompt so a rejected call
 // leaves a warm session untouched.
 func (s *Session) rewindForReuse(prompt []int) (matched int) {
-	defer func() { s.classes = kvmgr.ClipClassRuns(s.classes, matched) }()
+	defer func() {
+		s.classes = kvmgr.ClipClassRuns(s.classes, matched)
+		s.vl.clip(matched)
+	}()
 	// A just-created or Reset session has nothing for TruncateTo(0) to clear, and the reset would otherwise zero a recurrent
 	// state that is already zero. Every guard fails toward resetting: the flag is consumed here whatever happens.
 	clean := s.cleanCache && len(s.tokens) == 0 && s.cache.Pos() == 0
@@ -141,6 +156,7 @@ func (s *Session) Generate(ctx context.Context, prompt []int, maxTokens int, sp 
 	accepted := s.m.checkPromptIDs("decoder.Generate", prompt, nil) == nil
 	if accepted {
 		matched = s.rewindForReuse(prompt)
+		s.keepRewind(ctx, matched, len(prompt), maxTokens, nil)
 	}
 	// generateInto sets g.PrefillReused only on the resident path. A plain session takes its CPU/staged path, which never
 	// touches it, so set it here or the API's usage.prefill_reused_tokens reports 0 for every session turn.
@@ -195,7 +211,7 @@ func (s *Session) GenerateNgramSpeculativeAdaptive(ctx context.Context, prompt [
 		ad.Theta = s.m.verifyTheta()
 	}
 	specdecode.EnsureAdaptive(ad)
-	if ad.Theta >= 1 {
+	if verifyNeverPays(ad.Theta) {
 		// Theta >= 1 means Depth() would always return 0 (see Model.GenerateNgramSpeculativeAdaptive), so every round would pay
 		// to draft and verify nothing: run plain Session.Generate, which reuses the warm prefix the same way.
 		if err := validateNgramSpec(s.m, drafter, sp); err != nil {
@@ -225,6 +241,7 @@ func (s *Session) GenerateGrammarSpeculative(ctx context.Context, prompt []int, 
 	g := &Generation{Spec: stats}
 
 	matched := s.rewindForReuse(prompt) // cold-prefill on an inexact rewind
+	s.keepRewind(ctx, matched, len(prompt), maxTokens, nil)
 	seq := slices.Clone(prompt)
 	commit := func(id int) { seq = append(seq, id) }
 
@@ -251,6 +268,7 @@ func (s *Session) genSpec(ctx context.Context, prompt []int, maxTokens int, draf
 	matched := 0
 	if len(prompt) > 0 {
 		matched = s.rewindForReuse(prompt) // cold-prefill on an inexact rewind
+		s.keepRewind(ctx, matched, len(prompt), maxTokens, nil)
 	}
 	seq := slices.Clone(prompt)
 	commit := func(id int) { seq = append(seq, id) }

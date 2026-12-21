@@ -14,6 +14,7 @@
 package gpudev
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"runtime"
@@ -117,6 +118,8 @@ type Device struct {
 type devAlloc struct {
 	id      objc.ID
 	release func()
+	line    string // its plan line
+	own     int64  // its length; 0 for an alias of caller memory
 }
 
 // Leaser is told of every MTLBuffer the device hands out: whether it aliases caller memory (NewBufferNoCopy, fileMapped), its
@@ -499,16 +502,26 @@ func (e AllocFailure) Error() string {
 func (AllocFailure) DeviceAllocFailure() {}
 
 func (d *Device) mustBuf(line string, fileMapped bool, id objc.ID, n int, what string) Buffer {
+	return d.mustBufFor(line, fileMapped, id, n, 0, what)
+}
+
+// mustBufFor is mustBuf for a buffer longer than the bytes wanted of it: those are what the lease requests, 0 for its
+// whole length. The charge is Metal's allocatedSize either way.
+func (d *Device) mustBufFor(line string, fileMapped bool, id objc.ID, n, wanted int, what string) Buffer {
 	if id == 0 {
 		panic(AllocFailure{What: what, Bytes: n})
 	}
 	release := func() {}
 	length, allocated := int64(objc.Send[uintptr](id, selLength)), int64(objc.Send[uintptr](id, selAllocatedSize))
+	own := length
+	if fileMapped {
+		own = 0
+	}
 	var charged int64
 	l := d.Leaser()
 	if l != nil {
 		charged = allocated
-		release = l.Lease(fileMapped, line, length, charged)
+		release = l.Lease(fileMapped, line, cmp.Or(int64(wanted), length), charged)
 	}
 	if trace := AllocTraceForTest; trace != nil {
 		d.mu.Lock()
@@ -522,7 +535,7 @@ func (d *Device) mustBuf(line string, fileMapped bool, id objc.ID, n int, what s
 			Charged: charged, Leased: l != nil, Moved: moved})
 	}
 	d.mu.Lock()
-	d.allocs = append(d.allocs, devAlloc{id: id, release: release})
+	d.allocs = append(d.allocs, devAlloc{id: id, release: release, line: line, own: own})
 	d.mu.Unlock()
 	return Buffer{id: id, n: n}
 }
@@ -551,6 +564,19 @@ func (d *Device) BufferSizes() (length, allocated []int64) {
 		allocated = append(allocated, int64(objc.Send[uintptr](a.id, selAllocatedSize)))
 	}
 	return length, allocated
+}
+
+// OwnBytes is the length of the open buffers on plan line line that are the device's own memory, not aliases of the caller's.
+func (d *Device) OwnBytes(line string) int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var n int64
+	for _, a := range d.allocs {
+		if a.line == line {
+			n += a.own
+		}
+	}
+	return n
 }
 
 // LedgerLen reports how many MTLBuffers and non-buffer objc objects this Device still owns —
@@ -646,6 +672,13 @@ func (d *Device) NewBufferNoCopy(ptr unsafe.Pointer, nBytes int) Buffer {
 func (d *Device) NewBufferNoCopyOn(line string, ptr unsafe.Pointer, nBytes int) Buffer {
 	id := d.allocID(func() objc.ID { return d.id.Send(selNewBufferNoCopy, ptr, uintptr(nBytes), uintptr(0), uintptr(0)) })
 	return d.mustBuf(line, true, id, nBytes, "nocopy")
+}
+
+// NewBufferNoCopyPaddedOn is NewBufferNoCopyOn over the whole pages that hold wanted bytes from ptr: the lease requests wanted and
+// is charged the pages, as for a buffer Metal rounds up itself. The caller owns the last page to its end.
+func (d *Device) NewBufferNoCopyPaddedOn(line string, ptr unsafe.Pointer, nBytes, wanted int) Buffer {
+	id := d.allocID(func() objc.ID { return d.id.Send(selNewBufferNoCopy, ptr, uintptr(nBytes), uintptr(0), uintptr(0)) })
+	return d.mustBufFor(line, true, id, nBytes, wanted, "nocopy")
 }
 
 // ---- generic buffer verbs (any scalar element type) ----

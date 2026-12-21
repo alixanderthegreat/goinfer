@@ -103,8 +103,27 @@ func AttachWhisperDevice(enc *audio.WhisperEncoder, backend string, warn io.Writ
 		fmt.Fprintf(warn, "audio: the %s Whisper encoder declined (%v); the encoder runs on the CPU\n", backend, err)
 		return nil, "CPU"
 	}
-	if p, ok := d.(interface{ Placement() string }); ok {
-		return d, backend + " (" + p.Placement() + ")"
+	return d, backend + Placement(d)
+}
+
+// AttachQwenASRDevice attaches Qwen3-ASR's encoder layers to backend's device when registered, returning the device (or nil)
+// and a human-readable placement label.
+func AttachQwenASRDevice(enc *audio.QwenASREncoder, backend string, warn io.Writer) (audio.QwenASRDevice, string) {
+	if !slices.Contains(multimodal.QwenASRDevices(), backend) {
+		return nil, "CPU"
 	}
-	return d, backend
+	d, err := multimodal.UseQwenASRDevice(backend, enc)
+	if err != nil {
+		fmt.Fprintf(warn, "audio: the %s Qwen3-ASR encoder declined (%v); the encoder runs on the CPU\n", backend, err)
+		return nil, "CPU"
+	}
+	return d, backend + Placement(d)
+}
+
+// Placement is " (what device d holds of its encoder)" when d says so, else empty. It changes when a clip makes the device give a part back.
+func Placement(d any) string {
+	if p, ok := d.(interface{ Placement() string }); ok {
+		return " (" + p.Placement() + ")"
+	}
+	return ""
 }

@@ -320,11 +320,16 @@ func (c *Context) qSplitDevice(qg *DeviceBuffer, n, headDim int) (*DeviceBuffer,
 }
 
 // attnGateInPlace applies ctx *= sigmoid(gate) in place (submit, no poll).
-func (c *Context) attnGateInPlace(ctxv, gate *DeviceBuffer, n int) ([]func(), error) {
+// When hd == 0, gate is per-element [n]; when hd > 0, gate is per-head [n/hd].
+func (c *Context) attnGateInPlace(ctxv, gate *DeviceBuffer, n, hd int) ([]func(), error) {
 	if err := c.ensureDeltaAttnGate(); err != nil {
 		return nil, err
 	}
-	pbuf, err := c.dims4("attngate-p", uint32(n), 0)
+	pbuf, err := c.tryCreateBufferInit(mem.LineScratch, &wgpu.BufferInitDescriptor{
+		Label:    "attngate-p",
+		Contents: wgpu.ToBytes([]uint32{uint32(n), uint32(hd), 0, 0}),
+		Usage:    wgpu.BufferUsageUniform,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("gpu: attnGateInPlace: attngate-p: %w", err)
 	}
@@ -423,7 +428,7 @@ func (c *Context) attnBlockInto(xd *DeviceBuffer, w AttnWeights, hidden, nH, nKV
 		return nil, err
 	}
 	if aGate != nil {
-		if err := keep(c.attnGateInPlace(ctxv, aGate, nH*hd)); err != nil {
+		if err := keep(c.attnGateInPlace(ctxv, aGate, nH*hd, 0)); err != nil {
 			return nil, err
 		}
 	}
@@ -586,6 +591,16 @@ type ModelW struct {
 	GatedGELU      bool
 	KVF16          bool
 	QKNormPostRoPE bool
+	PostNormEps    float32
+}
+
+// refusePostRoPEQKNorm is the ModelW decode entry points' refusal of QKNormPostRoPE: attnBlockInto applies QK-norm before
+// RoPE and fusedLayer applies none, so only DecodeRunner and the prefill runner run that order.
+func (m *ModelW) refusePostRoPEQKNorm(entry string) error {
+	if m.QKNormPostRoPE {
+		return fmt.Errorf("gpu: %s does not implement QKNormPostRoPE (QK-norm after RoPE); use DecodeRunner", entry)
+	}
+	return nil
 }
 
 // hasQKNorm reports whether any layer carries QK-norm weights (Qwen3/GLM).
@@ -613,6 +628,9 @@ func (m *ModelW) hasQGate() bool {
 // stream with ONE fence (the logits readback). x is the token's input embedding;
 // returns the logits. This is the one-command-buffer-per-token forward.
 func (c *Context) DecodeToken(x []float32, m ModelW, hidden, nH, nKV, hd, inter, pos, start int, eps, scale float32, addOne bool) ([]float32, error) {
+	if err := m.refusePostRoPEQKNorm("DecodeToken"); err != nil {
+		return nil, err
+	}
 	xd, err := c.UploadF32(x)
 	if err != nil {
 		return nil, err

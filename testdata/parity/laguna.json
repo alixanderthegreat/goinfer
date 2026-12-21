@@ -13,9 +13,10 @@
     "decoder/laguna_gguf_test.go",
     "internal/runtime/families/arch_laguna.go",
     "internal/runtime/wbuild/gguf_build_laguna.go",
-    "decoder/config/config_laguna.go"
+    "decoder/config/config_laguna.go",
+    "decoder/config/mlp_layer_types.go"
   ],
-  "deps_hash": "sha256:91eaf583be75e1a712863dcaf5ae4df20a83814241cb3c9cbeffe012674d4411",
+  "deps_hash": "sha256:102349e37b4db2a272c1b1c4bfbbec7b785ceee307097fe8eb640015b5a759b9",
   "status": "validated",
   "validated_at": "f635f0566",
   "date": "2026-12-05",

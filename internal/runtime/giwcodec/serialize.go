@@ -1,6 +1,7 @@
 package giwcodec
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	darch "github.com/townsendmerino/goinfer/decoder/arch"
 	"github.com/townsendmerino/goinfer/decoder/config"
@@ -75,6 +77,7 @@ import (
 //	   matrix the load holds bf16 (Writer.island); an f32 island is a standalone f32 array instead.
 //	11 Q5_K, 12 Q6_K: raw, as kind 8, for the file's Q5_K and Q6_K tensors a q4k load keeps (q4kNative56), aliased through
 //	   linalg.WrapQ5K / WrapQ6K. Written on the cpu-amd64 and cuda targets only; every other target widens them to kind 2.
+//	13 int8, fused-group member (Metal target): as kind 6, the group's codes and then its f32 row scales.
 //
 // Kinds 4 and 7 existed before v16 and are not read.
 
@@ -104,6 +107,9 @@ const (
 	// are (176 and 210 bytes per 256 values), aliased on load. Written for the cpu-amd64 and cuda targets only.
 	giwKindQ5K = 11
 	giwKindQ6K = 12
+	// giwKindFused4 and giwKindFused8 are the int4 and int8 members of a fused group (Writer.FusedGroup).
+	giwKindFused4 = 6
+	giwKindFused8 = 13
 	// Sanity ceilings on the count fields, generous against any real checkpoint but low enough that a corrupt or hostile blob
 	// cannot drive a multi-GB make() before the body reader hits its first short read. A LayerWeights is a large struct, so an
 	// unbounded layer count is the worst offender.
@@ -209,6 +215,10 @@ func (wr *Writer) WriteBundle(w *darch.Weights, id string) error {
 			return &SerializeError{"a .giw has no " + k.String() + " matmul weight kind: serialize a load at int4, int8, int8int8 or f32"}
 		}
 	}
+	w, err := w.HalfSplitQK() // the format records no row order: every bundle is half-split
+	if err != nil {
+		return err
+	}
 	wr.Arch = w.Arch // gates the gemma4 and inkling2 model-level and per-layer sections
 	if err := wr.WriteHeadGlobals(w, id); err != nil {
 		return err
@@ -293,6 +303,9 @@ func (wr *Writer) WriteHeadGlobals(w *darch.Weights, id string) error {
 	if wr.Arch != nil && wr.Arch.Qwen4 != nil {
 		wr.writeQwen4Head(wr.Arch.Qwen4Head, id)
 	}
+	if wr.Arch != nil && wr.Arch.Loop != nil {
+		numLayers = wr.Arch.Loop.PhysLayers // a looped decoder stores each physical layer once
+	}
 
 	wr.U32(uint32(numLayers))
 	return wr.Err
@@ -325,14 +338,43 @@ func ReadHeadReader(data []byte) (*Reader, []byte, string, error) {
 		return nil, nil, "", &SerializeError{fmt.Sprintf("format v%d, this build reads v%d — delete the sidecar (it rebuilds) "+
 			"or rebuild with `go run ./cmd/prequant …`", v, Version)}
 	}
-	_ = r.Str() // id — stored for tooling, not validated here
+	id := r.Str() // the source's base name, stored for tooling and not validated
 	cfgJSON := r.BytesField()
 	bakedQuant := r.Str()
 	r.AlignHead()
 	if r.Err != nil {
 		return nil, nil, "", &SerializeError{"truncated header"}
 	}
+	cfgJSON, r.Phi3WindowDefaulted = phi3WindowConfig(id, cfgJSON)
 	return r, cfgJSON, bakedQuant, nil
+}
+
+// phi3WindowConfig is the Config JSON of a bundle whose source was id, with the sliding window of a Phi-3 4k GGUF filled in, and
+// whether it filled it. A bundle written before the GGUF reader read the window records 0 for it, so without this an existing
+// sidecar would keep full attention, and every reader of a head would need the same correction. Only a GGUF source
+// qualifies: a config.json that records no window has none.
+func phi3WindowConfig(id string, cfgJSON []byte) ([]byte, bool) {
+	if !strings.HasSuffix(strings.ToLower(id), ".gguf") || !bytes.Contains(cfgJSON, []byte(`"model_type":"phi3"`)) {
+		return cfgJSON, false
+	}
+	var cfg config.Config
+	if err := json.Unmarshal(cfgJSON, &cfg); err != nil || !config.DefaultPhi3Window(&cfg) {
+		return cfgJSON, false // a config that does not parse is the caller's error to report
+	}
+	fixed, err := json.Marshal(cfg)
+	if err != nil {
+		return cfgJSON, false
+	}
+	return fixed, true
+}
+
+// Phi3WindowNote is what a load of blob says when it was written before its source's missing sliding window was filled in, and so
+// runs with the released one; "" otherwise.
+func Phi3WindowNote(blob []byte) string {
+	if r, _, _, err := ReadHeadReader(blob); err == nil && r.Phi3WindowDefaulted {
+		return config.Phi3WindowNote
+	}
+	return ""
 }
 
 // FoldGenerationConfig resolves cfg's EOS set against dir's generation_config.json (config.ResolveEOSIDs), writes it back into
@@ -515,6 +557,9 @@ func WalkSerializedWeights(data []byte, crcAlreadyVerified bool, beforeWalk func
 	if arch != nil && arch.Qwen4 != nil {
 		arch.Qwen4Head = r.readQwen4Head()
 	}
+	if arch != nil && arch.Loop != nil {
+		wantLayers = arch.Loop.PhysLayers
+	}
 	n := int(r.U32())
 	if n < 0 || n > MaxSerializedLayers {
 		return nil, &SerializeError{"implausible layer count"}
@@ -538,6 +583,11 @@ func WalkSerializedWeights(data []byte, crcAlreadyVerified bool, beforeWalk func
 		w.Layers = make([]darch.LayerWeights, len(visits))
 		for v, vis := range visits {
 			w.Layers[v] = stored[vis.Phys]
+		}
+	} else if arch != nil && arch.Loop != nil {
+		w.Layers = make([]darch.LayerWeights, arch.NumLayers)
+		for i := range w.Layers {
+			w.Layers[i] = stored[arch.WeightLayerOf(i)]
 		}
 	} else {
 		w.Layers = stored

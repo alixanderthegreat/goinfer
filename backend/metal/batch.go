@@ -129,7 +129,7 @@ type stepInputs struct {
 func (r *resident) stepInputs() *stepInputs {
 	in := &stepInputs{prog: r.prog, stepsErr: stepsErrOf(r.prog), H: r.H, V: r.V, I: r.I, nH: r.nH, faPartial: r.attnFAPartialLen, moeStep: r.moeStep, recurrentStep: r.recurrentStep,
 		gemma4Step: r.gemma4Step, recurrentBlocks: r.recurrentBlocks(), q4k: r.q4kLane, oneKVAllocation: len(r.kvSlotBufs) > 0 && r.kvContig,
-		w4f16Lane: r.decodeLaneW4F16, attnSink: r.attnSink, pagedMoE: (r.moe != nil && r.moe.paged) || (r.ink != nil && r.ink.paged)}
+		w4f16Lane: r.decodeLaneW4F16, attnSink: r.attnSink, pagedMoE: (r.moe != nil && r.moe.paged) || (r.ink != nil && r.ink.paged) || (r.q4 != nil && r.q4.paged)}
 	if r.pleP > 0 {
 		in.pleIn = r.pleIn.Len()
 	}
@@ -186,7 +186,7 @@ func metalStepInputs(m residentModel, plan metalCtxPlan) *stepInputs {
 			info.hasGeom, info.kEqV = info.hd > 0, m.BackendView().Layer(l).VFromK() && m.BackendView().Layer(l).KVSrc() == l
 			in.oneKVAllocation = true
 			in.faPartial = max(in.faPartial, attnFAPartialFloats(info.hd, nH, info.nKV, m.FlashDecodeHD96()))
-		} else if mixer == decoder.MixerMLA || mixer == decoder.MixerInkling2 {
+		} else if mixer == decoder.MixerMLA || mixer == decoder.MixerInkling2 || (mixer == decoder.MixerQwen4 && !w.Arch.IsLinearLayer(l)) {
 			in.oneKVAllocation = true
 		}
 		in.layers = append(in.layers, info)
@@ -459,7 +459,7 @@ func (r *resident) encodeGemma4FFNRows(e *Encoder, l int, L *residLayer, B int) 
 		}
 		x := f32(b.xB, m, H)
 		e.Dispatch(r.pGemv, H*32, 32, L.dW, L.dS, b.dqB.At(src*w), b.dScB.At(4*src), r.dO, L.uFFNI) // down into scratch
-		e.Dispatch(r.pRmsF32, tgReduceNorm, tgReduceNorm, r.dO, L.postMLPNorm, r.uH, r.uEps, r.uAddOne)
+		e.Dispatch(r.pRmsF32, tgReduceNorm, tgReduceNorm, r.dO, L.postMLPNorm, r.uH, r.uPostEps, r.uAddOne)
 		e.Dispatch(r.pRes, H, 256, x, r.dO)
 	}
 }
@@ -1070,14 +1070,7 @@ func (r *resident) logitTransform() bool {
 func (r *resident) transformedRow(raw []float32) []float32 {
 	row := make([]float32, r.V)
 	copy(row, raw)
-	if r.finalSoftcap > 0 {
-		softcapParallel(row, r.finalSoftcap)
-	}
-	if r.logitScale != 0 && r.logitScale != 1 {
-		for i := range row {
-			row[i] *= r.logitScale
-		}
-	}
+	r.transformLogits(row)
 	return row
 }
 

@@ -368,6 +368,7 @@ type modelGeom struct {
 	// read r.layers[l].kvDim.
 	nH             int
 	eps, attnScale float32
+	postEps        float32 // the post-attention and post-MLP norms' epsilon; eps unless the arch has its own (Muse Glimmer)
 	finalSoftcap   float32 // Gemma final-logit softcap (30); 0 ⇒ none. Applied host-side in step().
 	attnCap        float32 // Gemma 2 attention-score softcap (50); 0 ⇒ none. The covered kernels' capped variants take it as an argument (withCap).
 	// attnTempBeta/attnTempOrigMaxPos (Ministral 3, FeatAttnTemp): the raw
@@ -635,10 +636,8 @@ func packedAllocSlack(v any) int64 {
 // not fit ran the whole compile+upload sequence and failed on whichever allocation first did not fit: a raw
 // driver error, not a decline naming the numbers (checkKVFits' point, but it only runs after the weights are up).
 //
-// `need` is decoder.Model.ResidentDenseWeightBytesFor, deliberately NOT ResidentWeightBytesPaged(0): routed MoE
-// experts have their own elastic sizing (capSlots), a bisection against LIVE free VRAM that runs after the dense
-// weights are uploaded. Pricing experts at their full unpaged size here would decline a model whose experts are
-// about to be capped down to something that fits.
+// It prices the dense weights (decoder.Model.ResidentDenseWeightBytesFor) and the routed experts the build uploads whole
+// (r.residentExperts): every expert without the cache, none the cache takes, whose slots are sized later against live free VRAM.
 func (r *cudaResident) checkWeightsFit(m residentModel) error {
 	free, _, err := r.dev.Context().MemInfo()
 	site := "weights"
@@ -648,7 +647,7 @@ func (r *cudaResident) checkWeightsFit(m residentModel) error {
 	if memReadSeenForTest != nil {
 		memReadSeenForTest(site, int64(free), err == nil)
 	}
-	return fitdecide.WeightsFitDecision(m.ResidentDenseWeightBytesFor("cuda"), m.ExtraResidentBytes(), int64(free), err == nil, plantedMargin(site, r.ctxMargin()))
+	return residentWeightsDecision(m, r.residentExperts, int64(free), err == nil, plantedMargin(site, r.ctxMargin()), r.expertsCacheable)
 }
 
 // checkCap guards the resident KV allocation. Every layer's cache is sized r.ctxCap*kvDim, so a write for
@@ -1157,15 +1156,18 @@ func (r *cudaResident) norm(src, nrm Buffer, qOut Buffer, sOut Buffer) error {
 	return r.rms(src, nrm, qOut, sOut)
 }
 
-// normF32 is Gemma's sandwich post-norm: a plain in-place RMSNorm of a SUBLAYER OUTPUT
-// (no quant — it lands straight in the f32 residual stream). No-op when the arch has no
-// sandwich norms, so non-Gemma families pay nothing.
-func (r *cudaResident) normF32(x, w Buffer) error {
+// normPostF32 is the sandwich post-norm of the post-attention or post-MLP slot: normF32 at postEps.
+func (r *cudaResident) normPostF32(x, w Buffer) error { return r.normF32Eps(x, w, r.postEps) }
+
+// normF32 is a plain in-place RMSNorm of an f32 row at the resident's eps (no quant). No-op on an empty weight buffer.
+func (r *cudaResident) normF32(x, w Buffer) error { return r.normF32Eps(x, w, r.eps) }
+
+func (r *cudaResident) normF32Eps(x, w Buffer, eps float32) error {
 	if w.Len() == 0 {
 		return nil
 	}
 	return r.launch(r.fRmsF32, onecfg(256, 256*4),
-		Arg(x), Arg(w), gpu.ArgValue(int32(r.hidden)), gpu.ArgValue(r.eps), gpu.ArgValue(r.addOneArg()))
+		Arg(x), Arg(w), gpu.ArgValue(int32(r.hidden)), gpu.ArgValue(eps), gpu.ArgValue(r.addOneArg()))
 }
 
 // doG launches the projection GEMV. accum=1 makes the epilogue do dst[n] += result, which
@@ -1212,7 +1214,11 @@ func (r *cudaResident) sharedExpert(Ly *cudaLayer, mq, mSc, x Buffer) error {
 	if e := r.doG(Ly.shGU, mq, mSc, nullBias, r.shGUout, 0); e != nil {
 		return e
 	}
-	if e := r.launchGluSplit(r.shGUout, r.sharedInter, r.shQ, r.shSc, r.shScr); e != nil {
+	act := r.launchGluSplit
+	if Ly.nonGatedExperts() { // Nemotron's shared expert is non-gated relu², its stack the up rows alone
+		act = r.launchReLU2Quant
+	}
+	if e := act(r.shGUout, r.sharedInter, r.shQ, r.shSc, r.shScr); e != nil {
 		return e
 	}
 	if e := r.doG(Ly.shDown, r.shQ, r.shSc, nullBias, r.shDownOut, 0); e != nil {
@@ -1313,14 +1319,9 @@ func (r *cudaResident) step(emb []float32, pos, ropePos int) ([]float32, error) 
 	if e := gpu.ReadToHost(r.logits, r.logitsPinned); e != nil {
 		return nil, e
 	}
-	// Final-logit softcap (Gemma 2/4): softcap·tanh(logits/softcap), applied ONCE to the logit vector after the LM
-	// head, host-side exactly as the CPU path (forwardn.go / logitsFromHidden) and as FeatEmbedScale's √hidden is.
-	// This is what FeatFinalLogitSoftcap declares on this backend; 0 for every non-softcapped family (no-op). Covers
-	// Forward and ForwardN (both route through step).
-	applySoftcap(r.logitsHost, r.finalSoftcap)
-	// Cohere/Command-R's logits_scaling (FeatLogitScale): a plain host-side multiply, the same
-	// shape and site as the softcap just above. 0 for every non-FeatLogitScale family (no-op).
-	applyLogitScale(r.logitsHost, r.logitScale)
+	// The host-side logit transforms, applied once to the logit vector after the LM head. Covers Forward and ForwardN
+	// (both route through step).
+	r.transformLogits(r.logitsHost)
 	return r.logitsHost, nil
 }
 

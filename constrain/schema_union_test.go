@@ -233,7 +233,7 @@ func TestSchema_unionErrors(t *testing.T) {
 		{`{"oneOf":[{"type":"string"},{"type":"null"}],"enum":["a",null]}`, `"enum" beside oneOf`},
 		{`{"anyOf":[{"type":"string"}],"oneOf":[{"type":"string"}]}`, "beside"},
 		{`{"type":"object","properties":{"p":{"type":"string"}},"discriminator":{"propertyName":"p"}}`, `"discriminator"`},
-		{`{"anyOf":[{"type":"string","pattern":"x"},{"type":"null"}]}`, `anyOf alternative 0: constrain: unsupported schema keyword "pattern"`},
+		{`{"anyOf":[{"type":"integer","multipleOf":3},{"type":"null"}]}`, `anyOf alternative 0: constrain: unsupported schema keyword "multipleOf"`},
 		{`{"anyOf":[{"type":"array","items":{"type":"string"}},{"type":"array","items":{"type":"integer"}}]}`, "anyOf alternatives 0 and 1 are both arrays"},
 		{`{"anyOf":[{"type":"string","format":"date"},{"type":"string","format":"uuid"}]}`, "anyOf alternatives 0 and 1 are both strings"},
 		{`{"anyOf":[{"type":"integer"},{"type":"number","minimum":0}]}`, "anyOf alternatives 0 and 1 are both numbers"},
@@ -251,8 +251,8 @@ func TestSchema_unionErrors(t *testing.T) {
 		{`{"oneOf":[{"const":[1]},{"const":[1.0]}]}`, "oneOf alternatives 0 and 1 can both match"},
 		{`{"oneOf":[{"type":"array","items":{"type":"integer"},"maxItems":0},{"type":"array","items":{"type":"integer"},"minItems":1}]}`, "oneOf alternatives 0 and 1 are both arrays"},
 		{`{"$defs":{"A":{"anyOf":[{"$ref":"#/$defs/A"},{"type":"null"}]}},"$ref":"#/$defs/A"}`, "refers to itself"},
-		{`{"allOf":[{"type":"string"}]}`, `"allOf"`},
-		{`{"not":{"type":"string"}}`, `"not"`},
+		{`{"anyOf":[{"type":"string"}],"allOf":[{"type":"string"}]}`, `anyOf beside other assertions`},
+		{`{"not":{"type":"string"}}`, `not excludes a type from a schema that names none`},
 	} {
 		_, err := JSONSchema([]byte(c.schema))
 		show := c.schema

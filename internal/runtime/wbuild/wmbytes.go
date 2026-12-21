@@ -19,10 +19,13 @@ func WMBytes(w *linalg.WeightMat) int64 {
 	if f, ok := w.F32(); ok {
 		n += 4 * int64(len(f))
 	}
-	for _, get := range []func() ([]byte, bool){w.Q4K, w.Q5K, w.Q6K} {
+	for _, get := range []func() ([]byte, bool){w.Q4K, w.Q5K, w.Q6K, w.Q8_0} {
 		if raw, ok := get(); ok {
 			n += int64(len(raw))
 		}
+	}
+	if _, raw, _, ok := w.GGML(); ok {
+		n += int64(len(raw))
 	}
 	if u, _, ok := w.Half16(); ok {
 		n += 2 * int64(len(u))

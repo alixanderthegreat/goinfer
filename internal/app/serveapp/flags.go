@@ -36,6 +36,7 @@ type modelSpec struct {
 	embedInt4   *bool    // embed-int4 (bare) or embed-int4=true|false
 	ctxSize     *int     // ctx= (resident KV positions)
 	head        *string  // head= (a trained decision head dir: POST /v1/systemone answers by Route B)
+	chatTmpl    *string  // chat-template= (chat.ResolveTemplate's mode)
 	// fast-prefill-floor= (prompt tokens): the batched prefill's fast-kernel floor for this model alone, on CUDA and Metal; 0 is
 	// no floor. A label-scoring model reads one distribution, not a decode to match token for token, so it can trade the floor's
 	// bit-identity for the fast kernels where the embedder beside it keeps the default.
@@ -123,6 +124,14 @@ func (s *modelSpec) setOverride(key, val string, hasVal bool) error {
 			return fmt.Errorf("weight-cache=%q: %w", val, perr)
 		}
 		s.weightCache = &gb
+	case "chat-template":
+		if val == "" {
+			return errors.New("chat-template= needs a mode (auto, native, jinja, raw, a family or @FILE)")
+		}
+		if verr := chat.ValidTemplateMode(val); verr != nil {
+			return fmt.Errorf("chat-template=%q: %w", val, verr)
+		}
+		s.chatTmpl = &val
 	case "stream":
 		s.stream, err = pbool()
 	case "embed-int4":
@@ -151,7 +160,7 @@ func (s *modelSpec) options(cfg *config) decoder.Options {
 			KVQuant: cfg.kvQuant, KVSessions: cfg.kvSessions, KVSessionsSet: cfg.kvSessionsSet, PrefillChunk: cfg.prefillChunk,
 			KVShareOff: cfg.kvShareOff, KVHostBytes: cfg.kvHostBytes, KVDemote: cfg.kvDemote, KVDiskBytes: cfg.kvDiskBytes, KVDiskDir: cfg.kvDiskDir, CPUBatch: cfg.cpuBatch,
 			MTP: cfg.mtpDepth > 0}}
-	if s.head != nil || isClefDir(s.path) { // a decision head (JEV or Clef) loads at the decision models' default unless a quant was chosen
+	if s.head != nil || isClefDir(s.path) || isNemotronDecisionDir(s.path) { // a decision model (JEV, Clef, or Nemotron Decision) loads at the decision models' default unless a quant was chosen
 		q := decide.HeadQuant(s.explicitQuant(cfg), s.quant != nil || cfg.load.QuantSet)
 		ov.Quant = &q
 	}
@@ -234,6 +243,7 @@ type config struct {
 	kvDemotedMax      int           // -kv-demoted-max: cap on the on-disk cold tier
 	maxQueue          int           // -max-queue: bounded per-model queue depth (0 = unbounded)
 	maxConcurrent     int           // -max-concurrent: generations one CPU model may run at once (1 = serialized)
+	speechConcurrent  int           // -speech-concurrent: transcriptions one Whisper model on the CPU may run at once
 	cpuBatch          int           // -cpu-batch: decoder.CPUBatchAuto (default) / CPUBatchOn / CPUBatchOff
 	prefillChunk      int           // -prefill-chunk: under concurrent generation, a long prompt arriving while others decode prefills in chunks of this many tokens (default 512); 0 = off
 	kvShare           string        // -kv-share: "on" (default) or "off"
@@ -250,6 +260,7 @@ type config struct {
 	maxBodyBytes      int64         // -max-body-bytes: request-body cap (0 = derive from the model's context window)
 	maxFileStoreBytes int64         // -max-file-store-bytes: what uploaded files and batch results may hold in memory (0 = no limit on bytes)
 	unloadDrainWait   time.Duration // -unload-drain-wait: how long an unload waits for in-flight requests to drain before 202 (native free continues detached)
+	keepAlive         time.Duration // -keep-alive: unload a model no request has held for this long, and load it again on the next one (0 = never unload)
 	spec              string        // -spec: "" (off) | "ngram" — lossless n-gram speculative decode
 	specAdaptive      bool          // -spec-adaptive: "speculate when alone, batch under load" (needs -spec ngram and a resident that batches; off has no effect otherwise)
 	drafter           string        // -drafter: dir of a pretrained BLOCK drafter (DFlash); resident GPU backends only
@@ -289,6 +300,9 @@ type config struct {
 	// toolFormat is -tool-format (auto | hermes | template): how a family whose own template declares a native tool form (Qwen3.5, Gemma 4's canonical
 	// template) has its tools put in the prompt (chat/qwen_xml_tools.go, chat/gemma4_tools.go). Applied to the model's template at load, like -thinking.
 	toolFormat string
+	// chatTemplate is -chat-template, chat.ResolveTemplate's mode: which renderer a model's prompts go through. A
+	// model's own chat-template= wins.
+	chatTemplate string
 	// lenientToolCalls is -lenient-tool-calls: also read ONE fenced JSON call at the end of a reply as a tool call, on the <tool_call> families.
 	// Off by default. Applied to the model's template at load.
 	lenientToolCalls bool
@@ -350,19 +364,20 @@ func registerFlags(fs *flag.FlagSet) *serveFlags {
 	fs.StringVar(&cfg.decisionsTemplate, "decisions-template", "chat-v1", "POST /v1/systemone's prompt template: chat-v1 (the model's chat template; for instruct models) or bare-v1 (JEV's own, no chat template)")
 	fs.StringVar(&cfg.decisionsCal, "decisions-calibration", "", "calibration.json with per-kind temperatures for /v1/systemone (from goinfer-chat decisions-calibrate, fitted under the same template); none: every answer is uncalibrated")
 	fs.StringVar(&cfg.thinking, "thinking", "template", "default thinking mode for a model whose chat template has a recognised thinking control (Qwen3, Qwen3.5, Gemma 4): template (what the checkpoint's own template renders — Qwen3.5-0.8B: off, Qwen3.5-9B: on), asis (the prompt bytes serve rendered before thinking was modelled: nothing written, the model decides), on, or off. A request overrides it with chat_template_kwargs.enable_thinking, reasoning_effort, or Anthropic's thinking. A model whose template control is not recognised ignores this.")
+	fs.StringVar(&cfg.chatTemplate, "chat-template", "auto", "which renderer turns a conversation into the model's prompt: auto (the default: goinfer's native renderer when it recognizes the checkpoint's chat template, else the checkpoint's own Jinja template through goinfer's Jinja engine, else raw completion), native (native renderers only), jinja (the checkpoint's own template through the Jinja engine, even when a native renderer matches; -thinking on|off sets its enable_thinking), a family (chatml, gemma3, gemma4, harmony, llama3, mellum2, ministral, mistral, muse_glimmer, phi3, qwen4: that native renderer, whatever the checkpoint says), @FILE (a Jinja template from FILE) or raw (no chat template: raw completion). Tool calls are parsed and constrained only on a native renderer. A --model entry's chat-template= overrides it for that model")
 	fs.StringVar(&cfg.toolFormat, "tool-format", "auto", "how tools are put in the prompt for a model whose own chat template declares a tool form goinfer can render byte for byte — Qwen3.5 (its <function=…><parameter=…> XML) and Gemma 4's canonical template: auto (the default: each family's measured default — the model's own template form for Gemma 4, goinfer's own prompt for Qwen3.5), hermes (goinfer's own prompt: for Qwen a JSON call that tool_choice can constrain, for Gemma 4 its earlier order, text before a call) or template (the model's own chat template; tool_choice naming a function is then a 400, as for any form with no JSON wrapper). The Qwen reply parser reads both call forms whichever is chosen. No effect on a model with no such form.")
 	fs.BoolVar(&cfg.lenientToolCalls, "lenient-tool-calls", false, "also read a tool call a model writes as ONE fenced JSON block at the end of its reply (```json {\"name\": ..., \"arguments\": {...}} ```) as a call, for the Qwen-style <tool_call> families (Qwen2.5-Coder under an agent writes its calls this way and otherwise makes none). Narrow on purpose: exactly one fence, last in the reply, tag json or none, only name/arguments/id keys, a supplied tool name, arguments that validate against that tool's schema. Off by default because a demonstration that ends on one valid call looks the same as a meant call, so a model asked to show an example can have it executed; turn it on for an agent whose client confirms before it acts")
-	fs.StringVar(&cfg.reasoningBudget, "reasoning-budget", "auto", "ceiling on how long a thinking reply may think before serve forces the block closed so the reply can answer: auto (the default: thinking takes at most three quarters of the request's max_tokens), unlimited (no ceiling of serve's own), or N (cap every thinking reply at N tokens, still leaving room to answer). A request's own budget (thinking_token_budget, or Anthropic's thinking.budget_tokens) applies too, clamped so a quarter of max_tokens is left to answer. Not applied under -spec or -drafter, or to a model with no recognised thinking control.")
+	fs.StringVar(&cfg.reasoningBudget, "reasoning-budget", "auto", "ceiling on how long a thinking reply may think before serve forces the block closed so the reply can answer: auto (the default: thinking takes at most three quarters of the request's max_tokens), unlimited (no ceiling of serve's own), or N (cap every thinking reply at N tokens, still leaving room to answer). A request's own budget (thinking_token_budget, or Anthropic's thinking.budget_tokens) applies too, clamped so a quarter of max_tokens is left to answer. Not applied where -spec is in use (the startup features line says), under -drafter, or to a model with no recognised thinking control.")
 	fs.StringVar(&cfg.reasoningFmt, "reasoning-format", "deepseek", "how a reply's reasoning reaches the client: deepseek (content is the clean answer, reasoning goes in reasoning_content / Anthropic thinking blocks), deepseek-legacy (reasoning_content is filled and content keeps the raw <think> tags), or none (nothing is separated: the raw text is the content). A request may override it with reasoning_format.")
 	fs.BoolVar(&cfg.noSelfTest, "no-selftest", false, "skip the startup self-tests: a kernel check against a reference that steps a CPU kernel tier down, or declines a GPU backend, when its output disagrees. On by default; skip it only if it misjudges a healthy machine (and tell us: `check --hardware` prints what it found).")
 	fs.IntVar(&cfg.visionMaxPixels, "vision-max-pixels", 0, "GLM-OCR only: lower the image pixel budget to this many pixels (0 = the model's own ceiling, 4.82 MP; it is never raised). The CPU tower costs about 29 s at 1 MP, 92 s at 2 MP and 7 min at 4.8 MP on an M1 Pro.")
-	fs.StringVar(&cfg.visionDevice, "vision-device", "auto", "where the vision towers, the Whisper-style audio encoder (Whisper, Voxtral) and the Whisper decoder run: auto (default: on the --backend's GPU when this binary has one there, else the CPU; under --backend webgpu that is Gemma 3's, Gemma 4's, Qwen2.5-VL's, Qwen3.5+'s, Qwen3-VL's and GLM-OCR's towers, in float32, on a unified-memory Mac; a discrete GPU and a Qwen3.5+ .gguf mmproj tower keep the CPU) | cpu (the CPU whatever the backend; the language model keeps its own backend) | gpu (as auto, and it also puts on the device the towers auto keeps on the CPU under webgpu: on a discrete GPU, and a Qwen3.5+ .gguf mmproj tower)")
+	fs.StringVar(&cfg.visionDevice, "vision-device", "auto", "where the vision towers, the audio towers (Gemma 4's conformer blocks, Qwen3-ASR's encoder layers, the Whisper and Voxtral encoders) and the Whisper decoder run: auto (default: on the --backend's GPU when this binary has one there, else the CPU; under --backend webgpu that is Gemma 3's, Gemma 4's, Qwen2.5-VL's, Qwen3.5+'s, Qwen3-VL's and GLM-OCR's towers, in float32, on a unified-memory Mac; a discrete GPU and a Qwen3.5+ .gguf mmproj tower keep the CPU) | cpu (the CPU whatever the backend; the language model keeps its own backend) | gpu (as auto, and it also puts on the device the towers auto keeps on the CPU under webgpu: on a discrete GPU, and a Qwen3.5+ .gguf mmproj tower)")
 	fs.StringVar(&cfg.visionQuant, "vision-quant", "", "vision encoder weight quant: f32 (bit-exact) | int8 (W8A8; lossy: relative L2 0.14-0.52 against f32, docs/measurements/vision-tower-int8-fidelity-*) — int8 only speeds the compute-bound ViT prefill on AVX512-VNNI; on AVX2 it's a wash. Unset (the default) is f32 everywhere; on CUDA Gemma 3 is int8 instead (with a note) if the card cannot hold the decoder, one KV slot and the float32 tower, or if that tower fails to attach (an explicit f32 never falls back). Under --backend webgpu Gemma 3's unset default is the float32 tower on the GPU on a unified-memory Mac (a discrete GPU keeps the CPU tower, and an explicit f32 or int8 asks for the device); int8 given explicitly puts the int8 one there")
 	fs.Var(&cfg.models, "model", "generative model: a .gguf/.giw file, an HF dir, or a reference that is fetched on first use — hf:<owner>/<repo>:<quant> (e.g. hf:Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF:q4_k_m), hf:<owner>/<repo>:safetensors (a safetensors checkpoint, fetched as a verified set) or demo:<tier>. A reference is sha256-verified and cached; a path is used as-is. Repeatable\n"+
 		"as `name=path` to serve a model zoo from one process; requests route on the\n"+
 		"OpenAI `model` field. Append comma-separated per-model overrides of the global\n"+
 		"defaults below: `--model big=moe.giw,stream,weight-cache=16 --model fast=small.giw`\n"+
-		"streams only the big MoE. Keys: quant,lora,kv,kv-quant,ctx,stream,weight-cache,embed-int4,head,fast-prefill-floor.\n"+
+		"streams only the big MoE. Keys: quant,lora,kv,kv-quant,ctx,stream,weight-cache,embed-int4,head,chat-template,fast-prefill-floor.\n"+
 		"fast-prefill-floor=N moves that model's fast-prefill floor (CUDA 512, Metal 16 prompt tokens; 0 = none): its\n"+
 		"short prompts then take the fast, not bit-identical, kernels. For a model read for one distribution (a reranker).\n"+
 		"head=DIR attaches a trained decision head (autotrust's JEV layout): POST /v1/systemone on that model\n"+
@@ -388,6 +403,7 @@ func registerFlags(fs *flag.FlagSet) *serveFlags {
 	fs.DurationVar(&cfg.kvIdleDemote, "kv-idle-demote", 0, "tiered KV: demote a warm session's KV to -session-dir once it's been idle this long, faulting it back on the next matching request (e.g. 10m; 0 = off). Lets a small-RAM box serve many intermittent chats. Needs -session-dir and -kv-sessions > 0")
 	fs.IntVar(&cfg.kvDemotedMax, "kv-demoted-max", 64, "tiered KV: max demoted (on-disk) sessions to keep; older ones are dropped (only with -kv-idle-demote)")
 	fs.IntVar(&cfg.maxQueue, "max-queue", 8, "per-model backpressure: max queued requests before 429 (0 = unbounded)")
+	fs.IntVar(&cfg.speechConcurrent, "speech-concurrent", 1, "transcriptions and translations one Whisper model may run at once on the CPU, each with its own encoder activations and decoder caches, about 240 MB more each for whisper-small (a Whisper on a GPU runs one; requests past it wait, four at most)")
 	fs.IntVar(&cfg.maxConcurrent, "max-concurrent", 4, "generations one CPU model may run at once, each on its own session KV (capped by -kv-sessions; GPU-resident and vision models always run one; 1 = serialized)")
 	fs.Func("cpu-batch", "auto|on|off: whether concurrent CPU generations of one model join their decode tokens into one batched forward (replies are bit-identical either way). auto (the default) batches models with at least 2 GiB of dense weights, where batching beats independent workers, and keeps smaller models on the workers", func(v string) error {
 		switch v {
@@ -411,6 +427,7 @@ func registerFlags(fs *flag.FlagSet) *serveFlags {
 	fs.Int64Var(&cfg.maxFileStoreBytes, "max-file-store-bytes", 1<<30, "cap on the bytes of uploaded files and batch results held in memory. The oldest go first, and the newest upload or batch's result files are always kept, so a dropped file's id answers 404: download a batch's results before uploading much more. 0 = no limit on bytes (the store still keeps at most 256 files)")
 	fs.Int64Var(&cfg.maxBodyBytes, "max-body-bytes", 0, "cap on request body size in bytes; a larger body is rejected 413 before it is read. 0 = derive from the model's context window (a body that could never fit is rejected up front). The vision endpoints get at least 32 MiB on top for base64 image data")
 	fs.DurationVar(&cfg.unloadDrainWait, "unload-drain-wait", 5*time.Second, "how long POST /admin/models/unload waits for in-flight requests to drain before returning 202 (native memory is freed as they finish either way; the model is unroutable immediately). ?wait=false returns 202 at once")
+	fs.DurationVar(&cfg.keepAlive, "keep-alive", 0, "unload a model once no request has used it for this long (for example 10m), and load it again when the next request names it; that request waits for the load. The model stays in /v1/models, marked dormant. A chat request's keep_alive sets its own time. Conversations kept in memory are lost with the model unless -session-dir is set. A model with an -adapter stays loaded. 0 = keep every model loaded")
 	fs.StringVar(&cfg.spec, "spec", "", "speculative decoding: \"\" (off) | ngram — lossless n-gram (prompt-lookup) drafting with adaptive depth. Wins on copy-heavy traffic (code edits / RAG / agent loops) on the CPU and Metal backends; output is identical (greedy bit-exact, sampled in-distribution incl. temperature/top-k/p/min-p + repetition penalties + logit bias). On greedy constrained/tool requests (response_format / tool grammar) it switches to grammar-fused drafting — the grammar's forced bytes are drafted for free, fused with the n-gram source. Auto-falls back to plain decode per-request when the sampler isn't yet supported on the spec path (e.g. constrained + temperature>0) goinfer-chat has the same --spec ngram, and additionally --draft (a separate small draft model).")
 	fs.BoolVar(&cfg.specAdaptive, "spec-adaptive", false, "Experimental, opt-in: with -spec ngram on a resident whose decode can batch, keep concurrent generations instead of forcing one at a time — a generation speculates only while it is alone, joins the batched decode at a round boundary when others arrive, and resumes speculating after 8 consecutive rounds alone. Measured cost under load (CUDA, 4 clients, docs/measurements/mc4-candidate-cuda-2026-10-01.md): 0.858x batching alone on chat traffic, and 0.80x plain -spec ngram on copy traffic; alone it is faster than batching (copy 2.13x, chat 1.26x). No effect without -spec ngram, or on a resident that cannot batch.")
 	fs.StringVar(&cfg.embedPath, "embed-model", "", "embedding model for /v1/embeddings: a CodeRankEmbed/NomicBert HF dir (config.json + model.safetensors + tokenizer.json), a decoder-as-embedder .gguf, or a HuggingFace reference: hf:<owner>/<repo>:safetensors fetches a NomicBert encoder checkpoint (anything else is refused before the weights), hf:<owner>/<repo>:<quant> a GGUF")
@@ -430,6 +447,9 @@ func (cfg *config) validate() error {
 	}
 	if cfg.kvShare != "" && cfg.kvShare != "on" && cfg.kvShare != "off" {
 		return fmt.Errorf("-kv-share must be on or off (got %q)", cfg.kvShare)
+	}
+	if cfg.keepAlive < 0 {
+		return fmt.Errorf("-keep-alive %s: want 0 (keep every model loaded) or a positive duration", cfg.keepAlive)
 	}
 	if _, _, err := parseKVHostBytes(cfg.kvHostBytesFlag); err != nil {
 		return err
@@ -464,6 +484,9 @@ func (cfg *config) validate() error {
 	}
 	if _, ok := chat.ParseToolFormat(cfg.toolFormat); !ok {
 		return fmt.Errorf("-tool-format %q: want hermes or template", cfg.toolFormat)
+	}
+	if err := chat.ValidTemplateMode(cfg.chatTemplate); err != nil {
+		return fmt.Errorf("-chat-template: %w", err)
 	}
 	if _, err := parseBudgetFlag(cfg.reasoningBudget); err != nil {
 		return fmt.Errorf("-reasoning-budget %q: %w", cfg.reasoningBudget, err)

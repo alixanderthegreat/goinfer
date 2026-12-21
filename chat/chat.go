@@ -1,7 +1,8 @@
 // Package chat renders a conversation into the exact prompt string a model's chat template expects, with no Jinja engine, and
 // parses a reply back into reasoning, answer and tool calls. Each family (Gemma 3/4, ChatML/Qwen, Llama-3, Mistral, Ministral 3,
-// Phi-3, Harmony/gpt-oss, GLM-OCR) has a small native Go renderer, checked against HuggingFace's apply_chat_template
-// (testdata/chat_goldens, testdata/chat_think_goldens).
+// Phi-3, Harmony/gpt-oss, GLM-OCR, DeepSeek-V3, GLM-4.5, Phi-4, Llama 4) has a small native Go renderer, checked against HuggingFace's
+// apply_chat_template (testdata/chat_goldens, testdata/chat_think_goldens) or, for the last four, against the released
+// template under CompileJinja.
 //
 // What "byte-exact" covers, precisely:
 //
@@ -15,7 +16,8 @@
 //     checked structurally (TestRenderTools_declarations).
 //
 // Detect picks the renderer from the GGUF/HF tokenizer.chat_template string, falling back to a special-token heuristic for a bare
-// checkpoint with no template. An unrecognized template is an explicit error; the caller then does a raw completion.
+// checkpoint with no template. An unrecognized template is an explicit error; the caller then does a raw completion, or
+// interprets the checkpoint's own template with CompileJinja.
 package chat
 
 import (
@@ -68,9 +70,10 @@ type templateCore struct {
 }
 
 type templateThinking struct {
-	reason *Reasoning
-	think  ThinkMode
-	effort string
+	reason       *Reasoning
+	think        ThinkMode
+	effort       string
+	harmonyFinal bool
 }
 
 type templateTools struct {
@@ -80,6 +83,9 @@ type templateTools struct {
 	contentBeforeCalls bool
 	lenientFenced      bool
 	groupsToolResults  bool
+	// foreignCalls: the checkpoint's template writes tool calls in a form goinfer does not render or parse (LFM2's
+	// <|tool_call_start|> pythonic calls), so the template supports no tools rather than the Hermes form in their place.
+	foreignCalls bool
 }
 
 type templateVocab struct {
@@ -100,8 +106,8 @@ func newTemplate(name string, stops []string, render func(system string, turns [
 	return &Template{templateCore: templateCore{name: name, stops: stops, render: render}}
 }
 
-// Name is the family identifier ("chatml", "mellum2", "gemma3", "gemma4", "harmony", "llama3",
-// "mistral", "ministral", "phi3", "phi3_orig", "nemotron_h", "qwen4").
+// Name is the family identifier ("chatml", "mellum2", "gemma3", "gemma4", "harmony", "llama3", "llama4",
+// "mistral", "ministral", "muse_glimmer", "phi3", "phi3_orig", "phi4", "phi4_mini", "nemotron_h", "qwen4").
 func (t *Template) Name() string { return t.name }
 
 // Render builds the complete prompt string, including any leading BOS marker the family's template emits (encode with
@@ -129,6 +135,13 @@ func (t *Template) RenderSegments(system string, turns []Turn) []Segment {
 		segs = t.renderThinking(system, turns)
 	} else {
 		segs = t.render(system, turns)
+	}
+	if t.harmonyFinal {
+		segs = append(segs[:len(segs):len(segs)],
+			Segment{Text: "<|channel|>", Special: true},
+			Segment{Text: "final", Special: false},
+			Segment{Text: "<|message|>", Special: true},
+		)
 	}
 	if t.bos != "" {
 		segs = append([]Segment{{Text: t.bos, Special: true}}, segs...)
@@ -208,6 +221,9 @@ func detect(meta Meta) (*Template, error) {
 		// Order matters: the more specific fingerprint is tested before its generic sibling. Harmony before Gemma 4 (both
 		// mention channels; Harmony's "<|channel|>" does not contain Gemma's "<|channel>", so each is distinguishable only if its own marker is
 		// tested), Mellum2 before ChatML, and the three declines below before Mistral and ChatML.
+		// Muse Glimmer 1.0 shares Harmony's turn markers but not its channels; 1.5 is matched above (customEncodings).
+		case strings.Contains(t, "<atem:function_calls>"):
+			return nil, ErrUnknownTemplate
 		case strings.Contains(t, "<|start|>") && strings.Contains(t, "<|message|>"):
 			return Harmony(), nil
 		case strings.Contains(t, ikModel) && strings.Contains(t, ikText) && strings.Contains(t, ikEnd):
@@ -255,10 +271,13 @@ func detect(meta Meta) (*Template, error) {
 		// Details: docs/code-notes/chat.md#Detect.fingerprints.
 		case strings.Contains(t, "## Metadata"):
 			return nil, ErrUnknownTemplate
+		// A <|im_sep|> template that is not phi-4's own (isPhi4Meta), such as Phi-4-reasoning's, is not ChatML either.
+		case strings.Contains(t, "<|im_sep|>"):
+			return nil, ErrUnknownTemplate
 		case strings.Contains(t, "<function_calls>"):
 			return nil, ErrUnknownTemplate
 		case strings.Contains(t, "[SYSTEM_PROMPT]"):
-			return Ministral(), nil
+			return ministralFor(t), nil
 		// Phi-3: "<|user|>" / "<|end|>" markers. Its current template has a system branch; the
 		// first release's (still in its q4 GGUF) has none and opens with bos_token instead.
 		case strings.Contains(t, "<|user|>") && strings.Contains(t, "<|end|>") && strings.Contains(t, "<|system|>"):
@@ -272,6 +291,7 @@ func detect(meta Meta) (*Template, error) {
 			c.reason = detectChatMLReasoning(t)
 			c.nativeTools = declaresQwen35XMLTools(t, c.reason)
 			c.groupsToolResults = detectGroupedToolResults(t)
+			c.foreignCalls = strings.Contains(t, "<|tool_call_start|>")
 			return c, nil
 		case strings.Contains(t, "[INST]"):
 			return Mistral(), nil
@@ -294,7 +314,7 @@ func detect(meta Meta) (*Template, error) {
 		case has("[SYSTEM_PROMPT]") && has("[INST]"):
 			// Ministral 3 (and the Mistral 3 VL saves) ship no chat template; their tekken vocab carries [SYSTEM_PROMPT] as a control token,
 			// which Mistral v0.3's [INST]-only vocab does not. Without this branch an image request on one is refused.
-			return Ministral(), nil
+			return ministralFor(""), nil
 		case has("<|observation|>") && has("<|developer|>") && has("<arg_key>"):
 			return Flint(), nil
 		case has(ikModel) && has(ikText) && has(ikEnd):

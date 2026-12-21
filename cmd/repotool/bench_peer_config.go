@@ -137,6 +137,7 @@ type bpConfig struct {
 	QuantOverride       map[string]string
 	LoadTimeoutS        int
 	IdleGate            string
+	LoadCap             float64 // the start void's 1-minute load cap; 0 means half the logical CPUs
 	BusyCap             float64
 	BusyWindowS         float64
 	NGen                int
@@ -184,11 +185,17 @@ type bpProbes struct {
 	Machine func() map[string]any
 }
 
+// swapWatch watches system swap over one cell. Under process scope it only records: bpApplyCellEndCheck decides from the
+// server's own swap, and falls back to the recorded system growth when that was not read.
 func (c *bpConfig) swapWatch() *bpSwapWatch {
+	var w *bpSwapWatch
 	if c.Probes.Swap != nil {
-		return c.Probes.Swap()
+		w = c.Probes.Swap()
+	} else {
+		w = newBPSwapWatch(nil, nil, nil)
 	}
-	return newBPSwapWatch(nil, nil, nil)
+	w.contextOnly = c.SwapScope == "process"
+	return w
 }
 
 func (c *bpConfig) memSource(backend string) bpMemSource {

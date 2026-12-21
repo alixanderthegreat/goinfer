@@ -120,9 +120,9 @@ func residentDirBody(ctx context.Context, w io.Writer, dir, lora, quant string, 
 // routes by the same rules). A .gguf whose sidecar cannot be built is the load's error, naming Options.DirectLoad as the
 // apps' refusal names -direct-load; a safetensors directory whose build fails falls back to the direct load with a note, and
 // one its checks refuse before the build is refused. A q4k .gguf under StreamWeights loads directly: its paging is not
-// built for kind 8, and so does a NativeExperts load, whose experts alias the .gguf.
+// built for kind 8, and so does a NativeExperts or NativeDense load, whose weights alias the .gguf.
 func sidecarRoute(src string, opts Options) (string, error) {
-	if opts.DirectLoad || opts.NativeExperts || opts.noSelfTest || opts.planResidency || testing.Testing() && !sidecarInTests {
+	if opts.DirectLoad || opts.NativeExperts || opts.NativeDense || opts.noSelfTest || opts.planResidency || testing.Testing() && !sidecarInTests {
 		return src, nil
 	}
 	backend := opts.Backend
@@ -185,7 +185,7 @@ func DirSidecarApplies(src string, opts Options) bool {
 // belonging to no real load, and under tight memory can refuse the check outright. AcceptSlowMoE for the same reason: the
 // working-set refusal is about a decode rate, and is the real load's to make. It loads under the transcode's seams.
 func selfCheck(ctx context.Context, path string) error {
-	m, err := Load(path, Options{Backend: "cpu", ResidentContext: 1, AcceptSlowMoE: true, seams: wbuild.LoadSeamsOf(ctx)})
+	m, err := Load(path, Options{Backend: "cpu", ResidentContext: 1, AcceptSlowMoE: true, planResidency: true, seams: wbuild.LoadSeamsOf(ctx)})
 	if err != nil {
 		return err
 	}

@@ -58,11 +58,17 @@ func (m *Model) OpenKQuant() (*KQuantReader, error) {
 	return &KQuantReader{g: g, w: m.w, owned: true}, nil
 }
 
-// releaseKQuantFile unmaps the load's GGUF once the resident build that reads it has run. A later OpenKQuant maps the
-// file again.
+// releaseKQuantFile unmaps the load's GGUF once the resident build that reads it has run, unless weights still alias
+// it (Weights.GGUF, closed by Model.Close). A later OpenKQuant maps the file again.
 func (m *Model) releaseKQuantFile() {
 	if m.w != nil && m.w.KQuantFile != nil {
-		_ = m.w.KQuantFile.Close()
+		if m.w.KQuantFile != m.w.GGUF {
+			_ = m.w.KQuantFile.Close()
+			if m.w.GGUF == nil && m.w.HasSharedGGUFMap() {
+				_ = unmapGIW(m.w.Backing)
+				m.w.Backing = nil
+			}
+		}
 		m.w.KQuantFile = nil
 	}
 }
@@ -107,6 +113,24 @@ func (k *KQuantReader) RowSource(wm *linalg.WeightMat) (func(r int) []byte, erro
 	}
 	rb := dims[0] / 256 * archparts.KQuantBlockBytes(src.Kind)
 	return func(r int) []byte { s := src.Src(r); return raw[s*rb : (s+1)*rb] }, nil
+}
+
+// ContiguousQ5KRaw returns wm's verbatim Q5_K super-block slice in the model's shared GGUF mapping when wm's rows form an
+// un-permuted contiguous run and the mapping is retained until Model.Close (Weights.GGUF != nil && HasSharedGGUFMap).
+func (k *KQuantReader) ContiguousQ5KRaw(wm *linalg.WeightMat) ([]byte, bool) {
+	if k == nil || k.owned || k.w == nil || k.w.GGUF == nil || !k.w.HasSharedGGUFMap() {
+		return nil, false
+	}
+	src, ok := k.w.KQuantOf(wm)
+	if !ok || src.Perm != nil || src.Kind != "q5k" {
+		return nil, false
+	}
+	dims, raw, ok, err := k.g.Q5KRaw(src.Tensor)
+	if err != nil || !archparts.KQuantServes(dims, ok, wm.Cols(), src, wm.Rows()) {
+		return nil, false
+	}
+	rb := dims[0] / 256 * 176
+	return raw[src.Start*rb : (src.Start+wm.Rows())*rb], true
 }
 
 // Close unmaps the file when the reader mapped it, and the files it mapped for IQ3_S; the load's own mapping stays for

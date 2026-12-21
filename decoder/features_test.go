@@ -133,9 +133,8 @@ var archFeatureProfile = map[string][]darch.ResidentFeature{
 	// attention sinks (FeatAttnSink), and a sliding/full attention schedule where the full-attention layers are NoPE
 	// (FeatNoPE, FeatSlidingWindow).
 	"flint": {darch.FeatAttnSink, darch.FeatMoE, darch.FeatNoPE, darch.FeatQKNorm, darch.FeatSlidingWindow},
-	// spark2_5: an attention output gate as Laguna has, through sigmoid here (FeatAttnOutputGateSigmoid) where Laguna's is
-	// softplus; no resident backend implements either, and a gated MLP with exact-erf GELU (FeatGatedGELUErf), which no backend
-	// implements either: every gated kernel has GELU-tanh and SiLU only.
+	// spark2_5: head-wise sigmoid attention output gate (FeatAttnOutputGateSigmoid), exact-erf gated GELU
+	// (FeatGatedGELUErf), sliding/full attention interleave, and per-layer-type partial RoPE.
 	"spark2_5":    {darch.FeatAttnOutputGateSigmoid, darch.FeatGatedGELUErf, darch.FeatPartialRotary, darch.FeatPerLayerRoPE, darch.FeatSlidingWindow},
 	"deepseek_v2": {darch.FeatMLA, darch.FeatMoE},
 	"deepseek_v3": {darch.FeatMLA, darch.FeatMoE},
@@ -247,25 +246,23 @@ var admissionGolden = map[string][]string{
 	"gemma4_text":         {"cuda", "metal", "webgpu"},
 	"gemma4_unified_text": {"cuda", "metal", "webgpu"},
 	"glm4_moe":            {"cuda", "metal", "webgpu"},
-	"minicpm5_moe":        {"cuda", "metal"},
+	"minicpm5_moe":        {"cuda", "metal", "webgpu"},
 	// Laguna: NO resident backend. Its softplus attention output gate and per-layer
 	// query-head count are unimplemented everywhere, and both are silent failures if
 	// skipped (the gate multiplies the whole attention context; a wrong head count
 	// mis-shapes q/o). CPU-only until a bridge lands.
-	"laguna": {},
-	// spark2_5: same reasoning as laguna directly above — its sigmoid attention output gate is
-	// unimplemented on every resident backend, and skipping it silently would multiply the wrong
-	// (unmodified) context into o_proj. CPU-only until a bridge lands.
-	"spark2_5":          {"cuda", "metal"},
-	"olmicro":           {"cuda", "metal"},
-	"muse_glimmer":      {},
-	"muse_glimmer_text": {},
-	"nanbeige":          {},
+	"laguna": {"metal"},
+	// spark2_5: admitted on cuda, metal, and webgpu (sigmoid attention output gate, exact-erf gated GELU, and mixed-length RoPE).
+	"spark2_5":          {"cuda", "metal", "webgpu"},
+	"olmicro":           {"cuda", "metal", "webgpu"},
+	"muse_glimmer":      {"cuda", "metal", "webgpu"},
+	"muse_glimmer_text": {"cuda", "metal", "webgpu"},
+	"nanbeige":          {"metal"},
 	"lfm2":              {"cuda", "metal", "webgpu"},
 	"inkling2_loop":     {"cuda", "metal"},           // CUDA and Metal implement OpInkling2; WebGPU declines it
 	"lfm2_vl":           {"cuda", "metal", "webgpu"}, // the same lfm2 decoder
-	"lfm3":              {"cuda", "metal"},
-	"lfm3_vl":           {"cuda", "metal"}, // the same lfm3 decoder
+	"lfm3":              {"cuda", "metal", "webgpu"},
+	"lfm3_vl":           {"cuda", "metal", "webgpu"}, // the same lfm3 decoder
 	"gpt2":              {"cuda", "metal", "webgpu"},
 	// gpt_oss reaches ALL THREE backends, each on end-to-end evidence: metal on the tiny fixture (TestGptOssResidentParity);
 	// cuda on the real 20B, resident on an 8 GB card through --moe-cache-experts (TestGptOssResidentParityCUDA), the stronger
@@ -316,7 +313,7 @@ var admissionGolden = map[string][]string{
 	// Dense Granite 4.2: empty feature profile (see archFeatureProfile's note), so it is
 	// admitted everywhere llama is — same backends, same reason.
 	"granite":     {"cuda", "metal", "webgpu"},
-	"llama4_text": {"webgpu"}, // Metal's and CUDA's tables have no de-interleaving (mlaRope) rotation, L2 QK-norm or Llama 4 MoE form; the runner shape keeps it on the CPU everywhere
+	"llama4_text": {"metal", "webgpu"}, // Metal implements mlaRope, L2 QK-norm, chunked attention, and Llama 4 MoE; CUDA does not yet
 	// mellum reaches cuda and metal by the SAME coupling with VERY DIFFERENT evidence, so the two rows are not
 	// interchangeable. cuda: FeatRopeMscale (declared for gpt-oss's YaRN) was the fifth of mellumArchitecture's required
 	// features {MoE, PerLayerRoPE, QKNorm, RopeMscale, SlidingWindow}, so it admitted Mellum for free; that coupling was
@@ -336,8 +333,8 @@ var admissionGolden = map[string][]string{
 	"qwen2":      {"cuda", "metal", "webgpu"},
 	"qwen2_5_vl": {"cuda", "metal", "webgpu"},
 	"qwen3_vl":   {"cuda", "metal", "webgpu"}, // text-only (P8 Phase 0); same admission as plain qwen3
-	"voxtral":    {"cuda", "metal", "webgpu"}, // the text decoder is plain llama; the audio turn (GenerateAudio) prefills and decodes on the CPU weights, and no resident build has been run on it (S14.4b)
-	"qwen3_asr":  {"cuda", "metal", "webgpu"}, // the text decoder is plain qwen3; the audio turn (GenerateAudio) prefills and decodes on the CPU weights whatever resident is built
+	"voxtral":    {"cuda", "metal", "webgpu"}, // the text decoder is plain llama, and an audio turn runs on it (audioturntest)
+	"qwen3_asr":  {"cuda", "metal", "webgpu"}, // the text decoder is plain qwen3, and an audio turn runs on it (audioturntest)
 	"qwen2_moe":  {"cuda", "metal", "webgpu"}, // cuda joined 2026-08-20 (the gate weight, not a kernel)
 	"qwen3":      {"cuda", "metal", "webgpu"},
 	// qwen3_moe needs {FeatMoE, FeatQKNorm} — strictly WEAKER than qwen2_moe's
@@ -353,8 +350,8 @@ var admissionGolden = map[string][]string{
 	// TestQwen35ResidentParityMetal.
 	"qwen3_5":          {"cuda", "metal", "webgpu"},
 	"qwen3_5_text":     {"cuda", "metal", "webgpu"},
-	"qwen4_moe":        {"cuda"},
-	"qwen4_moe_text":   {"cuda"},
+	"qwen4_moe":        {"cuda", "metal", "webgpu"}, // CUDA, Metal, and WebGPU implement Qwen4 residency (TestQwen4_webgpuResidentParity)
+	"qwen4_moe_text":   {"cuda", "metal", "webgpu"}, // same as qwen4_moe
 	"qwen3_5_moe":      {"cuda", "metal", "webgpu"},
 	"qwen3_5_moe_text": {"cuda", "metal", "webgpu"},
 	"qwen3_next":       {"cuda", "metal", "webgpu"}, // same arch.qwen35 != nil bridge qwen3_5_moe uses — reused directly, not a new one
@@ -421,7 +418,7 @@ func TestMetalTable_noOverclaim(t *testing.T) {
 	m := program.Metal
 	kinds := []program.OpKind{program.OpNorm, program.OpProjQKV, program.OpQKNorm, program.OpRope, program.OpAttnTemp,
 		program.OpAttention, program.OpOutGate, program.OpProjO, program.OpFFN, program.OpResidual, program.OpMLA, program.OpMamba2, program.OpDeltaNet,
-		program.OpShortConv, program.OpGatedAttn, program.OpGemma4Attn, program.OpGemma4MoE, program.OpPLE, program.OpLayerScale, program.OpInkling2}
+		program.OpShortConv, program.OpGatedAttn, program.OpGemma4Attn, program.OpGemma4MoE, program.OpPLE, program.OpLayerScale, program.OpInkling2, program.OpQwen4}
 	if !slices.Equal(m.Kinds, kinds) {
 		t.Errorf("metal's kinds are %v, want %v", m.Kinds, kinds)
 	}
@@ -430,6 +427,8 @@ func TestMetalTable_noOverclaim(t *testing.T) {
 		program.FfnNonGated:    {program.ActGeluTanh, program.ActSiLU, program.ActReLU2},
 		program.FfnMoE:         {program.ActSiLU, program.ActGeluTanh},
 		program.FfnGptOss:      {program.ActSiLU, program.ActGeluTanh},
+		program.FfnLlama4MoE:   {program.ActSiLU},
+		program.FfnNemotronMoE: {program.ActReLU2},
 		program.FfnGemma4Dense: {program.ActSiLU, program.ActGeluTanh},
 	}
 	if len(m.FFN) != len(ffn) {
@@ -440,14 +439,14 @@ func TestMetalTable_noOverclaim(t *testing.T) {
 			t.Errorf("metal's %v activations are %v, want %v", f, m.FFN[f], acts)
 		}
 	}
-	if !slices.Equal(m.QKNorms, []program.QKNormForm{program.QKRMS}) || !slices.Equal(m.Ropes, []program.RopeKernel{program.RopeAtKernel}) {
-		t.Errorf("metal's QK-norm forms %v and rotation kernels %v, want the RMS form and the ropeAt kernel only", m.QKNorms, m.Ropes)
+	if !slices.Equal(m.QKNorms, []program.QKNormForm{program.QKRMS, program.QKL2}) || !slices.Equal(m.Ropes, []program.RopeKernel{program.RopeAtKernel, program.RopeMLAKernel}) {
+		t.Errorf("metal's QK-norm forms %v and rotation kernels %v, want RMS+L2 and ropeAt+MLA", m.QKNorms, m.Ropes)
 	}
 	if !m.PairwiseRope {
 		t.Errorf("metal no longer claims GPT-J pairwise rotation (rope_pw, rope2_pw, rope_f16_pw, rope_mrope_f16_pw)")
 	}
 	if !(m.AttnWindow && m.AttnSoftcap && m.QKNormWhole && m.SandwichNorm && m.PostOnlyNorm && m.ParallelBlock && m.LayerNorm &&
-		m.OutBias && m.LearnedPos) {
+		m.OutBias && m.LearnedPos && m.OutGateSoftplus && m.PerLayerQueryHeads && m.LoopedLayers) {
 		t.Errorf("metal's decode table no longer claims a placement or form its kernels run: %+v", *m)
 	}
 	// The multi-sequence step's table: one layer shape, pre-norm attention and a gated dense FFN (metal/batch.go).
@@ -463,8 +462,8 @@ func TestMetalTable_noOverclaim(t *testing.T) {
 		s.DeltaONormEps || s.SandwichNorm || s.PostOnlyNorm || s.ParallelBlock || s.LayerNorm || s.OutBias || s.LearnedPos {
 		t.Errorf("metal's step table claims a parameter its per-row kernels do not run: %+v", *s)
 	}
-	if m.AttnChunk {
-		t.Errorf("metal claims chunked attention %v; no kernel implements it", m.AttnChunk)
+	if !m.AttnChunk {
+		t.Errorf("metal no longer claims chunked attention (Llama 4 chunked causal mask)")
 	}
 	if !m.DeltaNegEigval || !m.DeltaONormEps { // delta_gates' betaScale and the gated norm's own epsilon
 		t.Errorf("metal claims DeltaNet's widened write gate %v and its own output-norm epsilon %v; both have kernels", m.DeltaNegEigval, m.DeltaONormEps)
@@ -495,8 +494,12 @@ func TestResidentBackendFeatures_noOverclaim(t *testing.T) {
 			darch.FeatPairwiseRoPE, darch.FeatPairwiseMRoPE, // the pairwise rope twins (gpu.TestGlmOcrResidentParityWebGPU, kernels.TestPairwiseTwins_matchGPTJ)
 			darch.FeatLayerNorm, darch.FeatParallelBlock, // LayerNormQuantWGSL/LayerNormBiasQuantWGSL and shared MLP input (gpu.TestCohereResidentParityWebGPU)
 			darch.FeatNonGatedGELUTanh, darch.FeatLearnedPos, // GeluTanhQuantWGSL, MLP biases, and host-side PosEmbed[pos] (gpu.TestNonGatedGeluResidentParityWebGPU)
-			darch.FeatQKNormPostRoPE, // per-head QK-norm after RoPE (gpu.TestHunyuanResidentParityWebGPU)
-			darch.FeatShortConv,      // gated depthwise causal short-conv mixer (gpu.TestLFM2ResidentParityWebGPU)
+			darch.FeatQKNormPostRoPE,        // per-head QK-norm after RoPE (gpu.TestHunyuanResidentParityWebGPU)
+			darch.FeatShortConv,             // gated depthwise causal short-conv mixer (gpu.TestLFM2ResidentParityWebGPU)
+			darch.FeatAttnOutputGateSigmoid, // separate sigmoid g_proj before o_proj (gpu.TestAttnOutputGateResidentParityWebGPU, kernels.TestAttnGateInPlace_perElementAndPerHead)
+			darch.FeatGatedGELUErf,          // exact-erf gated GELU MLP: kernels.TestGegluErfUp_matchesErf tells erf from tanh; gpu.TestSpark25ResidentParityWebGPU sees SiLU
+			darch.FeatPostNormEps,           // separate epsilon on post-attention / post-MLP sandwich norms (gpu.TestMuseGlimmerResidentParityWebGPU, kernels.TestPostNormEps_decodeAndPrefill)
+			darch.FeatQwen4,                 // Qwen4-MoE: 4-stream HC, GDN + QSA sparse attention, PLE, MoE (webgpu.TestQwen4_webgpuResidentParity)
 		},
 	}
 	// CUDA's admission reads its operation table; the evidence each
@@ -534,7 +537,7 @@ func TestResidentBackendFeatures_noOverclaim(t *testing.T) {
 		darch.FeatGatedGELUErf: true, darch.FeatNonGatedGELUErf: true, // FeatGatedActUnknown is left out on purpose: it names no kernel
 		darch.FeatNonGatedGELUTanh: true, darch.FeatNonGatedSiLU: true, darch.FeatNonGatedReLU2: true, // FeatNonGatedActUnknown likewise
 		darch.FeatAttnOutputGateSoftplus: true, darch.FeatAttnOutputGateSigmoid: true, darch.FeatPerLayerQueryHeads: true,
-		darch.FeatInkling2: true, darch.FeatQwen4: true, darch.FeatShortConv: true,
+		darch.FeatInkling2: true, darch.FeatShortConv: true, darch.FeatPostNormEps: true, darch.FeatQwen4: true,
 	}
 	for be, set := range residentBackendFeatures {
 		for f := range set {
@@ -567,7 +570,7 @@ func TestResidentFeatures_derivation(t *testing.T) {
 		{"attn-softcap", func(a *darch.Architecture) { a.AttnLogitSoftcap = 30 }, darch.FeatAttnLogitSoftcap},
 		{"sandwich", func(a *darch.Architecture) { a.NormPlacement = darch.NormSandwich4 }, darch.FeatSandwichNorm},
 		{"post-norm-eps", func(a *darch.Architecture) { a.NormEps = 1e-5; a.PostNormEps = 1e-8 }, darch.FeatPostNormEps},
-		{"looped-layers", func(a *darch.Architecture) { a.LoopLayers = 2 }, darch.FeatLoopedLayers},
+		{"looped-layers", func(a *darch.Architecture) { a.Loop = &darch.Loop{PhysLayers: 2} }, darch.FeatLoopedLayers},
 		{"layer-norm", func(a *darch.Architecture) { a.Norm = darch.NormLayer }, darch.FeatLayerNorm},
 		{"parallel-block", func(a *darch.Architecture) { a.NormPlacement = darch.NormParallel }, darch.FeatParallelBlock},
 		{"nope", func(a *darch.Architecture) { a.LayerNoPE = func(int) bool { return true } }, darch.FeatNoPE},
