@@ -5,6 +5,7 @@ package cuda
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/townsendmerino/goinfer/backend/cuda/internal/fitdecide"
 	"github.com/townsendmerino/goinfer/decoder"
@@ -108,12 +109,12 @@ func routesExperts(m residentModel) bool {
 // autoCacheWhy is why a build turned the expert cache on itself, as the load's line and fit's CUDA row say it.
 const autoCacheWhy = "every expert resident does not fit; --moe-cache-experts=false declines to the CPU instead"
 
-// expertCacheChoice is the model a build over free VRAM plans and builds, with its memory plan (deriveMemory): m, or m with the
+// expertCacheChoice is the model a build over free VRAM plans and builds (m itself under a layer split, splitSet), with its memory plan (deriveMemory): m, or m with the
 // expert cache on (cacheOnModel, auto true) when autoCacheAsked holds, every routed stack is one the cache takes, and the plan with
 // every expert resident refuses while the plan with the cache does not, or refuses the experts themselves. err is a decline the
 // build makes before any memory decision.
 func (b *cudaBackend) expertCacheChoice(m residentModel, free int64, ok bool) (chosen residentModel, auto bool, plan memPlan, err error) {
-	if !ok {
+	if !ok || splitSet(m) {
 		return m, false, memPlan{}, nil
 	}
 	plan, _, err = b.deriveMemory(m, free, 0)
@@ -126,6 +127,14 @@ func (b *cudaBackend) expertCacheChoice(m residentModel, free int64, ok bool) (c
 		return m, false, plan, nil // the cache does not help: the dense weights or the KV refuse either way
 	}
 	return c, true, cp, nil
+}
+
+// splitSet reports whether m's build is a layer split (GOINFER_CUDA_SPLIT, splitPlan). The memory plan prices one device, and each
+// range checks its weights against its own (checkRangeWeightsFit), so no choice is made over the first device's free figure.
+func splitSet(m residentModel) bool {
+	spec, _ := m.Knob("GOINFER_CUDA_SPLIT")
+	spec = strings.TrimSpace(spec)
+	return spec != "" && spec != "off"
 }
 
 // residentModelFor is the model BuildResident builds, chosen over the free VRAM read now (expertCacheChoice), and the line it
