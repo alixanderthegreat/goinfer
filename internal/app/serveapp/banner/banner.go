@@ -282,7 +282,10 @@ func ConcurrencyLine(f Facts, cfg Config) string {
 		if cfg.MaxConcurrent > f.Concurrent {
 			line += fmt.Sprintf("; %d asked, capped by the %d resident KV slots (--kv-sessions)", cfg.MaxConcurrent, f.KVSlots)
 		}
-		if cfg.PrefillChunk > 0 {
+		switch {
+		case cfg.PrefillChunk > 0 && f.Interleaved:
+			line += fmt.Sprintf("; a long prompt prefills in %d-token chunks, sharing the GPU's time with the generations decoding (-prefill-chunk)", cfg.PrefillChunk)
+		case cfg.PrefillChunk > 0:
 			line += fmt.Sprintf("; a long prompt arriving mid-decode prefills in %d-token chunks (-prefill-chunk)", cfg.PrefillChunk)
 		}
 		return line

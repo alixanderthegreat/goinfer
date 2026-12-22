@@ -258,9 +258,10 @@ func (m *Model) residentPrefillSeedMRoPE(ctx context.Context, prompt []int, from
 }
 
 // mc3Prefill prefills prompt[from:] into a batched generation's slot and returns the seed logits. A long suffix is taken
-// in chunks while other generations are decoding (prefillChunkTokens; mc3_batch.go), each chunk in its own exclusive
-// section with one decode step yielded between them; otherwise — a short suffix, nobody decoding, or a resident whose
-// batched prefill declines — the rest goes through residentPrefillSeed in one section, exactly as before.
+// in chunks while other generations are decoding (prefillChunkTokens; mc3_batch.go), or always under the interleaver
+// (Batcher.Share), each chunk in its own exclusive section with decode yielded between them; otherwise — a short suffix,
+// nobody decoding, or a resident whose batched prefill declines — the rest goes through residentPrefillSeed in one section,
+// exactly as before.
 func (m *Model) mc3Prefill(ctx context.Context, mc3 *residentBatcher, slot int, prompt []int, from int) ([]float32, error) {
 	if from < 0 || from >= len(prompt) {
 		from = 0 // never skip the seed token (residentPrefillSeed's own rule)
@@ -282,7 +283,7 @@ func (m *Model) mc3Prefill(ctx context.Context, mc3 *residentBatcher, slot int, 
 	// that many tokens (residentPrefillSeed sends a suffix under 8 down the sequential path, whose numerics are
 	// not the batched prefill's) and at most C + prefillTailMinRows - 1 — never the up-to-2C tail the first candidate
 	// left, which was its longest pass (docs/measurements/chunked-prefill-2026-09-27.md).
-	for chunk && len(prompt)-from >= C+m.prefillTailMinRows() && mc3.Decoding() > 0 {
+	for chunk && len(prompt)-from >= C+m.prefillTailMinRows() && (mc3.Share || mc3.Decoding() > 0) {
 		if err = ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -300,10 +301,13 @@ func (m *Model) mc3Prefill(ctx context.Context, mc3 *residentBatcher, slot int, 
 			// The ragged step did not take the chunk (a family it declines, a full KV pool): this chunk and the rest alternate.
 			ride, err = false, nil
 		}
+		var took time.Duration
 		mc3.PrefillExclusive(func() {
+			t0 := time.Now()
 			if err = m.resHost().Bind(slot); err == nil {
 				_, err = m.step(stepBatch{Pass: passRows, Ctx: ctx, Emb: embs, Pos: from})
 			}
+			took = time.Since(t0)
 		})
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -315,7 +319,7 @@ func (m *Model) mc3Prefill(ctx context.Context, mc3 *residentBatcher, slot int, 
 			break
 		}
 		from = end
-		mc3.YieldToDecode()
+		mc3.YieldToDecode(took)
 	}
 	err = nil
 	mc3.PrefillExclusive(func() {

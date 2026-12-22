@@ -25,9 +25,9 @@ import (
 // Generations join at token boundaries: a run starts once every decoding generation has submitted, or once the oldest
 // submission has waited BatchStragglerWait (a generation whose consumer is slow to read its stream must not stall the
 // rest). A newcomer's prefill runs between runs, whole or in chunks (Options.ResidentPrefillChunk), and takes precedence
-// over the next run. On a resident that takes ragged steps a chunk instead rides the next run, one step with the decode
-// rows; elsewhere yieldToDecode
-// lets one run go between chunks.
+// over the next run; exclusive sections run in the order they asked. On a resident that takes ragged steps a chunk instead rides the
+// next run, one step with the decode rows; elsewhere YieldToDecode lets one run go between chunks, or under the interleaver
+// (Share) as long as the chunk took.
 
 // BatchStragglerWait bounds how long a submitted token waits for the other decoding generations' tokens before its run
 // starts without them. Host work between two tokens is far below a batched step's cost, so this is a small fraction of
@@ -48,16 +48,24 @@ type TokenCoalescer struct {
 	// and every token's out or err. nil where chunks do not ride (rideChunk is then never called).
 	Ride func(c *ChunkReq, run []*BatchReq)
 
+	// Share: a prefill is taken in chunks even with nobody decoding, so a newcomer waits one chunk, not the whole prompt, and between
+	// chunks the decoding generations get as long as the chunk took (YieldToDecode). Set by NewInterleaver, whose runs serve one
+	// token a generation, so one run a chunk would leave a generation decoding beside a long prefill at a token a chunk.
+	Share bool
+
 	mu          sync.Mutex
 	cond        *sync.Cond
 	busy        bool // a run or an exclusive section is in progress
 	exclWaiting int  // exclusive sections waiting — a run does not start ahead of them
-	decoders    int  // generations inside their decode loop
-	pending     []*BatchReq
-	chunks      []*ChunkReq // prefill chunks waiting for a run; a run carries at most one
-	freeAt      time.Time   // when the last run or exclusive section ended
-	timerAt     time.Time
-	stats       BatchStats
+	// exclNext, exclServe: exclusive sections run in the order they asked, by ticket. Without it a generation prefilling in chunks,
+	// already awake when its chunk ends, takes the next section ahead of a newcomer woken by the same broadcast.
+	exclNext, exclServe uint64
+	decoders            int // generations inside their decode loop
+	pending             []*BatchReq
+	chunks              []*ChunkReq // prefill chunks waiting for a run; a run carries at most one
+	freeAt              time.Time   // when the last run or exclusive section ended
+	timerAt             time.Time
+	stats               BatchStats
 }
 
 func (c *TokenCoalescer) Init() { c.cond = sync.NewCond(&c.mu) }
@@ -252,9 +260,12 @@ func (b *TokenCoalescer) PrefillExclusive(fn func()) { b.exclusiveKind(true, fn)
 func (b *TokenCoalescer) exclusiveKind(prefill bool, fn func()) {
 	b.mu.Lock()
 	b.exclWaiting++
-	for b.busy {
+	ticket := b.exclNext
+	b.exclNext++
+	for b.busy || ticket != b.exclServe {
 		b.cond.Wait()
 	}
+	b.exclServe++
 	b.exclWaiting--
 	b.busy = true
 	b.mu.Unlock()
@@ -290,13 +301,18 @@ func (b *TokenCoalescer) Decoding() int {
 
 // YieldToDecode lets the decoding generations run one step before a prefilling generation takes the resident for its
 // next chunk: it returns once a run has started (or when nobody is decoding, or after a bounded wait — a decoder whose
-// consumer has stalled must not hold the prefill up indefinitely).
-func (b *TokenCoalescer) YieldToDecode() {
+// consumer has stalled must not hold the prefill up indefinitely). Under Share the decoding generations get as long as the
+// chunk took (took): a prefill and the decode beside it take the resident in equal shares of time.
+func (b *TokenCoalescer) YieldToDecode(took time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	start := b.stats.Runs
-	deadline := time.Now().Add(50 * time.Millisecond)
-	for b.stats.Runs == start && b.decoders > 0 && time.Now().Before(deadline) {
+	if !b.Share {
+		took = 0
+	}
+	t0 := time.Now()
+	deadline := t0.Add(max(took, 50*time.Millisecond))
+	for (b.stats.Runs == start || time.Since(t0) < took) && b.decoders > 0 && time.Now().Before(deadline) {
 		b.armLocked(deadline)
 		b.cond.Wait()
 	}
@@ -599,7 +615,9 @@ func NewBatcher(stepper resident.Forward, n, slots, lo, hi int,
 // any run), so every decode token runs through its own generation's production call on its own slot, the generations taking
 // turns a run at a time, and a newcomer's prefill runs between runs. Up to n generations hold it at once.
 func NewInterleaver(stepper resident.Forward, n, slots int) *Batcher {
-	return NewBatcher(stepper, n, slots, math.MaxInt, n, nil, nil)
+	b := NewBatcher(stepper, n, slots, math.MaxInt, n, nil, nil)
+	b.Share = true
+	return b
 }
 
 // Stats returns a snapshot of the batcher's counters.

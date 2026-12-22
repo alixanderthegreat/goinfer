@@ -2992,7 +2992,9 @@ func TestQwen4Slots_conversationsKeepTheirOwnState(t *testing.T) {
 // and two KV slots EnableResidentConcurrency lets two generations run at once by turns (decoder.Model.interleaveResident), and each
 // greedy reply equals the same prompt generated alone. Some run of the batcher must serve both generations' tokens, or they never
 // overlapped and the comparison proves nothing. Without the knob the resident keeps one generation at a time. The cache arm runs
-// it under the expert cache with host-computed misses, which keeps the two slots asked for (cudaKVSlotsRequest).
+// it under the expert cache with host-computed misses, which keeps the two slots asked for (cudaKVSlotsRequest). A long prompt
+// prefills in chunks under the interleaver (Batcher.Share), alone and beside a decoding generation, and its reply equals the same
+// prompt prefilled whole on the resident without the knob: Qwen4's prefill is the same bits whole or in chunks.
 func TestQwen4Interleave_generationsMatchAlone(t *testing.T) {
 	requireCUDADevice(t)
 	src := "../../decoder/testdata/qwen4-moe-tiny"
@@ -3012,7 +3014,7 @@ func TestQwen4Interleave_generationsMatchAlone(t *testing.T) {
 
 func qwen4Interleave(t *testing.T, dir string, cacheSlots int) {
 	load := func(interleave string) *decoder.Model {
-		m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 512, ResidentKVSlots: 2,
+		m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 512, ResidentKVSlots: 2, ResidentPrefillChunk: 32,
 			MoECacheExperts: cacheSlots > 0, MoECacheSlots: cacheSlots, MoECPUMisses: cacheSlots > 0,
 			Knobs: &decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0", "GOINFER_RESIDENT_INTERLEAVE": interleave}})
 		if err != nil {
@@ -3028,14 +3030,15 @@ func qwen4Interleave(t *testing.T, dir string, cacheSlots int) {
 		}
 		return m
 	}
-	if n := load("").EnableResidentConcurrency(2); n != 1 {
+	whole := load("")
+	if n := whole.EnableResidentConcurrency(2); n != 1 {
 		t.Fatalf("without GOINFER_RESIDENT_INTERLEAVE, EnableResidentConcurrency(2) = %d, want 1", n)
 	}
 	m := load("1")
 	if n := m.EnableResidentConcurrency(2); n != 2 {
 		t.Fatalf("with GOINFER_RESIDENT_INTERLEAVE=1, EnableResidentConcurrency(2) = %d, want 2", n)
 	}
-	gen := func(prompt []int, n int) []int {
+	genOn := func(m *decoder.Model, prompt []int, n int) []int {
 		ch, g := m.Generate(context.Background(), prompt, n, decoder.SamplingParams{})
 		var ids []int
 		for id := range ch {
@@ -3044,8 +3047,12 @@ func qwen4Interleave(t *testing.T, dir string, cacheSlots int) {
 		if err := g.Err(); err != nil {
 			t.Errorf("generate: %v", err)
 		}
+		if g.ResidentDeclined != "" {
+			t.Errorf("a %d-token prompt left the resident: %s", len(prompt), g.ResidentDeclined)
+		}
 		return ids
 	}
+	gen := func(prompt []int, n int) []int { return genOn(m, prompt, n) }
 	const n = 120
 	p0 := []int{1, 7, 42, 100, 5, 200, 13, 88, 3, 71, 128, 9, 250, 17, 60, 200, 31, 4}
 	p1 := []int{1, 9, 77, 140, 22, 6, 91, 230, 15, 50, 3, 199, 61, 8, 120, 44, 12, 170, 26, 90, 2}
@@ -3072,6 +3079,32 @@ func qwen4Interleave(t *testing.T, dir string, cacheSlots int) {
 	}
 	if solo <= runs {
 		t.Errorf("%d runs served %d tokens: no run held both generations' tokens, so they never took turns", runs, solo)
+	}
+
+	long := make([]int, 200) // six 32-token chunks, inside a slot's 256 positions with its reply
+	for i := range long {
+		long[i] = (i*37+11)%240 + 2
+	}
+	want := genOn(whole, long, 24)
+	m.ForgetResidentForTest()
+	before = m.ResidentBatchStats()
+	if got := gen(long, 24); !slices.Equal(got, want) {
+		t.Errorf("a long prompt prefilled in chunks alone: %v, prefilled whole %v", got, want)
+	}
+	if passes := m.ResidentBatchStats().PrefillPasses - before.PrefillPasses; passes < 4 {
+		t.Errorf("a 200-token prompt alone took %d prefill passes: it was not chunked", passes)
+	}
+	m.ForgetResidentForTest()
+	var gotLong []int
+	wg.Add(2)
+	go func() { defer wg.Done(); got0 = gen(p0, n) }()
+	go func() { defer wg.Done(); time.Sleep(20 * time.Millisecond); gotLong = gen(long, 24) }()
+	wg.Wait()
+	if !slices.Equal(got0, alone0) {
+		t.Errorf("generation 0 beside a chunked prefill: %v, alone %v", got0, alone0)
+	}
+	if !slices.Equal(gotLong, want) {
+		t.Errorf("a long prompt prefilled in chunks beside a decoding generation: %v, prefilled whole %v", gotLong, want)
 	}
 }
 
