@@ -2865,7 +2865,7 @@ func loadQwen4Slots(t *testing.T, fixture string, micro bool, slots int) (*decod
 
 // qwen4SlotTurn is one conversation's turn on the bound slot: the prompt prefilled in batched passes (prompt rows from position 0),
 // or one decoded token at position pos.
-func qwen4SlotTurn(t *testing.T, r *cudaResident, embs [][]float32, pos, prompt int) []float32 {
+func qwen4SlotTurn(t *testing.T, r qwen4Turner, embs [][]float32, pos, prompt int) []float32 {
 	t.Helper()
 	l, err := qwen4SlotTurnErr(r, embs, pos, prompt)
 	if err != nil {
@@ -2874,8 +2874,14 @@ func qwen4SlotTurn(t *testing.T, r *cudaResident, embs [][]float32, pos, prompt 
 	return l
 }
 
+// qwen4Turner is a resident a conversation's turns run on: a whole-model resident or a layer split.
+type qwen4Turner interface {
+	PrefillLast(ctx context.Context, embeddings [][]float32, startPos int) ([]float32, error)
+	Forward(embedding []float32, pos int) ([]float32, error)
+}
+
 // qwen4SlotTurnErr is qwen4SlotTurn returning the turn's error.
-func qwen4SlotTurnErr(r *cudaResident, embs [][]float32, pos, prompt int) ([]float32, error) {
+func qwen4SlotTurnErr(r qwen4Turner, embs [][]float32, pos, prompt int) ([]float32, error) {
 	var l []float32
 	var err error
 	if pos == 0 {
@@ -3066,5 +3072,123 @@ func qwen4Interleave(t *testing.T, dir string, cacheSlots int) {
 	}
 	if solo <= runs {
 		t.Errorf("%d runs served %d tokens: no run held both generations' tokens, so they never took turns", runs, solo)
+	}
+}
+
+// TestQwen4SplitSlots_conversationsKeepTheirOwnState is TestQwen4Slots_conversationsKeepTheirOwnState on a layer split, its ranges on one
+// device: a split whose model asked for two KV slots has two on every range, and two conversations run one turn each in alternation on
+// their own slots (splitKVSub.UseKVSlot binds the slot on every range) each equal the same conversation run alone on a one-slot split,
+// every logit of every turn. The splits are qwen4GraphsFixtures' three-way cuts (the n-gram block's layer, a range of DeltaNet layers
+// alone, the QSA layer's range). With only the first range bound (the plant), the later ranges share one slot and the logits must differ.
+func TestQwen4SplitSlots_conversationsKeepTheirOwnState(t *testing.T) {
+	requireCUDADevice(t)
+	const n = 48
+	for _, fx := range []struct {
+		name   string
+		micro  bool
+		counts []int
+	}{{"qwen4-moe-tiny", false, []int{1, 2, 1}}, {"qwen4_moe-tiny", true, []int{3, 3, 2}}} { // qwen4GraphsFixtures' three-way cuts
+		t.Run(fx.name, func(t *testing.T) {
+			src := "../../decoder/testdata/" + fx.name
+			if _, err := os.Stat(src + "/model.safetensors"); err != nil {
+				t.Skipf("no qwen4_moe fixture at %s: %v", src, err)
+			}
+			dir := t.TempDir()
+			var err error
+			if fx.micro {
+				err = qwen4RelayoutMicroCUDA(src, dir)
+			} else {
+				err = os.CopyFS(dir, os.DirFS(src))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			split := func(slots int) (*decoder.Model, *splitResident) {
+				host, err := decoder.Load(dir, decoder.Options{Backend: "cpu", Quant: "int4", ResidentContext: 512, ResidentKVSlots: slots,
+					Knobs: &decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0", "GOINFER_PREFILL_CHUNK": "16"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { host.Close() })
+				sr, lo := &splitResident{}, 0
+				t.Cleanup(func() { _ = sr.Close() })
+				for i, c := range fx.counts {
+					s := &buildState{m: host, part: layerPart{lo: lo, hi: lo + c, dev: 0, head: i == len(fx.counts)-1}}
+					r, err := s.build(false, nil)
+					_ = s.kq.Close()
+					if err != nil {
+						t.Fatalf("range %d-%d: %v", lo, lo+c-1, err)
+					}
+					if k := r.KVSlots(); k != slots || slots > 1 && len(r.q4.slots) != slots {
+						t.Fatalf("range %d-%d: %d KV slots and %d Qwen4-MoE slot states, asked for %d", lo, lo+c-1, k, len(r.q4.slots), slots)
+					}
+					sr.parts, lo = append(sr.parts, r), lo+c
+				}
+				if k := (splitKVSub{s: sr}).KVSlots(); k != slots {
+					t.Fatalf("a split asked for %d KV slots has %d", slots, k)
+				}
+				return host, sr
+			}
+			host, one := split(1)
+			A, B := recurrentSlotSeqs(host, n)
+			pa, pb := 21, 26
+			solo := func(embs [][]float32, prompt int) [][]float32 {
+				one.Reset()
+				var out [][]float32
+				for _, pos := range qwen4SlotPlan(prompt, n) {
+					out = append(out, qwen4SlotTurn(t, one, embs, pos, prompt))
+				}
+				return out
+			}
+			refA, refB := solo(A, pa), solo(B, pb)
+			_, two := split(2)
+			kv := splitKVSub{s: two}
+			bind := func(s int) {
+				t.Helper()
+				if err := kv.UseKVSlot(s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			interleave := func(planted bool) int {
+				for s := range 2 {
+					bind(s)
+					two.Reset()
+				}
+				plans := [][]int{qwen4SlotPlan(pa, n), qwen4SlotPlan(pb, n)}
+				differ := 0
+				for i := 0; i < max(len(plans[0]), len(plans[1])); i++ {
+					for s, c := range []struct {
+						embs   [][]float32
+						prompt int
+						want   [][]float32
+					}{{A, pa, refA}, {B, pb, refB}} {
+						if i >= len(plans[s]) {
+							continue
+						}
+						bind(s)
+						l, err := qwen4SlotTurnErr(two, c.embs, plans[s][i], c.prompt)
+						if err != nil {
+							if !planted {
+								t.Fatal(err)
+							}
+							t.Logf("planted: turn %d of conversation %d refused: %v", i, s, err)
+							return differ + 1
+						}
+						differ += logitsDiffer(l, c.want[i])
+					}
+				}
+				return differ
+			}
+			if d := interleave(false); d != 0 {
+				t.Errorf("interleaved on two slots of a split: %d logits differ from each conversation's solo run", d)
+			}
+			two.slotPlant = splitSlotPlantFirstOnly
+			d := interleave(true)
+			two.slotPlant = splitSlotPlantNone
+			t.Logf("planted (only the first range bound): %d logits differ", d)
+			if d == 0 {
+				t.Error("planted (only the first range bound): the conversations still equal their solo runs: the check does not see it")
+			}
+		})
 	}
 }

@@ -225,6 +225,8 @@ type splitResident struct {
 	pipelinedPrefills atomic.Int64
 	// pipelineOff runs every prefill range after range, as before the pipeline: a test's comparison.
 	pipelineOff bool
+	// slotPlant breaks UseKVSlot for a test's plant (splitSlotPlantFirstOnly binds the first range alone); splitSlotPlantNone in a build.
+	slotPlant splitSlotPlant
 	// passRowsDense chunks a pipelined prefill at a dense model's per-pass cost (pipelinePassRows) whatever the ranges hold: a test's
 	// comparison.
 	passRowsDense bool
