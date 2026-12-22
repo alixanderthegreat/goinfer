@@ -236,6 +236,7 @@ var Settings = []Setting{
 	{Name: "GOINFER_CUDA_DELTANET_EXACT_PREFILL", Env: "GOINFER_CUDA_DELTANET_EXACT_PREFILL", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_CUDA_FLASH_DECODE", Env: "GOINFER_CUDA_FLASH_DECODE", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_CUDA_SPLIT", Env: "GOINFER_CUDA_SPLIT", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
+	{Name: "GOINFER_CUDA_KV_SHARE", Env: "GOINFER_CUDA_KV_SHARE", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_MTP", Env: "GOINFER_MTP", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_RESIDENT_RELEASE_HOST", Env: "GOINFER_RESIDENT_RELEASE_HOST", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_CUDA_Q4K_TC", Env: "GOINFER_CUDA_Q4K_TC", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},

@@ -459,10 +459,11 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 		mlaRopeScale:    float32(mlaRopeScale),
 		allocSlackBytes: allocSlack,
 		ctxExplicit:     ctxExplicitFor(m),
+		kvShareAsked:    kvShareOn(m),
 		// One conversation may use the whole KV pool (KV4a-3) unless a context was asked for or pinned by the fit guard, or a companion's
 		// device K/V scales with the context (a --drafter's, priced at the planned one).
-		kvRaise:    m.ResidentContextRequest() <= 0 && m.ExtraResidentKVPerPosition() == 0,
-		modelCtx:   m.Config().MaxPositions,
+		kvRaise:    (m.ResidentContextRequest() <= 0 || kvShareOn(m)) && m.ExtraResidentKVPerPosition() == 0,
+		modelCtx:   kvRaiseCeiling(m),
 		kvSlotsReq: kvSlotsReq,
 	}
 	r.priceResidentExperts(hls, mp)

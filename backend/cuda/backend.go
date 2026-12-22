@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/townsendmerino/aikit/v2/linalg"
 	gpu "github.com/townsendmerino/goinfer/backend/cuda/internal/gpudev"
@@ -491,4 +492,47 @@ func modelDir(path string) string {
 // ResidentContextPinned), so the build trims it to what is free, never below cudaCtxCapDefault, as it trims an unpinned one.
 func ctxExplicitFor(m residentModel) bool {
 	return m.ResidentContextRequest() > 0 && m.ResidentContextPinned()
+}
+
+// kvShareKnob=1 reads an explicit context (-ctx) as the most one conversation may use rather than what each KV slot holds: when the
+// requested slots (--kv-sessions) do not all fit at it, each slot's guaranteed share is trimmed until they do (fitdecide.KVFitIn.Share),
+// and one conversation may borrow free blocks of the shared pool back up to the context (kvRaise). A borrower past its share stops,
+// as at the context cap, when another conversation needs a block within its own share (kvReclaim). A value above 1 is the pool's
+// positions instead of as many as fit, each slot guaranteed its part (kvShareSlotRequest): a layer split plans no prefill scratch
+// beside its KV, so a pool that fills the devices leaves a long prompt's passes no room.
+const kvShareKnob = "GOINFER_CUDA_KV_SHARE"
+
+// kvShareOn reports whether m's build shares its KV pool up to an explicit context (kvShareKnob).
+func kvShareOn(m residentModel) bool {
+	v, _ := m.Knob(kvShareKnob)
+	n, err := strconv.Atoi(v)
+	return err == nil && n >= 1 && ctxExplicitFor(m)
+}
+
+// kvShareSlotRequest is the context each KV slot is planned at: the explicit context, or under kvShareKnob with a pool size (a value
+// above 1) that pool's part for each of slots slots, on the 64-row block grid, when it is smaller.
+func kvShareSlotRequest(m residentModel, slots int) int {
+	r := m.ResidentContextRequest()
+	if !kvShareOn(m) || slots < 2 {
+		return r
+	}
+	v, _ := m.Knob(kvShareKnob)
+	if pool, err := strconv.Atoi(v); err == nil && pool > 1 {
+		if per := pool / slots / kvBlock * kvBlock; per > 0 && per < r {
+			return per
+		}
+	}
+	return r
+}
+
+// kvRaiseCeiling is the most one conversation's cap may grow to under kvRaise: the model's window, or the explicit context under
+// kvShareKnob.
+func kvRaiseCeiling(m residentModel) int {
+	c := m.Config().MaxPositions
+	if kvShareOn(m) {
+		if r := m.ResidentContextRequest(); c <= 0 || r < c {
+			c = r
+		}
+	}
+	return c
 }

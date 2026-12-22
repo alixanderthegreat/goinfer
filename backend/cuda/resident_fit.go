@@ -204,7 +204,7 @@ func (r *cudaResident) checkKVFits() error {
 	if memReadSeenForTest != nil {
 		memReadSeenForTest("kv", int64(free), err == nil)
 	}
-	d := kvFitDecision(kvFitIn{ctxCap: r.ctxCap, explicit: r.ctxExplicit, slotsReq: r.kvSlotsReq, layers: r.layers,
+	d := kvFitDecision(kvFitIn{ctxCap: r.ctxCap, explicit: r.ctxExplicit, share: r.kvShareAsked, slotsReq: r.kvSlotsReq, layers: r.layers,
 		extraBytes: r.extraBytes, margin: r.ctxMargin(), slotState: r.slotStateCharged()}, free, err == nil)
 	for _, l := range d.logs {
 		logs.InfoText(l)
@@ -223,6 +223,7 @@ type kvFitIn struct {
 	extraBytes int64
 	margin     int64
 	slotState  int64 // each KV slot past the first's recurrent state (recurrentStateCharged); 0 for a model with none
+	share      bool  // the explicit context is one conversation's most, the slots sharing the pool (kvShareKnob)
 }
 
 // kvFitOut is checkKVFits' decision: the context the pools are sized for, the slots granted (>= 1), the lines the build logs
@@ -237,7 +238,7 @@ type kvFitOut struct {
 // kvFitDecision is checkKVFits' decision over the free VRAM it read (fitdecide.KVFitDecision), priced by kvChargedBytes over
 // in.layers.
 func kvFitDecision(in kvFitIn, free uint64, ok bool) kvFitOut {
-	d := fitdecide.KVFitDecision(fitdecide.KVFitIn{CtxCap: in.ctxCap, Explicit: in.explicit, SlotsReq: in.slotsReq,
+	d := fitdecide.KVFitDecision(fitdecide.KVFitIn{CtxCap: in.ctxCap, Explicit: in.explicit, Share: in.share, SlotsReq: in.slotsReq,
 		Charged: func(cap, slots int) int64 { return kvChargedBytes(cap, slots, in.layers) }, Layers: len(in.layers),
 		NoTrim: kvTrimOffForTest, ExtraBytes: in.extraBytes, Margin: in.margin, SlotState: in.slotState}, free, ok)
 	return kvFitOut{ctxCap: d.CtxCap, slots: d.Slots, logs: d.Logs, err: d.Err}

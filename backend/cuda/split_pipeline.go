@@ -5,7 +5,6 @@ package cuda
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"sync"
 
@@ -192,8 +191,8 @@ func (s *splitResident) prefillPipelined(ctx context.Context, embeddings [][]flo
 			return nil, false, e // nothing committed in any range
 		}
 		p := s.parts[i]
-		return nil, true, fmt.Errorf("layer split: range %d (layers %d-%d) prefill at rows %d-%d: %v", i, p.part.lo, p.part.hi-1,
-			startPos+b[failedAt[i]], startPos+b[failedAt[i]+1], e)
+		return nil, true, splitRangeErr(e, "layer split: range %d (layers %d-%d) prefill at rows %d-%d", i, p.part.lo, p.part.hi-1,
+			startPos+b[failedAt[i]], startPos+b[failedAt[i]+1])
 	}
 	if stopAt > 0 {
 		return nil, true, &decoder.PrefillPartial{Next: startPos + b[stopAt], Err: decoder.ErrPrefillYielded}
