@@ -349,13 +349,13 @@ func (s *splitResident) PrefillMRoPELast(ctx context.Context, embeddings [][]flo
 			if i == 0 && errors.Is(err, errPrefillDeclined) {
 				return nil, err // nothing committed yet: the decoder's fallback is safe
 			}
-			return nil, fmt.Errorf("layer split: range %d (layers %d-%d) m-RoPE prefill: %v", i, p.part.lo, p.part.hi-1, err)
+			return nil, splitRangeErr(err, "layer split: range %d (layers %d-%d) m-RoPE prefill", i, p.part.lo, p.part.hi-1)
 		}
 		rows = out
 	}
 	logits, err := s.last().PrefillMRoPELast(ctx, rows, startPos, mropePos)
 	if err != nil {
-		return nil, fmt.Errorf("layer split: last range m-RoPE prefill: %v", err)
+		return nil, splitRangeErr(err, "layer split: last range m-RoPE prefill")
 	}
 	s.batchedPrefills.Add(1)
 	return logits, nil
@@ -430,6 +430,29 @@ func (s *splitResident) ContextCap() int {
 
 // splitCtxCap is a split range's resident context: the request, or the single-device default when none was made, bounded by the
 // model's own window.
+// splitRangeErr is a range's prefill failure as the split returns it: err's text under what (a format and its args), and of err's
+// chain only the ends the decoder acts on, so it ends the turn instead of retrying it on the per-token path: the KV pool stopping a
+// conversation past its share (decoder.ErrKVPoolFull) and the request's context ending. A range's decoder.PrefillPartial is not
+// passed on: its Next counts that range's rows, and the ranges after it wrote fewer.
+func splitRangeErr(err error, what string, args ...any) error {
+	msg := fmt.Sprintf(what, args...) + ": " + err.Error()
+	for _, end := range []error{decoder.ErrKVPoolFull, context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(err, end) {
+			return &splitEndErr{msg: msg, end: end}
+		}
+	}
+	return errors.New(msg)
+}
+
+// splitEndErr is splitRangeErr's error for a failure the decoder acts on: its text, unwrapping to that end alone.
+type splitEndErr struct {
+	msg string
+	end error
+}
+
+func (e *splitEndErr) Error() string { return e.msg }
+func (e *splitEndErr) Unwrap() error { return e.end }
+
 func splitCtxCap(request, modelCtx int) int {
 	c := request
 	if c <= 0 {
@@ -559,14 +582,14 @@ func (s *splitResident) PrefillLast(ctx context.Context, embeddings [][]float32,
 			if i == 0 && errors.Is(err, errPrefillDeclined) {
 				return nil, err // nothing committed yet: the sequential fallback is safe
 			}
-			return nil, fmt.Errorf("layer split: range %d (layers %d-%d) prefill: %v", i, p.part.lo, p.part.hi-1, err)
+			return nil, splitRangeErr(err, "layer split: range %d (layers %d-%d) prefill", i, p.part.lo, p.part.hi-1)
 		}
 		rows = out
 	}
 
 	logits, err := s.last().PrefillLast(ctx, rows, startPos)
 	if err != nil {
-		return nil, fmt.Errorf("layer split: last range prefill: %v", err)
+		return nil, splitRangeErr(err, "layer split: last range prefill")
 	}
 	s.batchedPrefills.Add(1)
 	return logits, nil

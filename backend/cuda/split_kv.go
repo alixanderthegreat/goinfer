@@ -296,7 +296,7 @@ func (s *splitResident) PrefillLastMarked(ctx context.Context, embeddings [][]fl
 	logits, err := s.PrefillLast(ctx, embeddings[cut:], mark)
 	if err != nil && errors.Is(err, errPrefillDeclined) {
 		// the first prefill committed rows: a sequential redo of the whole prompt would advance the recurrence twice
-		return nil, fmt.Errorf("layer split: prefill after the mark at %d: %v", mark, err)
+		return nil, splitRangeErr(err, "layer split: prefill after the mark at %d", mark)
 	}
 	return logits, err
 }
