@@ -198,7 +198,8 @@ type Options struct {
 	ResidentGemma4Step bool
 	// ResidentPrefillChunk, under the batched decode (EnableResidentConcurrency), prefills a long prompt suffix in chunks of this many tokens
 	// while other generations are decoding, one decode step between chunks, instead of in one pass that stalls them all for the
-	// whole prompt. 0 = off: whole prefill. Sound only where the resident's batched
+	// whole prompt. Under GOINFER_RESIDENT_INTERLEAVE it chunks every long prompt, so a newcomer waits one chunk, and the decode
+	// between chunks takes as long as the chunk did (residency.Batcher.Share). 0 = off: whole prefill. Sound only where the resident's batched
 	// prefill is chunk-invariant (Metal's is: TestMC5_prefillChunkInvariance). serve defaults it to 512, the graded value
 	// (docs/measurements/chunked-prefill-2026-09-27.md).
 	ResidentPrefillChunk int

@@ -1682,8 +1682,10 @@ Moved from `decoder/model.go` (the comment above `Options.ResidentPrefillChunk`)
 ResidentPrefillChunk, under MC3 (EnableResidentConcurrency), prefills a long prompt suffix in chunks of this many
 tokens while other generations are decoding, one decode step between chunks, instead of in one pass that stalls
 them all for the whole prompt (docs/tasks/parked/task-concurrency-2026-09.md, chunked prefill). 0 = off: whole
-prefill, the behaviour before it. Sound only where the resident's batched prefill is chunk-invariant (Metal's is:
-TestMC5_prefillChunkInvariance). serve defaults it to 512, the graded value (the decoders' longest stall 0.23x, wall
+prefill, the behaviour before it. Under GOINFER_RESIDENT_INTERLEAVE it chunks every long prompt, alone or not, so a
+newcomer waits one chunk rather than the whole prompt, and the decode between chunks takes as long as the chunk did
+(residency.Batcher.Share; Qwen4's CUDA prefill is chunk-invariant: TestQwen4Interleave_generationsMatchAlone). Sound only
+where the resident's batched prefill is chunk-invariant (Metal's is: TestMC5_prefillChunkInvariance). serve defaults it to 512, the graded value (the decoders' longest stall 0.23x, wall
 1.045x, replies identical; a 256 candidate missed its wall gate — docs/measurements/chunked-prefill-2026-09-27.md).
 ```
 
