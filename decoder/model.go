@@ -1005,7 +1005,7 @@ func (m *Model) generateInto(ctx context.Context, out chan<- int, g *Generation,
 				defer r.mc3.MarkSlot(r.mc3Slot, false) // after the commit below: the slot is free again once it holds our ids
 			}
 			if r.err == nil {
-				r.logits, r.err = m.mc3Prefill(r.ctx, r.mc3, r.mc3Slot, r.prompt, acq.Reuse)
+				r.logits, r.err = m.mc3Prefill(r.ctx, r.mc3, r.mc3Slot, r.prompt, scope, &acq)
 			}
 			if kvPoolFullEnds(r.g, r.err, 0) {
 				return
