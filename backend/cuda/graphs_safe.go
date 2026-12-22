@@ -125,6 +125,13 @@ func (r *cudaResident) admitGraphs() error {
 	// Gated-DeltaNet models are admitted: a graph replay reads current buffer contents, and what must be fixed is the
 	// pointers and the launch geometry, which the mixer's are (it has no rope, attention or positional uniform).
 	// captureGraphs takes the mixer and the FFN pre-half as one segment.
+	if r.q4 != nil && r.cacheExperts {
+		// A Qwen4-MoE token reads the router back on the host inside its MoE step (qwen4ExpertsCached), which no graph
+		// captures: qwen4Steps has no segment split around it as the generic layer's segB/segC has.
+		logs.Infof("[cuda] CUDA graphs off: a Qwen4-MoE load with the expert cache reads its routing back on the host")
+		r.graphs = false
+		return nil
+	}
 	unsafe := os.Getenv("GOINFER_CUDA_GRAPHS_UNSAFE") != ""
 	reason, ok := r.graphsTenancySafe()
 	switch {
