@@ -38,6 +38,10 @@ const (
 	knobSSMResident     = "GOINFER_SSM_RESIDENT"
 	knobMTP             = "GOINFER_MTP" // keep a checkpoint's NextN/MTP draft head at load (Weights.MTP)
 
+	// knobResidentInterleave=1 lets a GPU resident with two or more KV slots and no multi-sequence step serve several generations
+	// at once, their decode tokens taken in turn, each through its own forward (EnableResidentConcurrency). Off by default.
+	knobResidentInterleave = "GOINFER_RESIDENT_INTERLEAVE"
+
 	// A rollback switch.
 	knobMoEPreadCPU = "GOINFER_MOE_PREAD_CPU"
 
@@ -69,7 +73,7 @@ var cpuKnobs = []string{
 	knobBatchedPrefill, knobNoKVOnlyPrefill, knobNoGreedyFastpath, knobNoOptFwd, knobNoSampleFastpath,
 	knobNoTopKFastpath, knobOptFwdMaxTemp, knobCPUFastAttention,
 	knobMoECacheExperts, knobMoECacheSlots, knobNoFitDefault, knobNoFitGuard, knobNoResidency,
-	knobNoResidentReuse, knobSSMResident, knobMoEPreadCPU, knobSpecAdaptiveNeverYield, knobMTP,
+	knobNoResidentReuse, knobSSMResident, knobMoEPreadCPU, knobSpecAdaptiveNeverYield, knobMTP, knobResidentInterleave,
 }
 
 // metalKnobs are the Metal backend's operator knobs, same arrangement as cudaKnobs (read through Model.Knob by the Metal

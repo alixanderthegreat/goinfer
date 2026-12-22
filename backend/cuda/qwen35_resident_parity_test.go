@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2978,5 +2979,78 @@ func TestQwen4Slots_conversationsKeepTheirOwnState(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestQwen4Interleave_generationsMatchAlone: a Qwen4-MoE resident has no multi-sequence step, so with GOINFER_RESIDENT_INTERLEAVE=1
+// and two KV slots EnableResidentConcurrency lets two generations run at once by turns (decoder.Model.interleaveResident), and each
+// greedy reply equals the same prompt generated alone. Some run of the batcher must serve both generations' tokens, or they never
+// overlapped and the comparison proves nothing. Without the knob the resident keeps one generation at a time.
+func TestQwen4Interleave_generationsMatchAlone(t *testing.T) {
+	requireCUDADevice(t)
+	src := "../../decoder/testdata/qwen4-moe-tiny"
+	if _, err := os.Stat(src + "/model.safetensors"); err != nil {
+		t.Skipf("no qwen4_moe fixture at %s: %v", src, err)
+	}
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS(src)); err != nil {
+		t.Fatal(err)
+	}
+	load := func(interleave string) *decoder.Model {
+		m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 512, ResidentKVSlots: 2,
+			Knobs: &decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0", "GOINFER_RESIDENT_INTERLEAVE": interleave}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { m.Close() })
+		if k := mustResident(t, m).KVSlots(); k != 2 {
+			t.Fatalf("asked for two KV slots, have %d", k)
+		}
+		return m
+	}
+	if n := load("").EnableResidentConcurrency(2); n != 1 {
+		t.Fatalf("without GOINFER_RESIDENT_INTERLEAVE, EnableResidentConcurrency(2) = %d, want 1", n)
+	}
+	m := load("1")
+	if n := m.EnableResidentConcurrency(2); n != 2 {
+		t.Fatalf("with GOINFER_RESIDENT_INTERLEAVE=1, EnableResidentConcurrency(2) = %d, want 2", n)
+	}
+	gen := func(prompt []int, n int) []int {
+		ch, g := m.Generate(context.Background(), prompt, n, decoder.SamplingParams{})
+		var ids []int
+		for id := range ch {
+			ids = append(ids, id)
+		}
+		if err := g.Err(); err != nil {
+			t.Errorf("generate: %v", err)
+		}
+		return ids
+	}
+	const n = 120
+	p0 := []int{1, 7, 42, 100, 5, 200, 13, 88, 3, 71, 128, 9, 250, 17, 60, 200, 31, 4}
+	p1 := []int{1, 9, 77, 140, 22, 6, 91, 230, 15, 50, 3, 199, 61, 8, 120, 44, 12, 170, 26, 90, 2}
+	alone0, alone1 := gen(p0, n), gen(p1, n)
+	m.ForgetResidentForTest()
+	before := m.ResidentBatchStats()
+	var got0, got1 []int
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); got0 = gen(p0, n) }()
+	go func() { defer wg.Done(); got1 = gen(p1, n) }()
+	wg.Wait()
+	if !slices.Equal(got0, alone0) {
+		t.Errorf("generation 0: concurrent %v, alone %v", got0, alone0)
+	}
+	if !slices.Equal(got1, alone1) {
+		t.Errorf("generation 1: concurrent %v, alone %v", got1, alone1)
+	}
+	st := m.ResidentBatchStats()
+	runs, solo := st.Runs-before.Runs, st.SoloTokens-before.SoloTokens
+	t.Logf("%d runs served %d tokens, each through its own forward (%d steps)", runs, solo, st.Steps-before.Steps)
+	if st.Steps != before.Steps {
+		t.Errorf("%d batched steps on a resident without one", st.Steps-before.Steps)
+	}
+	if solo <= runs {
+		t.Errorf("%d runs served %d tokens: no run held both generations' tokens, so they never took turns", runs, solo)
 	}
 }

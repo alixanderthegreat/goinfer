@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/townsendmerino/goinfer/decoder/resident"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -592,6 +593,13 @@ func NewBatcher(stepper resident.Forward, n, slots, lo, hi int,
 	}
 	b.Init()
 	return b
+}
+
+// NewInterleaver is a Batcher for a resident with KV slots and no multi-sequence step: its runs never reach a step (lo is above
+// any run), so every decode token runs through its own generation's production call on its own slot, the generations taking
+// turns a run at a time, and a newcomer's prefill runs between runs. Up to n generations hold it at once.
+func NewInterleaver(stepper resident.Forward, n, slots int) *Batcher {
+	return NewBatcher(stepper, n, slots, math.MaxInt, n, nil, nil)
 }
 
 // Stats returns a snapshot of the batcher's counters.
