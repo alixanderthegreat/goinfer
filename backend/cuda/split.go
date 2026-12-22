@@ -480,12 +480,12 @@ func (s *buildState) rangeWeightBytes() int64 {
 func (s *buildState) resolveContext(r *cudaResident, kvSlotsReq int, kvRound int64, readFree func() (int64, bool)) {
 	m := s.m
 	if s.part.split() {
-		r.ctxCap = splitCtxCap(m.ResidentContextRequest(), m.Config().MaxPositions)
+		r.ctxCap = splitCtxCap(kvShareSlotRequest(m, kvSlotsReq), m.Config().MaxPositions)
 		r.ctxMarginCtx = r.ctxCap
 		r.ctxMarginBytes = r.ctxMarginFor(r.ctxCap)
 		return
 	}
-	r.ctxCap, r.ctxMarginBytes = resolveCtxCapFitFree(m, m.ResidentContextRequest(), m.Config().MaxPositions, kvSlotsReq,
+	r.ctxCap, r.ctxMarginBytes = resolveCtxCapFitFree(m, kvShareSlotRequest(m, kvSlotsReq), m.Config().MaxPositions, kvSlotsReq,
 		func(ctx int) int64 { r.ctxMarginCtx = ctx; return r.ctxMarginFor(ctx) }, kvRound, readFree)
 }
 
