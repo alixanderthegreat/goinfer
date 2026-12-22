@@ -204,8 +204,6 @@ func buildQwen4Params(s *buildState) (*qwen4Params, error) {
 		return nil, fmt.Errorf("cuda qwen4: a bf16 (W16A32) load is not built")
 	case m.KVDeliveredFor("cuda") == mem.KVI8:
 		return nil, fmt.Errorf("cuda qwen4: int8 KV is not built")
-	case m.MoECacheExperts():
-		return nil, fmt.Errorf("cuda qwen4: expert streaming is not built")
 	case H%32 != 0:
 		return nil, fmt.Errorf("cuda qwen4: hidden %d is not a multiple of 32", H)
 	case q4.HCCount < 1 || q4.HCLowrank < 1:
@@ -1204,12 +1202,27 @@ func (r *cudaResident) qwen4MoE(Ly *cudaLayer) error {
 	if e := r.qwen4TapRoute(Ly.idx, len(q.ids)-1, 1, r.rIdx); e != nil {
 		return e
 	}
-	if r.qwen4ExpertsBatched() {
+	switch {
+	case r.cacheExperts && Ly.expCache != nil:
+		// The expert cache (--moe-cache-experts): the router's picks are read back and the misses copied into the layer's
+		// slots, as the generic MoE layer does (layerTail), and the experts are named by slot.
+		if e := r.recordRouted(); e != nil {
+			return e
+		}
+		if e := r.loadRoutedExperts(Ly); e != nil {
+			return e
+		}
+		if e := r.qwen4ExpertsCached(Ly); e != nil {
+			return e
+		}
+	case r.qwen4ExpertsBatched():
 		if e := r.qwen4ExpertSlots(Ly); e != nil {
 			return e
 		}
-	} else if e := r.qwen4ExpertLoop(Ly); e != nil {
-		return e
+	default:
+		if e := r.qwen4ExpertLoop(Ly); e != nil {
+			return e
+		}
 	}
 	if side {
 		if e := r.qwen4Join(); e != nil {
@@ -1353,6 +1366,49 @@ func (r *cudaResident) qwen4ExpertLoop(Ly *cudaLayer) error {
 			Arg(q.sub)); e != nil {
 			return e
 		}
+	}
+	return nil
+}
+
+// qwen4ExpertsCached is qwen4ExpertLoop over the expert cache's slots: the same three launches a rank, each naming its expert
+// through r.expIdx() (the slot loadRoutedExperts put it in) instead of the router's id, after waiting for that rank's copy if it
+// missed. Its sum is the loop's, bit for bit. Under --moe-cpu-misses the CPU computes the ranks that missed, the card the hits (each
+// through the identity table at its slot, as moeMLPPost does), and the CPU's weighted sum is added into q.sub last.
+func (r *cudaResident) qwen4ExpertsCached(Ly *cudaLayer) error {
+	q, H := r.q4, r.hidden
+	if e := r.stream.ZeroAsync(q.sub, H*4); e != nil {
+		return e
+	}
+	gu := 2 * r.moeInter
+	cpu := r.cpu.on && r.overlap
+	for j := range r.topK {
+		if cpu && r.cpu.mask[j] {
+			continue // the CPU computes it (addCPUExperts below)
+		}
+		if e := r.waitMiss(j); e != nil {
+			return e
+		}
+		idx, wgt, slot := r.expIdx(), r.rWgt, j
+		if cpu {
+			idx, wgt, slot = r.cpu.ident.At(4*int(r.hostSlot[j])), r.rWgt.At(4*j), 0
+		}
+		if e := r.launch(r.fMoEGemv, LaunchConfig{GridX: uint32((gu + 7) / 8), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+			Arg(Ly.expGU.W), Arg(r.mq), Arg(Ly.expGU.ws16), Arg(r.mSc), Arg(idx), gpu.ArgValue(int32(slot)), gpu.ArgValue(int32(gu)),
+			gpu.ArgValue(int32(gu)), gpu.ArgValue(int32(H/8)), gpu.ArgValue(int32(H/32)), Arg(r.moeGU)); e != nil {
+			return e
+		}
+		if e := r.launchGluSplit(r.moeGU, r.moeInter, r.moeQ, r.moeSc, r.moeScr); e != nil {
+			return e
+		}
+		if e := r.launch(r.fMoEWacc, LaunchConfig{GridX: uint32((H + 7) / 8), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
+			Arg(Ly.expDown.W), Arg(r.moeQ), Arg(Ly.expDown.ws16), Arg(r.moeSc), Arg(idx), Arg(wgt), gpu.ArgValue(int32(slot)),
+			gpu.ArgValue(int32(H)), gpu.ArgValue(int32(H)), gpu.ArgValue(int32(r.moeInter/8)), gpu.ArgValue(int32((r.moeInter+31)/32)),
+			Arg(q.sub)); e != nil {
+			return e
+		}
+	}
+	if cpu && r.cpu.started > 0 {
+		return r.addCPUExperts(q.sub)
 	}
 	return nil
 }

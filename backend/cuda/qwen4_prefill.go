@@ -97,6 +97,10 @@ func (r *cudaResident) qwen4StaticDecline() error {
 		why = fmt.Sprintf("%d experts exceed q4_route_rows' %d", r.nE, launchgeom.Qwen4RouteMaxExperts)
 	case r.actG32 || r.w16:
 		why = "per-32 and W16A32 Qwen4-MoE loads are not built"
+	case r.cacheExperts:
+		// The batched kernels read every expert from the resident stack; under the cache only the slots are on the card. Its
+		// rows take the per-row path, through qwen4ExpertsCached.
+		why = "the expert cache has no batched Qwen4-MoE prefill yet"
 	}
 	for l := range r.layers {
 		if Ly := &r.layers[l]; why == "" && Ly.q4 != nil && Ly.q4.linear && Ly.dnOut.tiledCols {
