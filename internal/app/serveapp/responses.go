@@ -125,7 +125,7 @@ func (s *server) serveResponsesWith(w http.ResponseWriter, r *http.Request, req 
 	gr.id = id
 	s.routeThink(lm, &gr, tm, turns, ts, nil)
 	mint := s.mintFor(lm, r, gr)
-	if !lm.enter(w, r, admissionRecord{promptIDs: gr.promptIDs, clock: gr.clock}, s.haltState) {
+	if !lm.enter(w, r, textAdmission(gr), s.haltState) {
 		return
 	}
 	defer lm.exit()
@@ -320,7 +320,7 @@ func (s *server) respondTools(w http.ResponseWriter, r *http.Request, lm *loaded
 	}
 	s.routeThink(lm, &gr, tm, turns, ts, nil)
 	mint := s.mintFor(lm, r, gr)
-	if !lm.enter(w, r, admissionRecord{promptIDs: gr.promptIDs, clock: gr.clock}, s.haltState) {
+	if !lm.enter(w, r, textAdmission(gr), s.haltState) {
 		return
 	}
 	defer lm.exit()

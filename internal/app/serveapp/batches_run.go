@@ -77,7 +77,7 @@ func runBatchChatLine(s *server, batch *stores.BatchRecord, i int, req chatReq) 
 		return
 	}
 
-	ok, haltReason, expired := s.enterBatchLine(bgCtx, lm, admissionRecord{promptIDs: gr.promptIDs, id: jobID, clock: gr.clock}, batch.Deadline())
+	ok, haltReason, expired := s.enterBatchLine(bgCtx, lm, admissionRecord{promptIDs: gr.promptIDs, id: jobID, clock: gr.clock, shares: gr.media == nil}, batch.Deadline())
 	if !ok {
 		why := notAdmitted(bgCtx, haltReason, lm)
 		if expired {
@@ -171,7 +171,7 @@ func runBatchMessageLine(s *server, batch *stores.BatchRecord, i int, req anthro
 		return
 	}
 
-	ok, haltReason, expired := s.enterBatchLine(bgCtx, lm, admissionRecord{promptIDs: gr.promptIDs, id: jobID, clock: gr.clock}, batch.Deadline())
+	ok, haltReason, expired := s.enterBatchLine(bgCtx, lm, admissionRecord{promptIDs: gr.promptIDs, id: jobID, clock: gr.clock, shares: gr.media == nil}, batch.Deadline())
 	if !ok {
 		why := notAdmitted(bgCtx, haltReason, lm)
 		if expired {

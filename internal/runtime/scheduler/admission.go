@@ -7,10 +7,13 @@ import (
 )
 
 // Record is what a waiter carries into admission. Admission keeps strict FIFO and never reads PromptIDs; ID names the
-// waiter for Position ("" for requests nothing will ask about, which Position never matches).
+// waiter for Position ("" for requests nothing will ask about, which Position never matches). Whole asks for every turn at
+// once: the waiter is granted only when no turn is held, and holds them all until it releases (a turn that cannot share the
+// model with the others, as an image turn on a resident serving several generations by turns).
 type Record struct {
 	PromptIDs []int
 	ID        string
+	Whole     bool
 }
 
 // turnWaiter is one FIFO entry: ready is closed exactly once, by admission itself, when this waiter is granted the
@@ -27,6 +30,7 @@ type Admission struct {
 	mu      sync.Mutex
 	held    int       // turns currently granted
 	cap     int       // max concurrent holders; 0 ⇒ 1
+	whole   bool      // the turns are held by one Whole waiter
 	waiters list.List // of *turnWaiter, oldest (next in line) at the front
 }
 
@@ -48,6 +52,23 @@ func (a *Admission) Capacity() int {
 // capLocked is Capacity for a caller that holds a.mu.
 func (a *Admission) capLocked() int { return max(1, a.cap) }
 
+// fitsLocked reports whether rec's turns are free now: one turn, or every turn for a Whole record.
+func (a *Admission) fitsLocked(rec Record) bool {
+	if rec.Whole {
+		return a.held == 0
+	}
+	return a.held < a.capLocked()
+}
+
+// grantLocked takes rec's turns: one, or every turn for a Whole record.
+func (a *Admission) grantLocked(rec Record) {
+	if rec.Whole {
+		a.held, a.whole = a.capLocked(), true
+		return
+	}
+	a.held++
+}
+
 // Load is how many hold a turn or wait for one right now.
 func (a *Admission) Load() int {
 	a.mu.Lock()
@@ -59,8 +80,8 @@ func (a *Admission) Load() int {
 // waiting) neither allocates nor blocks. Whoever gets true must call Release exactly once when done.
 func (a *Admission) Enter(ctx context.Context, rec Record) (ok bool) {
 	a.mu.Lock()
-	if a.held < a.capLocked() && a.waiters.Len() == 0 {
-		a.held++
+	if a.fitsLocked(rec) && a.waiters.Len() == 0 {
+		a.grantLocked(rec)
 		a.mu.Unlock()
 		return true
 	}
@@ -79,6 +100,9 @@ func (a *Admission) Enter(ctx context.Context, rec Record) (ok bool) {
 			a.Release()
 		default:
 			a.waiters.Remove(elem)
+			if rec.Whole {
+				a.promoteLocked() // the turns free while it waited go to the waiters it held back
+			}
 			a.mu.Unlock()
 		}
 		return false
@@ -106,17 +130,37 @@ func (a *Admission) Position(id string) (place, waiting int, running, ok bool) {
 	return place, i, a.held > 0, ok
 }
 
-// Release hands the turn to the front waiter, if any, or gives it back. A hand-off leaves the held count unchanged, so
-// a concurrent Enter never sees a free turn with waiters queued and admits itself out of order. It closes ready under mu,
-// where Enter's cancel path reads it: a waiter leaving is either still queued, or sees its grant and gives the turn back.
+// Release gives the caller's turn back. With an ordinary waiter at the front, the turn goes straight to it: a hand-off leaves
+// the held count unchanged, so a concurrent Enter never sees a free turn with waiters queued and admits itself out of order.
+// A Whole holder gives every turn back, and a Whole waiter at the front is granted once none is held; either way the front
+// waiters are granted, in order, while their turns are free (promoteLocked). It closes ready under mu, where Enter's cancel
+// path reads it: a waiter leaving is either still queued, or sees its grant and gives the turns back.
 func (a *Admission) Release() {
 	a.mu.Lock()
-	if front := a.waiters.Front(); front != nil {
+	defer a.mu.Unlock()
+	if a.whole {
+		a.held, a.whole = 0, false
+		a.promoteLocked()
+		return
+	}
+	if front := a.waiters.Front(); front != nil && !front.Value.(*turnWaiter).rec.Whole {
 		a.waiters.Remove(front)
 		close(front.Value.(*turnWaiter).ready)
-		a.mu.Unlock()
 		return
 	}
 	a.held--
-	a.mu.Unlock()
+	a.promoteLocked()
+}
+
+// promoteLocked grants the front waiters, in order, while their turns are free.
+func (a *Admission) promoteLocked() {
+	for front := a.waiters.Front(); front != nil; front = a.waiters.Front() {
+		w := front.Value.(*turnWaiter)
+		if !a.fitsLocked(w.rec) {
+			return
+		}
+		a.waiters.Remove(front)
+		a.grantLocked(w.rec)
+		close(w.ready)
+	}
 }

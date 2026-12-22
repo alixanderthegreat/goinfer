@@ -134,6 +134,9 @@ type modelConcurrency struct {
 	queue      chan struct{}
 	batchWait  batchLineQueue // batch lines waiting for a place in queue, oldest first
 	concurrent int
+	// wholeTurns: a turn that does not share the model (admissionRecord.shares) takes every turn. Set on a resident serving several
+	// generations, where an image turn or a rerank claims the resident whole and that claim waits for none of them.
+	wholeTurns bool
 }
 
 // modelModalities groups optional vision and audio towers attached to a loadedModel.
@@ -227,7 +230,7 @@ var (
 func (lm *loadedModel) setConcurrency(cfg config) (line string) {
 	n := max(1, cfg.maxConcurrent)
 	switch {
-	case n <= 1 || lm.model == nil || lm.visionCapable():
+	case n <= 1 || lm.model == nil:
 		n = 1
 	case lm.model.ResidentActive():
 		// A GPU-resident model runs n generations at once only when its resident can batch their decode tokens
@@ -244,7 +247,7 @@ func (lm *loadedModel) setConcurrency(cfg config) (line string) {
 				lm.model.SetSpecAdaptive(n > 1)
 			}
 		}
-	case !lm.model.CPUConcurrentSafe():
+	case lm.visionCapable() || !lm.model.CPUConcurrentSafe():
 		n = 1
 	}
 	if cfg.kvSessions > 0 {
@@ -257,6 +260,7 @@ func (lm *loadedModel) setConcurrency(cfg config) (line string) {
 		cpuBatched = lm.model.EnableCPUBatch(n)
 	}
 	lm.concurrent = n
+	lm.wholeTurns = n > 1 && lm.model.ResidentActive()
 	lm.turns.setCap(n)
 	if cfg.maxQueue > 0 {
 		lm.queue = scheduler.NewQueue(n, cfg.maxQueue)
@@ -306,7 +310,8 @@ func (lm *loadedModel) admitClaimed(ctx context.Context, rec admissionRecord, ha
 			return "", false
 		}
 	}
-	ok, haltReason = scheduler.AdmitClaimed(ctx, &lm.turns.Admission, lm.queue, scheduler.Record{PromptIDs: rec.promptIDs, ID: rec.id}, halted)
+	ok, haltReason = scheduler.AdmitClaimed(ctx, &lm.turns.Admission, lm.queue,
+		scheduler.Record{PromptIDs: rec.promptIDs, ID: rec.id, Whole: !rec.shares && lm.wholeTurns}, halted)
 	if ok {
 		rec.clock.Admit()
 	} else {
