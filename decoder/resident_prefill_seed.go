@@ -294,7 +294,10 @@ func (m *Model) mc3Prefill(ctx context.Context, mc3 *residentBatcher, slot int, 
 }
 
 // mc3PrefillChunks takes prompt[from:] in chunks of Options.ResidentPrefillChunk while another generation is decoding, or always under
-// Share, and returns where they stopped and the marks they did not reach. A chunk that reaches a mark ends there and calls it.
+// Share, and returns where they stopped and the marks they did not reach. A chunk that reaches a mark ends there and calls it. Under
+// Share, on a resident whose prefill gives the resident up between passes (PrefillYielder), a chunk is instead all the prompt up to
+// the next mark, less the final pass, and it stops at a pass boundary when another generation wants the resident (Batcher.Waiting):
+// alone, it runs as a whole prefill does, and a newcomer waits one pass.
 func (m *Model) mc3PrefillChunks(ctx context.Context, mc3 *residentBatcher, slot int, prompt []int, from int, marks []*prefillMark) (int, []*prefillMark, error) {
 	C := m.opts.ResidentPrefillChunk
 	// A chunk below the resident's kernel-class floor would put the first chunk on the other class from the
@@ -306,6 +309,7 @@ func (m *Model) mc3PrefillChunks(ctx context.Context, mc3 *residentBatcher, slot
 	// ride: each chunk is carried by a decode run, one ragged step with the decode rows pending then (rideChunk), instead of a
 	// pass of its own followed by yieldToDecode.
 	ride := chunk && mc3.Ride != nil
+	yields := chunk && mc3.Share && prefillYields(m.resident)
 	// Cut a chunk only while a chunk plus prefillTailMinRows tokens remain, so the pass that ends the prefill has at least
 	// that many tokens (residentPrefillSeed sends a suffix under 8 down the sequential path, whose numerics are
 	// not the batched prefill's) and at most C + prefillTailMinRows - 1 — never the up-to-2C tail the first candidate
@@ -315,6 +319,9 @@ func (m *Model) mc3PrefillChunks(ctx context.Context, mc3 *residentBatcher, slot
 			return from, nil, err
 		}
 		end := from + C
+		if yields {
+			end = len(prompt) - m.prefillTailMinRows()
+		}
 		// A mark within a tail of the chunk's end ends the chunk there; one further on leaves more than a tail after this chunk.
 		at := len(marks) > 0 && marks[0].Q <= end+m.prefillTailMinRows()
 		if at {
@@ -335,16 +342,27 @@ func (m *Model) mc3PrefillChunks(ctx context.Context, mc3 *residentBatcher, slot
 		}
 		var took time.Duration
 		var err error
+		stepCtx := ctx
+		if yields {
+			stepCtx = WithPrefillYield(ctx, mc3.Waiting)
+		}
 		mc3.PrefillExclusive(func() {
 			t0 := time.Now()
 			if err = m.resHost().Bind(slot); err == nil {
-				_, err = m.step(stepBatch{Pass: passRows, Ctx: ctx, Emb: embs, Pos: from})
+				_, err = m.step(stepBatch{Pass: passRows, Ctx: stepCtx, Emb: embs, Pos: from})
 			}
 			if err == nil && at {
 				marks[0].At(end)
 			}
 			took = time.Since(t0)
 		})
+		if next, ok := prefillYielded(from, err); ok { // gave the resident up between passes: the waiter goes, then the rest
+			// The next step yields again at its first pass boundary if a token is still waiting, so the decoders need about a pass's
+			// time, not the whole run this step took before the waiter came.
+			from = next
+			mc3.YieldToDecode(min(took, prefillYieldShare))
+			continue
+		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return from, nil, err

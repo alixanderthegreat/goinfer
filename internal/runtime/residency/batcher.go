@@ -292,6 +292,14 @@ func (b *TokenCoalescer) exclusiveKind(prefill bool, fn func()) {
 // on whether others were decoding.
 const PrefillTailMin = 8
 
+// Waiting reports whether another generation wants the resident now: an exclusive section waits, or a decode token was submitted. A
+// prefill that can stop between passes asks it (decoder.WithPrefillYield).
+func (b *TokenCoalescer) Waiting() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.exclWaiting > 0 || len(b.pending) > 0
+}
+
 // Decoding reports how many holders are inside their decode loop.
 func (b *TokenCoalescer) Decoding() int {
 	b.mu.Lock()

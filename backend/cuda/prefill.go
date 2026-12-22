@@ -158,6 +158,10 @@ func (r *cudaResident) PrefillLast(ctx context.Context, embeddings [][]float32, 
 	return r.prefillChunked(ctx, embeddings, startPos, tailLastLogits, nil)
 }
 
+// PrefillYields (decoder.PrefillYielder): a recurrent model's passes take the exact kernels, whose rows do not depend on where a pass
+// starts or the prompt ends, so its prefill may stop between passes and resume later with the same bits.
+func (r *cudaResident) PrefillYields() bool { return r.recurrent() }
+
 // markLatePlantForTest calls the mark's callback one pass late, when the slot's ring has moved on: the host snapshot store's planted defect, set by tests only.
 var markLatePlantForTest bool
 
@@ -309,10 +313,14 @@ func (r *cudaResident) prefillChunkedRows(ctx context.Context, M int, rows func(
 	r.chunkPromptLen = startPos + M
 	defer func() { r.chunkOrdinary, r.chunkPromptLen = false, 0 }()
 	pass := 0
+	yield := decoder.PrefillYieldOf(ctx)
 	for i := 0; i < M; {
 		// Between passes: bounds a cancelled request to one chunk's work.
 		if e := ctx.Err(); e != nil {
 			return nil, e
+		}
+		if i > 0 && yield != nil && yield() { // another generation wants the resident: the rows so far are written (PrefillYields)
+			return nil, &decoder.PrefillPartial{Next: startPos + i, Err: decoder.ErrPrefillYielded}
 		}
 		n := chunk
 		if i+n > M {
