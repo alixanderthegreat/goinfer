@@ -61,7 +61,7 @@ func TestYieldToDecode_shareGivesDecodeTheChunksTime(t *testing.T) {
 		b.EnterDecode()
 		stop := make(chan struct{})
 		done := make(chan struct{})
-		go func() { // a generation decoding: a token every 2 ms
+		go func() { // a generation decoding, short tokens back to back
 			defer close(done)
 			for {
 				select {
