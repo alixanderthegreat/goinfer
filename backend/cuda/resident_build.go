@@ -409,7 +409,7 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 	attnTempBeta, attnTempOrigMaxPos := m.BackendView().AttnTempParams() // Ministral 3, FeatAttnTemp; 0 for every other family
 	// Computed once: both ctxCap and extraBytes below need it, and a struct literal cannot read a sibling field set in the
 	// same literal.
-	kvSlotsReq := cudaKVSlotsRequest(m)
+	kvSlotsReq := cudaKVSlotsRequest(m, s.part.split())
 	// The driver's 2 MiB rounding over the weight buffers is the plan's figure (decoder.Model.PlanSlack, this package's
 	// report): the plan prices it as a fixed term, so the context it picks already leaves room for it, and the build adds no
 	// copy of its own. Plan-only, it is computed here, over the buffers just planned.

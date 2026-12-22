@@ -69,7 +69,8 @@ func (s *buildState) selectFusion(r *cudaResident) error {
 	// (docs/cuda-graphs-investigation.md).
 	// A windowed layer's K/V pointer moves with its base, so a captured graph would replay a stale one: graphs decline under windowed KV.
 	r.graphs = os.Getenv("GOINFER_CUDA_GRAPHS") != "" && !r.g4cap && !r.isMLA && !r.kvWin && r.mamba == nil && r.ink == nil &&
-		!(r.dnet != nil && r.KVSlots() > 1) // a captured segment holds one slot's window and state
+		!(r.dnet != nil && r.KVSlots() > 1) && // a captured segment holds one slot's window and state
+		!(r.q4 != nil && r.KVSlots() > 1) // and a Qwen4-MoE token one slot's keys, tails and rings (bindQwen4Slot)
 	r.graphsSync = os.Getenv("GOINFER_CUDA_GRAPHS_SYNC") != "" // debug: serialize replays (bisect ordering hazards)
 	r.graphMask = os.Getenv("GOINFER_CUDA_GRAPHS_ONLY")        // debug: replay only these segments (A/B/C), rest live
 	if e := r.admitGraphs(); e != nil {

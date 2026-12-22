@@ -162,6 +162,12 @@ type qwen4Resident struct {
 	blkHost []int32
 	blkN    int
 
+	// slots is every KV slot's sequence state (tok, ids, the block triples above, and each layer's keys, tail and ring), on a build
+	// with two or more KV slots; bound names the one the fields above are. UseKVSlot switches them (bindQwen4Slot, qwen4_slots.go).
+	slots     []qwen4Slot
+	bound     int
+	slotPlant qwen4SlotPlant // a test's fault in the switch; qwen4SlotPlantNone in production
+
 	rows *qwen4RowKernels // the batched prefill's pipelines (qwen4_prefill.go); nil when they did not load
 
 	// The routed experts of a decode row in one launch a stage (qwen4MoE): every slot's gate||up rows, GLU outputs (int8, a scale
@@ -624,6 +630,7 @@ func (r *cudaResident) allocQwen4Scratch() error {
 			ql.keys = r.af(q.maxBlocks * p.idxHD)
 		}
 	}
+	r.allocQwen4Slots()
 	return nil
 }
 

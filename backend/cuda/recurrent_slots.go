@@ -171,7 +171,8 @@ func (r *cudaResident) releaseRecurrentSlots() {
 	}
 }
 
-// recurrentSlotBytes is what the KV slots past the first cost in recurrent state, on top of the one the upload allocated.
+// recurrentSlotBytes is what the KV slots past the first cost in recurrent and Qwen4-MoE state (slotStateCharged), on top of the one
+// the upload allocated.
 func (r *cudaResident) recurrentSlotBytes(slots int) int64 {
-	return int64(max(slots, 1)-1) * r.recurrentStateCharged()
+	return int64(max(slots, 1)-1) * r.slotStateCharged()
 }

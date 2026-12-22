@@ -274,7 +274,9 @@ var CUDA = &Support{
 	AttnWindow: true, AttnSoftcap: true, QKNormWhole: true,
 	SandwichNorm: true, PostOnlyNorm: true, ParallelBlock: true, LayerNorm: true, OutBias: true, LearnedPos: true, ResidualScale: true,
 	DeltaNegEigval: true, DeltaONormEps: true,
-	RecurrentSlots: []OpKind{OpDeltaNet, OpMamba2, OpShortConv}, // UseKVSlot binds each slot's own Gated-DeltaNet and Mamba-2 window and state, and short-conv window
+	// UseKVSlot binds each slot's own Gated-DeltaNet and Mamba-2 window and state, short-conv window, and Qwen4-MoE sequence state
+	// (bindQwen4Slot: the token history, block triples, indexer keys and tails, and n-gram rings).
+	RecurrentSlots: []OpKind{OpDeltaNet, OpMamba2, OpShortConv, OpQwen4},
 }
 
 // CUDAStep is the table of CUDA's multi-sequence step (cuda/batchstep.go, the batched multi-sequence decode): what its rows run through

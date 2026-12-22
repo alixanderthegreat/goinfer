@@ -417,9 +417,9 @@ func (r *cudaResident) openForPlan(m residentModel) error {
 // cudaKVSlotsRequest is how many resident KV slots a build asks checkKVFits for: the model's request on this backend
 // (decoder.Model.ResidentKVSlotsRequestFor), forced to 1 on expert streaming (MoECacheExperts), which takes whatever VRAM is
 // left, so every extra KV slot is an expert-cache slot lost.
-func cudaKVSlotsRequest(m residentModel) int {
-	// A Qwen4-MoE resident holds one sequence: its hyper-connection streams, indexer tails and n-gram rings are not per slot (qwen4.go).
-	if m.MoECacheExperts() || m.BackendView().Weights().Arch.Qwen4 != nil {
+func cudaKVSlotsRequest(m residentModel, split bool) int {
+	// A split serves one slot (splitKVSub), and its Qwen4-MoE ranges keep only the one they serve.
+	if m.MoECacheExperts() || split && m.BackendView().Weights().Arch.Qwen4 != nil {
 		return 1
 	}
 	return m.ResidentKVSlotsRequestFor("cuda")

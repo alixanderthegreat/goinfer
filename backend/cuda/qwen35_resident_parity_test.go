@@ -2834,3 +2834,149 @@ func TestQwen4_cachePrefillMatchesSequential(t *testing.T) {
 		}
 	}
 }
+
+// loadQwen4Slots loads one of the tiny Qwen4-MoE fixtures as a CUDA resident at int4 with slots KV slots, the batched prefill held
+// to the per-token path's bits (GOINFER_CUDA_FAST_PREFILL=0).
+func loadQwen4Slots(t *testing.T, fixture string, micro bool, slots int) (*decoder.Model, *cudaResident) {
+	t.Helper()
+	src := "../../decoder/testdata/" + fixture
+	if _, err := os.Stat(src + "/model.safetensors"); err != nil {
+		t.Skipf("no qwen4_moe fixture at %s: %v", src, err)
+	}
+	dir := t.TempDir()
+	var err error
+	if micro {
+		err = qwen4RelayoutMicroCUDA(src, dir)
+	} else {
+		err = os.CopyFS(dir, os.DirFS(src))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 512, ResidentKVSlots: slots,
+		Knobs: &decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0", "GOINFER_PREFILL_CHUNK": "16"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	return m, mustResident(t, m)
+}
+
+// qwen4SlotTurn is one conversation's turn on the bound slot: the prompt prefilled in batched passes (prompt rows from position 0),
+// or one decoded token at position pos.
+func qwen4SlotTurn(t *testing.T, r *cudaResident, embs [][]float32, pos, prompt int) []float32 {
+	t.Helper()
+	l, err := qwen4SlotTurnErr(r, embs, pos, prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+// qwen4SlotTurnErr is qwen4SlotTurn returning the turn's error.
+func qwen4SlotTurnErr(r *cudaResident, embs [][]float32, pos, prompt int) ([]float32, error) {
+	var l []float32
+	var err error
+	if pos == 0 {
+		l, err = r.PrefillLast(context.Background(), embs[:prompt], 0)
+	} else {
+		l, err = r.Forward(embs[pos], pos)
+	}
+	return slices.Clone(l), err
+}
+
+// qwen4SlotPlan is a conversation's turns: a prompt of prompt rows, then one token at a time to n.
+func qwen4SlotPlan(prompt, n int) []int {
+	turns := []int{0}
+	for p := prompt; p < n; p++ {
+		turns = append(turns, p)
+	}
+	return turns
+}
+
+// TestQwen4Slots_conversationsKeepTheirOwnState: a Qwen4-MoE resident that asked for two KV slots has two, and two conversations, each
+// a batched prompt then decoded tokens, run one turn each in alternation on their own slots, each equal the same conversation run alone
+// on a one-slot resident, every logit of every turn. The prompts are long enough (21 and 26 rows, 48 positions) that the indexer
+// compresses blocks, selects among them and keeps an unfinished tail, and the n-gram rings and token histories differ between the two.
+// With the Qwen4-MoE state left bound across the switch (the plant), the DeltaNet state still switches and the logits must differ.
+func TestQwen4Slots_conversationsKeepTheirOwnState(t *testing.T) {
+	requireCUDADevice(t)
+	const n = 48
+	for _, fx := range []struct {
+		name  string
+		micro bool
+	}{{"qwen4-moe-tiny", false}, {"qwen4_moe-tiny", true}} {
+		t.Run(fx.name, func(t *testing.T) {
+			mo, one := loadQwen4Slots(t, fx.name, fx.micro, 1)
+			if k := one.KVSlots(); k != 1 {
+				t.Fatalf("asked for one KV slot, have %d", k)
+			}
+			A, B := recurrentSlotSeqs(mo, n)
+			pa, pb := 21, 26
+			solo := func(embs [][]float32, prompt int) [][]float32 {
+				one.Reset()
+				var out [][]float32
+				for _, pos := range qwen4SlotPlan(prompt, n) {
+					out = append(out, qwen4SlotTurn(t, one, embs, pos, prompt))
+				}
+				return out
+			}
+			refA, refB := solo(A, pa), solo(B, pb)
+			_, two := loadQwen4Slots(t, fx.name, fx.micro, 2)
+			if k := two.KVSlots(); k != 2 {
+				t.Fatalf("asked for two KV slots, have %d", k)
+			}
+			if len(two.q4.slots) != 2 {
+				t.Fatalf("two KV slots, and %d Qwen4-MoE slot states", len(two.q4.slots))
+			}
+			// interleave counts the logits that differ from the solo runs. A turn the resident refuses ends the run: under the plant
+			// a conversation finds the other's token history, which the resident refuses as a history it does not follow; that is
+			// counted as a difference, and is a failure without the plant.
+			interleave := func(planted bool) int {
+				for s := range 2 {
+					recurrentSlotBind(t, two, s)
+					two.Reset()
+				}
+				plans := [][]int{qwen4SlotPlan(pa, n), qwen4SlotPlan(pb, n)}
+				differ := 0
+				for i := 0; i < max(len(plans[0]), len(plans[1])); i++ {
+					for s, c := range []struct {
+						embs   [][]float32
+						prompt int
+						want   [][]float32
+					}{{A, pa, refA}, {B, pb, refB}} {
+						if i >= len(plans[s]) {
+							continue
+						}
+						recurrentSlotBind(t, two, s)
+						l, err := qwen4SlotTurnErr(two, c.embs, plans[s][i], c.prompt)
+						if err != nil {
+							if !planted {
+								t.Fatal(err)
+							}
+							t.Logf("planted: turn %d of conversation %d refused: %v", i, s, err)
+							return differ + 1
+						}
+						differ += logitsDiffer(l, c.want[i])
+					}
+				}
+				return differ
+			}
+			if d := interleave(false); d != 0 {
+				t.Errorf("interleaved on two slots: %d logits differ from each conversation's solo run", d)
+			}
+			for _, plant := range []struct {
+				name string
+				on   qwen4SlotPlant
+			}{{"no Qwen4-MoE state switched", qwen4SlotPlantNoSwitch}, {"the history switched, the keys, tails and rings shared", qwen4SlotPlantSharedBuffers}} {
+				two.q4.slotPlant = plant.on
+				d := interleave(true)
+				two.q4.slotPlant = qwen4SlotPlantNone
+				t.Logf("planted (%s): %d logits differ", plant.name, d)
+				if d == 0 {
+					t.Errorf("planted (%s): the conversations still equal their solo runs: the check does not see it", plant.name)
+				}
+			}
+		})
+	}
+}
