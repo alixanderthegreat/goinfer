@@ -2985,7 +2985,8 @@ func TestQwen4Slots_conversationsKeepTheirOwnState(t *testing.T) {
 // TestQwen4Interleave_generationsMatchAlone: a Qwen4-MoE resident has no multi-sequence step, so with GOINFER_RESIDENT_INTERLEAVE=1
 // and two KV slots EnableResidentConcurrency lets two generations run at once by turns (decoder.Model.interleaveResident), and each
 // greedy reply equals the same prompt generated alone. Some run of the batcher must serve both generations' tokens, or they never
-// overlapped and the comparison proves nothing. Without the knob the resident keeps one generation at a time.
+// overlapped and the comparison proves nothing. Without the knob the resident keeps one generation at a time. The cache arm runs
+// it under the expert cache with host-computed misses, which keeps the two slots asked for (cudaKVSlotsRequest).
 func TestQwen4Interleave_generationsMatchAlone(t *testing.T) {
 	requireCUDADevice(t)
 	src := "../../decoder/testdata/qwen4-moe-tiny"
@@ -2996,15 +2997,28 @@ func TestQwen4Interleave_generationsMatchAlone(t *testing.T) {
 	if err := os.CopyFS(dir, os.DirFS(src)); err != nil {
 		t.Fatal(err)
 	}
+	for _, cacheSlots := range []int{0, 2} {
+		t.Run(map[bool]string{false: "resident", true: "cache"}[cacheSlots > 0], func(t *testing.T) {
+			qwen4Interleave(t, dir, cacheSlots)
+		})
+	}
+}
+
+func qwen4Interleave(t *testing.T, dir string, cacheSlots int) {
 	load := func(interleave string) *decoder.Model {
 		m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 512, ResidentKVSlots: 2,
+			MoECacheExperts: cacheSlots > 0, MoECacheSlots: cacheSlots, MoECPUMisses: cacheSlots > 0,
 			Knobs: &decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0", "GOINFER_RESIDENT_INTERLEAVE": interleave}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { m.Close() })
-		if k := mustResident(t, m).KVSlots(); k != 2 {
+		r := mustResident(t, m)
+		if k := r.KVSlots(); k != 2 {
 			t.Fatalf("asked for two KV slots, have %d", k)
+		}
+		if r.cacheExperts != (cacheSlots > 0) {
+			t.Fatalf("asked for the expert cache at %d slots; the resident has cacheExperts=%v", cacheSlots, r.cacheExperts)
 		}
 		return m
 	}

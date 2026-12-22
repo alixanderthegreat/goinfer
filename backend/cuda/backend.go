@@ -418,8 +418,10 @@ func (r *cudaResident) openForPlan(m residentModel) error {
 // (decoder.Model.ResidentKVSlotsRequestFor), forced to 1 on expert streaming (MoECacheExperts), which takes whatever VRAM is
 // left, so every extra KV slot is an expert-cache slot lost.
 func cudaKVSlotsRequest(m residentModel, split bool) int {
-	// A split serves one slot (splitKVSub), and its Qwen4-MoE ranges keep only the one they serve.
-	if m.MoECacheExperts() || split && m.BackendView().Weights().Arch.Qwen4 != nil {
+	// A split serves one slot (splitKVSub), and its Qwen4-MoE ranges keep only the one they serve. Under the expert cache only
+	// Qwen4-MoE keeps the slots asked for: its cache reads nothing per sequence, and each slot binds its own state (qwen4_slots.go).
+	q4 := m.BackendView().Weights().Arch.Qwen4 != nil
+	if split && q4 || m.MoECacheExperts() && !q4 {
 		return 1
 	}
 	return m.ResidentKVSlotsRequestFor("cuda")
