@@ -812,7 +812,7 @@ var qwen4SplitDiffers = func() map[string]string {
 	m := map[string]string{}
 	for _, k := range []string{
 		"Decode.BatchStepperAvailable", "Decode.RaggedStepperAvailable",
-		"KV.KVCopierAvailable", "KV.KVDemoterAvailable", "KV.KVSlotterAvailable", "KV.KVUploadPassAvailable", "KV.ReusableKVSlotAvailable",
+		"KV.KVCopierAvailable", "KV.KVDemoterAvailable", "KV.KVUploadPassAvailable",
 		"Prefill.ImageBlocksPrefillAvailable", "Prefill.ImagePrefillAvailable", "Prefill.MRoPEDeepstackPrefillAvailable",
 		"Prefill.MRoPEPrefillAvailable", "Prefill.PrefillChunksAvailable", "Prefill.PrefillRowsAvailable", "Prefill.SpanPrefillAvailable",
 		"Runtime.AdapterAvailable", "Runtime.CostAvailable", "Runtime.ExpertCacheAvailable",

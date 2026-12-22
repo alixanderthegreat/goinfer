@@ -17,11 +17,77 @@ import (
 // the reply this turn generated (a thinking template's, whose reasoning the client does not send back) continues only from a
 // snapshot or checkpoint taken inside the prompt.
 
-// splitKVSub is the split's decoder.ResidentKVSubsystem: one slot, as before, with snapshots and the recurrent checkpoint fanned out to
-// every range.
+// splitKVSub is the split's decoder.ResidentKVSubsystem: its KV slots, with binding, snapshots and the recurrent checkpoint fanned out to
+// every range. Each range keeps its own layers' half of every slot (its K/V, recurrent state and Qwen4-MoE state); binding a slot binds
+// it on every range, so a token run through the ranges reads and writes one conversation's state on each.
 type splitKVSub struct {
 	decoder.NoopResidentKV
 	s *splitResident
+}
+
+func (k splitKVSub) KVSlotterAvailable() bool { return true }
+
+// KVSlots is the fewest any range keeps: a range's build may keep fewer than asked (the OOM clamp), and a slot serves only where every
+// range holds it.
+func (k splitKVSub) KVSlots() int {
+	n := k.s.parts[0].KVSlots()
+	for _, p := range k.s.parts[1:] {
+		n = min(n, p.KVSlots())
+	}
+	return n
+}
+
+// UseKVSlot binds slot i on every range, one after the other: a range that refuses leaves the ranges bound to different slots, so the
+// ranges it reached are bound back to the slot they had before.
+func (k splitKVSub) UseKVSlot(i int) error {
+	if n := k.KVSlots(); i < 0 || i >= n {
+		return fmt.Errorf("layer split: KV slot %d out of range (%d on every range)", i, n)
+	}
+	was := k.s.parts[0].kvSlot
+	for j, p := range k.s.parts {
+		if j > 0 && k.s.slotPlant == splitSlotPlantFirstOnly {
+			break
+		}
+		if err := p.UseKVSlot(i); err != nil {
+			for _, q := range k.s.parts[:j] {
+				_ = q.UseKVSlot(was)
+			}
+			return fmt.Errorf("layer split: range %d: %w", j, err)
+		}
+	}
+	return nil
+}
+
+func (k splitKVSub) SetKVSlotBusy(slot int, busy bool) {
+	for _, p := range k.s.parts {
+		p.SetKVSlotBusy(slot, busy)
+	}
+}
+
+// KVPool is the first range's pool, with every range's bytes: the ranges share the context and its blocks, and each holds its own layers'.
+func (k splitKVSub) KVPool() decoder.KVPoolDetail {
+	d := k.s.parts[0].KVPool()
+	for _, p := range k.s.parts[1:] {
+		d.Bytes += p.KVPool().Bytes
+	}
+	return d
+}
+
+// ReusableKV and ReusableKVSlot are the shortest prefix every range holds: a row serves a next turn only where each range has its layers.
+func (k splitKVSub) ReusableKV(prefix int) int {
+	for _, p := range k.s.parts {
+		prefix = min(prefix, p.ReusableKV(prefix))
+	}
+	return prefix
+}
+
+func (k splitKVSub) ReusableKVSlotAvailable() bool { return true }
+
+func (k splitKVSub) ReusableKVSlot(slot, prefix int) int {
+	for _, p := range k.s.parts {
+		prefix = min(prefix, p.ReusableKVSlot(slot, prefix))
+	}
+	return prefix
 }
 
 // splitKVSnapshot is one prefix's snapshot from every range, in range order.
@@ -234,3 +300,11 @@ func (s *splitResident) PrefillLastMarked(ctx context.Context, embeddings [][]fl
 	}
 	return logits, err
 }
+
+// splitSlotPlant names a break a test plants in the split's slot binding.
+type splitSlotPlant int
+
+const (
+	splitSlotPlantNone      splitSlotPlant = iota
+	splitSlotPlantFirstOnly                // UseKVSlot binds the first range and leaves the others on the slot they had
+)
