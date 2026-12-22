@@ -128,6 +128,10 @@ type qwen4PLE struct {
 type qwen4Resident struct {
 	p *qwen4Params
 
+	// slotIdent is slot i's index at entry i, for every slot a layer's expert cache can hold (one per expert, so a resize never
+	// outgrows it): under the cache the prefill's grouped launches name a slot through it (qwen4AdmitExpert).
+	slotIdent Buffer
+
 	pRep, pGroupNorm, pDownAct, pMix, pInject, pGNormSig, pPLEGate, pPLEConv      Pipeline
 	pDequantW4, pW4F32, pW4F32Rows                                                Pipeline
 	pSlotsGU, pGluRows, pSlotsDown                                                Pipeline

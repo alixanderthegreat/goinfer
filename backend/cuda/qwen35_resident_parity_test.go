@@ -2662,7 +2662,7 @@ func minicpm5WidenedFixture(t *testing.T, src string) string {
 
 // loadQwen4Cache loads one of the tiny Qwen4-MoE fixtures as a CUDA resident at int4, with the expert cache at slots slots (0 for
 // the fully resident control arm) and, under it, the CPU computing the misses when cpuMisses is set.
-func loadQwen4Cache(t *testing.T, fixture string, micro bool, slots int, cpuMisses bool) (*decoder.Model, *cudaResident) {
+func loadQwen4Cache(t *testing.T, fixture string, micro bool, slots int, cpuMisses bool, knobs ...decoder.Knobs) (*decoder.Model, *cudaResident) {
 	t.Helper()
 	src := "../../decoder/testdata/" + fixture
 	if _, err := os.Stat(src + "/model.safetensors"); err != nil {
@@ -2678,8 +2678,11 @@ func loadQwen4Cache(t *testing.T, fixture string, micro bool, slots int, cpuMiss
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 512,
-		MoECacheExperts: slots > 0, MoECacheSlots: slots, MoECPUMisses: cpuMisses})
+	o := decoder.Options{Backend: "cuda", Quant: "int4", ResidentContext: 512, MoECacheExperts: slots > 0, MoECacheSlots: slots, MoECPUMisses: cpuMisses}
+	if len(knobs) > 0 {
+		o.Knobs = &knobs[0]
+	}
+	m, err := decoder.Load(dir, o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2715,7 +2718,7 @@ func qwen4CacheRun(t *testing.T, m *decoder.Model, r *cudaResident, n int) [][]f
 
 // TestQwen4_cacheExpertsBitExact holds Qwen4-MoE's routed experts read through the expert cache (qwen4ExpertsCached) to the fully
 // resident path, bit for bit, on both tiny fixtures (4 experts, top 2): at 2 slots every routed expert is copied in on every token,
-// at 3 the cache keeps one across tokens and evicts. Under the cache the batched prefill declines and says why.
+// at 3 the cache keeps one across tokens and evicts. The batched prefill stays on under the cache.
 func TestQwen4_cacheExpertsBitExact(t *testing.T) {
 	requireCUDADevice(t)
 	const n = 40
@@ -2732,6 +2735,7 @@ func TestQwen4_cacheExpertsBitExact(t *testing.T) {
 				got := qwen4CacheRun(t, m, r, n)
 				stats, _ := m.ExpertCacheStats()
 				batched, why := r.PrefillPath()
+				passes := r.q4.pairsLayers
 				m.Close()
 				if stats.Misses == 0 {
 					t.Fatalf("%d slots: no expert was copied in: the cache did not run", slots)
@@ -2746,8 +2750,11 @@ func TestQwen4_cacheExpertsBitExact(t *testing.T) {
 						}
 					}
 				}
-				if batched || !strings.Contains(why, "expert cache") {
-					t.Errorf("%d slots: PrefillPath = %v, %q; want the expert cache's decline", slots, batched, why)
+				if !batched {
+					t.Errorf("%d slots: PrefillPath = sequential: %s", slots, why)
+				}
+				if passes != 0 {
+					t.Errorf("%d slots: %d layers ran gemv_w4a8_moe_pairs, which reads the whole expert stack", slots, passes)
 				}
 				t.Logf("%d slots: %d rows bit-identical to the resident path (%d hits, %d misses)", slots, n, stats.Hits, stats.Misses)
 			}
@@ -2789,4 +2796,41 @@ func TestQwen4_cacheCPUMisses(t *testing.T) {
 		t.Errorf("argmax equal at %d of %d rows", same, n)
 	}
 	t.Logf("CPU computed %d experts; argmax equal at %d of %d rows", cpuExperts, same, n)
+}
+
+// TestQwen4_cachePrefillMatchesSequential holds the batched prefill under the expert cache (qwen4ExpertsRows admitting each expert
+// to a slot before its launches) to the per-token path on the same resident, bit for bit: the prompt's last logits, the state it
+// leaves and 24 decoded tokens (qwen4PrefillAgainstSequential's exact arm). Passes of 64 and 12 rows; at 2 slots of 4 every layer of
+// a long pass evicts experts it ran earlier in the same pass, so a slot is copied over while launches that read it may be queued.
+func TestQwen4_cachePrefillMatchesSequential(t *testing.T) {
+	requireCUDADevice(t)
+	for _, fx := range []struct {
+		name  string
+		eos   int
+		micro bool
+	}{{"qwen4-moe-tiny", 2, false}, {"qwen4_moe-tiny", 255, true}} {
+		for _, slots := range []int{2, 3} {
+			for _, chunk := range []string{"64", "12"} {
+				t.Run(fmt.Sprintf("%s/%dslots/chunk%s", fx.name, slots, chunk), func(t *testing.T) {
+					m, r := loadQwen4Cache(t, fx.name, fx.micro, slots, false,
+						decoder.Knobs{"GOINFER_CUDA_FAST_PREFILL": "0", "GOINFER_PREFILL_CHUNK": chunk})
+					defer m.Close()
+					if batched, why := r.PrefillPath(); !batched {
+						t.Fatalf("PrefillPath = sequential: %s", why)
+					}
+					before, _ := m.ExpertCacheStats()
+					for _, n := range []int{5, 40, 150} {
+						qwen4PrefillAgainstSequential(t, m, r, fx.eos, n, "exact")
+					}
+					after, _ := m.ExpertCacheStats()
+					if after.Misses == before.Misses {
+						t.Fatal("no expert was copied in: the cache did not run")
+					}
+					if r.q4.pairsLayers != 0 {
+						t.Fatalf("%d layers ran gemv_w4a8_moe_pairs under the cache", r.q4.pairsLayers)
+					}
+				})
+			}
+		}
+	}
 }
