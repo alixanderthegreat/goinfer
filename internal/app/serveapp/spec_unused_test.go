@@ -252,7 +252,8 @@ func TestSpecUsed_keepsItsLimits(t *testing.T) {
 		t.Errorf("%d generations at once, want 1", got)
 	}
 	const want = "concurrency: one generation at a time — -max-concurrent 4 needs a resident that batches decode " +
-		"(a dense family on 2+ resident KV slots, no --drafter or adapter, and no --spec in use)"
+		"(a dense family on 2+ resident KV slots, no --drafter or adapter, and no --spec in use), or " +
+		"GOINFER_RESIDENT_INTERLEAVE=1 on 2+ resident KV slots (--kv-sessions)"
 	if got := s.line("concurrency:"); !strings.HasSuffix(got, want) {
 		t.Errorf("concurrency line %q, want %q", got, want)
 	}

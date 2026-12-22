@@ -280,6 +280,7 @@ var Settings = []Setting{
 	{Name: "GOINFER_PREFILL_ATTN_WORKERS", Env: "GOINFER_PREFILL_ATTN_WORKERS", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_PREFILL_CHUNK", Env: "GOINFER_PREFILL_CHUNK", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_PREFILL_IMAGE_CHUNK", Env: "GOINFER_PREFILL_IMAGE_CHUNK", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
+	{Name: "GOINFER_RESIDENT_INTERLEAVE", Env: "GOINFER_RESIDENT_INTERLEAVE", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_SPEC_ADAPTIVE_NEVER_YIELD", Env: "GOINFER_SPEC_ADAPTIVE_NEVER_YIELD", EnvRole: EnvKnob, Class: Diagnostic, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_SPLITKV_ATTN", Env: "GOINFER_SPLITKV_ATTN", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},
 	{Name: "GOINFER_SPLITKV_MIN_KEYS", Env: "GOINFER_SPLITKV_MIN_KEYS", EnvRole: EnvKnob, Class: Operator, Doc: "docs/env-vars.md"},

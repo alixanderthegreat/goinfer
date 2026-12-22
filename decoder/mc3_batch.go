@@ -24,14 +24,18 @@ func (m *Model) ResidentBatchStats() ResidentBatchStats {
 	return m.batcher.Stats()
 }
 
-// EnableResidentConcurrency lets up to n generations use this model's resident at once.
+// EnableResidentConcurrency lets up to n generations use this model's resident at once: by batched steps, or by turns
+// (residency.NewInterleaver) on a resident without one when GOINFER_RESIDENT_INTERLEAVE=1.
 func (m *Model) EnableResidentConcurrency(n int) int {
 	lo, hi, ok := stepBatchRange(m.resident)
-	if !ok || n < 2 {
+	slots := m.resHost().SlotCount()
+	if n < 2 || slots < 2 {
 		return 1
 	}
-	slots := m.resHost().SlotCount()
-	if hi < 2 || slots < 2 {
+	if v, _ := m.knobs.lookup(knobResidentInterleave); (!ok || hi < 2) && v == "1" {
+		m.batcher = residency.NewInterleaver(m.resident, min(n, slots), slots)
+		return min(n, slots)
+	} else if !ok || hi < 2 {
 		return 1
 	}
 	n = min(n, slots)

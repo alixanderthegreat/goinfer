@@ -232,7 +232,7 @@ func (lm *loadedModel) setConcurrency(cfg config) (line string) {
 	case lm.model.ResidentActive():
 		// A GPU-resident model runs n generations at once only when its resident can batch their decode tokens
 		// (decoder.Model.EnableResidentConcurrency: a dense family on at least two resident KV slots, capped by the
-		// slot count that --kv-sessions sets). Speculative decode, block drafters and adapters take the resident
+		// slot count that --kv-sessions sets), or, with GOINFER_RESIDENT_INTERLEAVE=1, take them in turn on two or more. Speculative decode, block drafters and adapters take the resident
 		// exclusively for a whole generation, so a model serving them keeps one generation at a time, unless
 		// --spec-adaptive is also set: then a spec generation gives the resident up at a round boundary whenever
 		// another is waiting. Block drafters and adapters are unaffected by --spec-adaptive.

@@ -307,6 +307,16 @@
         },
         {
           "vars": [
+            "GOINFER_RESIDENT_INTERLEAVE"
+          ],
+          "cells": [
+            "off",
+            "`=1`",
+            "Lets a GPU resident with two or more KV slots (`--kv-sessions`) and no multi-sequence step serve up to `-max-concurrent` generations at once: their decode tokens take turns, each through its own forward on its own slot, and a newcomer's prefill runs between turns. Each generation decodes slower while others run, and none waits for another to finish. A resident with a multi-sequence step batches instead and ignores it."
+          ]
+        },
+        {
+          "vars": [
             "GOINFER_RESIDENT_RELEASE_HOST"
           ],
           "cells": [
