@@ -521,6 +521,9 @@ func (s *splitResident) PrefillLast(ctx context.Context, embeddings [][]float32,
 		}
 	}
 
+	// A yield (decoder.WithPrefillYield) is the pipeline's to ask, between its chunks; no range stops on its own.
+	yield := decoder.PrefillYieldOf(ctx)
+	ctx = decoder.WithPrefillYield(ctx, nil)
 	// Every range's passes belong to this one prompt prefill, whose floor is the whole prompt's (a marked prefill's halves included).
 	end := max(startPos+len(embeddings), s.promptEnd)
 	for _, p := range s.parts {
@@ -540,7 +543,7 @@ func (s *splitResident) PrefillLast(ctx context.Context, embeddings [][]float32,
 		w = pipelineChunk(len(embeddings), w, len(s.parts), s.pipelinePassCost())
 	}
 	if w > 0 && len(embeddings) > w {
-		logits, committed, err := s.prefillPipelined(ctx, embeddings, startPos, w)
+		logits, committed, err := s.prefillPipelined(ctx, embeddings, startPos, w, yield)
 		if committed {
 			if err == nil {
 				s.batchedPrefills.Add(1)
@@ -571,6 +574,10 @@ func (s *splitResident) PrefillLast(ctx context.Context, embeddings [][]float32,
 	s.batchedPrefills.Add(1)
 	return logits, nil
 }
+
+// PrefillYields (decoder.PrefillYielder): a pipelined prefill stops between its chunks when its yield asks (prefillPipelined). A split
+// that does not pipeline runs range after range, and cannot stop part way.
+func (s *splitResident) PrefillYields() bool { return s.pipelineWidth() > 0 }
 
 // ResidualAll (decoder.ResidentPrefillSubsystem) is PrefillLast's range-after-range path with the last range returning every
 // row's residual too, so a head that reads every position (PromptHiddenAll) runs on the devices instead of the CPU. Every range

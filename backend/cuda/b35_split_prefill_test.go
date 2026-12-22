@@ -4,6 +4,7 @@ package cuda
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -704,6 +705,41 @@ func qwen4SplitMatchesWhole(t *testing.T, host *decoder.Model, eos int, splits [
 				}
 			}
 			sr.pipelineOff = false
+
+			// A prefill that gives the split up at its first chunk boundary (decoder.WithPrefillYield) and resumes where the partial says
+			// leaves the same bits as one call.
+			if !sr.PrefillYields() {
+				t.Fatalf("a pipelined split reports PrefillYields false")
+			}
+			var yields []int
+			yieldOnce := func(ctx context.Context, embs [][]float32, from int) ([]float32, error) {
+				asked := false
+				ctx = decoder.WithPrefillYield(ctx, func() bool { r := !asked; asked = true; return r })
+				for {
+					l, err := sr.PrefillLast(ctx, embs[from:], from)
+					next, ok := 0, false
+					if p, isP := errors.AsType[*decoder.PrefillPartial](err); isP && errors.Is(p.Err, decoder.ErrPrefillYielded) {
+						next, ok = p.Next, true
+					}
+					if !ok {
+						return l, err
+					}
+					if next <= from || next >= len(embs) {
+						t.Fatalf("yielded at %d from %d of %d rows", next, from, len(embs))
+					}
+					yields, from = append(yields, next), next
+				}
+			}
+			gotY := qwen4SplitPrefillRun(t, host, eos, yieldOnce, sr.Forward, sr.Reset)
+			if len(yields) != 1 {
+				t.Errorf("the yielding prefill stopped %d times (%v), want once", len(yields), yields)
+			}
+			for i := range wantPF.rows {
+				if !slices.EqualFunc(wantPF.rows[i], gotY.rows[i], func(a, b float32) bool { return math.Float32bits(a) == math.Float32bits(b) }) {
+					t.Errorf("yielded at %v: logit row %d differs from the whole model's", yields, i)
+					break
+				}
+			}
 
 			qwen4SplitOffersLastRange(t, sr)
 			dec := splitDecodeSub{s: sr}

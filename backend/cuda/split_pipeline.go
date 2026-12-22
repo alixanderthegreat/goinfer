@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"math"
 	"sync"
+
+	"github.com/townsendmerino/goinfer/decoder"
 )
 
 // A split's prefill, pipelined. Each range owns its device and its own executor, so while range i runs the prompt's chunk k, range
@@ -98,8 +100,10 @@ func pipelineBounds(m, w int) []int {
 // prefillPipelined is PrefillLast through the ranges at once, the prompt cut at pipelineBounds. Range 0 takes the chunks in order and
 // hands each chunk's residual rows to range 1 as it finishes, and so on; the last range writes each chunk's K/V and state and returns
 // the final chunk's last-row logits. ok is false when range 0 failed on the first chunk, before any range wrote a row: err is then
-// that range's, and the caller treats it as a sequential prefill's range 0 failure.
-func (s *splitResident) prefillPipelined(ctx context.Context, embeddings [][]float32, startPos, w int) (logits []float32, ok bool, err error) {
+// that range's, and the caller treats it as a sequential prefill's range 0 failure. yield, when set, is asked before every chunk but the
+// first: when it reports true range 0 takes no more, the ranges finish the chunks they hold, and err is a decoder.PrefillPartial wrapping
+// decoder.ErrPrefillYielded at the first chunk not taken.
+func (s *splitResident) prefillPipelined(ctx context.Context, embeddings [][]float32, startPos, w int, yield func() bool) (logits []float32, ok bool, err error) {
 	b := pipelineBounds(len(embeddings), w)
 	nc, np := len(b)-1, len(s.parts)
 	type chunk struct {
@@ -114,6 +118,7 @@ func (s *splitResident) prefillPipelined(ctx context.Context, embeddings [][]flo
 	close(in)
 	errs := make([]error, np)
 	failedAt := make([]int, np)
+	stopAt := 0 // the first chunk range 0 did not take after a yield; 0 for none (range 0's to write, read after wg.Wait)
 	var wg sync.WaitGroup
 	for i, p := range s.parts {
 		var out chan chunk
@@ -144,6 +149,10 @@ func (s *splitResident) prefillPipelined(ctx context.Context, embeddings [][]flo
 			for c := range in {
 				if errs[i] != nil {
 					continue // drain: the chunks after a failure are not run
+				}
+				if i == 0 && c.k > 0 && yield != nil && yield() {
+					stopAt = c.k
+					break // the ranges after this one end with the chunks they were handed
 				}
 				pos := startPos + b[c.k]
 				if out != nil {
@@ -185,6 +194,9 @@ func (s *splitResident) prefillPipelined(ctx context.Context, embeddings [][]flo
 		p := s.parts[i]
 		return nil, true, fmt.Errorf("layer split: range %d (layers %d-%d) prefill at rows %d-%d: %v", i, p.part.lo, p.part.hi-1,
 			startPos+b[failedAt[i]], startPos+b[failedAt[i]+1], e)
+	}
+	if stopAt > 0 {
+		return nil, true, &decoder.PrefillPartial{Next: startPos + b[stopAt], Err: decoder.ErrPrefillYielded}
 	}
 	if logits == nil {
 		return nil, true, errors.New("layer split: the pipelined prefill's last range returned no logits")
