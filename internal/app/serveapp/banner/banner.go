@@ -58,6 +58,7 @@ type Facts struct {
 	TowerReserve int64
 	Concurrent   int
 	CPUBatched   bool
+	Interleaved  bool // a resident without a multi-sequence step serving its generations by turns (GOINFER_RESIDENT_INTERLEAVE)
 	Sampling     *decoder.RecommendedSampling
 }
 
@@ -273,7 +274,11 @@ func ServerLines(cfg ServerConfig) []string {
 func ConcurrencyLine(f Facts, cfg Config) string {
 	switch {
 	case f.Concurrent > 1 && f.Resident:
-		line := fmt.Sprintf("concurrency: %d generations at once, each on its own resident KV slot, decode tokens batched (-max-concurrent)", f.Concurrent)
+		how := "decode tokens batched"
+		if f.Interleaved {
+			how = "decode tokens taken in turns, each through its own forward (GOINFER_RESIDENT_INTERLEAVE)"
+		}
+		line := fmt.Sprintf("concurrency: %d generations at once, each on its own resident KV slot, %s (-max-concurrent)", f.Concurrent, how)
 		if cfg.MaxConcurrent > f.Concurrent {
 			line += fmt.Sprintf("; %d asked, capped by the %d resident KV slots (--kv-sessions)", cfg.MaxConcurrent, f.KVSlots)
 		}

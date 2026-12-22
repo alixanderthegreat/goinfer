@@ -43,6 +43,10 @@ func TestConcurrencyAndKVPoolLines(t *testing.T) {
 	if !strings.Contains(c, "decode tokens batched on the CPU") {
 		t.Errorf("ConcurrencyLine = %q", c)
 	}
+	turns := ConcurrencyLine(Facts{Concurrent: 2, Resident: true, KVSlots: 2, Interleaved: true}, Config{MaxConcurrent: 2, KVSessions: 2})
+	if !strings.Contains(turns, "taken in turns") || strings.Contains(turns, "batched") {
+		t.Errorf("an interleaved resident's ConcurrencyLine = %q, want turns and no batching", turns)
+	}
 	pool := KVPoolBannerLine(Facts{
 		CtxWindow:    32768,
 		KVShareState: "on",

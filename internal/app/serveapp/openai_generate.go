@@ -265,7 +265,7 @@ func (lm *loadedModel) setConcurrency(cfg config) (line string) {
 		return ""
 	}
 	return concurrencyLine(bannerFacts{Resident: lm.model.ResidentActive(), KVSlots: lm.model.ResidentKVSlots(), Concurrent: n,
-		CPUBatched: cpuBatched}, cfg)
+		CPUBatched: cpuBatched, Interleaved: n > 1 && lm.model.ResidentActive() && !lm.model.ResidentBatchCapable()}, cfg)
 }
 
 // audioCapable reports whether this model can take an audio clip (a Gemma 4 checkpoint with an audio tower, a Qwen3-ASR checkpoint, or Voxtral Mini).
