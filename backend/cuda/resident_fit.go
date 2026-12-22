@@ -205,7 +205,7 @@ func (r *cudaResident) checkKVFits() error {
 		memReadSeenForTest("kv", int64(free), err == nil)
 	}
 	d := kvFitDecision(kvFitIn{ctxCap: r.ctxCap, explicit: r.ctxExplicit, slotsReq: r.kvSlotsReq, layers: r.layers,
-		extraBytes: r.extraBytes, margin: r.ctxMargin(), slotState: r.recurrentStateCharged()}, free, err == nil)
+		extraBytes: r.extraBytes, margin: r.ctxMargin(), slotState: r.slotStateCharged()}, free, err == nil)
 	for _, l := range d.logs {
 		logs.InfoText(l)
 	}

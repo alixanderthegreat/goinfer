@@ -155,6 +155,7 @@ func (r *cudaResident) UseKVSlot(i int) error {
 				L.bindRecurrent(L.recSlots[i])
 			}
 		}
+		r.bindQwen4Slot(i)
 		if a := r.dnSpec; a != nil {
 			a.avail = 0 // the last verify's rows are the slot's being left
 		}

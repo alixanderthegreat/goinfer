@@ -33,6 +33,7 @@ func chargedBytes(n int64) int64 { return n + allocRoundSlack(n) }
 func kvChargedBytes(cap, slots int, layers []cudaLayer) int64 {
 	full := int64(slots*kvBlocksFor(cap) + 1)
 	var n int64
+	blkRope := false
 	for i := range layers {
 		Ly := &layers[i]
 		if Ly.kvShared || Ly.noKV() || Ly.kvDim == 0 {
@@ -58,8 +59,12 @@ func kvChargedBytes(cap, slots int, layers []cudaLayer) int64 {
 			continue
 		}
 		n += 2 * buf
-		if q := Ly.q4; q != nil && !q.linear { // a Qwen4-MoE QSA layer's compressed indexer keys (allocQwen4Scratch)
-			n += chargedBytes(int64(cap/q.cr+1) * int64(q.idxHD) * 4)
+		if q := Ly.q4; q != nil && !q.linear { // a Qwen4-MoE QSA layer's compressed indexer keys, each slot's (allocQwen4Slots)
+			n += int64(slots) * chargedBytes(int64(cap/q.cr+1)*int64(q.idxHD)*4)
+			if !blkRope { // and each slot past the first its own block triples, which the first's scratch prices
+				n += int64(slots-1) * chargedBytes(int64(cap/q.cr+1)*3*4)
+				blkRope = true
+			}
 		}
 	}
 	return n + chargedBytes(int64(slots*kvGroups*kvBlocksFor(cap))*4)
