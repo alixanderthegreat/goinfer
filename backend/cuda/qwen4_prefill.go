@@ -97,10 +97,6 @@ func (r *cudaResident) qwen4StaticDecline() error {
 		why = fmt.Sprintf("%d experts exceed q4_route_rows' %d", r.nE, launchgeom.Qwen4RouteMaxExperts)
 	case r.actG32 || r.w16:
 		why = "per-32 and W16A32 Qwen4-MoE loads are not built"
-	case r.cacheExperts:
-		// The batched kernels read every expert from the resident stack; under the cache only the slots are on the card. Its
-		// rows take the per-row path, through qwen4ExpertsCached.
-		why = "the expert cache has no batched Qwen4-MoE prefill yet"
 	}
 	for l := range r.layers {
 		if Ly := &r.layers[l]; why == "" && Ly.q4 != nil && Ly.q4.linear && Ly.dnOut.tiledCols {
@@ -265,8 +261,10 @@ func (p *prefillPass) allocQwen4() {
 	r, M, b := p.r, p.M, &p.q4
 	b.attn = r.qwen4AttnModeFor()
 	b.sgemm = !r.forceExactKernels && r.fastGemm && r.aboveFastPrefillFloor()
-	b.fastExp = r.useGemmMMA("int4", r.hidden, M) && r.qwen4ExpertsTCShape() && r.q4.rows.grouped64 != (Pipeline{})
-	b.pairs = !b.fastExp && r.qwen4PairsFor(M)
+	// Under the expert cache only the grouped path runs: it takes one expert at a time, so each can be put in a slot first
+	// (qwen4ExpertsRows); the tensor-core and pairs paths read every routed expert in one launch.
+	b.fastExp = !r.cacheExperts && r.useGemmMMA("int4", r.hidden, M) && r.qwen4ExpertsTCShape() && r.q4.rows.grouped64 != (Pipeline{})
+	b.pairs = !r.cacheExperts && !b.fastExp && r.qwen4PairsFor(M)
 	splits := func(Ly *cudaLayer) int { _, _, _, ns := r.qwen4AttnShape(Ly, p.startPos, M, b.attn); return ns }
 	for _, a := range r.qwen4Scratch(b, M, p.startPos, splits) {
 		if a.ints {
@@ -1021,12 +1019,21 @@ func (p *prefillPass) qwen4MoERows(Ly *cudaLayer) error {
 }
 
 // qwen4ExpertsRows runs every routed (row, rank) pair of b.hostIdx on the grouped kernels, one gate||up, GLU and down launch per
-// distinct expert, each pair's unweighted output into moeOut's rank-major row rank*M + row.
+// distinct expert, each pair's unweighted output into moeOut's rank-major row rank*M + row. Under the expert cache each expert is
+// admitted to a slot before its launches, which name the slot (qwen4AdmitExpert); the outputs are the same bits in any order.
 func (p *prefillPass) qwen4ExpertsRows(Ly *cudaLayer) error {
 	r, M, b := p.r, p.M, &p.q4
 	H, inter, topK := p.hidden, r.moeInter, r.topK
 	gu := 2 * inter
 	experts, byExpert := moecache.GroupByExpert(b.hostIdx, M, topK)
+	var admit func(e uint32) (KernelArg, error)
+	if r.cacheExperts && Ly.expCache != nil {
+		moecache.AdmissionOrder(experts, byExpert, Ly.expCache)
+		var err error
+		if admit, err = r.qwen4AdmitExpert(Ly); err != nil {
+			return err
+		}
+	}
 	pairRow := make([]uint32, 0, M*topK)
 	pairDst := make([]uint32, 0, M*topK)
 	start := make([]int, 0, len(experts)+1)
@@ -1053,6 +1060,12 @@ func (p *prefillPass) qwen4ExpertsRows(Ly *cudaLayer) error {
 		p0, n := start[i], start[i+1]-start[i]
 		tiles := uint32((n + moeRowsTile - 1) / moeRowsTile)
 		slot := Arg(b.expIDs.At(i * 4))
+		if admit != nil {
+			var err error
+			if slot, err = admit(experts[i]); err != nil {
+				return err
+			}
+		}
 		if e := r.launch(r.bMoeRows, LaunchConfig{GridX: uint32((gu + 7) / 8), GridY: tiles, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1},
 			Arg(Ly.expGU.W), Arg(p.mqB), Arg(Ly.expGU.ws16), Arg(p.mScB), slot, i32(gu), i32(H/8), i32(H/32),
 			Arg(b.pairRow.At(p0*4)), ArgNull(), i32(n), Arg(b.tmpGU)); e != nil {
@@ -1070,6 +1083,60 @@ func (p *prefillPass) qwen4ExpertsRows(Ly *cudaLayer) error {
 		}
 	}
 	return nil
+}
+
+// qwen4AdmitExpert prepares a layer's prefill admissions under the expert cache and returns the admit step: expert e is made
+// resident in a slot of Ly's cache (one copy if it missed) and its slot's entry in the identity table is returned for the launches
+// to name. It is prefillMoEExpertMajorRun's admitExpert: with the overlap resources a miss is copied on dmaQ and the expert's
+// launches wait for it on the device, and a slot is not copied over until the launches that read it last have run.
+func (r *cudaResident) qwen4AdmitExpert(Ly *cudaLayer) (func(e uint32) (KernelArg, error), error) {
+	if err := r.drainCPUCopies(); err != nil { // decode's CPU path may still be copying into the slots
+		return nil, err
+	}
+	if r.q4.slotIdent == (Buffer{}) {
+		ids := make([]uint32, r.nE)
+		for i := range ids {
+			ids[i] = uint32(i)
+		}
+		ident := r.au32(r.nE)
+		if err := gpu.Upload(ident, ids); err != nil {
+			r.dev.ReleaseBuf(ident)
+			return nil, err
+		}
+		r.q4.slotIdent = ident
+	}
+	c := Ly.expCache
+	dma := r.prefillDMABegin()
+	prevSlot := -1
+	return func(e uint32) (KernelArg, error) {
+		if dma && prevSlot >= 0 {
+			if err := r.stream.Record(r.pfUse[prevSlot]); err != nil {
+				return KernelArg{}, err
+			}
+			r.pfUsed[prevSlot] = true
+		}
+		slot, hit := c.Admit(e)
+		prevSlot = slot
+		if !hit {
+			var err error
+			if dma {
+				err = r.prefillDMAExpert(Ly, int(e), slot)
+			} else {
+				r.expBatch = r.expBatch[:0]
+				r.appendExpertSlot(&Ly.expGU, int(e), slot)
+				r.appendExpertSlot(&Ly.expDown, int(e), slot)
+				err = gpu.UploadBatch(r.expBatch)
+				if pe := r.permuteQueued(err != nil); err == nil {
+					err = pe
+				}
+			}
+			if err != nil {
+				c.Unadmit(slot, e)
+				return KernelArg{}, err
+			}
+		}
+		return Arg(r.q4.slotIdent.At(slot * 4)), nil
+	}, nil
 }
 
 // qwen4ExpertsPairs is qwen4ExpertsRows for a short pass (qwen4PairsFor): every (row, rank) pair in one gate||up launch, one GLU
