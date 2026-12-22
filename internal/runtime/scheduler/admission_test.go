@@ -73,12 +73,18 @@ func TestAdmission_cancelDuringHandoffLosesNoTurn(t *testing.T) {
 // queueWaiters queues one Enter per id behind a held turn, in order, and returns each one's result channel.
 func queueWaiters(t *testing.T, a *Admission, ctx context.Context, ids ...string) map[string]chan bool {
 	t.Helper()
+	return queueRecords(t, a, ctx, false, ids...)
+}
+
+// queueRecords is queueWaiters with every record's Whole set to whole.
+func queueRecords(t *testing.T, a *Admission, ctx context.Context, whole bool, ids ...string) map[string]chan bool {
+	t.Helper()
 	out := map[string]chan bool{}
 	for _, id := range ids {
 		ch := make(chan bool, 1)
 		out[id] = ch
 		n := a.Load()
-		go func() { ch <- a.Enter(ctx, Record{ID: id}) }()
+		go func() { ch <- a.Enter(ctx, Record{ID: id, Whole: whole}) }()
 		for a.Load() == n { // queued before the next one starts, so arrival order is ids' order
 			runtime.Gosched()
 		}
@@ -133,6 +139,58 @@ func TestAdmission_fifoAndPosition(t *testing.T) {
 			}
 		}
 	}
+	a.Release()
+	if a.Load() != 0 {
+		t.Fatalf("Load %d after every holder released", a.Load())
+	}
+}
+
+// A Whole waiter is granted only when no turn is held, and then holds every turn: waiters behind it wait behind it even
+// when a turn is free (FIFO), and are granted when it releases. A Whole waiter that leaves on its context lets the waiters
+// behind it take the turns that are free.
+func TestAdmission_wholeWaitsForEveryTurnAndHoldsThemAll(t *testing.T) {
+	var a Admission
+	a.SetCap(2)
+	if !a.Enter(context.Background(), Record{}) {
+		t.Fatal("the holder was refused a free turn")
+	}
+	waiting := func(id string) bool { _, _, _, ok := a.Position(id); return ok }
+	granted := func(id string, ch chan bool) {
+		t.Helper()
+		select {
+		case ok := <-ch:
+			if !ok {
+				t.Fatalf("%s was refused when its turns came", id)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s was not granted within 5 s of its turns", id)
+		}
+	}
+	whole := queueRecords(t, &a, context.Background(), true, "whole")
+	text := queueRecords(t, &a, context.Background(), false, "text")
+	if !waiting("whole") || !waiting("text") {
+		t.Fatal("with one of two turns held, a Whole waiter or the one behind it was granted")
+	}
+	a.Release() // the holder's turn: every turn is free, and the Whole waiter takes them all
+	granted("whole", whole["whole"])
+	if !waiting("text") || a.Load() != 3 {
+		t.Fatalf("the Whole waiter holds every turn: text waiting %v, Load %d, want true and 3", waiting("text"), a.Load())
+	}
+	a.Release() // the Whole waiter's turns
+	granted("text", text["text"])
+	if a.Load() != 1 {
+		t.Fatalf("Load %d with the text waiter holding one turn, want 1", a.Load())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	whole = queueRecords(t, &a, ctx, true, "whole2")
+	text = queueRecords(t, &a, context.Background(), false, "text2")
+	cancel()
+	if <-whole["whole2"] {
+		t.Fatal("a cancelled Whole waiter was granted")
+	}
+	granted("text2", text["text2"]) // the turn left free once the Whole waiter in front of it left
+	a.Release()
 	a.Release()
 	if a.Load() != 0 {
 		t.Fatalf("Load %d after every holder released", a.Load())

@@ -17,6 +17,7 @@
 //	a cancelled waiter leaves without the holder       serveapp's TestAdmission_waiterLeavesOnContextCancelWithoutWaitingForHolder
 //	a cancel racing the hand-off loses no turn         TestAdmission_cancelDuringHandoffLosesNoTurn (-race)
 //	waiters are granted in arrival order; Position     TestAdmission_fifoAndPosition
+//	a Whole waiter takes every turn, in its place      TestAdmission_wholeWaitsForEveryTurnAndHoldsThemAll
 //	any halt after the grant refuses and frees both    TestAdmit_haltWithNoReasonRefuses
 //	a full queue or an ended wait gives the slot back  TestAdmit_refusalsGiveBackTheirSlot
 //	-max-queue 0 is unbounded; turns count as 1 or more TestNewQueue_unboundedAtZero

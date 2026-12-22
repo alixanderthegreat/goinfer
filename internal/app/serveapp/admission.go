@@ -13,6 +13,15 @@ type admissionRecord struct {
 	promptIDs []int
 	id        string
 	clock     *jobs.TurnClock // the turn's clock: tryEnter stamps its queue entry and its admission; nil for none
+	// shares is a text generation's turn, which shares the model with the others it admits. Any other turn (an image or audio
+	// turn, a rerank, a system-one call) takes every turn on a resident serving several generations (loadedModel.wholeTurns): it
+	// claims the resident whole, and under the batcher that claim fails while another generation holds it.
+	shares bool
+}
+
+// textAdmission is a generation's admission record: a text turn shares the model, a turn with media does not.
+func textAdmission(gr genRequest) admissionRecord {
+	return admissionRecord{promptIDs: gr.promptIDs, clock: gr.clock, shares: gr.media == nil}
 }
 
 // admission is the model's turn granter, scheduler.Admission (FIFO, context-aware, -max-concurrent wide), with the

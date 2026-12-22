@@ -17,10 +17,13 @@ their disk tier (`internal/app/serveapp/sessions.go:sessionLRU`), the halt state
 `Admission` replaces the plain mutex the server once took, which cannot notice a waiter's client disconnecting, or a
 halt, until the waiter gets the lock; by then the dead request has held its place and delayed everyone behind it.
 `Enter` drops out the instant its context ends. It is modeled on `golang.org/x/sync/semaphore.Weighted`'s `Acquire`,
-specialized to weight 1: the mechanism is reused, not the package, since a dependency is the wrong trade for a primitive
-this small (the work-queue doc's rule, no new root-module dependency).
+with two weights, 1 and the whole capacity: the mechanism is reused, not the package, since a dependency is the wrong trade
+for a primitive this small (the work-queue doc's rule, no new root-module dependency). A `Whole` record is the second
+weight. The server gives it to a turn that cannot share a resident serving several generations (an image turn, whose
+exclusive claim would fail while a text generation holds the resident), so it waits for every turn to end and then holds
+them all. Like `Weighted`, a Whole waiter at the front holds back the waiters behind it, so order stays first in, first out.
 
-`Release` hands the turn straight to the front waiter without decrementing the held count. That keeps a concurrent
+`Release` hands an ordinary turn straight to an ordinary front waiter without decrementing the held count. That keeps a concurrent
 `Enter` from seeing a free turn while others wait. The census records a consequence: lowering `SetCap` takes hold only
 as the queue empties, and raising it wakes no waiter. The server sets the cap once, at load.
 

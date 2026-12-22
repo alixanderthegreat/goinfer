@@ -101,7 +101,7 @@ func (s *server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	id := "job_" + reqID()
 	gr.id = id
 	s.jobs.CreatePending(id, lm.name, gr.promptIDs)
-	go runJob(s, lm, release, gr, admissionRecord{promptIDs: gr.promptIDs, clock: gr.clock}, time.Now().Unix())
+	go runJob(s, lm, release, gr, textAdmission(gr), time.Now().Unix())
 
 	writeJSON(w, http.StatusAccepted, map[string]any{"id": id, "status": string(jobs.Pending)})
 }

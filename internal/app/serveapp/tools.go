@@ -93,7 +93,7 @@ func (s *server) serveChatToolsWith(w http.ResponseWriter, r *http.Request, req 
 		writeErr(w, http.StatusBadRequest, "logprobs is not supported together with stream:true")
 		return
 	}
-	if !lm.enter(w, r, admissionRecord{promptIDs: gr.promptIDs, clock: gr.clock}, s.haltState) {
+	if !lm.enter(w, r, textAdmission(gr), s.haltState) {
 		return
 	}
 	defer lm.exit()

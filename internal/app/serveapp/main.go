@@ -692,7 +692,8 @@ func newServerCtx(ctx context.Context, cfg config) (*server, error) {
 	for _, lm := range s.models {
 		lm.visionShare = share
 	}
-	// Decided last, once adapters and vision towers are attached: a vision model runs one generation at a time.
+	// Decided last, once adapters and vision towers are attached: a vision model on the CPU runs one generation at a time, and on a
+	// resident serving several its image turns take the model whole (admissionRecord.shares).
 	for _, lm := range s.models {
 		if line := lm.setConcurrency(cfg); line != "" {
 			fmt.Fprintf(os.Stderr, "%q %s\n", lm.name, line) // decided only now, so not part of its load banner

@@ -2,6 +2,7 @@ package serveapp
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -118,4 +119,59 @@ func TestAdmission_immediateAdmitFastPath(t *testing.T) {
 		t.Fatal("immediate admit must not consult ctx at all when nothing is held and nobody waits")
 	}
 	a.release()
+}
+
+// On a resident serving several generations (wholeTurns), a text turn shares the model and a turn with media takes every turn:
+// it waits for the text generations running, and the text turns that come after it wait for it. Off a shared resident, media
+// takes one turn like any other.
+func TestAdmitClaimed_mediaTakesEveryTurnOnASharedResident(t *testing.T) {
+	text := genRequest{}
+	media := genRequest{media: &visionInput{}}
+	for _, shared := range []bool{true, false} {
+		lm := &loadedModel{}
+		lm.concurrent, lm.wholeTurns = 2, shared
+		lm.turns.setCap(2)
+		enter := func(gr genRequest) chan bool {
+			ch := make(chan bool, 1)
+			n := lm.turns.Load()
+			go func() { ok, _ := lm.admitClaimed(context.Background(), textAdmission(gr), nil); ch <- ok }()
+			for lm.turns.Load() == n {
+				runtime.Gosched()
+			}
+			return ch
+		}
+		granted := func(what string, ch chan bool, want bool) {
+			t.Helper()
+			select {
+			case ok := <-ch:
+				if !want || !ok {
+					t.Fatalf("shared %v: %s was granted (ok %v), want it waiting", shared, what, ok)
+				}
+			case <-time.After(200 * time.Millisecond):
+				if want {
+					t.Fatalf("shared %v: %s was not granted", shared, what)
+				}
+			}
+		}
+		first := enter(text)
+		granted("the first text turn", first, true)
+		img := enter(media)
+		granted("the image turn beside a text turn", img, !shared)
+		if !shared {
+			lm.turns.release()
+			lm.turns.release()
+			continue
+		}
+		after := enter(text)
+		granted("a text turn behind the image turn", after, false)
+		lm.turns.release() // the first text turn ends: the image turn takes both
+		granted("the image turn", img, true)
+		granted("a text turn behind the running image turn", after, false)
+		lm.turns.release() // the image turn ends
+		granted("the text turn behind it", after, true)
+		lm.turns.release()
+		if n := lm.turns.Load(); n != 0 {
+			t.Fatalf("Load %d after every turn ended", n)
+		}
+	}
 }

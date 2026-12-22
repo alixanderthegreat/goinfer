@@ -417,7 +417,7 @@ func (s *server) serveChatText(w http.ResponseWriter, r *http.Request, req chatR
 		writeErr(w, http.StatusBadRequest, "logprobs is not supported together with stream:true")
 		return
 	}
-	if !lm.enter(w, r, admissionRecord{promptIDs: gr.promptIDs, clock: gr.clock}, s.haltState) {
+	if !lm.enter(w, r, textAdmission(gr), s.haltState) {
 		return
 	}
 	defer lm.exit()
@@ -542,7 +542,7 @@ func (s *server) serveCompletion(w http.ResponseWriter, r *http.Request, req com
 		writePrepareErr(w, err)
 		return
 	}
-	if !lm.enter(w, r, admissionRecord{promptIDs: gr.promptIDs, clock: gr.clock}, s.haltState) {
+	if !lm.enter(w, r, textAdmission(gr), s.haltState) {
 		return
 	}
 	defer lm.exit()
