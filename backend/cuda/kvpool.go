@@ -760,6 +760,7 @@ type kvState struct {
 	// blocks were released to make room.
 	kvShareCtx, kvShareBlocks int
 	kvRaise                   bool
+	kvShareAsked              bool // GOINFER_CUDA_KV_SHARE on an explicit context: kvRaise up to it, the slots' shares trimmed to fit (kvShareKnob)
 	modelCtx                  int
 	kvSlotBusy, kvEvicted     []bool
 	// kvDemoted holds, per slot, the rows kvEvictIdle kept in host memory for a released slot (kvdemote.go), charged to kvHost, nil when

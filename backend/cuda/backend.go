@@ -492,3 +492,27 @@ func modelDir(path string) string {
 func ctxExplicitFor(m residentModel) bool {
 	return m.ResidentContextRequest() > 0 && m.ResidentContextPinned()
 }
+
+// kvShareKnob=1 reads an explicit context (-ctx) as the most one conversation may use rather than what each KV slot holds: when the
+// requested slots (--kv-sessions) do not all fit at it, each slot's guaranteed share is trimmed until they do (fitdecide.KVFitIn.Share),
+// and one conversation may borrow free blocks of the shared pool back up to the context (kvRaise). A borrower past its share stops,
+// as at the context cap, when another conversation needs a block within its own share (kvReclaim).
+const kvShareKnob = "GOINFER_CUDA_KV_SHARE"
+
+// kvShareOn reports whether m's build shares its KV pool up to an explicit context (kvShareKnob).
+func kvShareOn(m residentModel) bool {
+	v, _ := m.Knob(kvShareKnob)
+	return v == "1" && ctxExplicitFor(m)
+}
+
+// kvRaiseCeiling is the most one conversation's cap may grow to under kvRaise: the model's window, or the explicit context under
+// kvShareKnob.
+func kvRaiseCeiling(m residentModel) int {
+	c := m.Config().MaxPositions
+	if kvShareOn(m) {
+		if r := m.ResidentContextRequest(); c <= 0 || r < c {
+			c = r
+		}
+	}
+	return c
+}

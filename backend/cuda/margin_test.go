@@ -307,6 +307,24 @@ func TestKVFitDecision(t *testing.T) {
 	}
 }
 
+// TestKVFitDecision_share holds the shared pool (GOINFER_CUDA_KV_SHARE): an explicit 8192 where one slot fits but two do not keeps one
+// slot at 8192 without the knob, and with it trims each slot's share until both fit, as an unpinned context does.
+func TestKVFitDecision_share(t *testing.T) {
+	ls := kvTestLayers()
+	const margin = int64(1 << 20)
+	twoAt := uint64(kvChargedBytes(8192, 1, ls) + margin + (kvChargedBytes(8192, 2, ls)-kvChargedBytes(8192, 1, ls))/2)
+	if d := kvFitDecision(kvFitIn{ctxCap: 8192, explicit: true, slotsReq: 2, layers: ls, margin: margin}, twoAt, true); d.err != nil || d.slots != 1 || d.ctxCap != 8192 {
+		t.Errorf("explicit, no share: %+v, want 1 slot at 8192", d)
+	}
+	d := kvFitDecision(kvFitIn{ctxCap: 8192, explicit: true, share: true, slotsReq: 2, layers: ls, margin: margin}, twoAt, true)
+	if d.err != nil || d.slots != 2 || d.ctxCap >= 8192 || d.ctxCap < cudaCtxCapDefault || !strings.Contains(strings.Join(d.logs, ""), "so the 2 requested KV slots") {
+		t.Errorf("explicit, shared: %+v, want 2 slots at a share trimmed below 8192, logged", d)
+	}
+	if kvChargedBytes(d.ctxCap, 2, ls)+margin > int64(twoAt) {
+		t.Errorf("shared: two slots at %d do not fit the budget", d.ctxCap)
+	}
+}
+
 // TestKVFitDecision_trimPlant shows the one-slot trim is what keeps an unpinned context over the budget loading: with the trim
 // planted off (kvTrimOffForTest, the plant G-MP3b used on the card), the same reading refuses.
 func TestKVFitDecision_trimPlant(t *testing.T) {

@@ -161,7 +161,7 @@ func (r *cudaResident) finishMemPlan(m residentModel, hls []hlayer, planned []cu
 		}
 		mp.in.KV += mp.skew
 	}
-	d := kvFitDecision(kvFitIn{ctxCap: r.ctxCap, explicit: r.ctxExplicit, slotsReq: r.kvSlotsReq, layers: r.layers,
+	d := kvFitDecision(kvFitIn{ctxCap: r.ctxCap, explicit: r.ctxExplicit, share: r.kvShareAsked, slotsReq: r.kvSlotsReq, layers: r.layers,
 		extraBytes: r.extraBytes, margin: r.ctxMargin(), slotState: r.slotStateCharged()}, uint64(max(mp.in.KV, 0)), mp.in.KVOK)
 	mp.out.CtxCap, mp.out.SlotCtx, mp.out.KVSlots, mp.out.Logs = d.ctxCap, d.ctxCap, d.slots, d.logs
 	mp.done = true

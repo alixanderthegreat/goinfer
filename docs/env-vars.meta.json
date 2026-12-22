@@ -307,6 +307,16 @@
         },
         {
           "vars": [
+            "GOINFER_CUDA_KV_SHARE"
+          ],
+          "cells": [
+            "off",
+            "`=1`",
+            "On a CUDA resident with an explicit context (`-ctx`, or a model's `ctx=`) and two or more KV slots (`--kv-sessions`), reads the context as the most one conversation may use, not what each slot holds. When the slots do not all fit at it, each slot's guaranteed share is trimmed until they do (never below the default context), and one conversation may borrow free blocks of the shared pool back up to the context. A conversation past its share stops, as at the context cap, when another needs a block within its own share. The load log's KV pool line gives the pool, the share and the most one conversation can use. Without it an explicit context keeps every slot at the full context and drops the slots that do not fit."
+          ]
+        },
+        {
+          "vars": [
             "GOINFER_RESIDENT_INTERLEAVE"
           ],
           "cells": [

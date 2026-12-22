@@ -228,6 +228,10 @@ type KVFitIn struct {
 	ExtraBytes int64
 	Margin     int64
 	SlotState  int64 // each KV slot past the first's recurrent state (recurrentStateCharged); 0 for a model with none
+	// Share reads an explicit context as one conversation's most, not each slot's (GOINFER_CUDA_KV_SHARE): when the requested slots
+	// do not all fit at it, each slot's guaranteed share gives up positions, never below CtxCapDefault, as an unpinned context does,
+	// and the pool lets one conversation borrow back up to the context.
+	Share bool
 }
 
 // KVFitOut is checkKVFits' decision: the context the pools are sized for, the slots granted (>= 1), the lines the build logs
@@ -273,7 +277,7 @@ func KVFitDecision(in KVFitIn, free uint64, ok bool) KVFitOut {
 	if need+reserve <= int64(free) {
 		// As many of the requested resident KV slots as fit the same budget; the slots share each layer's pool buffer.
 		out.Slots = SlotsFit(in.Charged, in.SlotsReq, int64(free), out.CtxCap, reserve, in.SlotState)
-		if out.Slots < in.SlotsReq && !in.Explicit && out.CtxCap > CtxCapDefault {
+		if out.Slots < in.SlotsReq && (!in.Explicit || in.Share) && out.CtxCap > CtxCapDefault {
 			// Slots before context (owner decision): an unpinned context gives up positions, never below CtxCapDefault,
 			// until every requested slot fits. ctxForSlots planned this with Plan, which prices the KV linearly, so its choice can
 			// be a few positions long; this trims it against the real free VRAM, before any KV exists. Nothing allocated so far
