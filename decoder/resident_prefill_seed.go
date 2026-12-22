@@ -259,72 +259,29 @@ func (m *Model) residentPrefillSeedMRoPE(ctx context.Context, prompt []int, from
 
 // mc3Prefill prefills prompt[from:] into a batched generation's slot and returns the seed logits. A long suffix is taken
 // in chunks while other generations are decoding (prefillChunkTokens; mc3_batch.go), or always under the interleaver
-// (Batcher.Share), each chunk in its own exclusive section with decode yielded between them; otherwise — a short suffix,
-// nobody decoding, or a resident whose batched prefill declines — the rest goes through residentPrefillSeed in one section,
-// exactly as before.
-func (m *Model) mc3Prefill(ctx context.Context, mc3 *residentBatcher, slot int, prompt []int, from int) ([]float32, error) {
+// (Batcher.Share), each chunk in its own exclusive section with decode yielded between them (mc3PrefillChunks); the rest goes
+// through residentPrefillRetrying in one section. It prefills from acq.Reuse, and takes the snapshot marks prefillResident takes
+// (Host.KVPrefillMark, planned in a section of their own): a chunk ends at a mark and calls it in its section, and the marks no
+// chunk reached cut the last section, so the snapshot a next turn restores is taken where it parts from this prompt, not only at
+// the prompt's end.
+func (m *Model) mc3Prefill(ctx context.Context, mc3 *residentBatcher, slot int, prompt []int, scope KVScope, acq *kvAcquired) ([]float32, error) {
+	from := acq.Reuse
 	if from < 0 || from >= len(prompt) {
 		from = 0 // never skip the seed token (residentPrefillSeed's own rule)
 	}
-	ok := canStep(m.resident, stepBatch{Pass: passRows, Emb: stepProbe})
-	C := m.opts.ResidentPrefillChunk
-	// A chunk below the resident's kernel-class floor would put the first chunk on the other class from the
-	// whole prompt's; raising the chunk to the floor keeps every pass on the class a whole prefill uses.
-	if f := m.prefillKernelFloor(); f > 0 && len(prompt) >= f && C > 0 && C < f {
-		C = f
+	var mk *prefillMark
+	mc3.Exclusive(func() { mk = m.resHost().KVPrefillMark(slot, prompt, from, 0, scope, acq) })
+	from, marks, err := m.mc3PrefillChunks(ctx, mc3, slot, prompt, from, marksAfter(mk, from, len(prompt)))
+	if err != nil {
+		return nil, err
 	}
-	chunk := ok && C > 0 && m.knobs.get(knobBatchedPrefill) != "0"
-	// ride: each chunk is carried by a decode run, one ragged step with the decode rows pending then (rideChunk), instead of a
-	// pass of its own followed by yieldToDecode.
-	ride := chunk && mc3.Ride != nil
+	for _, c := range marks {
+		c.Cut = true // the chunks are cut passes already; the last section cuts at the marks they did not reach
+	}
 	var logits []float32
-	var err error
-	// Cut a chunk only while a chunk plus prefillTailMinRows tokens remain, so the pass that ends the prefill has at least
-	// that many tokens (residentPrefillSeed sends a suffix under 8 down the sequential path, whose numerics are
-	// not the batched prefill's) and at most C + prefillTailMinRows - 1 — never the up-to-2C tail the first candidate
-	// left, which was its longest pass (docs/measurements/chunked-prefill-2026-09-27.md).
-	for chunk && len(prompt)-from >= C+m.prefillTailMinRows() && (mc3.Share || mc3.Decoding() > 0) {
-		if err = ctx.Err(); err != nil {
-			return nil, err
-		}
-		end := from + C
-		embs := make([][]float32, end-from)
-		for i, id := range prompt[from:end] {
-			embs[i] = m.embedResident(id)
-		}
-		if ride {
-			c := &chunkReq{Seq: ResidentRaggedSeq{Slot: slot, Pos: from, Embs: embs, Prefill: &ResidentRaggedPrefill{PromptLen: len(prompt)}}}
-			if err = mc3.RideChunk(c); err == nil {
-				from = end
-				continue
-			}
-			// The ragged step did not take the chunk (a family it declines, a full KV pool): this chunk and the rest alternate.
-			ride, err = false, nil
-		}
-		var took time.Duration
-		mc3.PrefillExclusive(func() {
-			t0 := time.Now()
-			if err = m.resHost().Bind(slot); err == nil {
-				_, err = m.step(stepBatch{Pass: passRows, Ctx: ctx, Emb: embs, Pos: from})
-			}
-			took = time.Since(t0)
-		})
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return nil, err
-			}
-			// The batched prefill declined (or failed) on this chunk: everything before `from` is already written, and so is
-			// the part of the chunk a PrefillPartial names, so the remainder goes through the ordinary path below.
-			from = prefillResume(from, err)
-			break
-		}
-		from = end
-		mc3.YieldToDecode(took)
-	}
-	err = nil
 	mc3.PrefillExclusive(func() {
 		if err = m.resHost().Bind(slot); err == nil {
-			logits, err = m.residentPrefillSeed(ctx, prompt, from, false)
+			logits, err = m.residentPrefillRetrying(ctx, prompt, from, false, chainOf(marks), nil)
 			// The seed may be the resident's shared host buffer (a Forward, or a prefill path that returns it), and the generation reads
 			// it after this exclusive section, when another generation's token may be rewriting it: copy it while the resident is still
 			// ours (see generateInto's mc3Logits).
@@ -334,6 +291,97 @@ func (m *Model) mc3Prefill(ctx context.Context, mc3 *residentBatcher, slot int, 
 		}
 	})
 	return logits, err
+}
+
+// mc3PrefillChunks takes prompt[from:] in chunks of Options.ResidentPrefillChunk while another generation is decoding, or always under
+// Share, and returns where they stopped and the marks they did not reach. A chunk that reaches a mark ends there and calls it.
+func (m *Model) mc3PrefillChunks(ctx context.Context, mc3 *residentBatcher, slot int, prompt []int, from int, marks []*prefillMark) (int, []*prefillMark, error) {
+	C := m.opts.ResidentPrefillChunk
+	// A chunk below the resident's kernel-class floor would put the first chunk on the other class from the
+	// whole prompt's; raising the chunk to the floor keeps every pass on the class a whole prefill uses.
+	if f := m.prefillKernelFloor(); f > 0 && len(prompt) >= f && C > 0 && C < f {
+		C = f
+	}
+	chunk := canStep(m.resident, stepBatch{Pass: passRows, Emb: stepProbe}) && C > 0 && m.knobs.get(knobBatchedPrefill) != "0"
+	// ride: each chunk is carried by a decode run, one ragged step with the decode rows pending then (rideChunk), instead of a
+	// pass of its own followed by yieldToDecode.
+	ride := chunk && mc3.Ride != nil
+	// Cut a chunk only while a chunk plus prefillTailMinRows tokens remain, so the pass that ends the prefill has at least
+	// that many tokens (residentPrefillSeed sends a suffix under 8 down the sequential path, whose numerics are
+	// not the batched prefill's) and at most C + prefillTailMinRows - 1 — never the up-to-2C tail the first candidate
+	// left, which was its longest pass (docs/measurements/chunked-prefill-2026-09-27.md).
+	for chunk && len(prompt)-from >= C+m.prefillTailMinRows() && (mc3.Share || mc3.Decoding() > 0) {
+		if err := ctx.Err(); err != nil {
+			return from, nil, err
+		}
+		end := from + C
+		// A mark within a tail of the chunk's end ends the chunk there; one further on leaves more than a tail after this chunk.
+		at := len(marks) > 0 && marks[0].Q <= end+m.prefillTailMinRows()
+		if at {
+			end = marks[0].Q
+		}
+		embs := make([][]float32, end-from)
+		for i, id := range prompt[from:end] {
+			embs[i] = m.embedResident(id)
+		}
+		if ride && !at { // a mark is called with the resident held, between two passes: not from inside a decode run
+			c := &chunkReq{Seq: ResidentRaggedSeq{Slot: slot, Pos: from, Embs: embs, Prefill: &ResidentRaggedPrefill{PromptLen: len(prompt)}}}
+			if err := mc3.RideChunk(c); err == nil {
+				from = end
+				continue
+			}
+			// The ragged step did not take the chunk (a family it declines, a full KV pool): this chunk and the rest alternate.
+			ride = false
+		}
+		var took time.Duration
+		var err error
+		mc3.PrefillExclusive(func() {
+			t0 := time.Now()
+			if err = m.resHost().Bind(slot); err == nil {
+				_, err = m.step(stepBatch{Pass: passRows, Ctx: ctx, Emb: embs, Pos: from})
+			}
+			if err == nil && at {
+				marks[0].At(end)
+			}
+			took = time.Since(t0)
+		})
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return from, nil, err
+			}
+			// The batched prefill declined (or failed) on this chunk: everything before `from` is already written, and so is
+			// the part of the chunk a PrefillPartial names, so the remainder goes through the ordinary path.
+			from = prefillResume(from, err)
+			break
+		}
+		from = end
+		if at {
+			marks = marks[1:]
+		}
+		mc3.YieldToDecode(took)
+	}
+	return from, marksAfter(chainOf(marks), from, len(prompt)), nil
+}
+
+// marksAfter is mk's chain, earliest first, less the marks at or before from or at or past n: the positions a prefill from from
+// still reaches before the prompt's last row.
+func marksAfter(mk *prefillMark, from, n int) []*prefillMark {
+	var out []*prefillMark
+	for ; mk != nil; mk = mk.Pre {
+		if mk.Q > from && mk.Q < n {
+			out = append([]*prefillMark{mk}, out...)
+		}
+	}
+	return out
+}
+
+// chainOf links marks, earliest first, back into a chain (each mark's Pre the one before it) and returns its last, nil for none.
+func chainOf(marks []*prefillMark) *prefillMark {
+	var last *prefillMark
+	for _, c := range marks {
+		c.Pre, last = last, c
+	}
+	return last
 }
 
 // warnResidentCap reports, once per model, that a prompt passed the resident's context and ran on the CPU path, which is
