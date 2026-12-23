@@ -41,11 +41,9 @@ func (s *server) serveChatToolsWith(w http.ResponseWriter, r *http.Request, req 
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if len(imgs) > 0 {
-		if msg := lm.mediaRefusal(imgs); msg != "" {
-			writeErr(w, http.StatusBadRequest, msg)
-			return
-		}
+	if msg := lm.mediaRefusal(imgs); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
 	}
 	if err := lm.promptTooLargeForContext(chatInputBytes(req.Messages) + toolSchemaBytes(req.Tools)); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())

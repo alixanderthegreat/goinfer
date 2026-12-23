@@ -471,12 +471,7 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 	if r.hasNativeDense, ndErr = checkNativeDensePlan(hls, hlm, r); ndErr != nil {
 		return nil, decline(ndErr)
 	}
-	if moeSig {
-		r.moeSigmoid = 1
-	}
-	if moeNorm {
-		r.moeNormTopK = 1
-	}
+	r.moeSigmoid, r.moeNormTopK = boolI32(moeSig), boolI32(moeNorm)
 	if mlaOK && mlaAttnScale != 0 {
 		r.attnScale = float32(mlaAttnScale)
 	}

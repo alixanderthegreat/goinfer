@@ -145,6 +145,8 @@ func (lm *loadedModel) glmOcrVisionPrompt(g *glmVision, tm *chat.Template, syste
 // mediaRefusal is why this model cannot take a chat request's media, or "".
 func (lm *loadedModel) mediaRefusal(imgs []imageRef) string {
 	switch {
+	case len(imgs) == 0:
+		return ""
 	case imgs[0].Audio && !lm.audioCapable():
 		return "this model has no audio tower (audio input needs a Gemma 4 checkpoint with an audio_config, e.g. E2B or E4B)"
 	case !imgs[0].Audio && !lm.visionCapable():
