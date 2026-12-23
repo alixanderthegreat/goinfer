@@ -737,6 +737,126 @@ gemmMMAMinRows: tensor cores lose below a warp's worth of rows, and §4 L3 pre-r
 gemv_w4a8_rn — the EXACT path — as the M<16 path for that reason. 16 is two m8n8k16 M-tiles.
 ```
 
+## gemmG32ExactMinRows
+
+The exact tensor-core GEMMs (`gemm_g32_exact.cu`, `gemm_w8a8_mma.cu`) against the rows GEMVs they stand in for: whole prefill
+time, median of ten interleaved pairs, all outputs and the whole KV cache bit-equal. RTX 2070 SUPER (8 GB), driver 620.70.06,
+2026-12-22, in process, greedy, checkpoints on local NVMe.
+
+| model | tokens | before | after | speedup | pairs won |
+|---|---|---|---|---|---|
+| Qwen2.5-Coder-1.5B q4_k_m, `q4k` | 12 | 16.3 ms | 17.9 ms | 0.91x | 0 |
+| | 16 | 18.8 ms | 18.1 ms | 1.05x | 10 |
+| | 32 | 34.9 ms | 19.4 ms | 1.80x | 10 |
+| | 64 | 66.8 ms | 25.1 ms | 2.66x | 10 |
+| | 128 | 131.2 ms | 43.2 ms | 3.03x | 10 |
+| | 511 | 566.7 ms | 172.8 ms | 3.28x | 10 |
+| Phi-3-mini-4k q4, `q4k` | 128 | 285.0 ms | 106.2 ms | 2.68x | 10 |
+| | 511 | 1,239.0 ms | 463.8 ms | 2.67x | 10 |
+| Qwen2.5-Coder-0.5B, `int8int8` | 64 | 35.8 ms | 5.8 ms | 6.18x | 10 |
+| | 128 | 75.6 ms | 8.2 ms | 9.17x | 10 |
+| | 3,900 | 3,218 ms | 212.6 ms | 15.13x | 10 |
+| Qwen2.5-Coder-0.5B q4_k_m, `q4k` | 128 | 67.1 ms | 61.6 ms | 1.09x | 10 |
+
+Under 16 rows the 32-row tile runs part empty, which sets the floor. The 0.5B gains little here under `q4k` because its 896-wide
+rows load as int8 with per-32 activations, which neither of these kernels covers: `gemm_w8a8_g32_exact` does.
+
+## gemmW8G32MinRows
+
+`gemm_w8a8_g32_exact` against `gemv_w8a8_g32_rows`, both arms with the GEMMs above: whole prefill time, median of ten interleaved
+pairs, all logits and the whole KV cache bit-equal. RTX 2070 SUPER (8 GB), driver 620.70.06, 2026-12-22, in process, greedy,
+`q4k`, checkpoints on local NVMe. The int8 rows are those whose width is no multiple of 256: every projection but `ffn_down`
+in the 0.5B, and but `ffn_down` and the attention output in Gemma 3 1B.
+
+| model | tokens | before | after | speedup | pairs won |
+|---|---|---|---|---|---|
+| Qwen2.5-Coder-0.5B q4_k_m | 2 | 4.2 ms | 4.0 ms | 1.04x | 9 |
+| | 4 | 5.0 ms | 4.1 ms | 1.21x | 10 |
+| | 16 | 11.1 ms | 6.1 ms | 1.81x | 10 |
+| | 128 | 61.2 ms | 16.1 ms | 3.81x | 10 |
+| | 511 | 312.7 ms | 74.1 ms | 4.22x | 10 |
+| | 512 | 283.2 ms | 44.0 ms | 6.43x | 10 |
+| | 3,900 | 2,605 ms | 400.3 ms | 6.51x | 10 |
+| Gemma 3 1B q4_k_m | 4 | 7.0 ms | 5.9 ms | 1.19x | 10 |
+| | 16 | 18.7 ms | 10.7 ms | 1.75x | 10 |
+| | 128 | 98.9 ms | 26.8 ms | 3.70x | 10 |
+| | 511 | 547.4 ms | 115.8 ms | 4.73x | 10 |
+| | 512 | 508.5 ms | 77.4 ms | 6.57x | 10 |
+
+The step at 512 tokens is the fast prefill's floor: attention changes kernel there, not these rows.
+
+The tile is 16 rows by 32 columns, in 4 warps, the best of nine shapes over these models' tensors. A 32 by 16 tile was 1.17x
+faster on the 0.5B's 9,728-column tensor at 512 rows, but 1.7x slower at 16 rows and no faster on Gemma 3 1B's 13,824 columns.
+
+The fold limits it: `rowW8g32` scales and adds every 4 weights, so an equal kernel must too, where the K-quant kernels sum 32
+weights before the first float operation.
+
+## gemmW4ExactMinRows
+
+`gemm_w4a8_exact` against `gemv_w4a8_rn`: whole prefill time, median of interleaved pairs, all logits and the whole KV cache
+bit-equal. RTX 2070 SUPER (8 GB), driver 620.70.06, 2026-12-22, in process, greedy, `int4`, checkpoints on local NVMe.
+
+| model | tokens | before | after | speedup | pairs won |
+|---|---|---|---|---|---|
+| Qwen2.5-Coder-0.5B q4_k_m | 4 | 2.96 ms | 2.92 ms | 1.01x | 12 of 20 |
+| | 5 | 3.12 ms | 2.91 ms | 1.07x | 20 of 20 |
+| | 6 | 3.33 ms | 2.94 ms | 1.14x | 20 of 20 |
+| | 16 | 5.51 ms | 3.01 ms | 1.83x | 20 of 20 |
+| | 128 | 33.8 ms | 11.7 ms | 2.88x | 10 of 10 |
+| | 511 | 175.4 ms | 59.8 ms | 2.93x | 10 of 10 |
+| Qwen2.5-Coder-1.5B q4_k_m | 4 | 5.59 ms | 6.15 ms | 0.91x | 0 of 20 |
+| | 5 | 6.02 ms | 6.14 ms | 0.98x | 0 of 20 |
+| | 6 | 6.37 ms | 6.19 ms | 1.03x | 20 of 20 |
+| | 16 | 10.6 ms | 6.51 ms | 1.64x | 20 of 20 |
+| | 128 | 80.9 ms | 29.7 ms | 2.72x | 10 of 10 |
+| | 511 | 369.4 ms | 149.1 ms | 2.48x | 10 of 10 |
+| | 1,024, fast prefill off | 671.7 ms | 226.9 ms | 2.96x | 10 of 10 |
+| Qwen2.5-7B q4_k_m | 4 | 18.2 ms | 19.5 ms | 0.93x | 0 of 10 |
+| | 6 | 22.1 ms | 19.6 ms | 1.13x | 10 of 10 |
+| | 16 | 42.7 ms | 20.3 ms | 2.10x | 10 of 10 |
+| | 128 | 331.0 ms | 120.5 ms | 2.75x | 10 of 10 |
+| | 511 | 1,425 ms | 555.7 ms | 2.56x | 10 of 10 |
+
+A pass costs the same from 1 to 16 rows, a full tile, so 6 is where the rows GEMV starts to cost more on all three models.
+
+Nine shapes were timed alone over these models' tensors, on the same card with nothing else running; this one led, or was within 2%,
+on every launch over 20 µs. The figures marked "screen" come from rougher runs with other work on the machine.
+
+- **f16 products, not int8.** The fold scales and adds the sum of each 8 weights. `m8n8k16` s8 sums 16, so half of each activation
+  fragment has to be zero and every sum still has to be converted; `m16n8k8` f16 sums exactly 8 into an f32. The s8 form was 4 to
+  14% slower.
+- **Packed shared memory.** A lane reads whole vectors of nothing but its own fragments, 4 bytes of activations and 1 of weights a
+  product, and unpacks them to f16 in registers. Staging the f16 activations instead was up to 10% slower.
+- **The recursion.** The compiler left the 32-product loop rolled in some shapes, with the partials in local memory, and those ran
+  about 16 times slower (screen). `WordFold` makes every index a constant.
+- **Closing the tree depth first** (`gemm_g32_exact.cu`'s order) halves the partials held, but reads four words at a stride of 32,
+  and was 1.25 to 1.7x slower (screen).
+
+With the products, the fold, the staging or the unpacking removed in turn, a launch lost about 10 to 30% of its time (screen), so no
+one part limits it. At 128 rows and more it is about 2 to 3 times slower than `gemm_w4a8_mma`, which rounds once every 32 weights
+instead of every 8.
+
+## gemm_w4a8_mma.cu and gemm_g32_mma.cu: loads ahead of the products
+
+Each K step's weights are loaded before the previous step's MMAs run and staged in shared memory beside the activations, so a
+block waits on memory while it still has products to compute. The fold order is the one the kernels had, so every output is the same
+bits. Whole prefill time against the kernels before, median of interleaved pairs, all won, logits and the whole KV cache bit-equal.
+RTX 2070 SUPER (8 GB), driver 620.70.06, 2026-12-22, in process, greedy, checkpoints on local NVMe.
+
+| model | tokens | before | after | speedup | pairs |
+|---|---|---|---|---|---|
+| Qwen2.5-Coder-1.5B q4_k_m, `int4` | 512 | 81.4 ms | 47.6 ms | 1.70x | 10 |
+| | 1,024 | 155.3 ms | 94.5 ms | 1.64x | 10 |
+| | 3,900 | 620.1 ms | 403.7 ms | 1.54x | 10 |
+| Qwen2.5-Coder-1.5B q4_k_m, `q4k` | 512 | 79.2 ms | 70.6 ms | 1.12x | 10 |
+| | 1,024 | 147.9 ms | 136.0 ms | 1.09x | 10 |
+| | 3,900 | 608.4 ms | 562.6 ms | 1.08x | 10 |
+| Phi-3-mini-4k q4, `q4k` | 512 | 194.2 ms | 181.8 ms | 1.07x | 10 |
+| | 3,900 | 2,076 ms | 1,975 ms | 1.05x | 10 |
+| Qwen2.5-7B q4_k_m, `int4` | 512 | 359.5 ms | 216.0 ms | 1.66x | 5 |
+| | 3,900 | 2,847 ms | 1,767 ms | 1.61x | 5 |
+| Gemma 3 1B q4_k_m, `int4` | 512 | 53.7 ms | 33.5 ms | 1.61x | 10 |
+
 ## BuildResident: KV slots partially granted
 
 Moved from `backend/cuda/backend.go` (the comment in the body of `BuildResident`) on 2026-10-09.
@@ -1542,6 +1662,28 @@ at grid-size thresholds (wave quantisation on 40 SMs) — rows-per-warp 16 is -1
 qwen3-4b (2560,9728) 79.6 -> 76.2 (16); qwen3-1.7b (2048,6144) 46.3 -> 40.3 (16); llama3-8b (4096,14336) 179.6 -> 164.2 (32); gemma3-1b (1152,6912) 35.5 -> 32.7 (16);
 phi3-mini (3072,8192) 79.1 -> 75.7 (16). Not in the table (no gain): 1.5B (1536,8960), 0.5B (896,4864).
 ```
+
+## g32FusedBlocksPerSM
+
+One decoded token, prefill excluded, against the kernels before: `rowQ4K` unpacks both groups' scales and minimums at once, the fused
+kernels take two blocks a SM, and `gemv_q4k_g32` and `gemv_q6k_g32` at most four. Median of interleaved pairs, all won, logits
+bit-equal over 16 tokens. RTX 2070 SUPER (8 GB, 40 SMs), driver 620.70.06, 2026-12-22, in process, greedy, `q4k`, local NVMe.
+
+| model | depth | before | after | speedup | pairs |
+|---|---|---|---|---|---|
+| Qwen2.5-Coder-1.5B q4_k_m | 128 | 4.342 ms | 3.663 ms | 1.18x | 10 |
+| | 512 | 4.896 ms | 4.216 ms | 1.16x | 10 |
+| | 3,900 | 5.038 ms | 4.376 ms | 1.15x | 10 |
+| Phi-3-mini-4k q4 | 128 | 7.374 ms | 7.219 ms | 1.02x | 10 |
+| | 3,900 | 11.384 ms | 11.238 ms | 1.01x | 10 |
+| Qwen2.5-Coder-0.5B q4_k_m | 128 | 2.465 ms | 2.300 ms | 1.07x | 10 |
+| | 3,900 | 3.004 ms | 2.833 ms | 1.06x | 10 |
+| Qwen2.5-Coder-7B q4_k_m | 128 | 12.143 ms | 12.111 ms | 1.00x | 6 |
+
+The picks, 1.5B at depth 128 (six pairs) and Phi-3 (four): three blocks a SM for the fused kernels give 1.11x on the 1.5B; three
+instead of four for the GEMVs, 1.195x and 1.017x; a full grid for `Q4_K` rows wider than 2,048, 1.175x and 1.027x. Holding a
+one-pass row's activations in registers across a warp's rows gained 0.4% in `gemv_q4k_g32` and nothing in the fused kernels, and
+in one kernel with the wide-row path it made Phi-3 0.98x, so no kernel does it.
 
 ## waveRowsPerWarpFor
 
@@ -5253,6 +5395,27 @@ skips with the numbers. GOINFER_CUDA_KVSLOTS_MODEL runs it on a real checkpoint 
 against ~0.46 GB per slot).
 ```
 
+Rewritten on 2026-12-22: the text above describes the earlier form, which took both figures from the card's free VRAM
+(`MemInfo`) at the build's first `cudaFreeVRAM` read, and failed on `main` in two ways. The pricing it checks was right.
+Readings: RTX 2070 SUPER (8 GB), driver 620.70.06, `testdata/llama-tiny` int4, commit 5dde23a24 unless said.
+
+- **Alone, it calibrated on another model.** The process's first load at a precision runs the startup self-test, whose own
+  small builds read the stub first. The calibration kept the first self-test model's margin and slot (190,793,728 B and
+  393,256 B) where llama-tiny's at context 4096 are 216,186,880 B and 4,260,352 B, so the fictional figure was too small
+  for even one slot and the build declined. A warm-up load now runs the self-test before the stub is armed.
+- **Beside other test processes, it granted 3 slots.** A suite run in shards (7c907d96e) read 8 MiB before the KV in the
+  calibration and 2 MiB in the second build, more than a slot apart. `MemInfo` is device-wide and moves in the driver's
+  2 MiB pages: the same build reads as 4 MiB on a quiet card, every time, where the ledger charges 172,116 B. The other shards
+  are the likely cause of the difference; that was not reproduced. The stub now counts the ledger's bytes, which only this
+  build moves.
+
+The pre-KV figure came from the read under test, so a read that came too early moved the calibration with it. A planted early
+read did turn the earlier form red, but by a refusal, not by the extra slot: its stub priced the pools of layers not built yet.
+The figure is now taken when the KV pools are done (`kvPoolsDoneForTest`).
+
+On the ledger's bytes llama-tiny's weights (104,704 B) are far below half a slot at context 4096, so the context is pinned to
+two KV blocks.
+
 ## TestResidentDenseBytes_matchesCUDADevice
 
 Moved from `backend/cuda/kv_slots_test.go` (the comment above `TestResidentDenseBytes_matchesCUDADevice`) on 2026-10-09.
@@ -5267,6 +5430,17 @@ scratch. Before the fix the untied 7B was priced with its ~520 MB host-side embe
 on the device (docs/measurements/concurrency-mc1-cuda-2026-09-27.md), so the first bound failed. GOINFER_HEAVY_TESTS
 adds the 7B, the one untied model here.
 ```
+
+Changed on 2026-12-22: the device figure is now the growth of this process's own device memory (`processVRAM`, the driver's
+per-process table), not the fall in free VRAM. Free VRAM is device-wide, so the test failed whenever the suite ran as several
+processes on one card. Readings on an RTX 2070 SUPER (8 GB), driver 620.70.06, int4, `main` at 78c00a7dc:
+
+- On a quiet card the two readings are equal to the MB: 4, 328 and 932 MB for llama-tiny and the Qwen2.5-Coder 0.5B and 1.5B.
+- Beside a process that loads the 0.5B and 1.5B in a loop, the free-VRAM form failed 3 runs of 3 (it read 1362 MB for the 0.5B
+  and -102 MB for the 1.5B). The per-process form read 4, 328 and 932 MB in 3 of 3.
+
+The bounds are unchanged. The 0.5B and 1.5B files are untied too (they ship their own output matrix), so pricing the host-side
+embedding turns the test red on both without the 7B: 454 against 328 MB, and 1151 against 932 MB.
 
 ## TestResidentDenseBytes_matchesCUDADevice.slack
 
@@ -6867,6 +7041,16 @@ room for, landing it at the ceiling (fitDefaultCtx) instead — still a real, ch
 disagreement between planning and build time (see the checkKVFits assertion below), just not
 "interior" in that one arm. Both arms are logged, not asserted on, for exactly that reason.
 ```
+
+Changed on 2026-12-22, for two reasons. Readings on an RTX 2070 SUPER (8 GB), driver 620.70.06, `main` at 78c00a7dc.
+
+- **It read the card's free VRAM three times** (the forcing term, the plan, checkKVFits), and other processes moved it in
+  between. Beside a process loading models in a loop it chose 4096, 5952 or 16384. The plan and checkKVFits are now handed
+  one fixed figure, so the test needs no device and runs in CI.
+- **It could no longer fail for M-12 or M-22.** checkKVFits has since learned to trim an unpinned context instead of refusing
+  it (checkKVFits.trim). With the plan's margin removed, or the companion's rate left out of the plan, the plan chose 16384,
+  checkKVFits trimmed it to 8000 and returned no error, and the test passed. It now also requires that checkKVFits keeps the
+  planned context, and that the choice is below the ceiling.
 
 ## TestGemma3ResidentReal_imageBlockAtomicity
 

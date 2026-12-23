@@ -43,8 +43,8 @@ func (h *Host) KVSnapshotsSupported() bool { return h.Snapshotter() != nil }
 // KVHostBytes returns the host memory budget for prefix snapshots this model was loaded with (Options.KVHostBytes), 0 when off.
 func (h *Host) KVHostBytes() int64 { return (*h.KVSnaps).Budget() }
 
-// ConfigureDisk enables local SSD spillover on KVSnaps when KVDiskBytesOpt > 0 and Resident implements resident.KVSnapshotSpiller.
-func (h *Host) ConfigureDisk() {
+// ConfigureDisk enables persistent local disk storage on KVSnaps when KVDiskBytesOpt > 0 and Resident implements resident.KVSnapshotSpiller.
+func (h *Host) ConfigureDisk(modelPath, modelQuant string) {
 	if h == nil || h.KVSnaps == nil || *h.KVSnaps == nil || h.KVDiskBytesOpt <= 0 || h.ShareOff || h.Resident == nil {
 		return
 	}
@@ -56,9 +56,33 @@ func (h *Host) ConfigureDisk() {
 	if dir == "" {
 		dir = filepath.Join(os.TempDir(), "goinfer-kvsnap")
 	}
-	if err := (*h.KVSnaps).ConfigureDisk(dir, h.KVDiskBytesOpt, snapshotCodecAdapter{sp}); err != nil {
+	if err := (*h.KVSnaps).ConfigureDisk(dir, h.KVDiskBytesOpt, h.diskFingerprint(modelPath, modelQuant), snapshotCodecAdapter{sp}); err != nil {
 		fmt.Fprintf(h.stderr(), "[kvsnap] disk spill disabled: %v\n", err)
 	}
+}
+
+func (h *Host) diskFingerprint(modelPath, modelQuant string) string {
+	root := h.KVRoot(0)
+	cm := h.KVClassMap()
+	pool := h.KVPool()
+	src := ""
+	if modelPath != "" {
+		clean := filepath.Clean(modelPath)
+		if fi, err := os.Stat(clean); err == nil {
+			src = fmt.Sprintf("%s|%d|%d", clean, fi.Size(), fi.ModTime().UnixNano())
+		} else {
+			src = clean
+		}
+	}
+	archGeom := ""
+	if h.Arch != nil {
+		a := h.Arch
+		archGeom = fmt.Sprintf("%d/%d/%d/%d/%v", a.NumHeads, a.NumKVHeads, a.HeadDim, a.SlidingWindow, a.Recurrent())
+	}
+	return fmt.Sprintf("model=%s|prec=%s|quant=%s|src=%s|geom=%s|cm=%d/%d/%v|rec=%v|pool=%d/%d/%s",
+		root.Model, root.Precision, modelQuant, src, archGeom,
+		cm.Floor, cm.MinRows, cm.Windowed, h.RecurrentSnapshots(),
+		pool.Positions, pool.WindowRows, pool.Precision)
 }
 
 type snapshotCodecAdapter struct{ sp resident.KVSnapshotSpiller }
@@ -73,7 +97,7 @@ func (c snapshotCodecAdapter) Unmarshal(r io.Reader) (resident.KVSnapshot, error
 
 // Snapshotter is the resident's snapshot capability, nil when snapshots are off for this model or the resident has none.
 func (h *Host) Snapshotter() resident.KVSubsystem {
-	if (*h.KVSnaps) == nil || h.Resident == nil {
+	if h == nil || h.KVSnaps == nil || *h.KVSnaps == nil || h.Resident == nil {
 		return nil
 	}
 	kv := h.resKV()
@@ -176,7 +200,7 @@ func (h *Host) ColdRetry(prompt []int, from int, sc KVScope) int {
 
 // SnapshotPrompt takes an end-of-prompt snapshot of prompt's full blocks from slot before decode begins.
 func (h *Host) SnapshotPrompt(slot int, prompt []int, adapterID uint64, sc KVScope, acq KVAcquired) {
-	if h.hasRecurrentState() || sc.ReadOnly {
+	if h.hasRecurrentState() || sc.ReadOnly || sc.NoEvict {
 		return
 	}
 	if q, ok := h.KVBoundaryPlan(prompt, sc, adapterID); ok {
@@ -216,7 +240,7 @@ func (h *Host) KVBoundaryPlan(prompt []int, sc KVScope, adapterID uint64) (q int
 // KVMarkGuard returns the width of the resident's marked passes and whether a snapshot mark may be planned for this request.
 func (h *Host) KVMarkGuard(sc KVScope, adapterID uint64) (align int, ok bool) {
 	align, hasMark := h.stepMarkAlign()
-	if h.Snapshotter() == nil || !hasMark || adapterID != 0 || sc.Off || sc.ReadOnly || h.ShareOff || h.ReuseDisabled || h.SnapshotsBlocked() {
+	if h.Snapshotter() == nil || !hasMark || adapterID != 0 || sc.Off || sc.ReadOnly || sc.NoEvict || h.ShareOff || h.ReuseDisabled || h.SnapshotsBlocked() {
 		return 0, false
 	}
 	return align, true
@@ -378,7 +402,7 @@ type PrefillMark struct {
 func (h *Host) SnapshotRows(slot int, prompt []int, b int, adapterID uint64, sc KVScope, acq KVAcquired) {
 	sn := h.Snapshotter()
 	recurrent := h.hasRecurrentState()
-	if sn == nil || sc.Off || sc.ReadOnly || h.ShareOff || h.ReuseDisabled || h.SnapshotsBlocked() {
+	if sn == nil || sc.Off || sc.ReadOnly || sc.NoEvict || h.ShareOff || h.ReuseDisabled || h.SnapshotsBlocked() {
 		return
 	}
 	st := *h.KVSnaps

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/townsendmerino/goinfer/internal/runtime/mem"
@@ -175,6 +176,8 @@ type residLayer struct {
 	delta *deltaNetLayer
 	// sconv non-nil marks an LFM2/LFM3 gated short-convolution mixer layer (shortconv.go).
 	sconv *shortConvLayer
+	// kda non-nil marks a Bailing Hybrid (Ling 3.0) Kimi Delta Attention layer (kda.go).
+	kda *kdaLayer
 	// qGate marks a SOFTMAX layer of the SAME family: q_proj emits [query ‖ gate] per head at
 	// double width and the attention context is scaled by sigmoid(gate) before o_proj. dnQw/dnQs
 	// is that double-width Q projection, separate from the (still fused) K‖V in qkvW/qkvS — see
@@ -247,10 +250,11 @@ func (r *resident) recurrentPrefillOK() bool {
 	return true
 }
 
-// q4kLaneShapeOK reports whether the q4k lane covers this resident's shape: the plain dense pre-norm one (Phi-3, Llama).
+// q4kLaneShapeOK reports whether the q4k lane covers this resident's shape: plain dense pre-norm layers (Phi-3, Llama,
+// Qwen3; per-head QK-norm runs on the f32 qkv buffer, while whole-vector QK-norm and other variants decline).
 func (r *resident) q4kLaneShapeOK() bool {
 	return !(r.sandwich || r.postOnly || r.parallelBlock || r.outBias || r.layerNorm || r.moe != nil || r.g4moe != nil ||
-		r.recurrentModel() || r.pleP > 0 || r.attnSink || r.learnedPos || r.kvI8 || r.kvF32 || r.qkNorm)
+		r.recurrentModel() || r.pleP > 0 || r.attnSink || r.learnedPos || r.kvI8 || r.kvF32 || r.qkNormWhole)
 }
 
 // modelKnob is one of m's operator knobs (decoder.Model.Knob): the Load-time snapshot with Options.Knobs applied,
@@ -298,6 +302,7 @@ type resident struct {
 	pAttnGateHead                                                      Pipeline // head-wise attention output gate (delta_attn_gate_head)
 	pAttnGateSoftplus, pAttnGateSoftplusHead                           Pipeline // Laguna softplus attention output gate (element-wise / head-wise)
 	pGemvW8, pGemvW8Amax                                               Pipeline // int8 GEMV + fused block-argmax LM head
+	pW8Body, pW8BodyResid                                              Pipeline // per-row int8 GEMV (MTP drafter)
 	pCopyVec, pCopyU32                                                 Pipeline // copy_f32 (batched emb); copy_u32 (routing capture)
 	pLayerNorm, pActQuant                                              Pipeline // GPT-2 layernorm_quant, act_quant
 	pSABiasResid, pCoalBiasResid                                       Pipeline // biased residual GEMVs (o-proj, down-proj)
@@ -321,9 +326,13 @@ type resident struct {
 	batchFwdState
 	execState
 	dnetState
+	kdaState
 	shortConvState
 	mambaState
 	mlaState
+	specState
+
+	exactAttnDepth atomic.Int32 // non-zero while exact-attention scope suppresses split-KV attention_fa
 
 	// Model geometry and feature flags.
 	H, nL, nH, I, V     int
@@ -602,6 +611,7 @@ func buildResident(m residentModel, plan metalCtxPlan) (res *resident, err error
 	}()
 	b := &residentBuild{m: m, plan: plan, d: d, shape: shape, kvSlots: kvSlots, stepHeadroom: stepHeadroom, ckptBefore: ckptBefore}
 	defer func() { _ = b.kq.Close() }() // nil-safe: only the q4k lane opens one
+	defer func() { b.archive.Close() }()
 	if err := b.compileKernels(); err != nil {
 		return nil, err
 	}
@@ -629,6 +639,8 @@ func buildResident(m residentModel, plan metalCtxPlan) (res *resident, err error
 	if err := b.sizeDecodeScratch(); err != nil {
 		return nil, err
 	}
+	_ = b.archive.Flush()
+	b.archive.Close()
 	b.pinResidencySet()
 	if err := b.finish(); err != nil {
 		return nil, err

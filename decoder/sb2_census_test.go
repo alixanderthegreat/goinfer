@@ -88,6 +88,7 @@ func buildSB2Census(t *testing.T) []string {
 	t.Helper()
 	t.Setenv("GOINFER_GEMMA4_RESIDENT", "")
 	t.Setenv("GOINFER_SSM_RESIDENT", "")
+	t.Setenv("GOINFER_METAL_DECODE_LANE", "")
 	// Every machine reading the load path takes comes from this fake, so no reading of this machine enters a line.
 	useProbe(t, &probe.Fake{PhysicalBytes: 64 << 30, AvailableBytes: 48 << 30})
 	// The CUDA KV policy the root module resolves with (kvresolve.go's init), whatever an earlier test in the process left registered.
@@ -268,7 +269,7 @@ func TestAdmissionCensus(t *testing.T) {
 		return
 	}
 	diffs := sb2Diff(strings.Split(strings.TrimSuffix(want, "\n"), "\n"), a)
-	t.Errorf("the admission census differs from the golden in %d cell(s):\n%s", len(diffs), strings.Join(diffs[:min(len(diffs), 30)], "\n"))
+	t.Errorf("the admission census differs from the golden in %d cell(s):\n%s", len(diffs), strings.Join(diffs, "\n"))
 }
 
 // sb2Key is a census line's cell: everything before its first decision field.

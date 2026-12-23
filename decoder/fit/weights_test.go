@@ -62,18 +62,23 @@ func TestSafetensorsWeightBytes_branches(t *testing.T) {
 	mamba := func(r *Rates) { r.MambaProjInt8 = true }
 	mla := func(r *Rates) { r.MLAProjInt8 = true }
 	for _, c := range []tensorCase{
-		{"model.layers.0.q.weight", []int{2, 3}, nil, 3},                // matrix: 6 * 0.5
-		{"model.layers.0.norm.weight", []int{7}, nil, 28},               // 1-D: f32
-		{"model.embed_tokens.weight", []int{4, 5}, nil, 40},             // embedding: 20 * 2
-		{"lm_head.weight", []int{2, 11}, nil, 44},                       // embedding: 22 * 2
-		{"model.layers.0.x.qweight", []int{3, 2}, nil, 24},              // packed: 6 * 8 * 0.5
-		{"model.layers.0.x.scales", []int{9, 9}, nil, 0},                // GPTQ aux: never resident
-		{"model.layers.0.x.qzeros", []int{9, 9}, nil, 0},                // GPTQ aux
-		{"model.layers.0.x.g_idx", []int{9, 9}, nil, 0},                 // GPTQ aux
-		{"vision_tower.blocks.0.w", []int{3, 13}, nil, 156},             // f32: 39 * 4
-		{"multi_modal_projector.w", []int{3, 17}, nil, 204},             // f32: 51 * 4
-		{"model.layers.0.mixer.conv1d.weight", []int{5, 3}, nil, 60},    // f32 pinned: 15 * 4
-		{"model.layers.0.mixer.in_proj.weight", []int{6, 7}, mamba, 42}, // int8: 42 * 1
+		{"model.layers.0.q.weight", []int{2, 3}, nil, 3},                          // matrix: 6 * 0.5
+		{"model.layers.0.norm.weight", []int{7}, nil, 28},                         // 1-D: f32
+		{"model.embed_tokens.weight", []int{4, 5}, nil, 40},                       // embedding: 20 * 2
+		{"lm_head.weight", []int{2, 11}, nil, 44},                                 // embedding: 22 * 2
+		{"model.layers.0.x.qweight", []int{3, 2}, nil, 24},                        // packed: 6 * 8 * 0.5
+		{"model.layers.0.x.scales", []int{9, 9}, nil, 0},                          // GPTQ aux: never resident
+		{"model.layers.0.x.qzeros", []int{9, 9}, nil, 0},                          // GPTQ aux
+		{"model.layers.0.x.g_idx", []int{9, 9}, nil, 0},                           // GPTQ aux
+		{"model.layers.0.x.weight_scale", []int{9, 9}, nil, 0},                    // NVFP4 / packed_q4 aux
+		{"model.layers.0.x.weight_offset", []int{9, 9}, nil, 0},                   // packed_q4 aux
+		{"model.layers.0.x.weight_packed", []int{4, 3}, nil, 12},                  // packed_q4: 4*3*2 * 0.5
+		{"model.language_model.embed_tokens.weight_packed", []int{4, 5}, nil, 80}, // packed_q4 embedding: 4*5*2 * 2
+		{"lm_head.weight_packed", []int{2, 11}, nil, 88},                          // packed_q4 head: 2*11*2 * 2
+		{"vision_tower.blocks.0.w", []int{3, 13}, nil, 156},                       // f32: 39 * 4
+		{"multi_modal_projector.w", []int{3, 17}, nil, 204},                       // f32: 51 * 4
+		{"model.layers.0.mixer.conv1d.weight", []int{5, 3}, nil, 60},              // f32 pinned: 15 * 4
+		{"model.layers.0.mixer.in_proj.weight", []int{6, 7}, mamba, 42},           // int8: 42 * 1
 		{"model.layers.0.mixer.out_proj.weight", []int{3, 11}, mamba, 33},
 		{"model.layers.0.mixer.in_proj.weight", []int{6, 7}, nil, 168},      // not armed: f32 pinned
 		{"model.layers.0.self_attn.q_a_proj.weight", []int{4, 6}, mla, 24},  // MLA int8: 24 * 1
@@ -82,6 +87,13 @@ func TestSafetensorsWeightBytes_branches(t *testing.T) {
 		{"model.layers.0.zero.weight", []int{10, 0}, nil, 0},                // zero elements
 		{"model.layers.0.neg.weight", []int{-1, 4}, nil, 0},                 // non-positive dimension
 		{"model.layers.0.unknown.weight", nil, nil, 0},                      // shape unreadable
+		{"model.llm.embed.weight", []int{4, 5}, nil, 40},                    // Inkling 2 native embedding: 20 * 2
+		{"model.llm.unembed.weight", []int{2, 11}, nil, 44},                 // Inkling 2 native unembed: 22 * 2
+		{"model.llm.layers.0.mlp.experts.w13_weight_scale", []int{2, 4, 4}, nil, 0},
+		{"model.llm.layers.0.mlp.experts.w13_weight_amax", []int{2}, nil, 0},
+		{"model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator", []int{1}, nil, 0},
+		{"model.layers.0.self_attn.relative_position_bias.proj", []int{4, 8}, nil, 128}, // Inkling 2 f32-pinned: 32 * 4
+		{"model.llm.layers.6.controllers.attn.down_weight", []int{4, 8}, nil, 128},      // Inkling 2 f32-pinned: 32 * 4
 	} {
 		get := func(n string) ([]int, bool) { return c.dims, c.dims != nil }
 		if got := SafetensorsWeightBytes([]string{c.name}, get, c.rate()); got != c.want {
@@ -97,6 +109,27 @@ func TestSafetensorsWeightBytes_sums(t *testing.T) {
 	names := []string{"a.weight", "b.weight", "model.embed_tokens.weight", "missing.weight"}
 	if got, want := SafetensorsWeightBytes(names, get, rates), int64(3+28+40); got != want {
 		t.Errorf("total %d, want %d", got, want)
+	}
+}
+
+func TestSafetensorsWeightBytes_inkling2StackedNVFP4AndMXFP8(t *testing.T) {
+	// NVFP4 layer (w13_weight + _scale + _amax + _outer_scale_denominator): U8 [2, 8, 16] unpacks to 2*8*32 = 512 elems -> 256 B at Matrix=0.5.
+	// MXFP8 layer (w13_weight + _scale, no _amax): F8_E4M3 [2, 8, 32] = 512 elems -> 256 B at Matrix=0.5.
+	shapes := map[string][]int{
+		"model.llm.layers.0.mlp.experts.w13_weight":                         {2, 8, 16},
+		"model.llm.layers.0.mlp.experts.w13_weight_scale":                   {2, 8, 2},
+		"model.llm.layers.0.mlp.experts.w13_weight_amax":                    {2},
+		"model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator": {1},
+		"model.llm.layers.20.mlp.experts.w13_weight":                        {2, 8, 32},
+		"model.llm.layers.20.mlp.experts.w13_weight_scale":                  {2, 8, 1},
+	}
+	names := make([]string, 0, len(shapes))
+	for k := range shapes {
+		names = append(names, k)
+	}
+	get := func(n string) ([]int, bool) { s, ok := shapes[n]; return s, ok }
+	if got, want := SafetensorsWeightBytes(names, get, rates), int64(256+256); got != want {
+		t.Fatalf("stacked NVFP4 + MXFP8 bytes = %d, want %d", got, want)
 	}
 }
 
@@ -133,7 +166,9 @@ func TestTensorNameClassifiers(t *testing.T) {
 	if mlaInt8TensorName("blk.0.attn_kv_b.weight") || mlaInt8TensorName("blk.0.attn_kv_a_mqa.weight") || !mlaInt8TensorName("blk.0.attn_q_a.weight") {
 		t.Error("mlaInt8TensorName: kv_a_mqa and kv_b stay f32, q_a is int8")
 	}
-	if !embeddingTensorName("model.embed_tokens.weight") || !embeddingTensorName("output.weight") || embeddingTensorName("model.layers.0.embed_tokens.weight.bias") {
+	if !embeddingTensorName("model.embed_tokens.weight") || !embeddingTensorName("output.weight") ||
+		!embeddingTensorName("model.language_model.embed_tokens.weight_packed") || !embeddingTensorName("lm_head.weight_packed") ||
+		embeddingTensorName("model.layers.0.embed_tokens.weight.bias") {
 		t.Error("embeddingTensorName")
 	}
 }

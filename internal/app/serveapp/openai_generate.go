@@ -107,6 +107,7 @@ type modelSpecConfig struct {
 	blockSpec    blockDrafter
 	mtpDepth     int // > 0 when blockSpec is the model's own MTP head (-mtp-depth), not a pretrained drafter
 	mtpHead      *mtp.Head
+	mtpSpec      *decoder.MTPSpec
 	sampling     *decoder.RecommendedSampling
 }
 
@@ -239,7 +240,7 @@ func (lm *loadedModel) setConcurrency(cfg config) (line string) {
 		// exclusively for a whole generation, so a model serving them keeps one generation at a time, unless
 		// --spec-adaptive is also set: then a spec generation gives the resident up at a round boundary whenever
 		// another is waiting. Block drafters and adapters are unaffected by --spec-adaptive.
-		if lm.blockSpec != nil || lm.adapter != "" || (lm.spec && !lm.specAdaptive) {
+		if lm.blockSpec != nil || lm.mtpSpec != nil || lm.adapter != "" || (lm.spec && !lm.specAdaptive) {
 			n = 1
 		} else {
 			n = lm.model.EnableResidentConcurrency(n)
@@ -766,12 +767,26 @@ func (lm *loadedModel) driveVL(parent context.Context, gr genRequest, vi visionI
 		Scope: gr.kvScopeFor(parent), Media: md,
 	})
 	defer st.Close()
-	if vi.ReplyPrefix != "" {
-		onText(vi.ReplyPrefix)
+	// Delay emitting ReplyPrefix until the first generated token (or a clean empty completion) so a NoEvict refusal
+	// never triggers onText / SSE 200 headers before ErrKVNoEvictDeclined is observed.
+	prefixSent := vi.ReplyPrefix == ""
+	emit := onText
+	if !prefixSent {
+		emit = func(t string) {
+			if !prefixSent {
+				prefixSent = true
+				onText(vi.ReplyPrefix)
+			}
+			onText(t)
+		}
 	}
-	finish, n, stopHit := lm.streamTokens(parent, cancel, st.Tokens(), gr, st.Report, onText)
+	finish, n, stopHit := lm.streamTokens(parent, cancel, st.Tokens(), gr, st.Report, emit)
 	gr.clock.End()
 	rep := st.Report()
+	if !prefixSent && (rep == nil || genErr(rep.Err) == nil) {
+		prefixSent = true
+		onText(vi.ReplyPrefix)
+	}
 	if rep == nil { // an engine that keeps no report (the scripted seam): no cancelled finish, logprobs, reuse or error
 		return turnResult{finish: finish, nComp: n, stopHit: stopHit, cancelReason: cancelledReason(g, parent, stopHit)}, nil
 	}

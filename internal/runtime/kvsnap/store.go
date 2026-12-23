@@ -2,7 +2,10 @@ package kvsnap
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"errors"
 	"maps"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -24,9 +27,12 @@ type Entry struct {
 	// recent preamble is evicted after the other snapshots (victimLocked).
 	Preamble bool
 
-	restores int
-	last     uint64
-	created  time.Time
+	restores       int
+	last           uint64
+	created        time.Time
+	inFlightWrites int
+	ramDetached    bool
+	handleReleased bool
 }
 
 // Rows returns how many leading positions the snapshot holds.
@@ -47,13 +53,15 @@ type Match struct {
 // Store manages held prefix snapshots under a host byte budget, ordered most recently used first.
 // It implements resident.KVHostBudget so demoted slot copies share the same byte ceiling.
 type Store struct {
-	mu     sync.Mutex
-	budget int64
-	used   int64
-	tick   uint64
-	list   []*Entry
-	disk   *diskTier
-	st     resident.KVSnapshotStats
+	diskOpMu    sync.Mutex // serializes ConfigureDisk and Close; lock order is diskOpMu -> mu
+	mu          sync.Mutex
+	budget      int64
+	used        int64
+	tick        uint64
+	list        []*Entry
+	disk        *diskTier
+	closingDisk *diskTier
+	st          resident.KVSnapshotStats
 }
 
 var _ resident.KVHostBudget = (*Store)(nil)
@@ -183,7 +191,13 @@ func (s *Store) removeLocked(x *Entry) {
 		return
 	}
 	s.used -= x.Bytes()
-	x.Handle.Release()
+	x.ramDetached = true
+	if x.inFlightWrites == 0 && !x.handleReleased {
+		x.handleReleased = true
+		if x.Handle != nil {
+			x.Handle.Release()
+		}
+	}
 	s.st.Evicted++
 	if x.restores == 0 {
 		s.st.EvictedUnused++
@@ -230,10 +244,7 @@ func (s *Store) roomLocked(need int64) bool {
 	for s.used+need > s.budget {
 		victim := s.victimLocked()
 		if s.disk != nil {
-			if spilled, evicted := s.disk.spill(victim); spilled {
-				s.st.Spilled++
-				s.st.DiskEvicted += evicted
-			}
+			s.disk.enqueueLocked(s, victim)
 		}
 		s.removeLocked(victim)
 	}
@@ -307,7 +318,8 @@ func (s *Store) Drop(x *Entry) {
 	s.removeLocked(x)
 }
 
-// Add inserts x at the front of s (accounting for reserved bytes already charged via Reserve) and drops replaced when non-nil.
+// Add inserts x at the front of s (accounting for reserved bytes already charged via Reserve),
+// drops replaced when non-nil, and asynchronously writes Preamble entries through to disk.
 func (s *Store) Add(x *Entry, replaced *Entry, d time.Duration, reserved int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -320,22 +332,32 @@ func (s *Store) Add(x *Entry, replaced *Entry, d time.Duration, reserved int64) 
 	if replaced != nil {
 		s.removeLocked(replaced)
 	}
+	if x.Preamble && s.disk != nil {
+		s.disk.enqueueLocked(s, x)
+	}
 }
 
-// ReleaseAll frees every held snapshot in s. Nil-safe.
-func (s *Store) ReleaseAll() {
+// Close flushes live host snapshots to disk within the configured disk budget, drains and stops
+// the background disk writer, releases every held host snapshot in s, and leaves persisted disk
+// snapshot files intact for cold restart. Nil-safe and idempotent.
+func (s *Store) Close() {
 	if s == nil {
 		return
 	}
+	s.diskOpMu.Lock()
+	defer s.diskOpMu.Unlock()
+	s.closeDiskAndFlushLiveLocked()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for len(s.list) > 0 {
 		s.removeLocked(s.list[0])
 	}
-	if s.disk != nil {
-		s.disk.clear()
-	}
 }
+
+// ReleaseAll delegates to Close, flushing live host snapshots to disk within the configured
+// disk budget, draining the background disk writer, and releasing every held host snapshot in s
+// without removing persisted disk snapshots. Nil-safe.
+func (s *Store) ReleaseAll() { s.Close() }
 
 // Stats returns a copy of s's current snapshot statistics.
 func (s *Store) Stats() resident.KVSnapshotStats {
@@ -346,7 +368,7 @@ func (s *Store) Stats() resident.KVSnapshotStats {
 	if s.disk != nil {
 		out.DiskBudget = s.disk.budget
 		out.DiskUsed = s.disk.used
-		out.DiskHeld = len(s.disk.entries)
+		out.DiskHeld = len(s.disk.entries) + len(s.disk.pending)
 	}
 	out.Declined = make(map[string]int, len(s.st.Declined))
 	maps.Copy(out.Declined, s.st.Declined)
@@ -416,50 +438,106 @@ func (s *Store) selectFromRAM(root kvmgr.Root, prompt []int, limit, currentReuse
 }
 
 func (s *Store) promoteFromDisk(root kvmgr.Root, prompt []int, limit, currentReuse, minTail int, cm kvmgr.ClassMap, recurrent bool) (*Entry, int) {
-	s.mu.Lock()
-	if s.disk == nil {
+	const maxPromoteAttempts = 256
+	attempts := diskWriterQueueCap + 2
+	seenFailed := make(map[[sha256.Size]byte]struct{})
+	for attempt := 0; attempt < attempts; attempt++ {
+		s.mu.Lock()
+		d := s.disk
+		if d == nil {
+			s.mu.Unlock()
+			return nil, 0
+		}
+		if attempt == 0 {
+			attempts = min(maxPromoteAttempts, max(attempts, len(d.entries)+len(d.pending)+diskWriterQueueCap+2))
+		}
+		de, pendingDone, cq := d.selectLocked(root, prompt, limit, currentReuse, minTail, cm, recurrent)
+		if pendingDone != nil {
+			s.mu.Unlock()
+			<-pendingDone
+			continue
+		}
+		if de == nil {
+			s.mu.Unlock()
+			return nil, 0
+		}
+		if _, failed := seenFailed[de.key]; failed {
+			s.mu.Unlock()
+			return nil, 0
+		}
+		d.touchLocked(de)
+		key := de.key
+		path := de.path
+		expectedFP := d.fingerprint
+		expectedRoot := de.root
+		ids := slices.Clone(de.ids)
+		classes := slices.Clone(de.classes)
+		preamble := de.preamble
+		restores := de.restores
+		created := de.created
+		codec := d.codec
 		s.mu.Unlock()
-		return nil, 0
-	}
-	codec := s.disk.codec
-	de, cq := s.disk.selectAndDetach(root, prompt, limit, currentReuse, minTail, cm, recurrent)
-	s.mu.Unlock()
-	if de == nil {
-		return nil, 0
-	}
 
-	snap, err := readSpilledSnapshot(de.path, codec)
-	if err != nil {
-		s.DeclineDetail("disk", err.Error())
-		return nil, 0
-	}
-	if !snap.Serves(cq) {
-		snap.Release()
-		return nil, 0
-	}
+		snap, err := readVerifiedDiskPayload(path, expectedFP, expectedRoot, classes, codec)
+		if err != nil {
+			seenFailed[key] = struct{}{}
+			s.DeclineDetail("disk", err.Error())
+			switch {
+			case errors.Is(err, errDiskCorrupt) || errors.Is(err, os.ErrNotExist):
+				s.invalidateDiskEntry(d, key, path, true)
+				continue
+			case errors.Is(err, errDiskMismatch) || errors.Is(err, errDiskFingerprintMismatch):
+				s.invalidateDiskEntry(d, key, path, false)
+				continue
+			default:
+				return nil, 0
+			}
+		}
+		now := time.Now()
+		_ = os.Chtimes(path, now, now)
+		if !snap.Serves(cq) {
+			snap.Release()
+			return nil, 0
+		}
 
+		s.mu.Lock()
+		if !s.roomLocked(snap.Bytes()) {
+			s.st.Declined["disk_fit"]++
+			s.mu.Unlock()
+			snap.Release()
+			return nil, 0
+		}
+		s.tick++
+		e := &Entry{
+			Root:     expectedRoot,
+			IDs:      ids,
+			Classes:  classes,
+			Handle:   snap,
+			Preamble: preamble,
+			restores: restores,
+			last:     s.tick,
+			created:  created,
+		}
+		s.list = append([]*Entry{e}, s.list...)
+		s.used += snap.Bytes()
+		s.st.DiskPromoted++
+		s.mu.Unlock()
+		return e, cq
+	}
+	return nil, 0
+}
+
+func (s *Store) invalidateDiskEntry(d *diskTier, key [sha256.Size]byte, path string, removeFile bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.roomLocked(snap.Bytes()) {
-		snap.Release()
-		s.st.Declined["disk_fit"]++
-		return nil, 0
+	removedPath, ok := d.removeByKeyLocked(key)
+	s.mu.Unlock()
+	if removeFile {
+		if ok && removedPath != "" {
+			_ = os.Remove(removedPath)
+		} else if path != "" {
+			_ = os.Remove(path)
+		}
 	}
-	s.tick++
-	e := &Entry{
-		Root:     de.root,
-		IDs:      de.ids,
-		Classes:  de.classes,
-		Handle:   snap,
-		Preamble: de.preamble,
-		restores: de.restores,
-		last:     s.tick,
-		created:  de.created,
-	}
-	s.list = append([]*Entry{e}, s.list...)
-	s.used += snap.Bytes()
-	s.st.DiskPromoted++
-	return e, cq
 }
 
 // CheckAdmission decides whether taking a snapshot of prompt[:b] under root is admitted, returning any shorter snapshot to replace and false when already covered ("held").

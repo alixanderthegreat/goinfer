@@ -39,6 +39,8 @@ type DecodeScratch struct {
 	// localK/localV assemble a local (ring) layer's [base, pos] read window for K=1 decode (resident ring history plus this token's
 	// K/V); at most W rows.
 	localK, localV []float32
+	// localKH/localVH are the same for a wrapped f16 ring window, kept at f16 (Cache.ringWindowF16).
+	localKH, localVH []uint16
 
 	WS        *linalg.Workspace // W8A8/W4A8 activation-quant scratch (zero-alloc Into/Batch)
 	qkvOps    [3]linalg.BatchOp // reused q/k/v batch ops
@@ -96,9 +98,6 @@ func (s *DecodeScratch) loraBuf(r int) []float32 {
 }
 
 func NewDecodeScratch(a *darch.Architecture, knobs KnobSource) *DecodeScratch {
-	// aikit's opt-in worker pool (Workspace.SetWorkers) is deliberately not used: it measured neutral-to-slightly-slower than the
-	// spawn path (the batch=1 fork/join cost is a floor, not pool-fixable).
-	//
 	// The W8A8 (int8) decode matmuls run through this Workspace (matmulInto), so its per-Workspace threshold, not the process
 	// global, is what makes int8 decode parallelize. Setting it here means every decode stream (library Load, serve, tests) gets it
 	// automatically and race-free, the way the int4 path self-configures per call (weightmat.go int4ParThreshold). See tune.go
@@ -106,10 +105,25 @@ func NewDecodeScratch(a *darch.Architecture, knobs KnobSource) *DecodeScratch {
 	ws := &linalg.Workspace{}
 	ws.SetThreshold(DefaultDecodeParallelThreshold)
 	s := &DecodeScratch{Knobs: knobs, WS: ws}
+	s.syncDecodeWorkers()
 	for _, r := range DecodeScratchRows(a) {
 		*s.row(r.Name) = make([]float32, r.Elems)
 	}
 	return s
+}
+
+// syncDecodeWorkers caps single-token decode matmul fan-out at the platform's physical performance-core count when no
+// process-wide linalg.SetParallelWidth override is active, and clears the per-Workspace cap when one is active so
+// width-sweep callers take effect on an existing cache. Batched prefill (PrefillPassScratch) keeps GOMAXPROCS.
+func (s *DecodeScratch) syncDecodeWorkers() {
+	if s == nil || s.WS == nil {
+		return
+	}
+	if linalg.ParallelWidth() > 0 {
+		s.WS.SetWorkers(0)
+		return
+	}
+	s.WS.SetWorkers(decodeMatmulWorkers())
 }
 
 // scratchRow is one f32 row of a decode stream's fixed scratch: the DecodeScratch field that holds it and its element count.
@@ -219,7 +233,7 @@ type HeadWorkerScratch struct {
 	QH, KH, VT, Scores, CH []float32
 	AvAcc                  []float64
 	// groupScores/groupCtx/groupAvAcc are the grouped-kernel scratch: one MatmulQKAcc64Group/MatmulAVAcc64Group call covers
-	// AttnGroupedNEONSize query heads, so they are sized ×AttnGroupedNEONSize the single-head scores/ch/avAcc (see HeadWorkerPool).
+	// a kv head's whole group, so they are sized ×attnGroupedMaxHeads the single-head scores/ch/avAcc (see HeadWorkerPool).
 	// In kvAttend.groupedLayer they are each worker's temp buffer for its key-range (QK) or dim-range (AV) slice; groupScoresCombined,
 	// used only on pool[0], is the shared full-width [group,nKeys] buffer each worker's slice is copied into at its own disjoint
 	// offset (a copy, never a sum, so no float add is reassociated). The context needs no combined buffer: each worker's dim slice is
@@ -418,7 +432,7 @@ func (s *DecodeScratch) HeadWorkerPool(n, K, nKeys, hd int, wantFused, useAcc64 
 		}
 		// The grouped scratch serves only the grouped kernels, which run where AttnGroupedKernels is on.
 		if AttnGroupedKernels {
-			maxG := max(AttnGroupedNEONSize, 7)
+			const maxG = attnGroupedMaxHeads
 			scoreCols := nKeys
 			if i > 0 && scoreCols > attnGroupedQKGrain {
 				scoreCols = attnGroupedQKGrain
@@ -539,6 +553,14 @@ func (s *DecodeScratch) LocalBufs(n int) (lk, lv []float32) {
 		s.localV = make([]float32, g)
 	}
 	return s.localK[:n], s.localV[:n]
+}
+
+// localBufsF16 is LocalBufs at f16. A window wraps only once it is full, so the first request is already the largest.
+func (s *DecodeScratch) localBufsF16(n int) (lk, lv []uint16) {
+	if cap(s.localKH) < n {
+		s.localKH, s.localVH = make([]uint16, n), make([]uint16, n)
+	}
+	return s.localKH[:n], s.localVH[:n]
 }
 
 // HeadLogits returns n floats the cache owns for a batched pass's LM-head output, valid until the next batched prefill or

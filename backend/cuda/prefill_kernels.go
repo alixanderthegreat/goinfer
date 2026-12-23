@@ -23,8 +23,8 @@ import (
 // Default on above fastPrefillFloor, and `=0` is a complete undo. The default rests on the fidelity gate passing at
 // every cell at or above that floor on both bench models and failing below it, which is why the floor is 512 and not
 // lower; that failure stands on the record (docs/code-notes/cuda.md#fastPrefillEnabled,
-// ). The exact path (attn_batched, gemv_w4a8_rn) stays bit-identical to the M=1
-// decode kernels, is what spec-decode verify and the parity gates run, and serves every shape the fast kernels decline
+// ). The exact path (attn_batched, gemm_w4a8_exact, gemv_w4a8_rn) stays bit-identical to the
+// M=1 decode kernels, is what spec-decode verify and the parity gates run, and serves every shape the fast kernels decline
 // (hd not in {64,96,128}, M below the mma row floors, int8 bundles, K%32 != 0, every prompt below the floor).
 //
 // An actG32 model takes whichever levers are selected, as every other model does (attn_fused, gemm_g32_mma); it is on by
@@ -484,16 +484,20 @@ func (r *cudaResident) useAttnFused256(M int) (uint32, bool) {
 	return attnFused256Shmem, true
 }
 
-// gemmMMAMinRows: tensor cores lose below a warp's worth of rows, so M<16 takes gemv_w4a8_rn, the exact path. 16 is two
+// gemmMMAMinRows: tensor cores lose below a warp's worth of rows, so M<16 takes the exact path. 16 is two
 // m8n8k16 M-tiles. The kernel's tile geometry is launchgeom's GemmMMA*.
 const gemmMMAMinRows = 16
 
-// gemvTileMinRows: below a token tile of rows gemv_w4a8_tile computes mostly padding, and gemv_w4a8_rn, the same result, serves.
+// gemvTileMinRows: below a token tile of rows gemv_w4a8_tile computes mostly padding, and a narrower exact kernel serves.
 const gemvTileMinRows = launchgeom.GemvTileTokens
 
-// useGemmMMA is the ONE place the L3 kernel is chosen. Every "no" means gemv_w4a8_rn, the exact path, bit-identical to
-// the M=1 decode GEMV and what the parity gates run. forceExactKernels makes that unconditional for any prefillCore tail
-// but tailLastLogits (speculative verify's own M could otherwise cross the shape gates by coincidence).
+// gemmW4ExactMinRows is the fewest rows a pass gives gemm_w4a8_exact: under it the 16-row tile is mostly empty, and gemv_w4a8_rn,
+// which it equals bit for bit, is faster. Measurements: docs/code-notes/cuda.md#gemmW4ExactMinRows.
+const gemmW4ExactMinRows = 6
+
+// useGemmMMA is the ONE place the L3 kernel is chosen. Every "no" means the exact path (gemv_w4a8_tile, gemm_w4a8_exact or
+// gemv_w4a8_rn), bit-identical to the M=1 decode GEMV and what the parity gates run. forceExactKernels makes that unconditional
+// for any prefillCore tail but tailLastLogits (speculative verify's own M could otherwise cross the shape gates by coincidence).
 //
 // The K constraint is not defensive padding: the kernel contracts 32 elements per group scale and 8 per packed weight
 // word, so a K that is not a multiple of 32 would misalign the group-scale fold. The exact path serves such a shape
@@ -507,10 +511,11 @@ func (r *cudaResident) useGemmMMA(kind string, K, M int) bool {
 		r.aboveFastPrefillFloor() && K%32 == 0
 }
 
-// bGemvB launches the batched GEMV for a projection. int4 uses gemm_w4a8_mma when useGemmMMA selects it, else the exact
-// path: gemv_w4a8_tile from gemvTileMinRows rows, the register-blocked gemv_w4a8_rn (RN rows per warp) below, both
-// bit-identical to the M=1 GEMV because each row keeps its own per-lane accumulators across all K. int8 uses gemv_w8a8_batched, bit-identical to gemv_w8a8_fwd by construction (exact int32
-// accumulation, so tiling M changes no element).
+// bGemvB launches the batched GEMV for a projection. int4 uses gemm_w4a8_mma when useGemmMMA selects it, else the exact path:
+// gemv_w4a8_tile from gemvTileMinRows rows, gemm_w4a8_exact from gemmW4ExactMinRows, else the register-blocked gemv_w4a8_rn (RN
+// rows per warp). All three are bit-identical to the M=1 GEMV: each row keeps its own accumulator across all K, folded in the same
+// order. int8 uses gemm_w8a8_mma from gemmMMAMinRows rows, else gemv_w8a8_batched, both bit-identical to gemv_w8a8_fwd by
+// construction (exact int32 accumulation, so tiling M changes no element).
 func (r *cudaResident) bGemvB(wt cudaWQ, a, as Buffer, bias KernelArg, dst Buffer, M int, accum int32) error {
 	if c := r.stepChunk; c.split && c.rows > 0 {
 		// A ragged step's prefill chunk, rows [0, c.rows): the launch its own pass makes, in its class; the step's other rows
@@ -571,11 +576,29 @@ func (r *cudaResident) bGemvRows(wt cudaWQ, a, as Buffer, bias KernelArg, dst Bu
 				gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/8)), gpu.ArgValue(int32(wt.K/32)),
 				gpu.ArgValue(int32(M)), Arg(dst), gpu.ArgValue(accum))
 		}
+		if M >= gemmW4ExactMinRows && wt.K%32 == 0 && r.bW4Exact != (Pipeline{}) {
+			// Bit-identical to bRN, so every pass may take it, forceExactKernels or not.
+			gx, gy := launchgeom.GemmW4ExactGrid(wt.N, M)
+			cfg := LaunchConfig{GridX: gx, GridY: gy, GridZ: 1, BlockX: launchgeom.GemmW4ExactThreads, BlockY: 1, BlockZ: 1, SharedMemBytes: launchgeom.GemmW4ExactShmem()}
+			r.exactGemmLaunches++
+			return r.launch(r.bW4Exact, cfg, Arg(wt.W), Arg(a), Arg(wt.ws16), Arg(as), bias,
+				gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/8)), gpu.ArgValue(int32(wt.K/32)),
+				gpu.ArgValue(int32(M)), Arg(dst), gpu.ArgValue(accum))
+		}
 		cfg := LaunchConfig{GridX: uint32(launchgeom.GemvRNGridX(wt.N)), GridY: 1, GridZ: 1, BlockX: launchgeom.GemvRNThreads, BlockY: 1, BlockZ: 1}
 		return r.launch(r.bRN, cfg, Arg(wt.W), Arg(a), Arg(wt.ws16), Arg(as), bias,
 			gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/8)), gpu.ArgValue(int32(wt.K/32)),
 			gpu.ArgValue(int32(M)), Arg(dst), gpu.ArgValue(accum))
 	case "int8":
+		if M >= gemmMMAMinRows && wt.K%32 == 0 && r.bW8Gemm != (Pipeline{}) {
+			// Bit-identical to bW8, so every pass may take it, forceExactKernels or not.
+			gx, gy := launchgeom.GemmW8Grid(wt.N, M)
+			cfg := LaunchConfig{GridX: gx, GridY: gy, GridZ: 1, BlockX: launchgeom.GemmW8Threads, BlockY: 1, BlockZ: 1, SharedMemBytes: launchgeom.GemmW8Shmem()}
+			r.exactGemmLaunches++
+			return r.launch(r.bW8Gemm, cfg, Arg(wt.W), Arg(a), Arg(wt.ws), Arg(as), bias,
+				gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/4)), gpu.ArgValue(int32(M)),
+				Arg(dst), gpu.ArgValue(accum))
+		}
 		// Batched W8A8: one warp per output row (8 warps per block), the layout of doG's int8 GEMV (wt.ws = per-row f32 scale,
 		// K/4 int words).
 		cfg := LaunchConfig{GridX: uint32((wt.N + 7) / 8), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
@@ -662,16 +685,23 @@ func (r *cudaResident) gemmG32MMALoaded() bool {
 	return r.bQ4KMMA != (Pipeline{}) || r.bQ5KMMA != (Pipeline{}) || r.bQ6KMMA != (Pipeline{})
 }
 
-// bGemvRowsG32 is bGemvRows under per-32 activations: gemm_g32_mma.cu's tensor-core MMA when useGemmG32MMA selects it,
-// else prefill_g32.cu's exact rows GEMV for the weight's kind (bit for bit its decode kernel's). a and as hold M
-// activation rows of K/4 ints and actScaleLen(K) floats.
+// gemmG32ExactMinRows is the fewest rows a pass gives gemm_g32_exact.cu. Its tile is 32 rows at full cost, so a narrower pass runs
+// the rows GEMV sooner. Measurements: docs/code-notes/cuda.md#gemmG32ExactMinRows.
+const gemmG32ExactMinRows = 16
+
+// gemmW8G32MinRows is gemmG32ExactMinRows for int8 weights, on gemm_w8a8_g32_exact, whose narrower tile pays from fewer rows.
+const gemmW8G32MinRows = 4
+
+// bGemvRowsG32 is bGemvRows under per-32 activations: gemm_g32_mma.cu's tensor-core MMA when useGemmG32MMA selects it, else, from
+// gemmG32ExactMinRows rows (gemmW8G32MinRows for int8), gemm_g32_exact.cu's, else prefill_g32.cu's rows GEMV. The last two give
+// the same bits, the kind's decode kernel's. a and as hold M activation rows of K/4 ints and actScaleLen(K) floats.
 func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst Buffer, M int, accum int32) error {
 	nSB, n, m := gpu.ArgValue(int32(wt.K/256)), gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(M))
 	// GOINFER_CUDA_Q4K_TC names gemm_q4k_tc80 for Q4_K, so it wins over the opt-in's kernel where both are on.
 	if tc := wt.kind == "q4k" && r.q4kTCPass && r.bQ4KTC64 != (Pipeline{}); !tc && r.useGemmG32MMA(wt.kind, wt.K, M) {
 		gx, gy := launchgeom.GemmG32MMAGrid(wt.N, M)
 		mcfg := LaunchConfig{GridX: gx, GridY: gy, GridZ: 1,
-			BlockX: launchgeom.GemmG32MMAThreads, BlockY: 1, BlockZ: 1, SharedMemBytes: launchgeom.GemmG32MMAShmem()}
+			BlockX: launchgeom.GemmG32MMAThreads, BlockY: 1, BlockZ: 1, SharedMemBytes: launchgeom.GemmG32MMAShmem(wt.kind)}
 		args := []KernelArg{Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum)}
 		r.fastGemmLaunches++
 		switch wt.kind {
@@ -682,6 +712,28 @@ func (r *cudaResident) bGemvRowsG32(wt cudaWQ, a, as Buffer, bias KernelArg, dst
 		case "q6k":
 			return r.launch(r.bQ6KMMA, mcfg, args...)
 		}
+	}
+	if M >= gemmG32ExactMinRows && wt.kind != "int8" && r.bQ4KExact != (Pipeline{}) {
+		gx, gy := launchgeom.GemmG32ExactGrid(wt.N, M)
+		xcfg := LaunchConfig{GridX: gx, GridY: gy, GridZ: 1,
+			BlockX: launchgeom.GemmG32ExactThreads, BlockY: 1, BlockZ: 1, SharedMemBytes: launchgeom.GemmG32ExactShmem()}
+		args := []KernelArg{Arg(wt.W), Arg(a), Arg(as), bias, n, nSB, m, Arg(dst), gpu.ArgValue(accum)}
+		r.exactGemmLaunches++
+		switch wt.kind {
+		case "q4k":
+			return r.launch(r.bQ4KExact, xcfg, args...)
+		case "q5k":
+			return r.launch(r.bQ5KExact, xcfg, args...)
+		case "q6k":
+			return r.launch(r.bQ6KExact, xcfg, args...)
+		}
+	}
+	if M >= gemmW8G32MinRows && wt.kind == "int8" && wt.K%64 == 0 && r.bW8G32Exact != (Pipeline{}) {
+		gx, gy := launchgeom.GemmW8G32Grid(wt.N, M)
+		r.exactGemmLaunches++
+		return r.launch(r.bW8G32Exact, LaunchConfig{GridX: gx, GridY: gy, GridZ: 1,
+			BlockX: launchgeom.GemmW8G32Threads, BlockY: 1, BlockZ: 1, SharedMemBytes: launchgeom.GemmW8G32Shmem()},
+			Arg(wt.W), Arg(a), Arg(wt.ws), Arg(as), bias, n, gpu.ArgValue(int32(wt.K/4)), m, Arg(dst), gpu.ArgValue(accum))
 	}
 	cfg := LaunchConfig{GridX: uint32(launchgeom.PrefillG32RowsGridX(wt.N)), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
 	switch wt.kind {

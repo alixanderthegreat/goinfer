@@ -5,6 +5,8 @@ package metal
 import (
 	"fmt"
 	"strings"
+
+	"github.com/townsendmerino/goinfer/backend/metal/kernels"
 )
 
 // Multi-row forms of the per-row kernels a batched step runs once per
@@ -22,6 +24,17 @@ import (
 // stepRowsNR is the output rows a simdgroup computes in the step's Q4_K and Q5_K GEMVs (grid ceil(rows/stepRowsNR) simdgroups,
 // batch.go:q4kStepGemv). 2 to 4 measure alike; 6 and 8 spill.
 const stepRowsNR = 2
+
+// bindW4F16RowsPipelines binds the batched step's W4F16 kernels, decode's own at one row.
+func (b *residentBuild) bindW4F16RowsPipelines() {
+	r, pipe := b.r, b.pipe
+	r.pRmsF16Rows = pipe("mc3_rmsnorm_f16_act_rows")
+	r.pQmvF16BiasRows[1], r.pQmvF16ResidRows[1], r.pQmvF16SwigluRows[1] = r.pQmvF16BiasExact, r.pQmvF16Resid, r.pQmvF16Swiglu
+	for n := 2; n <= kernels.W4F16RowsMax; n++ {
+		r.pQmvF16BiasRows[n], r.pQmvF16ResidRows[n] = pipe(fmt.Sprintf("gemv_w4f16_qmv_bias_rows%d", n)), pipe(fmt.Sprintf("gemv_w4f16_qmv_resid_rows%d", n))
+		r.pQmvF16SwigluRows[n] = pipe(fmt.Sprintf("gemv_w4f16_qmv_swiglu_rows%d", n))
+	}
+}
 
 // mc3RowsKernels is the derived source, appended to allKernels when the resident's library is compiled.
 var mc3RowsKernels = deriveRowsKernels()
@@ -111,7 +124,7 @@ func deriveRowsKernels() string {
 	return b.String()
 }
 
-// writeRowsNormKernels writes the multi-row forms of rmsnorm_quant, quant_vec and swiglu_quant.
+// writeRowsNormKernels writes the multi-row forms of rmsnorm_quant, rmsnorm_f16_act, quant_vec and swiglu_quant.
 func writeRowsNormKernels(b *strings.Builder) {
 	// rmsnorm_quant: one threadgroup per row; x and aq advance H, asc one.
 	b.WriteString(edit(extractKernel(allKernels, "rmsnorm_quant"),
@@ -122,6 +135,16 @@ func writeRowsNormKernels(b *strings.Builder) {
 		rowsTail,
 		"uint tid[[thread_position_in_threadgroup]], uint tgs[[threads_per_threadgroup]],\n    uint mc3_row[[threadgroup_position_in_grid]]) {\n"+
 			"    device const float* x = x_rows + mc3_row*H; device char* aq = aq_rows + mc3_row*H; device float* asc = asc_rows + mc3_row;"))
+	b.WriteString("\n")
+
+	// rmsnorm_f16_act: one threadgroup per row; x and out advance H.
+	b.WriteString(edit(extractKernel(allKernels, "rmsnorm_f16_act"),
+		"kernel void rmsnorm_f16_act(device const float* x[[buffer(0)]]",
+		"kernel void mc3_rmsnorm_f16_act_rows(device const float* x_rows[[buffer(0)]]",
+		"device half* out[[buffer(2)]]", "device half* out_rows[[buffer(2)]]",
+		rowsTail,
+		"uint tid[[thread_position_in_threadgroup]], uint tgs[[threads_per_threadgroup]],\n    uint mc3_row[[threadgroup_position_in_grid]]) {\n"+
+			"    device const float* x = x_rows + mc3_row*H; device half* out = out_rows + mc3_row*H;"))
 	b.WriteString("\n")
 
 	// quant_vec: one threadgroup per row; x and aq advance H (the vector length), asc one.
@@ -337,6 +360,7 @@ func writeRowsQ4KKernels(b *strings.Builder) {
 		fmt.Fprintf(b, "template [[host_name(\"mc3_gemv_w8_f32_rows%d\")]] kernel decltype(mc3_gemv_w8_f32_rows<%d>) mc3_gemv_w8_f32_rows<%d>;\n", B, B, B)
 		fmt.Fprintf(b, "template [[host_name(\"mc3_gemv_q5k_f32_rows%d\")]] kernel decltype(mc3_gemv_q5k_f32_rows<%d, %d>) mc3_gemv_q5k_f32_rows<%d, %d>;\n", B, B, stepRowsNR, B, stepRowsNR)
 		fmt.Fprintf(b, "template [[host_name(\"mc3_gemv_q6k_f32_rows%d\")]] kernel decltype(mc3_gemv_q6k_f32_rows<%d>) mc3_gemv_q6k_f32_rows<%d>;\n", B, B, B)
+		fmt.Fprintf(b, "template [[host_name(\"mc3_gemv_q8_0_f32_rows%d\")]] kernel decltype(mc3_gemv_q8_0_f32_rows<%d>) mc3_gemv_q8_0_f32_rows<%d>;\n", B, B, B)
 	}
 }
 
@@ -467,6 +491,35 @@ kernel void mc3_gemv_q6k_f32_rows(device const uchar* wq[[buffer(0)]], device co
             float4 a[8];
             q6k_lane_act(ax_rows + r*lda, b, n, l0, a);
             acc[r] += q6k_blk(wq, (ulong)N*NB, (ulong)row*NB + b, n, l0, a);
+        }
+    }
+    SA_ROWS_UNROLL for (uint r = 0u; r < B; r++) {
+        float s = simd_sum(acc[r]);
+        if (lane==0) {
+            device float* out = out_rows + r*ldo;
+            if (mode == 0u) out[row] = s;
+            else if (mode == 1u) out[row] = s + bias[row];
+            else out[row] += s;
+        }
+    }
+}
+template <uint B>
+kernel void mc3_gemv_q8_0_f32_rows(device const uchar* wq[[buffer(0)]], device const float* ax_rows[[buffer(1)]],
+    device float* out_rows[[buffer(2)]], constant uint& K[[buffer(3)]], constant uint& N[[buffer(4)]],
+    constant uint& lda[[buffer(5)]], constant uint& ldo[[buffer(6)]], device const float* bias[[buffer(7)]],
+    constant uint& mode[[buffer(8)]], uint tgid[[threadgroup_position_in_grid]],
+    uint sgid[[simdgroup_index_in_threadgroup]], uint lane[[thread_index_in_simdgroup]]) {
+#pragma clang fp reassociate(off)
+    uint row = tgid*8u + sgid;
+    if (row >= N) return;
+    const uint NB = K >> 5u, ix = lane >> 2u, sub = lane & 3u;
+    float acc[B];
+    SA_ROWS_UNROLL for (uint r = 0u; r < B; r++) acc[r] = 0.0f;
+    for (uint b = ix; b < NB; b += 8u) {
+        device const uchar* blk = wq + ((ulong)row*(ulong)NB + b)*34ul;
+        SA_ROWS_UNROLL for (uint r = 0u; r < B; r++) {
+            device const float4* a4 = (device const float4*)(ax_rows + r*lda + b*32u + sub*8u);
+            acc[r] += q8_0_blk(blk, sub, a4[0], a4[1]);
         }
     }
     SA_ROWS_UNROLL for (uint r = 0u; r < B; r++) {

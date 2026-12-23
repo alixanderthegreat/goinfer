@@ -467,6 +467,10 @@ func (s *buildState) newResident(planOnly bool, mp *memPlanRun) (*cudaResident, 
 		kvSlotsReq: kvSlotsReq,
 	}
 	r.priceResidentExperts(hls, mp)
+	var ndErr error
+	if r.hasNativeDense, ndErr = checkNativeDensePlan(hls, hlm, r); ndErr != nil {
+		return nil, decline(ndErr)
+	}
 	if moeSig {
 		r.moeSigmoid = 1
 	}
@@ -1393,6 +1397,9 @@ func (s *buildState) allocDecodeScratch(r *cudaResident) error {
 			return e
 		}
 	}
+	if e = r.allocNativeDenseScratch(H, maxI); e != nil {
+		return e
+	}
 	r.dO, r.logits = r.af(H), r.af(vocab)
 	r.argIdx, r.argVal = r.ai(1), r.af(1) // greedy fast-path readback (4 B vs 594 KB)
 	r.topkOut = r.ai(2*topkMaxK + 2)      // sampled fast-path readback (~2 KB vs 594 KB)
@@ -1435,18 +1442,4 @@ func (s *buildState) grantSlots(r *cudaResident) error {
 		r.kvGrantRollback(0) // last: everything it must not cost is allocated
 	}
 	return nil
-}
-
-// defaultMoECacheSlots returns the default C′ expert slot request when --moe-cache-slots is unset.
-// Native low-bit stacks request all nE and let allocSlots cap to free VRAM; other stacks keep 8*topK.
-func defaultMoECacheSlots(hls []hlayer, topK, nE int) int {
-	for i := range hls {
-		if hls[i].expGU.native || hls[i].expDown.native {
-			return nE
-		}
-	}
-	if d := 8 * topK; d > topK {
-		return min(d, nE)
-	}
-	return topK
 }

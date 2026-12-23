@@ -21,6 +21,9 @@ func q4kLaneProj(d *Device, kq *decoder.KQuantReader, wms ...*linalg.WeightMat) 
 	segs := q4kLaneProjOn(gpu.UnlinedLine, d, nil, kq, wms...)
 	for i := range segs {
 		segs[i].uN = NewBufferU32On(gpu.UnlinedLine, d, uint32(segs[i].rows))
+		if isNativeDenseSegKind(segs[i].kind) {
+			segs[i].uScale = NewBufferFloatsOn(gpu.UnlinedLine, d, []float32{segs[i].outScale})
+		}
 	}
 	return segs
 }

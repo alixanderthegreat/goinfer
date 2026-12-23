@@ -306,6 +306,9 @@ func (wr *Writer) WriteHeadGlobals(w *darch.Weights, id string) error {
 	if wr.Arch != nil && wr.Arch.Loop != nil {
 		numLayers = wr.Arch.Loop.PhysLayers // a looped decoder stores each physical layer once
 	}
+	if wr.Arch != nil && wr.Arch.SenseNovaLoop != nil {
+		numLayers = wr.Arch.SenseNovaLoop.PhysLayers
+	}
 
 	wr.U32(uint32(numLayers))
 	return wr.Err
@@ -560,6 +563,9 @@ func WalkSerializedWeights(data []byte, crcAlreadyVerified bool, beforeWalk func
 	if arch != nil && arch.Loop != nil {
 		wantLayers = arch.Loop.PhysLayers
 	}
+	if arch != nil && arch.SenseNovaLoop != nil {
+		wantLayers = arch.SenseNovaLoop.PhysLayers
+	}
 	n := int(r.U32())
 	if n < 0 || n > MaxSerializedLayers {
 		return nil, &SerializeError{"implausible layer count"}
@@ -580,6 +586,12 @@ func WalkSerializedWeights(data []byte, crcAlreadyVerified bool, beforeWalk func
 	}
 	if arch != nil && arch.Inkling2 != nil {
 		visits := arch.Inkling2.Visits()
+		w.Layers = make([]darch.LayerWeights, len(visits))
+		for v, vis := range visits {
+			w.Layers[v] = stored[vis.Phys]
+		}
+	} else if arch != nil && arch.SenseNovaLoop != nil {
+		visits := arch.SenseNovaLoop.Visits()
 		w.Layers = make([]darch.LayerWeights, len(visits))
 		for v, vis := range visits {
 			w.Layers[v] = stored[vis.Phys]
@@ -748,6 +760,9 @@ func (w *Writer) Layer(l *darch.LayerWeights) {
 	}
 	if w.Arch != nil && w.Arch.Inkling2 != nil {
 		w.inkling2Layer(l)
+	}
+	if w.Arch != nil && w.Arch.SenseNovaLoop != nil {
+		w.senseNovaMHCLayer(l)
 	}
 	w.v6Layer(l) // the completeness tail
 	w.v8Layer(l) // the LFM2 short-conv tail

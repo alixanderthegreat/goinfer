@@ -171,7 +171,7 @@ func (r *cudaResident) postPoolBytes() int64 {
 			f(r.moeInter)
 		}
 	}
-	if r.w16 {
+	if r.w16 || r.hasNativeDense && !(r.gemma4Moe && !floatActOffForTest && !r.eModel && !r.actG32) {
 		f(H)
 		f(max(maxI, 1))
 	}

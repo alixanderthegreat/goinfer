@@ -68,7 +68,7 @@ const acceptSlowHelp = "acknowledge a MoE .giw load decoded on the CPU, through 
 
 const embedInt4Help = "with -quant int4, store the token-embedding/LM-head table at int4 too instead of the int8 pin — halves the largest resident tensor on a big-vocab small model, and on CPU measured a further 1.05-1.12x on total token time once the head became a bigger share of it (docs/measurements/cpu-decode-peer-gap-2026-09-27.md). Default ON for a model under 1B parameters only: from 1B up the default is the int8 head (the int4 head lost long-context agreement on the 1.5B, docs/quantization.md), and an explicit -embed-int4 or -embed-int4=false wins at any size. The default is off on metal (named, or chosen by -backend auto): the Metal resident runner does not take an int4 table yet, so the default would move the model to the CPU (an explicit -embed-int4 there is honoured, and runs on the CPU). Pass -embed-int4=false for the int8 pin instead. Lossy (~2.3 pts top-1, mostly rare tokens, last measured pre-2026-09-28 — not independently re-verified since). Works with the -stream-weights .giw cache (baked into its own \"e4h\" sidecar, distinct from the int8-pin one) as well as a direct load"
 
-const directLoadHelp = "load a plain .gguf straight into the heap instead of through its sidecar .giw cache. On darwin and linux a .gguf resolves to its sidecar by default — this opts back out to the direct-heap-dequant load, which is still the default on other platforms. On Metal and CUDA a .gguf with Q4_K layers already loads directly at --quant q4k when no --quant is given (--quant int4 takes the int4 sidecar instead). Also via GOINFER_GGUF_DIRECT=1. Ignored with -stream-weights, which always needs the sidecar's mmap regardless of platform"
+const directLoadHelp = "load a plain .gguf straight into the heap instead of through its sidecar .giw cache. On darwin and linux a .gguf resolves to its sidecar by default — this opts back out to the direct-heap-dequant load, which is still the default on other platforms. On CUDA a .gguf with Q4_K layers already loads directly at --quant q4k when no --quant is given (--quant int4 takes the int4 sidecar instead); on Metal only a Phi-3 or Phi-4 one does. Also via GOINFER_GGUF_DIRECT=1. Ignored with -stream-weights, which always needs the sidecar's mmap regardless of platform"
 
 const fitHelp = "size an unpinned load to what this machine actually has, instead of a flat historical default. CUDA: an unpinned resident context gets more than the historical 4096 positions when the card has the free VRAM for it (cudaCtxCapDefault's own measurement found the real per-card ceiling is often 5-6x that). CPU: a plain .gguf that will not fit resident RAM gets one automatic retry with weight streaming (a dense model only — see --stream-weights) instead of just refusing. Never touches an EXPLICITLY set -ctx/-quant/--moe-cache-slots/--stream-weights — those are always honoured or refused as asked, with or without this flag. --fit=off restores every default from before --fit existed exactly; does not affect bug fixes shipped alongside this work (e.g. Metal now honouring an explicit -ctx at all)"
 
@@ -112,11 +112,13 @@ const moeCPUMissesHelp = "with -moe-cache-experts on CUDA: compute the experts t
 	"depends on what the cache already holds (docs/measurements/moe-cpu-misses-2026-12/). int4 SiLU experts only; a load it cannot serve says so " +
 	"and runs without it."
 
-const nativeDenseHelp = "keep a GGUF's dense attention and MLP tensors stored as Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS, IQ2_XS or IQ2_S as the file's " +
-	"own blocks, mapped in place, instead of re-quantizing them to --quant: less memory and the file's exact weights, at slower decode and prefill. " +
-	"CPU only (--backend cpu), from the .gguf itself; a file with no such tensor is refused."
+const nativeDenseHelp = "keep a GGUF's dense attention and MLP tensors stored as Q2_0, MXFP4, NVFP4, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, " +
+	"IQ3_XXS, IQ3_S, IQ4_NL or IQ4_XS as the file's own blocks, mapped in place, instead of re-quantizing them to --quant: less memory and the file's exact weights. " +
+	"CPU, Metal and CUDA run all twelve kinds natively (including NVFP4 scalar .scale companions). " +
+	"Read from the .gguf itself; WebGPU and files with no such tensor are refused."
 
-const nativeExpertsHelp = "keep a GGUF's low-bit MoE expert tensors (Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S) as the file's own blocks " +
-	"instead of re-quantizing them to --quant. Default: on, for an Inkling 2 GGUF that carries them, on CPU, CUDA and Metal (skipped quietly for other " +
+const nativeExpertsHelp = "keep a GGUF's low-bit MoE expert tensors (Q2_0, MXFP4, NVFP4, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, " +
+	"IQ3_S, IQ4_NL, IQ4_XS) as the file's own blocks instead of re-quantizing them to --quant. Default: on, for an Inkling 2 GGUF that carries " +
+	"them, on CPU, CUDA and Metal (all twelve kinds supported; skipped quietly for other " +
 	"sources). Any other MoE family's GGUF needs an explicit --native-experts=true, and then runs on the CPU. Pass --native-experts=false to force " +
 	"re-quantization to --quant."

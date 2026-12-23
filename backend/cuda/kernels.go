@@ -300,6 +300,22 @@ var gemmMMAPTX []byte
 //go:embed testdata/gemm_g32_mma.ptx
 var gemmG32MMAPTX []byte
 
+// gemmG32ExactPTX: gemm_q4k_g32_exact / gemm_q5k_g32_exact / gemm_q6k_g32_exact / gemm_w8a8_g32_exact, tensor-core GEMMs that equal
+// prefill_g32.cu's rows GEMVs bit for bit.
+//
+//go:embed testdata/gemm_g32_exact.ptx
+var gemmG32ExactPTX []byte
+
+// gemmW8PTX: gemm_w8a8_mma, the tensor-core int8xint8 GEMM that equals gemv_w8a8_batched bit for bit.
+//
+//go:embed testdata/gemm_w8a8_mma.ptx
+var gemmW8PTX []byte
+
+// gemmW4ExactPTX: gemm_w4a8_exact, the tensor-core int4xint8 GEMM that equals gemv_w4a8_rn bit for bit.
+//
+//go:embed testdata/gemm_w4a8_exact.ptx
+var gemmW4ExactPTX []byte
+
 // gemmTC80PTX: gemm_w4a8_tc80, gemm_w4a8_mma's sm_80 successor (m16n8k32, staged weights, ldmatrix), in token tiles of 16, 32,
 // 48 and 64 rows. compute_80 PTX, unlike the rest of this directory: an older device fails to load it and keeps gemm_w4a8_mma.
 //
@@ -579,8 +595,9 @@ var qwen4PTX []byte
 //go:embed testdata/qwen4_rows.ptx
 var qwen4RowsPTX []byte
 
-// nativeMoEPTX: the slot-indexed expert GEMVs over GGUF native low-bit blocks (Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS/XS/S), with f32
-// activations and the per-expert output scale; their lookup tables are a blob internal/nativetab builds from aikit (native_experts.go).
+// nativeMoEPTX: the slot-indexed expert GEMVs and dense GEMVs over all twelve GGUF native low-bit formats (Q2_0, MXFP4,
+// NVFP4, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS), with f32 activations and per-expert or scalar output scales;
+// their lookup tables are a blob internal/runtime/nativetab builds from aikit (native_experts.go).
 //
 //go:embed testdata/native_moe.ptx
 var nativeMoEPTX []byte

@@ -600,11 +600,11 @@ func (m *Model) withResidency() *Model {
 		return m
 	}
 	if err != nil || !ok {
-		// Unconditional, for the same reason as the cuda side: a decline moves the entire forward to
-		// CPU, and the runtime's contract is to say so rather than quietly get slower.
-		logs.Warnf("[resident] BuildResident declined (ok=%v err=%v) — continuing on the CPU/staged path", ok, err)
-		// Falls back for correctness (a decline must never be fatal mid-load) but keeps the REASON: on a GPU backend this
-		// is the whole forward moving to CPU.
+		// A real load's decline moves the whole forward to the CPU, so say so and keep the reason;
+		// the startup self-test's own fixture probes (noSelfTest) record the reason in SelfTestResult instead.
+		if !m.opts.noSelfTest {
+			logs.Warnf("[resident] BuildResident declined (ok=%v err=%v) — continuing on the CPU/staged path", ok, err)
+		}
 		m.resDecline = buildDeclineReason(err)
 		return m
 	}
@@ -617,7 +617,7 @@ func (m *Model) withResidency() *Model {
 	if kv := m.resKV(); kv.KVDemoterAvailable() && m.kvSnaps != nil && m.opts.KVDemote && !m.opts.KVShareOff {
 		kv.SetKVHostBudget(m.kvSnaps)
 	}
-	m.resHost().ConfigureDisk()
+	m.resHost().ConfigureDisk(m.loadPath, m.Quant())
 	// BuildResident's host-side work (the CUDA backend packs every layer's weights on the Go heap before uploading,
 	// and stages the expert stacks in pinned memory) is garbage the moment it returns, but Go hands freed heap back
 	// to the OS only when its background scavenger gets round to it. Release it now, once, at load time: a resident
@@ -1011,8 +1011,7 @@ func (m *Model) embedResidentScratch(id int, dst, pleScratch []float32) []float3
 	return row
 }
 
-// ResidentMixer is the sequence-mixing operation of one layer in a resident's layer walk.
-type ResidentMixer uint8
+type ResidentMixer uint8 // sequence-mixing operation of one layer in a resident's layer walk
 
 const (
 	MixerAttention ResidentMixer = iota // softmax attention over a KV cache
@@ -1022,12 +1021,13 @@ const (
 	MixerMLA                            // multi-head latent attention over a latent cache (DeepSeek-V2/V3, Kimi K2)
 	MixerInkling2                       // Inkling 2 layer visit (relative-bias attention, short convs, SITU MoE)
 	MixerShortConv                      // LFM2/LFM3 gated short-convolution mixer
+	MixerKDA                            // Bailing Hybrid (Ling 3.0) Kimi Delta Attention mixer
 	MixerQwen4                          // Qwen4-MoE 4-stream gated residual layer (PLE, GDN/QSA, SparseMoE)
 )
 
-// Recurrent reports whether the mixer keeps per-sequence recurrent state instead of a KV cache.
+// Recurrent reports whether the mixer keeps per-sequence recurrent state.
 func (x ResidentMixer) Recurrent() bool {
-	return x == MixerDeltaNet || x == MixerMamba || x == MixerShortConv || x == MixerQwen4
+	return x == MixerDeltaNet || x == MixerKDA || x == MixerMamba || x == MixerShortConv || x == MixerQwen4
 }
 
 // BackendReport renders the load banner's backend field with int4LayoutSummary when non-empty.

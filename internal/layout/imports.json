@@ -1104,6 +1104,17 @@
       "why": "backend/webgpu/internal/wgsl holds the pure WGSL compute shader source strings for the WebGPU backend (WGK2). It is cgo-free and imports no goinfer package."
     },
     {
+      "name": "webgpu-shadermod-leaf",
+      "from": [
+        "backend/webgpu/internal/shadermod"
+      ],
+      "tests": true,
+      "forbid_goinfer": [
+        "*"
+      ],
+      "why": "backend/webgpu/internal/shadermod is a cgo shim over one wgpu-native call. It works on the binding's types alone and imports no goinfer package."
+    },
+    {
       "name": "webgpu-towers-leaf",
       "from": [
         "backend/webgpu/internal/towers"
@@ -1370,6 +1381,7 @@
       "internal/app/serveapp"
     ],
     "backend/webgpu/internal/kernels": [
+      "backend/webgpu/internal/shadermod",
       "backend/webgpu/internal/wgsl",
       "internal/cost",
       "internal/runtime/adapter",
@@ -1977,6 +1989,7 @@
     ],
     "internal/runtime/mtp": [
       "decoder/arch",
+      "decoder/resident",
       "internal/runtime/normact",
       "internal/runtime/rope"
     ],
@@ -2114,6 +2127,7 @@
       "internal/runtime/mem/probe",
       "internal/runtime/modelload",
       "internal/runtime/moecache",
+      "internal/runtime/mtp",
       "internal/runtime/program",
       "internal/runtime/qwen4",
       "internal/runtime/sampling",
@@ -2162,6 +2176,7 @@
       "decoder",
       "decoder/arch",
       "decoder/fit",
+      "decoder/resident",
       "embeddinggemma2",
       "internal/app/loadflags",
       "internal/audio",
@@ -2181,6 +2196,7 @@
       "internal/runtime/mem/probe",
       "internal/runtime/modelload",
       "internal/runtime/moecache",
+      "internal/runtime/mtp",
       "internal/runtime/prequant",
       "internal/runtime/program",
       "internal/runtime/whisper",
@@ -2238,6 +2254,7 @@
       "tokenizer"
     ],
     "backend/webgpu/internal/kernels": [
+      "backend/webgpu/internal/shadermod",
       "backend/webgpu/internal/wgsl",
       "internal/runtime/adapter",
       "internal/runtime/hybridattn",
@@ -2643,7 +2660,9 @@
       "internal/runtime/giwcodec"
     ],
     "internal/runtime/specdecode": [
-      "constrain"
+      "constrain",
+      "decoder/arch",
+      "decoder/resident"
     ],
     "internal/runtime/vad": [
       "internal/runtime/whisper",

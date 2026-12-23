@@ -62,14 +62,14 @@ accuracy-per-byte on the shapes this project targets, not because it is smallest
 
 ### `int8int8` (W8A8) — when accuracy matters more than RAM
 
-int8 weights and int8 activations on native SDOT/VNNI — on CUDA and the CPU backend, which both
-ship a real W8A8 GEMV. **Metal does not**: it has no int8 weight kernel at all
-(docs/completed/task-gpu-paths-2026-09.md G10), so a `--quant int8int8` load's resident weights are silently
-re-quantized to W4A8 (int4) at build time — you pay int8's RAM (the host copy stays int8) for
-int4's numerics. `decoder.Model.DecodePath()` reports this honestly as
-`metal-resident (int8int8→int4, no Metal int8 GEMV kernel)` rather than the requested string. int4
-IS the resident path on Metal either way, whether you load it directly (`--quant int4`, the
-cheaper route — no dequant-then-repack) or arrive at it via `int8int8`.
+int8 weights and int8 activations on native SDOT/VNNI on CUDA and the CPU backend, and native W8A8
+GEMV on Metal (`backend/metal/kernels/decode_gemv_w8a8.metal`) for dense models and generic resident
+MoE models whose body projections are int8-kind with `K` a multiple of 4 (`backend/metal/weights.go:w8Eligible`).
+Metal also runs `int4mix` natively (attention W8A8, FFN int4) on plain pre-norm dense models
+(`backend/metal/weights.go:w8AttnEligible`). Models outside those lanes on Metal (recurrent
+Mamba/DeltaNet hybrids, Gemma-4 MoE, paged or gpt-oss MoE, and K=V layers) re-quantize int8 weights
+to W4A8 (int4) at resident build time, which `decoder.Model.DecodePath()` reports as
+`metal-resident (int8int8→int4, no Metal int8 GEMV kernel)`.
 
 > **On Apple Silicon it is also the SMALLER option, which contradicts the intuition and our own
 > older help text.** Measured 2026-09-06 in CI: int4 costs **1.2500 bytes/element** on arm64
@@ -98,13 +98,16 @@ prompt runs one forward per token (no batched bf16 GEMM yet), and the MTP head, 
 WebGPU and a `.giw` refuse `bf16`, `f16` loads a safetensors checkpoint on the CPU only, and neither builds a sidecar. A source that is
 not already 16-bit is rounded to it, and then it is not f32's answer.
 
-### `--native-dense`: a GGUF's 1.6 to 4.5-bit blocks as stored (CPU)
+### `--native-dense`: a GGUF's 1.6 to 4.5-bit blocks as stored (CPU, Metal and CUDA)
 
-Attention and MLP tensors that a GGUF stores as `Q2_0`, `MXFP4`, `NVFP4`, `IQ1_S`, `IQ2_XXS`, `IQ2_XS` or `IQ2_S` are re-quantized to
+Attention and MLP tensors that a GGUF stores as `Q2_0`, `MXFP4`, `NVFP4`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`,
+`IQ3_S`, `IQ4_NL` or `IQ4_XS` are re-quantized to
 `--quant` by default. `--native-dense` (`Options.NativeDense`) keeps them as the file's own blocks, mapped in place, and every other
-tensor still loads at `--quant`. The second rounding goes away and the weights take the file's size. Their kernels decode the blocks
-into f32 and are slower than the int8 and int4 ones, so it is an opt-in for when memory or the file's exact weights matter more than
-speed. No quality or speed figure has been measured on a real checkpoint in these formats.
+tensor still loads at `--quant`. The second rounding goes away and the weights take the file's size. CPU, Metal and CUDA all run all twelve
+kinds (including NVFP4 scalar `.scale` companions), with Metal executing them on its f32-activation `q4k` lane via zero-copy `MAP_SHARED`
+aliasing and CUDA executing them through `native_moe.ptx`'s f32-activation dense GEMVs. WebGPU refuses `--native-dense` at load. On CPU the kernels decode blocks into f32 and are slower than int8 and int4,
+so `--native-dense` is an opt-in for when memory or the file's exact weights matter more than speed. No quality or speed figure has been
+measured on a real checkpoint in these formats.
 
 ## What we refuse, and why — each one measured, not assumed
 

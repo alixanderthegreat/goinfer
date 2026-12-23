@@ -22,6 +22,7 @@
     "decoder/config/config_gemma4.go",
     "decoder/config/config_inkling2.go",
     "decoder/config/config_qwen4.go",
+    "decoder/config/config_sensenova.go",
     "decoder/backend.go",
     "decoder/blockspec.go",
     "internal/runtime/specdecode/blockspec.go",
@@ -155,6 +156,7 @@
     "decoder/quant/gptq.go",
     "decoder/quant/mlx.go",
     "decoder/quant/nvfp4.go",
+    "decoder/quant/packed_q4.go",
     "decoder/arch/kquant_native.go",
     "internal/runtime/archparts/kquant_native.go"
   ],

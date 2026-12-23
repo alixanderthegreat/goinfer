@@ -54,6 +54,7 @@ type attnPipes struct {
 	attnKeysLayout          *wgpu.BindGroupLayout
 	attnKeysWide            tiledPipes
 	attnKeysRows            [2]tiledPipes
+	attnSplit               attnSplit
 	ropeStoreShader         *wgpu.ShaderModule
 	ropeStorePipeline       *wgpu.ComputePipeline
 	ropeStoreLayout         *wgpu.BindGroupLayout
@@ -189,7 +190,7 @@ func (c *Context) ensureAttn() error {
 	}
 	// Built here (not lazily at first use) so a shader-compile failure surfaces at ensureAttn
 	// alongside every other attention pipeline, rather than mid-decode. Cheap: one compile.
-	if c.attnKeysShader, c.attnKeysPipeline, c.attnKeysLayout, err = mk("attn-keys", wgsl.AttnKeysShaderWGSL); err != nil {
+	if c.attnKeysShader, c.attnKeysPipeline, c.attnKeysLayout, err = c.mkAttnKeysPipeline("attn-keys", wgsl.AttnKeysShaderWGSL); err != nil {
 		return err
 	}
 	if c.qkvFinShader, c.qkvFinPipeline, c.qkvFinLayout, err = mk("qkvFinalize", wgsl.QkvFinalizeShaderWGSL); err != nil {
@@ -451,7 +452,7 @@ func (c *Context) ensureAttnWide() error {
 		if err != nil {
 			return err
 		}
-		sh, pl, ly, err := c.mkPipeline("attn-keys-wide", src)
+		sh, pl, ly, err := c.mkAttnKeysPipeline("attn-keys-wide", src)
 		if err != nil {
 			return err
 		}

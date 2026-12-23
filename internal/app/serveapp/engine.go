@@ -21,7 +21,7 @@ func (lm *loadedModel) genEngine() engine.Engine {
 	if lm.fakeEngine != nil {
 		return lm.fakeEngine
 	}
-	return engine.Local{Model: lm.model, Pool: sessionPool{lm}, Drafter: asBlockSpec(lm.blockSpec), MTP: lm.mtpHead, Speculative: lm.spec, GrammarSpeculative: lm.grammarSpec, AdapterBound: lm.adapter != "",
+	return engine.Local{Model: lm.model, Pool: sessionPool{lm}, Drafter: asBlockSpec(lm.blockSpec), MTPSpec: lm.mtpSpec, MTP: lm.mtpHead, Speculative: lm.spec, GrammarSpeculative: lm.grammarSpec, AdapterBound: lm.adapter != "",
 		Encode: func(s string) []int { ids, _ := lm.tk.Encode(s, false); return ids }}
 }
 
@@ -37,6 +37,12 @@ func (p sessionPool) AcquireScope(prompt []int, readOnly bool) *decoder.Session 
 	p.lm.sessMu.Lock()
 	defer p.lm.sessMu.Unlock()
 	return p.lm.sessions.AcquireScope(prompt, readOnly)
+}
+
+func (p sessionPool) AcquireNoEvict(prompt []int) (*decoder.Session, error) {
+	p.lm.sessMu.Lock()
+	defer p.lm.sessMu.Unlock()
+	return p.lm.sessions.AcquireNoEvict(prompt)
 }
 
 func (p sessionPool) Checkin(s *decoder.Session) {
