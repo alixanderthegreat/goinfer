@@ -494,3 +494,11 @@ type gptOssState struct {
 func routeCfg() LaunchConfig { return onecfg(routeThreads, 0) }
 
 const routeThreads = 256
+
+// boolI32 is a kernel flag argument: 1 for true, 0 for false.
+func boolI32(b bool) int32 {
+	if b {
+		return 1
+	}
+	return 0
+}

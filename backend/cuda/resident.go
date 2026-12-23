@@ -116,10 +116,12 @@ type cudaWQ struct {
 	// giw, set instead of srcW/srcS, is the stack read from the model's .giw mapping (fillFromGIW), or a native stack's GGUF
 	// mapping (upNativeExperts), whose members carry no scales.
 	giw *giwStack
-	// native marks a stack of GGUF native blocks (kind is the linalg kind): W holds the file's bytes, outScale the per-expert
-	// output scale by expert id, and perExpertS is 0 (native_experts.go).
-	native   bool
-	outScale Buffer
+	// native marks a GGUF native low-bit weight (kind is the linalg kind): W holds the file's bytes, outScale the
+	// per-expert output scale table for MoE stacks (perExpertS == 0), and outScaleScalar the scalar scale for a single
+	// dense projection (native_experts.go).
+	native         bool
+	outScale       Buffer
+	outScaleScalar float32
 }
 
 // giwStack is a C' expert stack's members in the model's .giw mapping: member i's canonical nibbles w[i] and f16 scales s[i]. Expert
@@ -339,8 +341,9 @@ type cudaResident struct {
 	dnetState
 	shortConvState
 	mambaState
-	ink *inkling2Resident
-	nat *nativeKernelSet // native_moe.ptx, loaded with the first native expert stack
+	ink            *inkling2Resident
+	nat            *nativeKernelSet // native_moe.ptx, loaded with the first native expert stack or dense projection
+	hasNativeDense bool             // true when any layer holds a native low-bit dense projection (xF/dF + glu_f32 allocated)
 	ckptState
 	loraBind
 	graphState
@@ -932,6 +935,7 @@ func (r *cudaResident) Close() error {
 		}
 		r.layers = nil
 		r.kc, r.vc = nil, nil
+		r.verifyScrBuf, r.verifyScrElems = Buffer{}, 0
 		return nil
 	}
 	<-r.ackCh
@@ -1177,12 +1181,16 @@ func (r *cudaResident) normF32Eps(x, w Buffer, eps float32) error {
 // race-free.
 // A bf16 or f32 weight (W16A32) is refused rather than read as int8 words.
 func (r *cudaResident) doG(wt cudaWQ, a Buffer, as Buffer, bias KernelArg, dst Buffer, accum int32) error {
+	if wt.native {
+		return fmt.Errorf("cuda: native dense weight %q reached quantized doG", wt.kind)
+	}
 	if wt.kind == "bf16" || wt.kind == "f32" {
 		return fmt.Errorf("cuda: a %s weight reads f32 activations (gemvF), not an int8 one", wt.kind)
 	}
 	cfg := LaunchConfig{GridX: uint32((wt.N + 7) / 8), GridY: 1, GridZ: 1, BlockX: 256, BlockY: 1, BlockZ: 1}
 	if wt.kind == "q4k" {
 		// BuildResident admits q4k only with actG32 (the per-group sums in as[K/32:] come from quantG32).
+		cfg.GridX = r.g32GemvGridX(int(cfg.GridX))
 		return r.launch(r.gemvQ4K, cfg, Arg(wt.W), Arg(a), Arg(as), bias,
 			gpu.ArgValue(int32(wt.N)), gpu.ArgValue(int32(wt.K/256)), Arg(dst), gpu.ArgValue(accum))
 	}
@@ -1193,6 +1201,7 @@ func (r *cudaResident) doG(wt cudaWQ, a Buffer, as Buffer, bias KernelArg, dst B
 		case "q5k":
 			return r.launch(r.gemvQ5K, cfg, args...)
 		case "q6k":
+			cfg.GridX = r.g32GemvGridX(int(cfg.GridX))
 			return r.launch(r.gemvQ6K, cfg, args...)
 		}
 		return r.launch(r.gemvIQ3S, cfg, args...)

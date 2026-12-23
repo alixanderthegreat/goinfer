@@ -3,28 +3,63 @@
 package metal
 
 import (
+	"fmt"
+	"strings"
+
+	"github.com/townsendmerino/aikit/v2/linalg"
+	"github.com/townsendmerino/goinfer/backend/metal/kernels"
+	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/internal/runtime/logs"
 	"github.com/townsendmerino/goinfer/internal/runtime/program"
 )
 
+// metalDecodeLaneW4F16 parses GOINFER_METAL_DECODE_LANE: empty or "w4f16" selects the default W4F16 lane,
+// "w4a8" forces the W4A8 int8-activation lane, and any other value logs a warning and keeps W4F16.
+func metalDecodeLaneW4F16(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "w4f16":
+		return true
+	case "w4a8":
+		return false
+	default:
+		logs.Warnf("metal: unrecognized GOINFER_METAL_DECODE_LANE=%q (expected w4f16 or w4a8); using default w4f16", raw)
+		return true
+	}
+}
+
 // w4f16Lane holds the W4F16 decode lane's pipelines, enable flag, and half-typed activation scratch buffers.
 type w4f16Lane struct {
-	pRmsF16                         Pipeline // rmsnorm_f16_act: f32 residual in, half activation out, no quant
-	pF32ToF16                       Pipeline // bare convert, for o-proj's input
-	pSAf16, pSAf16Bias, pSAf16Resid Pipeline
-	decodeLaneW4F16                 bool
-	axF16, mxF16, cxF16             Buffer // half-typed activation buffers (QKV-in, gate/up-in, o-proj-in)
+	pRmsF16                        Pipeline // rmsnorm_f16_act: f32 residual in, half activation out, no quant
+	pF32ToF16                      Pipeline // bare convert, for o-proj's input
+	pSAf16, pSAf16Bias             Pipeline
+	pQmvF16BiasExact, pQmvF16Resid Pipeline
+	pQmvF16Swiglu                  Pipeline
+	// The batched step's forms, by the rows one dispatch serves: index 1 is decode's own kernel, 2..kernels.W4F16RowsMax read the weights once.
+	pRmsF16Rows                                          Pipeline
+	pQmvF16BiasRows, pQmvF16ResidRows, pQmvF16SwigluRows [kernels.W4F16RowsMax + 1]Pipeline
+	decodeLaneW4F16                                      bool
+	actQuantHazard                                       string // decoder.ActivationQuantHazard reason for this model, "" when none
+	axF16, mxF16, cxF16                                  Buffer // half-typed activation buffers (QKV-in, gate/up-in, o-proj-in)
+}
+
+// qmvGrid returns the dispatchThreads total for a zero-SRAM QMV kernel covering rows at
+// rowsPerTG output rows per tg-thread threadgroup.
+func qmvGrid(rows, rowsPerTG, tg int) int {
+	return ((rows + rowsPerTG - 1) / rowsPerTG) * tg
 }
 
 // q4kState holds the q4k decode lane's enable flag, pipelines, simdgroup row counts, and f32 activation buffers.
 type q4kState struct {
 	q4kLane                                                    bool
 	pQ4K, pQ4KResid, pQ4KBias, pW8F32, pW8F32Resid, pW8F32Bias Pipeline
-	pQ5K, pQ6K                                                 [3]Pipeline // native Q5_K and Q6_K GEMVs: plain, residual, bias
+	pQ5K, pQ6K, pQ8_0                                          [3]Pipeline                 // native Q5_K, Q6_K, and Q8_0 GEMVs: plain, residual, bias
+	pNativeDense                                               map[linalg.Kind][3]Pipeline // native dense low-bit GEMVs: plain, residual, bias
+	nativeTabs                                                 Buffer                      // shared nativetab.MetalBlob() for dense native low-bit kernels
 	q4kR, w8F32R                                               int
 	pRmsF32Out, pSwF32                                         Pipeline
 	axF32, swF32                                               Buffer
 	pQ4KRows, pW8F32Rows                                       [batchMaxSeqs + 1]Pipeline
-	pQ5KRows, pQ6KRows                                         [batchMaxSeqs + 1]Pipeline
+	pQ5KRows, pQ6KRows, pQ8_0Rows                              [batchMaxSeqs + 1]Pipeline
 	pRmsF32OutRows, pSwF32Rows                                 Pipeline
 }
 
@@ -160,8 +195,8 @@ const q4kGemvRows, w8F32GemvRows = 8, 2
 // gemv_q6k_f32_rows<R>). Only these R are instantiated.
 const q5kGemvRows, q6kGemvRows = 4, 4
 
-// q4kBlockPipes is the plain, residual and bias GEMV of a block-kind segment ("q4k", "q5k", "q6k") and its rows a simdgroup;
-// ok is false for int8.
+// q4kBlockPipes is the plain, residual and bias GEMV of a block-kind segment ("q4k", "q5k", "q6k", "q8_0") and its rows a
+// simdgroup; ok is false for int8, nvfp4, and mxfp4.
 func (r *resident) q4kBlockPipes(kind string) ([3]Pipeline, int, bool) {
 	switch kind {
 	case "q4k":
@@ -170,17 +205,23 @@ func (r *resident) q4kBlockPipes(kind string) ([3]Pipeline, int, bool) {
 		return r.pQ5K, q5kGemvRows, true
 	case "q6k":
 		return r.pQ6K, q6kGemvRows, true
+	case "q8_0":
+		return r.pQ8_0, q8_0GemvRows, true
 	}
 	return [3]Pipeline{}, 0, false
 }
 
 // q4kGemv dispatches one q4k-lane projection over the f32 activation ax (K = uK), one dispatch per segment into its
-// rows of out: gemv_q4k_f32_rows for Q4_K super-blocks, gemv_w8_f32_rows for int8 rows with per-row scales, at
-// ceil(rows/R) simdgroups. resid accumulates into out; a non-empty bias is added per row (resid and bias are never both
-// set).
+// rows of out: block GEMVs for Q4_K/Q5_K/Q6_K/Q8_0, native dense GEMVs for Metal's native low-bit kinds, and
+// gemv_w8_f32_rows for int8 rows with per-row scales. resid accumulates into out; a non-empty bias is added per row
+// (resid and bias are never both set).
 func (r *resident) q4kGemv(e *Encoder, segs []q4kSeg, resid bool, bias, ax, out, uK Buffer) {
 	for _, sg := range segs {
 		o := out.Add(sg.off * 4)
+		if isNativeDenseSegKind(sg.kind) {
+			r.q4kNativeDenseDispatch(e, sg, resid, bias, ax, o, uK)
+			continue
+		}
 		nw := (sg.rows + r.w8F32R - 1) / r.w8F32R * 32
 		if p, R, ok := r.q4kBlockPipes(sg.kind); ok {
 			n := (sg.rows + R - 1) / R * 32
@@ -276,14 +317,14 @@ func saRowsPick(shipped, rowsKernel Pipeline, rows, R int) (Pipeline, int) {
 	return shipped, rows * 32
 }
 
-// canUseF16Lane reports whether layer l's attention block and FFN gate/up can use the W4F16 decode lane
-// instead of the shipped W4A8 path. It covers the plainest dense layer only: every special
-// case (Gemma sandwich, Olmo postOnly/qkNorm-whole, Cohere parallelBlock, GPT-2 non-gated MLP or FeatOutBias, qGate's
-// double-width Q, MoE/Gemma-4 MoE, DeltaNet, compute-time LoRA) keeps the int8 path, since each changes which kernel
-// family or epilogue is dispatched and none is ported. Down-proj (the coal family, a different kernel shape) is out of
-// scope regardless: encodeLayer's default branch never checks this for r.pGemvResid.
+// canUseF16Lane reports whether layer l's attention block and FFN (fused gate+up+activation and
+// down-proj in ffn_walk.go) can use the W4F16 decode lane instead of the W4A8 path.
+// It covers plain dense int4 layers only: special cases (q4k/int8 weight lanes, Gemma sandwich,
+// Olmo postOnly/qkNorm-whole, Cohere parallelBlock, GPT-2 non-gated MLP or FeatOutBias, qGate's
+// double-width Q, MoE/Gemma-4 MoE, MLA, KDA, DeltaNet/Mamba/ShortConv, compute-time LoRA) keep
+// their own path because each changes weight format, kernel family, or epilogue.
 func (r *resident) canUseF16Lane(l int) bool {
-	if !r.decodeLaneW4F16 {
+	if !r.decodeLaneW4F16 || r.q4kLane || r.w8 || r.w8Attn {
 		return false
 	}
 	if r.sandwich || r.postOnly || r.parallelBlock || r.nonGatedMLP || r.outBias || r.layerNorm {
@@ -293,7 +334,31 @@ func (r *resident) canUseF16Lane(l int) bool {
 		return false
 	}
 	L := &r.layers[l]
-	return L.moe == nil && L.g4moe == nil && !L.recurrent() && !L.qGate && L.gRows == 0
+	return L.moe == nil && L.g4moe == nil && L.mla == nil && L.kda == nil && !L.recurrent() && !L.qGate && L.gRows == 0
+}
+
+// checkActQuantHazard verifies at build time that a family carrying decoder.ActivationQuantHazard
+// runs either on the f32-activation q4k lane or with every layer on the f16-activation W4F16 lane.
+func (r *resident) checkActQuantHazard(archName string) error {
+	why := decoder.ActivationQuantHazard(archName)
+	r.actQuantHazard = why
+	if why == "" || r.q4kLane {
+		return nil
+	}
+	for l := range r.layers {
+		if !r.canUseF16Lane(l) {
+			return fmt.Errorf("metal: layer %d cannot use W4F16 lane, and %s", l, why)
+		}
+	}
+	return nil
+}
+
+// finishLayerSteps builds per-layer walk steps and enforces checkActQuantHazard once all layer flags are populated.
+func (b *residentBuild) finishLayerSteps() error {
+	if err := b.r.buildLayerSteps(b.m.Program()); err != nil {
+		return fmt.Errorf("metal: %w", err)
+	}
+	return b.r.checkActQuantHazard(b.w.Arch.Name)
 }
 
 // attnFACoreCount is the GPU core count attention_fa's split count targets (kvHead x S >= 2x the core count): 14, the
@@ -455,7 +520,7 @@ func (r *resident) attnFAFloor() int {
 // attnPlanFor is the plan a decode command buffer running at nKeys keys needs.
 func (r *resident) attnPlanFor(nKeys int) attnPlan {
 	p := attnPlan{f16Lane: r.decodeLaneW4F16}
-	if r.decodeAttnFA && r.attnFAPartial != (Buffer{}) && r.attnFANKV > 0 && nKeys >= r.attnFAFloor() {
+	if r.exactAttnDepth.Load() == 0 && r.decodeAttnFA && r.attnFAPartial != (Buffer{}) && r.attnFANKV > 0 && nKeys >= r.attnFAFloor() {
 		p.fa, p.nSplit = true, r.attnFASplitFor(nKeys, r.attnFANKV)
 	}
 	return p
@@ -466,7 +531,7 @@ func (r *resident) attnPlanFor(nKeys int) attnPlan {
 // tiling is fixed to 32 lanes x half4). Sinks, windows and the f32-KV twin are out of scope, for the reasons of
 // canUseF16Lane's family exclusions.
 func (r *resident) canUseAttnFA(l int) bool {
-	if !r.decodeAttnFA || r.attnFAPartial == (Buffer{}) {
+	if r.exactAttnDepth.Load() != 0 || !r.decodeAttnFA || r.attnFAPartial == (Buffer{}) {
 		return false
 	}
 	if r.sandwich || r.postOnly || r.parallelBlock || r.attnSink || r.kvI8 || r.kvF32 || r.attnSoftcap != 0 {

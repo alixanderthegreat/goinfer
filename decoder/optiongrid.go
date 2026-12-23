@@ -171,16 +171,17 @@ var ogGrid = map[string]map[ogPath]ogCell{
 		pathResidentPrefill: ogWithCUDA(ogTestedBy("TestInkling2_metalNativeExperts"),
 			ogValueCell{"true", ogTestedBy("TestInkling2_cudaNativeExperts")}),
 	}, ogNACell("it applies to MoE models, which this path does not take (TestNativeExperts_batchedPaths asserts it)")),
-	"NativeDense": ogMerge(
-		ogResidentNA("CPU only: Load refuses it with a GPU backend (CheckNativeLoad)"),
-		map[ogPath]ogCell{
-			pathCPUDecode:        ogTestedBy("TestNativeDense_forwardMatchesF32"),
-			pathCPUBatchPrefill:  ogTestedBy("TestNativeDense_batchedPaths"),
-			pathCPUBatchDecode:   ogTestedBy("TestNativeDense_batchedPaths"),
-			pathSpecVerify:       ogTestedBy("TestNativeDense_batchedPaths"),
-			pathSessionLifecycle: ogNACell("a weight format; the session's cache does not depend on it"),
-		},
-	),
+	"NativeDense": map[ogPath]ogCell{
+		pathCPUDecode:        ogTestedBy("TestNativeDense_forwardMatchesF32"),
+		pathCPUBatchPrefill:  ogTestedBy("TestNativeDense_batchedPaths"),
+		pathCPUBatchDecode:   ogTestedBy("TestNativeDense_batchedPaths"),
+		pathSpecVerify:       ogTestedBy("TestNativeDense_batchedPaths"),
+		pathSessionLifecycle: ogNACell("a weight format; the session's cache does not depend on it"),
+		// Metal and CUDA run all twelve native low-bit dense kinds on f32 activations (CUDA sequentially for prefill);
+		// WebGPU refuses NativeDense at load (checkNativeDenseLoad, TestNativeDense_refusals).
+		pathResidentDecode:  ogWithCUDA(ogTestedBy("TestNativeDense_metalEndToEnd"), ogValueCell{"true", ogTestedBy("TestNativeDense_cudaEndToEnd")}),
+		pathResidentPrefill: ogWithCUDA(ogTestedBy("TestNativeDense_metalEndToEnd"), ogValueCell{"true", ogTestedBy("TestNativeDense_cudaEndToEnd")}),
+	},
 	"ActQuantGroup": ogFill(map[ogPath]ogCell{
 		pathCPUDecode: ogTestedBy("TestActQuantGroup_perModel"),
 		// Tested on CUDA and WebGPU, the residents with per-group activation scales (WebGPU's twin:

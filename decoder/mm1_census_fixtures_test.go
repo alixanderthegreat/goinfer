@@ -22,6 +22,7 @@ import (
 var censusFixtures = []string{
 	"../internal/vision/testdata/gemma4-vision-tiny",
 	"../internal/vision/testdata/glm-ocr-vision-tiny",
+	"../internal/vision/testdata/minicpm-ocr-vision-tiny",
 	"../internal/vision/testdata/pixtral-vision-tiny",
 	"../internal/vision/testdata/qwen25vl-vision-tiny",
 	"../internal/vision/testdata/qwen35vl-vision-tiny",
@@ -117,6 +118,7 @@ var censusFixtures = []string{
 	"testdata/qwen4_moe-tiny",
 	"testdata/qwen4_moe-vl-tiny",
 	"testdata/seed-oss-tiny",
+	"testdata/sensenova-loop-tiny",
 	"testdata/spark2-5-tiny",
 	"testdata/stablelm-tiny",
 	"testdata/starcoder2-tiny",

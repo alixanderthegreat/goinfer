@@ -154,3 +154,68 @@ func TestGemmTC80_dispatchThroughPrefill(t *testing.T) {
 		}
 	}
 }
+
+// TestExactGemm_passMatchesSequential: an int8 model's prefill pass of gemmMMAMinRows rows or more runs gemm_w8a8_mma and an int4
+// model's of gemmW4ExactMinRows or more gemm_w4a8_exact, below the prompt floor, a shorter one does not, and the pass's last logits and
+// the decode steps after it (which read the KV it wrote) equal the per-token path's bit for bit.
+func TestExactGemm_passMatchesSequential(t *testing.T) {
+	for _, tc := range []struct {
+		quant   string
+		minRows int
+	}{{"int8int8", gemmMMAMinRows}, {"int4", gemmW4ExactMinRows}} {
+		t.Run(tc.quant, func(t *testing.T) { checkExactGemmPass(t, tc.quant, tc.minRows) })
+	}
+}
+
+func checkExactGemmPass(t *testing.T, quant string, minRows int) {
+	t.Helper()
+	m, err := decoder.Load("../../testdata/llama-tiny", decoder.Options{Backend: "cuda", Quant: quant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	rf, ok := m.ResidentForwardForTest().(*cudaResident)
+	if !ok {
+		t.Skipf("no CUDA resident: %s", m.ResidentDecline())
+	}
+	_, _, _, _, _, _, vocab := m.Dims()
+	emb := func(i int) []float32 { return slices.Clone(m.EmbedResidentForTest((i*37 + 11) % vocab)) }
+	for _, n := range []int{minRows - 1, minRows, 65, 100} {
+		var arms [2][][]float32
+		for arm := range arms {
+			rf.Reset()
+			var logits []float32
+			before := rf.exactGemmLaunches
+			if arm == 0 {
+				for i := range n {
+					if logits, err = rf.Forward(emb(i), i); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				rows := make([][]float32, n)
+				for i := range rows {
+					rows[i] = emb(i)
+				}
+				if logits, err = rf.PrefillLast(context.Background(), rows, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if ran := rf.exactGemmLaunches > before; ran != (arm == 1 && n >= minRows) {
+				t.Errorf("n=%d arm %d: the exact GEMM ran = %v", n, arm, ran)
+			}
+			arms[arm] = append(arms[arm], slices.Clone(logits))
+			for s := range 4 {
+				if logits, err = rf.Forward(emb(500+s), n+s); err != nil {
+					t.Fatal(err)
+				}
+				arms[arm] = append(arms[arm], slices.Clone(logits))
+			}
+		}
+		for s := range arms[0] {
+			if i := sameBits32(arms[0][s], arms[1][s]); i >= 0 {
+				t.Errorf("n=%d step %d: logit %d is %v per token, %v batched", n, s, i, arms[0][s][i], arms[1][s][i])
+			}
+		}
+	}
+}

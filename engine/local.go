@@ -20,28 +20,43 @@ type scopedSessionPool interface {
 	AcquireScope(prompt []int, readOnly bool) *decoder.Session
 }
 
-type poolReadOnlyKey struct{}
+type noEvictSessionPool interface {
+	AcquireNoEvict(prompt []int) (*decoder.Session, error)
+}
 
-func withPoolReadOnly(ctx context.Context, readOnly bool) context.Context {
-	if !readOnly {
+type poolScopeKey struct{}
+
+func withPoolScope(ctx context.Context, sc decoder.KVScope) context.Context {
+	if !sc.ReadOnly && !sc.NoEvict {
 		return ctx
 	}
-	return context.WithValue(ctx, poolReadOnlyKey{}, true)
+	return context.WithValue(ctx, poolScopeKey{}, sc)
 }
 
-func poolReadOnlyFrom(ctx context.Context) bool {
+func poolScopeFrom(ctx context.Context) decoder.KVScope {
 	if ctx == nil {
-		return false
+		return decoder.KVScope{}
 	}
-	ro, _ := ctx.Value(poolReadOnlyKey{}).(bool)
-	return ro
+	sc, _ := ctx.Value(poolScopeKey{}).(decoder.KVScope)
+	return sc
 }
 
-func acquireSession(p SessionPool, prompt []int, readOnly bool) *decoder.Session {
-	if sp, ok := p.(scopedSessionPool); ok {
-		return sp.AcquireScope(prompt, readOnly)
+func acquireSession(p SessionPool, prompt []int, sc decoder.KVScope) (*decoder.Session, error) {
+	if sc.NoEvict {
+		if np, ok := p.(noEvictSessionPool); ok {
+			return np.AcquireNoEvict(prompt)
+		}
 	}
-	return p.Acquire(prompt)
+	if sp, ok := p.(scopedSessionPool); ok {
+		return sp.AcquireScope(prompt, sc.ReadOnly || sc.NoEvict), nil
+	}
+	return p.Acquire(prompt), nil
+}
+
+func declinedStream(err error) *Stream {
+	ch := make(chan int)
+	close(ch)
+	return NewStream(ch, func() *Report { return &Report{Err: err} }, nil)
 }
 
 // Local is the Engine a loaded model generates on in this process: the GPU-resident paths, or a session from Pool with
@@ -50,6 +65,7 @@ type Local struct {
 	Model        *decoder.Model     // the loaded model; nil answers as decoder's methods do for a nil *Model
 	Pool         SessionPool        // the CPU sessions
 	Drafter      *decoder.BlockSpec // an attached pretrained block drafter, or nil
+	MTPSpec      *decoder.MTPSpec   // an attached GPU-resident built-in MTP head, or nil
 	MTP          *mtp.Head          // an attached built-in MTP draft head (Qwen3.5 / DeepSeek-V3), or nil
 	MTPDraftK    int                // tokens drafted per MTP round (0 defaults to 2)
 	Speculative  bool               // n-gram speculative decoding is on
@@ -68,11 +84,11 @@ func (d Local) Start(ctx context.Context, req Request) *Stream {
 	if d.MTP != nil && req.Masker == nil && req.Media == nil && !req.NoSpeculation && req.Sampling.Temperature == 0 && d.Model != nil && !d.Model.ResidentActive() && !d.AdapterBound {
 		return d.startMTP(ctx, req)
 	}
-	if req.Lazy != nil && req.Masker == nil && req.Media == nil && !req.NoSpeculation && (d.Drafter != nil || d.Speculative) {
-		lctx := withPoolReadOnly(decoder.WithKVScope(ctx, req.Scope), req.Scope.ReadOnly)
+	if req.Lazy != nil && req.Masker == nil && req.Media == nil && !req.NoSpeculation && (d.Drafter != nil || d.MTPSpec != nil || d.Speculative) {
+		lctx := withPoolScope(decoder.WithKVScope(ctx, req.Scope), req.Scope)
 		return lazyTurn(lctx, req, req.Lazy, d.lazyFree, d.lazyConstrained) // the scope plain resident Generate takes
 	}
-	return GenerationStream(d.generate(ctx, req))
+	return d.generate(ctx, req)
 }
 
 // resident reports whether d generates on the GPU-resident stateless path rather than through a session (generate's first branch).
@@ -81,15 +97,26 @@ func (d Local) resident() bool { return d.Model.ResidentActive() && !d.AdapterBo
 // lazyFree is a lazy-union turn's phase 1: d's speculative path, the block drafter or n-gram speculation, with no fallback (an error
 // sends the whole turn to lazyConstrained, as a non-speculating server runs it).
 func (d Local) lazyFree(ctx context.Context, prompt []int, max int, sp decoder.SamplingParams) (<-chan int, *decoder.Generation, func(), error) {
+	sc := poolScopeFrom(ctx)
 	if d.resident() {
+		if sc.NoEvict {
+			return nil, nil, nil, errNoEvictSkipSpec
+		}
 		if dr := d.Drafter; dr != nil {
 			s, g, err := dr.GenerateStream(cost.Off(ctx), prompt, max, sp)
+			return s, g, nil, err
+		}
+		if ms := d.MTPSpec; ms != nil {
+			s, g, err := decoder.StartMTPSpecStream(cost.Off(ctx), d.Model, ms, prompt, max, sp)
 			return s, g, nil, err
 		}
 		s, g, err := d.Model.GenerateNgramSpeculativeAdaptive(cost.Off(ctx), prompt, max, &decoder.NgramDrafter{}, &decoder.AdaptiveDepth{MaxDraft: 8}, sp)
 		return s, g, nil, err
 	}
-	sess := acquireSession(d.Pool, prompt, poolReadOnlyFrom(ctx))
+	sess, err := acquireSession(d.Pool, prompt, sc)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	s, g, err := sess.GenerateNgramSpeculativeAdaptive(cost.Off(ctx), prompt, max, &decoder.NgramDrafter{}, &decoder.AdaptiveDepth{MaxDraft: 8}, sp)
 	if err != nil {
 		d.Pool.Checkin(sess)
@@ -106,28 +133,36 @@ func (d Local) lazyConstrained(ctx context.Context, prompt []int, max int, sp de
 		s, g := d.Model.Generate(ctx, prompt, max, sp)
 		return s, g, nil, nil
 	}
-	sess := acquireSession(d.Pool, prompt, poolReadOnlyFrom(ctx))
+	sess, err := acquireSession(d.Pool, prompt, poolScopeFrom(ctx))
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	s, g := sess.Generate(ctx, prompt, max, sp)
 	return s, g, func() { d.Pool.Checkin(sess) }, nil
 }
 
 // A cost counter on ctx (internal/cost, a request that asked for its cost) reaches only the plain Generate paths, which count;
 // the media, drafted and speculative paths get it turned off, so the request's report is empty there, never partial.
-func (d Local) generate(ctx context.Context, req Request) (stream <-chan int, gen *decoder.Generation, done func()) {
+func (d Local) generate(ctx context.Context, req Request) *Stream {
+	var stream <-chan int
+	var gen *decoder.Generation
 	if req.Media != nil {
 		mctx := cost.Off(decoder.WithKVScope(ctx, req.Scope))
 		if req.Media.Kind != MediaAudio && d.media == nil && d.Pool != nil && !d.Model.ResidentActive() && !d.AdapterBound {
 			// A CPU image turn takes a session, whose prefix reuse knows images and keeps a hybrid's recurrent checkpoint.
-			sess := acquireSession(d.Pool, req.PromptIDs, req.Scope.ReadOnly)
+			sess, err := acquireSession(d.Pool, req.PromptIDs, req.Scope)
+			if err != nil {
+				return declinedStream(err)
+			}
 			stream, gen = generateMedia(mctx, sessionMedia{sess, d.Model}, req)
-			return stream, gen, func() { d.Pool.Checkin(sess) }
+			return GenerationStream(stream, gen, func() { d.Pool.Checkin(sess) })
 		}
 		var m mediaModel = d.Model
 		if d.media != nil {
 			m = d.media
 		}
 		stream, gen = generateMedia(mctx, m, req)
-		return stream, gen, nil
+		return GenerationStream(stream, gen, nil)
 	}
 	// GPU-resident models take the stateless path. Generate engages the resident DecodeRunner only with no session
 	// commit and no prefix reuse (decoder/model.go's useGPU): the resident's KV lives on the GPU and a session's
@@ -150,13 +185,23 @@ func (d Local) generate(ctx context.Context, req Request) (stream <-chan int, ge
 	if d.Model.ResidentActive() && !d.AdapterBound {
 		// The stable section of the prompt, for the prefix snapshot taken during a cold prefill (kv_boundary.go). Only the plain resident Generate reads it.
 		gctx := decoder.WithKVScope(ctx, req.Scope)
-		if dr := d.Drafter; dr != nil && req.Masker == nil {
+		if req.Scope.NoEvict {
+			stream, gen = d.Model.Generate(gctx, req.PromptIDs, req.MaxTokens, req.Sampling)
+		} else if dr := d.Drafter; dr != nil && req.Masker == nil {
 			// Pretrained block drafter (--drafter): a whole block per round, verified in one batched pass.
 			// GenerateStream validates the sampler and returns an error before touching any state, so a request with
 			// temperature or penalties falls back exactly. It takes gctx, as Generate does: the block-drafting loop binds
 			// the request's KV scope (BlockSpec.GenerateStream's kvScopeOf), and without it a continuing conversation's
 			// warm prefix is not reused and every turn prefills its whole prompt.
 			if s, gn, err := dr.GenerateStream(cost.Off(gctx), req.PromptIDs, req.MaxTokens, req.Sampling); err == nil {
+				stream, gen = s, gn
+			} else {
+				stream, gen = d.Model.Generate(gctx, req.PromptIDs, req.MaxTokens, req.Sampling)
+			}
+		} else if ms := d.MTPSpec; ms != nil && req.Masker == nil && !req.NoSpeculation {
+			// GPU-resident built-in MTP head (k=1, M=2 batched verify). Falls back to plain Generate
+			// when the request sampler is non-greedy or history-dependent.
+			if s, gn, err := decoder.StartMTPSpecStream(cost.Off(gctx), d.Model, ms, req.PromptIDs, req.MaxTokens, req.Sampling); err == nil {
 				stream, gen = s, gn
 			} else {
 				stream, gen = d.Model.Generate(gctx, req.PromptIDs, req.MaxTokens, req.Sampling)
@@ -170,20 +215,25 @@ func (d Local) generate(ctx context.Context, req Request) (stream <-chan int, ge
 		} else {
 			stream, gen = d.Model.Generate(gctx, req.PromptIDs, req.MaxTokens, req.Sampling)
 		}
-		return stream, gen, func() {}
+		return GenerationStream(stream, gen, func() {})
 	}
 
 	// Reuse the KV of whichever cached session already holds this prompt as a prefix (continuing chat, agent loop):
 	// only the new suffix is prefilled. The session is checked out for this generation, and its check-in (done) runs once the shell has drained the stream (the generation goroutine
 	// reconciles the session before closing it), so the next acquire, or a background demote or save, sees a
 	// consistent session.
-	sess := acquireSession(d.Pool, req.PromptIDs, req.Scope.ReadOnly)
-	done = func() { d.Pool.Checkin(sess) }
+	sess, err := acquireSession(d.Pool, req.PromptIDs, req.Scope)
+	if err != nil {
+		return declinedStream(err)
+	}
+	done := func() { d.Pool.Checkin(sess) }
 	if !d.Model.ResidentActive() { // an adapter's turn on a resident runs under the zero scope
 		ctx = decoder.WithKVScope(ctx, req.Scope) // where a windowed session keeps its way back to
+	} else if req.Scope.ReadOnly || req.Scope.NoEvict {
+		ctx = decoder.WithKVScope(ctx, decoder.KVScope{ReadOnly: req.Scope.ReadOnly || req.Scope.NoEvict, NoEvict: req.Scope.NoEvict})
 	}
 	switch {
-	case req.NoSpeculation:
+	case req.NoSpeculation || (d.Model.ResidentActive() && req.Scope.NoEvict):
 		// goinfer_confidence needs plain constrained decode: the speculative paths below drive the masker without
 		// Process (grammar-fused) or batch verify positions past what is accepted (n-gram), and the capture records
 		// in Process, one call per emitted position.
@@ -218,5 +268,5 @@ func (d Local) generate(ctx context.Context, req Request) (stream <-chan int, ge
 	default:
 		stream, gen = sess.Generate(ctx, req.PromptIDs, req.MaxTokens, req.Sampling)
 	}
-	return stream, gen, done
+	return GenerationStream(stream, gen, done)
 }

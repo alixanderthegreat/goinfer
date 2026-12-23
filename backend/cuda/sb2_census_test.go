@@ -152,7 +152,7 @@ func TestBackendAdmissionCensus_cuda(t *testing.T) {
 		t.Fatalf("%v: the lines above (prefixed SB2CUDACENSUS) are this architecture's census", err)
 	}
 	if len(diffs) > 0 {
-		t.Errorf("the cuda admission census differs from %s in %d cell(s):\n%s", golden, len(diffs), strings.Join(diffs[:min(len(diffs), 30)], "\n"))
+		t.Errorf("the cuda admission census differs from %s in %d cell(s):\n%s", golden, len(diffs), strings.Join(diffs, "\n"))
 	}
 }
 
@@ -841,7 +841,7 @@ func TestBackendMemoryCensus_cuda(t *testing.T) {
 		t.Fatalf("%v: the lines above (prefixed SB2CUDAMEMCENSUS) are this architecture's memory census", err)
 	}
 	if len(diffs) > 0 {
-		t.Errorf("the cuda memory census differs from %s in %d line(s):\n%s", golden, len(diffs), strings.Join(diffs[:min(len(diffs), 30)], "\n"))
+		t.Errorf("the cuda memory census differs from %s in %d line(s):\n%s", golden, len(diffs), strings.Join(diffs, "\n"))
 	}
 }
 
@@ -1245,16 +1245,30 @@ func walkDecode(t *testing.T, dir string, steps int) [][]float32 {
 	return out
 }
 
-// walkHasNoLegacy reports whether dir's CUDA resident has a short-conv or a Qwen4 layer, which legacyLayer cannot run.
-func walkHasNoLegacy(t *testing.T, dir string) bool {
+// walkNoLegacyForm names the layer kind of dir's CUDA resident that legacyLayer cannot run, or "" when it can run them all.
+func walkNoLegacyForm(t *testing.T, dir string) string {
 	t.Helper()
 	m, err := decoder.Load(dir, decoder.Options{Backend: "cuda", Quant: "int4"})
 	if err != nil {
-		return false
+		return ""
 	}
 	defer m.Close()
 	rf, ok := m.ResidentForwardForTest().(*cudaResident)
-	return ok && (rf.q4 != nil || slices.ContainsFunc(rf.layers, func(L cudaLayer) bool { return L.mixer == decoder.MixerShortConv }))
+	if !ok {
+		return ""
+	}
+	if rf.q4 != nil {
+		return "Qwen4"
+	}
+	for i := range rf.layers {
+		switch L := &rf.layers[i]; {
+		case L.mixer == decoder.MixerShortConv:
+			return "short-conv"
+		case L.mixer == decoder.MixerNone && L.routedFFN():
+			return "MoE-only"
+		}
+	}
+	return ""
 }
 
 // walkNamedDeclines are the fixtures the walk's build declines by a registered, named outcome change, which the pre-walk build
@@ -1267,9 +1281,11 @@ func walkEqualsLegacy(t *testing.T, report func(format string, args ...any), sto
 	const steps = 24
 	for _, dir := range walkFixtures(t) {
 		walk := walkDecode(t, dir, steps)
-		if walk != nil && walkHasNoLegacy(t, dir) {
-			t.Logf("NOT RUN: %s: the pre-walk loop has no short-conv or Qwen4 branch, so there is nothing to compare", filepath.Base(dir))
-			continue
+		if walk != nil {
+			if kind := walkNoLegacyForm(t, dir); kind != "" {
+				t.Logf("NOT RUN: %s: the pre-walk loop has no %s branch, so there is nothing to compare", filepath.Base(dir), kind)
+				continue
+			}
 		}
 		var old [][]float32
 		func() { // the pre-walk loop, on a build that skips the walk's build checks, as the pre-walk build did

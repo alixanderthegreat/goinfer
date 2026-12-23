@@ -26,6 +26,8 @@ with `go test ./decoder -run CapabilityMatrix -update`.
 
 > **Qwen4-MoE** — Alibaba Qwen4-MoE (35B-A3B): 4-stream gated residual hyper-connections, Gated DeltaNet + QSA block-sparse attention, disk-paged PLE n-gram embedding, sparse MoE + gated shared expert
 
+> **SenseNova Loop** — SenseNova-Loop-9B: qwen3_5 3:1 Gated DeltaNet / full-attention hybrid with looped core layers (per-visit cache state) and 2/4-stream Sinkhorn mHC residual mixing
+
 | Family | model_type(s) | MoE | Sliding window | QK-norm | RoPE | Norm | Activation | Tied head | Loaders | Modality | GPU-resident | Parity |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | Olmicro | `olmicro` | dense | none | yes | none | RMSNorm, sandwich | SwiGLU | no | safetensors | text | yes | full-oracle 100.0%/1.00000 |
@@ -34,6 +36,7 @@ with `go test ./decoder -run CapabilityMatrix -update`.
 | Qwen3.5-MoE | `qwen3_5_moe`, `qwen3_5_moe_text` | sparse +shared | none | yes | partial | RMSNorm, pre-norm | SwiGLU | no | safetensors, GGUF | text | yes | full-oracle 77.5%/0.99069 |
 | Qwen3.8 | `qwen3_5`, `qwen3_5_text` | dense | none | yes | m-RoPE | RMSNorm, pre-norm | SwiGLU | no | safetensors, GGUF | text (+ vision tower) | yes | real-oracle 100.0%/0.99991 |
 | Qwen4-MoE | `qwen4_moe`, `qwen4_moe_text` | sparse +shared | none | yes | partial | RMSNorm, pre-norm | SwiGLU | no | safetensors, GGUF | text (+ vision tower) | yes | layer-slice 100.0%/1.00000 |
+| SenseNova Loop | `sensenova_loop` | dense | none | yes | m-RoPE | RMSNorm, pre-norm | SwiGLU | no | safetensors | text | no | full-oracle 100.0%/1.00000 |
 
 ## latent-KV (MLA)
 
@@ -50,7 +53,7 @@ with `go test ./decoder -run CapabilityMatrix -update`.
 | DeepSeek-V2 | `deepseek_v2` | sparse +shared | none | no | partial | RMSNorm, pre-norm | SwiGLU | no | safetensors, GGUF | text | yes | real-oracle 100.0%/0.99908 |
 | DeepSeek-V3 | `deepseek_v3` | sparse +shared | none | no | partial | RMSNorm, pre-norm | SwiGLU | no | safetensors, GGUF | text | yes | real-oracle 100.0%/0.99969 |
 | Kimi K2 | `kimi_k2` | sparse +shared | none | no | partial | RMSNorm, pre-norm | SwiGLU | no | safetensors, GGUF | text | yes | shared-path: deepseek_v3 |
-| Ling 3.0 | `bailing_hybrid` | sparse +shared | none | no | full | RMSNorm, pre-norm | SwiGLU | no | safetensors | text | no | real-oracle 100.0%/0.99295 |
+| Ling 3.0 | `bailing_hybrid` | sparse +shared | none | no | full | RMSNorm, pre-norm | SwiGLU | no | safetensors | text | yes | real-oracle 100.0%/0.99295 |
 
 ## softmax-GQA
 
@@ -192,7 +195,7 @@ with `go test ./decoder -run CapabilityMatrix -update`.
 | Helium 1 | `helium` | dense | none | no | full | RMSNorm, pre-norm | SwiGLU | no | safetensors | text | yes | full-oracle 100.0%/1.00000 |
 | Hunyuan-V1 Dense | `hunyuan_v1_dense` | dense | none | yes | full | RMSNorm, pre-norm | SwiGLU | no | safetensors, GGUF | text | yes | full-oracle 100.0%/1.00000 |
 | Hunyuan-V1 MoE | `hunyuan_v1_moe` | sparse +shared | none | yes | full | RMSNorm, pre-norm | SwiGLU | no | safetensors | text | yes | layer-slice 100.0%/1.00000 |
-| Inkling 2 Mini | `inkling2_loop` | sparse, no-shared | interleave | no | none | RMSNorm, pre-norm | SITU (gated) | no | GGUF | text | yes | layer-slice 100.0%/0.99853 |
+| Inkling 2 Mini | `inkling2_loop`, `inkling2_loop_text` | sparse, no-shared | interleave | no | none | RMSNorm, pre-norm | SITU (gated) | no | safetensors, GGUF | text | yes | layer-slice 100.0%/0.99853 |
 | InternLM2 | `internlm2` | dense | none | no | full | RMSNorm, pre-norm | SwiGLU | no | safetensors | text | yes | full-oracle 100.0%/1.00000 |
 | LFM2.5 | `lfm2`, `lfm2_vl` | dense | none | yes | full | RMSNorm, pre-norm | SwiGLU | yes | safetensors | text (+ vision tower) | yes | full-oracle 100.0%/1.00000 |
 | LFM3 | `lfm3`, `lfm3_vl` | dense | interleave | yes | partial | RMSNorm, sandwich | SwiGLU | yes | safetensors | text | yes | full-oracle 100.0%/1.00000 |

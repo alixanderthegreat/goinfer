@@ -15,6 +15,7 @@ import (
 // metalResident directly so metalResident's own method set reflects only the capabilities Metal actually implements.
 var (
 	_ dresident.SubsystemProvider = (*metalResident)(nil)
+	_ dresident.DrafterHost       = (*metalResident)(nil)
 	_ dresident.DecodeSubsystem   = metalDecodeSub{}
 	_ dresident.PrefillSubsystem  = metalPrefillSub{}
 	_ dresident.KVSubsystem       = metalKVSub{}
@@ -131,10 +132,19 @@ type metalKVSub struct {
 	a *metalResident
 }
 
-func (s metalKVSub) KVSlotterAvailable() bool            { return true }
-func (s metalKVSub) KVSlots() int                        { return s.a.KVSlots() }
-func (s metalKVSub) UseKVSlot(i int) error               { return s.a.UseKVSlot(i) }
-func (s metalKVSub) SetKVSlotBusy(slot int, busy bool)   { s.a.SetKVSlotBusy(slot, busy) }
+func (s metalKVSub) KVSlotterAvailable() bool          { return true }
+func (s metalKVSub) KVSlots() int                      { return s.a.KVSlots() }
+func (s metalKVSub) UseKVSlot(i int) error             { return s.a.UseKVSlot(i) }
+func (s metalKVSub) SetKVSlotBusy(slot int, busy bool) { s.a.SetKVSlotBusy(slot, busy) }
+func (s metalKVSub) KVNoEvictHeadroom(slot, needRows, donorSlot, sharedRows int, ephemeral []bool) bool {
+	return s.a.KVNoEvictHeadroom(slot, needRows, donorSlot, sharedRows, ephemeral)
+}
+func (s metalKVSub) SetKVSlotNoEvict(slot int, on bool) {
+	s.a.SetKVSlotNoEvict(slot, on)
+}
+func (s metalKVSub) SetKVSlotEphemeral(slot int, ephemeral bool) {
+	s.a.SetKVSlotEphemeral(slot, ephemeral)
+}
 func (s metalKVSub) KVPool() dresident.KVPoolDetail      { return s.a.KVPool() }
 func (s metalKVSub) ReusableKV(prefix int) int           { return s.a.ReusableKV(prefix) }
 func (s metalKVSub) ReusableKVSlotAvailable() bool       { return true }
@@ -182,7 +192,33 @@ func (s metalRuntimeSub) LastNArgmaxAvailable() bool { return true }
 func (s metalRuntimeSub) PrefillLastNArgmax(embeddings [][]float32, startPos int) ([]int, error) {
 	return s.a.PrefillLastNArgmax(embeddings, startPos)
 }
-func (s metalRuntimeSub) CostAvailable() bool { return true }
+func (s metalRuntimeSub) SeedArgmaxAvailable() bool { return s.a.SeedArgmaxAvailable() }
+func (s metalRuntimeSub) PrefillSeedArgmax(_ context.Context, embeddings [][]float32, startPos int) (int, error) {
+	return s.a.PrefillSeedArgmax(embeddings, startPos)
+}
+func (s metalRuntimeSub) EnterExactAttention() func() { return s.a.EnterExactAttention() }
+func (s metalRuntimeSub) DrafterHostAvailable() bool  { return s.a.DrafterHostAvailable() }
+func (s metalRuntimeSub) AttachBlockDrafter(w dresident.BlockDrafterWeights) (dresident.BlockDrafter, error) {
+	return s.a.AttachBlockDrafter(w)
+}
+func (s metalRuntimeSub) SetBatchedCapture(taps []int) error { return s.a.SetBatchedCapture(taps) }
+func (s metalRuntimeSub) BatchedCapture() [][]float32        { return s.a.BatchedCapture() }
+func (s metalRuntimeSub) MTPHostAvailable() bool             { return s.a.MTPHostAvailable() }
+func (s metalRuntimeSub) AttachMTPDrafter(w dresident.MTPWeights) (dresident.MTPDrafter, error) {
+	return s.a.AttachMTPDrafter(w)
+}
+func (s metalRuntimeSub) RecurrentSpecAvailable() bool { return s.a.RecurrentSpecAvailable() }
+func (s metalRuntimeSub) PrepareRecurrentSpec(rows int) error {
+	return s.a.PrepareRecurrentSpec(rows)
+}
+func (s metalRuntimeSub) RecurrentSpecRows() int { return s.a.RecurrentSpecRows() }
+func (s metalRuntimeSub) VerifyLastNArgmax(embeddings [][]float32, startPos int) ([]int, error) {
+	return s.a.VerifyLastNArgmax(embeddings, startPos)
+}
+func (s metalRuntimeSub) FoldVerified(n int) error { return s.a.FoldVerified(n) }
+func (s metalRuntimeSub) FlushFold() error         { return s.a.FlushFold() }
+func (s metalRuntimeSub) DropFold()                { s.a.DropFold() }
+func (s metalRuntimeSub) CostAvailable() bool      { return true }
 func (s metalRuntimeSub) CostSpan(c *cost.Counter, p cost.Phase, work func() (int, error)) error {
 	return s.a.r.CostSpan(c, p, work)
 }

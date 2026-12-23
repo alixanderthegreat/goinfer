@@ -234,7 +234,7 @@ func TestBackendAdmissionCensus_metal(t *testing.T) {
 		t.Fatalf("%v: the lines above (prefixed SB2METALCENSUS) are this architecture's census", err)
 	}
 	if len(diffs) > 0 {
-		t.Errorf("the metal admission census differs from %s in %d line(s):\n%s", golden, len(diffs), strings.Join(diffs[:min(len(diffs), 30)], "\n"))
+		t.Errorf("the metal admission census differs from %s in %d line(s):\n%s", golden, len(diffs), strings.Join(diffs, "\n"))
 	}
 }
 
@@ -524,7 +524,7 @@ func TestDecodeScratch_handTable(t *testing.T) {
 		{"llama-tiny", "int8int8", func() int64 {
 			const H, V, I, nH, nKV, hd, nL = 64, 256, 128, 4, 2, 16, 4
 			f, b, u := core(H, V, I, nH*hd, nKV*hd)
-			u += 7 + 2*nL // one attention geometry; each layer's sink flag and window
+			u += 8 + 2*nL // one attention geometry; each layer's sink flag and window
 			return int64(4*f + b + 4*u)
 		}},
 		// qwen35-tiny: hidden 64, vocab 256, 4 layers of which the last is gated attention (4 query heads and 2 K/V heads of 16)
@@ -535,7 +535,7 @@ func TestDecodeScratch_handTable(t *testing.T) {
 			const nk, hk, nv, hv = 2, 16, 4, 16
 			const nE, k, inter = 4, 2, 32
 			f, b, u := core(H, V, inter, nH*hd, nKV*hd)
-			u += 7 + 2 // the one attention geometry; the attention layer's sink flag and window
+			u += 8 + 2 // the one attention geometry; the attention layer's sink flag and window
 			keyDim, valueDim := nk*hk, nv*hv
 			convDim := 2*keyDim + valueDim
 			f += 2*convDim + 2*nv + 2*nv + 2*keyDim + 3*valueDim + 1 // the mixer's rows, its head parameters, dnGSc
@@ -554,7 +554,7 @@ func TestDecodeScratch_handTable(t *testing.T) {
 		{"gemma2-tiny", "int8int8", func() int64 {
 			const H, V, I, nH, nKV, hd, nL = 64, 512, 128, 4, 2, 32, 4
 			f, b, u := core(H, V, I, nH*hd, nKV*hd)
-			u += 7 + 2*nL
+			u += 8 + 2*nL
 			return int64(4*f + b + 4*u)
 		}},
 		// deepseek-tiny: hidden 64, vocab 128, 4 layers, every one Multi-head Latent Attention (4 heads, q LoRA 24, KV LoRA 16, rope 8,
@@ -581,7 +581,7 @@ func TestDecodeScratch_handTable(t *testing.T) {
 			const H, V, I, nH, nKV, hd = 64, 256, 128, 4, 2, 16
 			const nh, mhd, ds, ng = 8, 8, 16, 1
 			f, b, u := core(H, V, I, nH*hd, nKV*hd)
-			u += 7 + 2*2 // the one attention geometry; the two attention layers' sink flags and windows
+			u += 8 + 2*2 // the one attention geometry; the two attention layers' sink flags and windows
 			dInner, gSize := nh*mhd, ng*ds
 			convDim, projDim := dInner+2*gSize, 2*dInner+2*gSize+nh
 			f += projDim + convDim + 2*dInner + 1 // in_proj's output, the conv's, the scan's and the gated norm's, mbGSc
@@ -596,7 +596,7 @@ func TestDecodeScratch_handTable(t *testing.T) {
 			const H, V, I, nH, nKV, hd, nL, splits = 512, 256, 256, 4, 2, 128, 2, 32
 			f, b, u := core(H, V, I, nH*hd, nKV*hd)
 			f += nH * (hd + 2) * splits
-			u += 2 + 7 + 2*nL
+			u += 2 + 8 + 2*nL
 			return int64(4*f + b + 4*u)
 		}},
 		// olmo3-tiny: hidden 64, vocab 512, FFN 128, 8 query heads and 8 K/V heads of 8, 4 layers (three with an 8-position window, then
@@ -604,7 +604,7 @@ func TestDecodeScratch_handTable(t *testing.T) {
 		{"olmo3-tiny", "int4", func() int64 {
 			const H, V, I, nH, nKV, hd, nL = 64, 512, 128, 8, 8, 8, 4
 			f, b, u := core(H, V, I, nH*hd, nKV*hd)
-			u += 2 + 7 + 2*nL
+			u += 2 + 8 + 2*nL
 			return int64(4*f + b + 4*u)
 		}},
 		// gemma4-moe-kv-tiny32: hidden 64, vocab 256, 2 layers: one with a 4-position window (4 query heads, 2 K/V heads of 16) and one
@@ -616,7 +616,7 @@ func TestDecodeScratch_handTable(t *testing.T) {
 			const H, V, I, nH, nL = 64, 256, 64, 4, 2
 			const nE, k = 8, 2
 			f, b, u := core(H, V, I, nH*512, 1*512) // K/V width: the wider of 2 x 16 and 1 x 512
-			u += 2*7 + 2*nL                         // the two attention geometries; each layer's sink flag and window
+			u += 2*8 + 2*nL                         // the two attention geometries; each layer's sink flag and window
 			f += 2*(nE+k) + 4*H                     // rLogits, rWgt and their twins; g4x1, g4x2, g4rn, g4rnP
 			b += 2 * 4 * k                          // rIdx, rIdxP
 			u += 10 + k                             // the MoE's uniforms and one a slot
@@ -630,7 +630,7 @@ func TestDecodeScratch_handTable(t *testing.T) {
 			const H, V, nH, nKV, hd, nL = 64, 128, 8, 2, 8, 4
 			const nE, k, inter = 4, 2, 32
 			f, b, u := core(H, V, inter, nH*hd, nKV*hd)
-			u += 7 + 2*nL
+			u += 8 + 2*nL
 			f += nE + k + 1 + H // the router's logits and weights, the shared gate and down
 			b += 4 * k          // the router's indices
 			u += 3 + 10 + k
@@ -968,7 +968,6 @@ func TestStepInputs_reserveOnShapesNoFixtureHas(t *testing.T) {
 		"a layer the batched kernels do not hold": base(attn(16), kEqV),
 		"an attention sink":                       func() *stepInputs { in := base(attn(16)); in.attnSink = true; return in }(),
 		"a paged MoE":                             func() *stepInputs { in := base(attn(16)); in.pagedMoE = true; return in }(),
-		"the w4f16 lane":                          func() *stepInputs { in := base(attn(16)); in.w4f16Lane = true; return in }(),
 		"an untiled width":                        func() *stepInputs { in := base(attn(16)); in.V = 255; return in }(),
 	} {
 		if why, got := in.ineligible(), in.reserve(); why == "" || got != 0 {
@@ -1216,7 +1215,7 @@ func checkWalkGolden(t *testing.T, name string, lines []string) {
 		t.Fatalf("%v: run with -walk.update to record this architecture's dispatch sequences", err)
 	}
 	if len(diffs) > 0 {
-		t.Errorf("the dispatch sequences differ from %s in %d line(s):\n%s", golden, len(diffs), strings.Join(diffs[:min(len(diffs), 30)], "\n"))
+		t.Errorf("the dispatch sequences differ from %s in %d line(s):\n%s", golden, len(diffs), strings.Join(diffs, "\n"))
 	}
 }
 
@@ -1307,7 +1306,7 @@ func TestMixerWalk_plantsGoRed(t *testing.T) {
 				ops := L.stepOps[i]
 				fused = fused || st == stepDeltaNet || (st == stepAttention && ops[len(ops)-1].Kind == program.OpResidual &&
 					ops[len(ops)-2].Kind == program.OpProjO)
-				addOne = addOne || (ops[0].Norm.AddOne && ops[0].Norm.Form == program.NormRMS && !a.r.q4kLane && !(st == stepAttention && a.r.canUseF16Lane(l)))
+				addOne = addOne || (ops[0].Norm.AddOne && ops[0].Norm.Form == program.NormRMS && !a.r.q4kLane)
 			}
 		}
 		clean := mixerWalkObserve(t, m, a)
@@ -1724,6 +1723,9 @@ func mm5CheckPools(t *testing.T, f string, m *decoder.Model, r *resident) int {
 		if r.kvI8 && r.ks[l] != (Buffer{}) {
 			total += 4 * int64(r.ks[l].Len()+r.vs[l].Len()) // one f32 scale per position and head
 		}
+		if q := r.layers[l].q4; q != nil { // a QSA layer's compressed index keys, on the KV line beside its pool
+			total += 4 * int64(q.idxCompKeys.Len()) // f32 elements
+		}
 		pools++
 	}
 	if pools > 0 {
@@ -2021,7 +2023,7 @@ func TestPrefillDispatch_sequencesHoldTheGolden(t *testing.T) {
 		t.Fatalf("%v: run with -prefilldispatch.update to record the dispatch sequences", err)
 	}
 	if len(diffs) > 0 {
-		t.Errorf("the prefill dispatch sequences differ from %s in %d line(s):\n%s", golden, len(diffs), strings.Join(diffs[:min(len(diffs), 30)], "\n"))
+		t.Errorf("the prefill dispatch sequences differ from %s in %d line(s):\n%s", golden, len(diffs), strings.Join(diffs, "\n"))
 	}
 }
 

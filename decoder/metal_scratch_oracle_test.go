@@ -105,7 +105,7 @@ func (m *Model) metalDecodeScratchByFamily(slots int) int64 {
 	if m.BackendView().QKNormWhole() {
 		u32s += 2
 	}
-	u32s += int64(7*len(geoms) + 2*attn + layerFFN) // each geometry's seven; each attention layer's sink flag and window; a distinct FFN width's
+	u32s += int64(8*len(geoms) + 2*attn + layerFFN) // each geometry's eight; each attention layer's sink flag and window; a distinct FFN width's
 	if P := m.BackendView().Gemma4PLEDim(); P > 0 {
 		f32 += int64(nL*P + P + 1)
 		bytes += int64(P)
@@ -160,6 +160,12 @@ func (m *Model) metalDecodeScratchByFamily(slots int) int64 {
 		bytes += int64(max(qLoRA, 4) + nH*vHead + 4*(3+5+5+7+3)) // qaQ, ctxQ, and the five packed shapes
 		u32s += 5
 	}
+	if kp := w.Arch.KDA; kp != nil { // KDA mixer's per-token rows, int8 gated input, and uniforms
+		dim := kp.NumHeads * kp.HeadDim
+		f32 += int64(13*dim + kp.NumHeads + 1)
+		bytes += int64(dim)
+		u32s += 7
+	}
 	if moeOK { // the generic MoE's router, shared expert and k slots
 		_, _, gptOss := m.BackendView().GptOssAct()
 		f32 += int64(nE + k + 1 + H)
@@ -168,7 +174,7 @@ func (m *Model) metalDecodeScratchByFamily(slots int) int64 {
 		if gptOss {
 			u32s += 3
 		}
-		if !gptOss && (2*inter)%8 == 0 && H%8 == 0 {
+		if !gptOss && w.Arch.Nemotron == nil && (2*inter)%8 == 0 && H%8 == 0 {
 			f32 += int64(k*2*inter + k + k*H)
 			bytes += int64(k * inter)
 		}

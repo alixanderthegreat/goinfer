@@ -70,6 +70,12 @@ func lowBitDenseGGUF(t *testing.T, arch string) string {
 					for s := range 4 {
 						raw[b+s] = byte(0x28 + r.IntN(8))
 					}
+				case linalg.KindIQ1M:
+					d := []uint16{0x1800, 0x1C00, 0x2000}[r.IntN(3)]
+					raw[b+49] = (raw[b+49] & 0x0F) | byte((d&0x000F)<<4)
+					raw[b+51] = (raw[b+51] & 0x0F) | byte(d&0x00F0)
+					raw[b+53] = (raw[b+53] & 0x0F) | byte((d>>4)&0x00F0)
+					raw[b+55] = (raw[b+55] & 0x0F) | byte((d>>8)&0x00F0)
 				default:
 					binary.LittleEndian.PutUint16(raw[b:], []uint16{0x1800, 0x1C00, 0x2000}[r.IntN(3)])
 				}
@@ -290,7 +296,7 @@ func TestNativeDense_refusals(t *testing.T) {
 		opts       Options
 		want       string
 	}{
-		{"gpu", path, Options{Backend: "webgpu"}, "CPU only"},
+		{"webgpu", path, Options{Backend: "webgpu"}, "cpu, metal and cuda"},
 		{"stream", path, Options{Backend: "cpu", StreamWeights: true}, "StreamWeights"},
 		{"no such tensor", q4kGGUF(t, t.TempDir(), 1), Options{Backend: "cpu"}, "no dense projection"},
 		{"giw", filepath.Join(t.TempDir(), "absent.giw"), Options{}, "needs a .gguf"},
@@ -333,5 +339,143 @@ func TestNativeDense_fitPricesStoredBytes(t *testing.T) {
 	asInt8 := int64(math.Round(float64(elems) * quantBytesPerElemFor(quantInt8, false)))
 	if d := (plain - kept) - (asInt8 - stored); stored == 0 || d < -64 || d > 64 {
 		t.Errorf("priced %d with NativeDense and %d without; the stored blocks are %d bytes against %d at int8", kept, plain, stored, asInt8)
+	}
+}
+
+// TestNativeDense_nvfp4ScalarScale: a GGUF NVFP4 dense projection carrying a 1-element F32 .scale companion tensor
+// (not equal to 1) stays native under Options.NativeDense, aliases the mapping with the tensor's outScale, matches
+// the f32 load to rounding (and diverges if the scale were ignored), and is fit-priced at its stored bytes.
+func TestNativeDense_nvfp4ScalarScale(t *testing.T) {
+	const hidden, heads, hd, inter, vocab = 256, 4, 64, 512, 256
+	toks := make([]string, vocab)
+	for i := range toks {
+		toks[i] = fmt.Sprintf("t%d", i)
+	}
+	for _, arch := range []string{"llama", "qwen3"} {
+		t.Run(arch, func(t *testing.T) {
+			kvs := []ggufKV{
+				kvStr("general.architecture", arch),
+				kvU32(arch+".context_length", 256), kvU32(arch+".embedding_length", hidden),
+				kvU32(arch+".block_count", 1), kvU32(arch+".feed_forward_length", inter),
+				kvU32(arch+".attention.head_count", heads), kvU32(arch+".attention.head_count_kv", heads/2),
+				kvU32(arch+".attention.key_length", hd),
+				kvF32(arch+".attention.layer_norm_rms_epsilon", 1e-6), kvF32(arch+".rope.freq_base", 10000),
+				kvStr("tokenizer.ggml.model", "gpt2"), kvStrArr("tokenizer.ggml.tokens", toks),
+			}
+			r := rand.New(rand.NewPCG(29, 7))
+			f32 := func(name string, val func() float32, dims ...uint64) ggufRawTensor {
+				n := uint64(1)
+				for _, d := range dims {
+					n *= d
+				}
+				b := make([]byte, 0, 4*n)
+				for range n {
+					b = append(b, gF32(val())...)
+				}
+				return ggufRawTensor{name, dims, 0, b}
+			}
+			one := func() float32 { return 1 }
+			small := func() float32 { return float32(r.NormFloat64()) * 0.05 }
+			nvSpec := struct {
+				typ               uint32
+				blockElems, bytes int
+			}{40, 64, 36}
+			nvfp4Scaled := func(base string, in, out int, scale float32) []ggufRawTensor {
+				raw := make([]byte, in*out/nvSpec.blockElems*nvSpec.bytes)
+				for i := range raw {
+					raw[i] = byte(r.Uint32())
+				}
+				for b := 0; b < len(raw); b += nvSpec.bytes {
+					for s := range 4 {
+						raw[b+s] = byte(0x28 + r.IntN(8))
+					}
+				}
+				return []ggufRawTensor{
+					{base + ".weight", []uint64{uint64(in), uint64(out)}, nvSpec.typ, raw},
+					{base + ".scale", []uint64{1}, 0, gF32(scale)},
+				}
+			}
+			scales := map[string]float32{
+				"attn_q": 0.375, "attn_k": 1.75, "attn_v": 0.625, "attn_output": 2.25,
+				"ffn_gate": 0.5, "ffn_up": 1.5, "ffn_down": 0.25,
+			}
+			ts := []ggufRawTensor{
+				f32("token_embd.weight", small, hidden, vocab),
+				f32("output_norm.weight", one, hidden),
+				f32("output.weight", small, hidden, vocab),
+				f32("blk.0.attn_norm.weight", one, hidden),
+				f32("blk.0.ffn_norm.weight", one, hidden),
+			}
+			ts = append(ts, nvfp4Scaled("blk.0.attn_q", hidden, heads*hd, scales["attn_q"])...)
+			ts = append(ts, nvfp4Scaled("blk.0.attn_k", hidden, heads/2*hd, scales["attn_k"])...)
+			ts = append(ts, nvfp4Scaled("blk.0.attn_v", hidden, heads/2*hd, scales["attn_v"])...)
+			ts = append(ts, nvfp4Scaled("blk.0.attn_output", heads*hd, hidden, scales["attn_output"])...)
+			ts = append(ts, nvfp4Scaled("blk.0.ffn_gate", hidden, inter, scales["ffn_gate"])...)
+			ts = append(ts, nvfp4Scaled("blk.0.ffn_up", hidden, inter, scales["ffn_up"])...)
+			ts = append(ts, nvfp4Scaled("blk.0.ffn_down", inter, hidden, scales["ffn_down"])...)
+			if arch == "qwen3" {
+				ts = append(ts, f32("blk.0.attn_q_norm.weight", one, hd), f32("blk.0.attn_k_norm.weight", one, hd))
+			}
+			path := filepath.Join(t.TempDir(), "nvfp4-scaled-"+arch+".gguf")
+			if err := os.WriteFile(path, buildGGUFRaw(kvs, ts), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			native := loadCPU(t, path, Options{Quant: "f32", NativeDense: true})
+			f32Model := loadCPU(t, path, Options{Quant: "f32"})
+			if native.w.GGUF == nil {
+				t.Fatal("Weights.GGUF is nil: scaled NVFP4 projections were not aliased")
+			}
+			g := native.w.GGUF
+			for name, m := range denseProjs(&native.w.Layers[0]) {
+				_, _, raw, ok, err := g.LowBitRaw("blk.0." + name + ".weight")
+				if err != nil || !ok {
+					t.Fatalf("%s: LowBitRaw ok=%v err=%v", name, ok, err)
+				}
+				kind, blocks, gotScale, ok := m.GGML()
+				if !ok || kind != linalg.KindNVFP4 {
+					t.Fatalf("%s is held as %s, want %s", name, m.Kind(), linalg.KindNVFP4)
+				}
+				if gotScale != scales[name] {
+					t.Errorf("%s outScale = %v, want %v", name, gotScale, scales[name])
+				}
+				if unsafe.SliceData(blocks) != unsafe.SliceData(raw) || len(blocks) != len(raw) {
+					t.Errorf("%s is a copy, not the file's mapping", name)
+				}
+			}
+
+			cn, cf := native.NewCache(16), f32Model.NewCache(16)
+			for p := range 8 {
+				id := 3 + (37*p)%60
+				got, err := native.forward(id, cn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ref, err := f32Model.forward(id, cf)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if e := relL2(got, ref); !(e < 1e-4) {
+					t.Fatalf("position %d: relative error %g against scaled f32 load", p, e)
+				}
+			}
+
+			// Fit guard prices scaled NVFP4 dense projections at their stored bytes under NativeDense.
+			var stored, elems int64
+			for _, name := range g.Names() {
+				if dims, _, raw, ok, err := g.LowBitRaw(name); err != nil {
+					t.Fatal(err)
+				} else if ok {
+					stored += int64(len(raw))
+					elems += int64(dims[0] * dims[1])
+				}
+			}
+			plainBytes, _, _ := estimateGGUFWeightBreakdownWith(path, quantInt8, ggufPricing{}, nil)
+			keptBytes, _, _ := estimateGGUFWeightBreakdownWith(path, quantInt8, ggufPricing{nativeDense: true}, nil)
+			asInt8 := int64(math.Round(float64(elems) * quantBytesPerElemFor(quantInt8, false)))
+			if d := (plainBytes - keptBytes) - (asInt8 - stored); stored == 0 || d < -64 || d > 64 {
+				t.Errorf("fit priced %d with NativeDense and %d without; stored=%d vs int8=%d", keptBytes, plainBytes, stored, asInt8)
+			}
+		})
 	}
 }

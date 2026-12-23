@@ -64,3 +64,11 @@ record and the Metal one: no sidecar on disk and a 2-3x faster start were judged
 the int4 sidecar's decode speed. `--quant int4` keeps the sidecar; the CPU, which neither record measured, safetensors
 directories, `--stream-weights` and any explicit `--quant` are unchanged
 (`internal/runtime/modelload/modelload.go:nativeGGUFDefault`).
+
+On 2026-12-21 Metal went back to the int4 sidecar, because direct loading made decode and the first token slower there for
+a start only slightly faster once the sidecar exists. CUDA keeps the direct load. On Metal a Phi-3 or Phi-4 `.gguf`, whose
+default already is `q4k`, still loads directly.
+
+On 2026-12-22 CUDA kept it too for a `.gguf` whose row widths are no multiple of 256 (Qwen2.5-Coder-0.5B, Gemma 3 1B), where
+those rows load as int8 and decode at about 0.8x of int4: converting to int4 loses accuracy for good, while the slower prompt
+could be fixed in the kernels (`docs/code-notes/cuda.md` § "gemmW8G32MinRows").

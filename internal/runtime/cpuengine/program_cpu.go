@@ -20,10 +20,11 @@ import (
 // pleID is the token id behind h for the embedding stage's PLE inputs (Gemma 4); an image row passes the pad id.
 func (m *Engine) WalkToken(prog *layerProgram, h []float32, pleID int, cache *Cache) ([]float32, error) {
 	arch, scr := m.W.Arch, cache.Scr
+	scr.syncDecodeWorkers()
 	if m.LayerPager != nil {
 		defer m.LayerPager.FinishLayers()
 	}
-	pos, ink := cache.Pos(), inkling2.NewToken(arch)
+	pos, ink, snTok := cache.Pos(), inkling2.NewToken(arch), newSenseNovaToken(arch)
 	var t attnTimer
 	var g4 *gemma4Token // Gemma 4's per-token state: its PLE inputs are computed from the embedding, before layer 0
 	if arch.Gemma4 != nil {
@@ -43,6 +44,11 @@ func (m *Engine) WalkToken(prog *layerProgram, h []float32, pleID int, cache *Ca
 			m.LayerPager.EnterLayer(l)
 		}
 		lw := &m.W.Layers[l]
+		if handled, err := m.walkSenseNovaVisit(arch, lw, ops, snTok, l, pos, h, cache, scr); err != nil {
+			return nil, err
+		} else if handled {
+			continue
+		}
 		var ld *LoRALayerDelta
 		if len(cache.LoRALayers) > l {
 			ld = &cache.LoRALayers[l]
@@ -309,6 +315,11 @@ func projQKVToken(be Backend, scr *DecodeScratch, lw *darch.LayerWeights, x, q, 
 		scr.qkvOpsW4[2], _ = WMW4A8Op(&lw.VProj, v)
 		scr.WS.SetThreshold(Int4ParThreshold)
 		MatmulW4A8Batch(be, scr.WS, x, 1, lw.QProj.Cols(), group, scr.qkvOpsW4[:], lw.QProj.ActQuantGroup())
+	} else if IsCPUKQuant(&lw.QProj) && IsCPUKQuant(&lw.KProj) && IsCPUKQuant(&lw.VProj) {
+		scr.qkvOps[0] = linalg.BatchOp{W: &lw.QProj, Dst: q}
+		scr.qkvOps[1] = linalg.BatchOp{W: &lw.KProj, Dst: k}
+		scr.qkvOps[2] = linalg.BatchOp{W: &lw.VProj, Dst: v}
+		MatmulKQuantBatch(scr.WS, x, 1, scr.qkvOps[:])
 	} else {
 		scr.hq.Prepare(be, &lw.QProj, x, 1) // x is quantized once for the three
 		MatmulIntoPre(scr.WS, be, &lw.QProj, &scr.hq, x, q, 1)
@@ -356,8 +367,8 @@ func applyRope(r *ropeParams, q, k []float32, nH, nKV, hd, pos int, mropePos [][
 }
 
 // attendToken stores this position's k and v in layer l's cache and writes the attention context of q over the attended keys
-// into ctx. The cache's layout picks the read (an f32 ring read in place, another ring through scratch, a widened global layer, an
-// f32 global layer); p picks which keys are attended and how they are scored.
+// into ctx. The cache's layout picks the read (an f32 or f16 ring read at its stored precision, an int8 ring through scratch, a widened
+// global layer, an f32 global layer); p picks which keys are attended and how they are scored.
 func attendToken(p attentionParams, q, k, v, ctx []float32, cache *Cache, scr *DecodeScratch, arch *darch.Architecture, l, pos int) error {
 	if p.Order != attnBatchedAcc64 {
 		return fmt.Errorf("decoder: layer %d: attention order %d is not implemented on the CPU's per-token walker", l, p.Order)
@@ -379,6 +390,16 @@ func attendToken(p attentionParams, q, k, v, ctx []float32, cache *Cache, scr *D
 		wk, wv := r.Window(base, nKeys)
 		pool := scr.HeadWorkerPool(nH, 1, nKeys, hd, false, acc64)
 		AttendBatchedHeadsP(q, ctx, wk, wv, base, cache, l, pos, 1, p, arch, acc64, pool)
+		if !cache.ManualPos && l == cache.NumLayers-1 {
+			cache.PosN++ // the write does not step pos; Append's last-layer advance
+		}
+	case r != nil && RingDirectDecode && r.Quant == KVQF16:
+		r.Write(pos, k, v) // as for the f32 ring, this overwrites only the row that has left the window
+		base := max(pos-r.W+1, 0)
+		nKeys := pos - base + 1
+		wk, wv := cache.ringWindowF16(l, base, nKeys, scr)
+		pool := scr.HeadWorkerPool(nH, 1, nKeys, hd, false, acc64)
+		AttendBatchedHeadsKV(q, ctx, nil, nil, wk, wv, 0, base, cache, l, pos, 1, p, arch, acc64, pool)
 		if !cache.ManualPos && l == cache.NumLayers-1 {
 			cache.PosN++ // the write does not step pos; Append's last-layer advance
 		}

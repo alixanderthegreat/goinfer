@@ -11,11 +11,8 @@ import (
 	"github.com/townsendmerino/goinfer/internal/runtime/vlprep"
 )
 
-// vlDecodeLoop is the shared sampler/stream/stop decode loop behind GenerateVL and GenerateQwenVL, so the control-flow
-// branches they need (CPU decode, resident decode, and each of those again inside the image-reuse fast path,
-// docs/multimodal.md) do not each carry a copy. logits is the seed (from prefill or from the reused prefix's last
-// resident position); forward advances exactly one token (its closure decides CPU, resident or resident m-RoPE). It
-// returns every token actually streamed, for the caller's commit-or-forget decision; g.err is set on any early exit.
+// vlDecodeLoop is the shared sampler/stream/stop decode loop behind GenerateVL and GenerateQwenVL.
+// forward advances one token (CPU, resident, or resident m-RoPE); g.err is set on any early exit.
 func (m *Model) vlDecodeLoop(ctx context.Context, out chan<- int, g *Generation, sampler *Sampler, maxTokens int, sp SamplingParams, logits []float32, forward func(next int) ([]float32, error)) (generated []int) {
 	for range maxTokens {
 		select {
@@ -67,6 +64,7 @@ func residentVLDecode(ctx context.Context, m *Model, out chan<- int, g *Generati
 		if !committed {
 			m.resHost().ForgetIDsIn(kvScopeOf(ctx))
 		}
+		m.resHost().EndNoEvict(kvScopeOf(ctx))
 		atomic.StoreInt32(&m.resBusy, 0)
 	}()
 	g.DecodeResident = true
@@ -97,39 +95,32 @@ func residentVLDecode(ctx context.Context, m *Model, out chan<- int, g *Generati
 	}
 }
 
-// GenerateVL streams a continuation for a multimodal (vision-language) prompt. ids are the text token ids with a run of
-// imgLen image-placeholder ids starting at imgPos; imgHash is a content hash of the raw image bytes behind that run,
-// used for resident prefix reuse (docs/multimodal.md). A caller with no reuse story of its own may pass 0, which
-// residentReuseLen treats as "no claim" and never matches. features is invoked at most once, and only when the image
-// cannot be fully reused from the resident KV: a lazy closure, so an unchanged, resent screenshot never re-runs the
-// vision tower.
-//
-// Prefill runs through the bidirectional image-block mask (prefillLogitsVL): image tokens attend mutually, text
-// attends causally, and tokens decoded after the image attend causally too. It then decodes up to maxTokens like
-// Generate (same Sampler, LogitProcessor and stop rule).
-//
-// Resident GPU decode claims the shared resident KV when available and not busy with a concurrent generation, and falls
-// back to the CPU decode loop otherwise. Before paying for the tower or the CPU prefill, it checks whether this turn's
-// image and everything before it is already in the resident KV from a prior turn; if so, decode resumes from there
-// with no re-tower, re-prefill or re-upload. Any other outcome (no resident, a different image, busy) takes the
-// full-prefill path. The caller ranges over the returned channel, then checks Generation.Err for a terminal error.
+// GenerateVL streams a continuation for a single-image multimodal prompt; see GenerateVLSpans.
 func (m *Model) GenerateVL(ctx context.Context, ids []int, imgPos, imgLen int, imgHash uint64, features func() ([]float32, error), maxTokens int, sp SamplingParams) (<-chan int, *Generation) {
 	return m.GenerateVLSpans(ctx, ids, []ImageSpan{{Pos: imgPos, Len: imgLen, Hash: imgHash}}, features, maxTokens, sp)
 }
 
-// GenerateVLSpans is GenerateVL for a prompt with several images: spans are the images' placeholder runs in prompt
-// order, each its own bidirectional block, and features returns every span's rows concatenated in span order. Reuse
-// claims every span; the resident image prefill takes them all when the backend implements
-// ImageBlocksPrefillAvailable (one span needs only ImagePrefillAvailable), and otherwise the turn takes the CPU-prefill +
-// UploadKV bridge with the reason in Generation.ImgPrefillDecline.
+func claimVL(m *Model, ctx context.Context, ids []int, claims []residentImageClaim, g *Generation) (kvAcquired, func(), bool) {
+	if !m.tryClaimResident() {
+		return kvAcquired{}, noopLeave, false
+	}
+	acq, done, err := m.resHost().AcquireVL(ids, claims, kvScopeOf(ctx))
+	if err != nil {
+		atomic.StoreInt32(&m.resBusy, 0)
+		g.err = err
+		return acq, noopLeave, false
+	}
+	return acq, done, true
+}
+
+// GenerateVLSpans is GenerateVL for a multi-image prompt: spans are placeholder runs in prompt order and features
+// concatenates their rows; resident image prefill runs when supported, else CPU prefill + UploadKV.
 func (m *Model) GenerateVLSpans(ctx context.Context, ids []int, spans []ImageSpan, features func() ([]float32, error), maxTokens int, sp SamplingParams) (<-chan int, *Generation) {
 	return m.generateVLSpans(ctx, ids, spans, features, maxTokens, sp, false)
 }
 
-// GenerateVLCausalSpans is GenerateVLSpans for rows that attend causally at plain 1-D positions: audio, Pixtral, or
-// Granite Docling v2. No bidirectional block and no window check; when features returns (1+k)*total*HiddenDim values,
-// the trailing k blocks are injected as DeepStack sets after decoder layers 0..k-1 on the CPU prefill path before
-// resident KV upload.
+// GenerateVLCausalSpans is GenerateVLSpans for causal 1-D media rows (audio, Pixtral, Granite Docling v2), splitting
+// trailing DeepStack sets for CPU prefill when features packs (1+k)*total*HiddenDim values.
 func (m *Model) GenerateVLCausalSpans(ctx context.Context, ids []int, spans []ImageSpan, features func() ([]float32, error), maxTokens int, sp SamplingParams) (<-chan int, *Generation) {
 	return m.generateVLSpans(ctx, ids, spans, features, maxTokens, sp, true)
 }
@@ -138,7 +129,6 @@ func (m *Model) generateVLSpans(ctx context.Context, ids []int, spans []ImageSpa
 	out := make(chan int)
 	g := &Generation{}
 	m.runGen(ctx, out, g, nil, func(ctx context.Context) {
-
 		if len(spans) == 0 {
 			g.err = fmt.Errorf("decoder: GenerateVLSpans needs at least one image span")
 			return
@@ -157,33 +147,34 @@ func (m *Model) generateVLSpans(ctx context.Context, ids []int, spans []ImageSpa
 		}
 		lastEnd := spans[len(spans)-1].Pos + spans[len(spans)-1].Len
 
-		// Reuse fast path: peek the resident KV for a full-image reuse before touching the tower or the CPU prefill. Held only
-		// long enough to check and use; released either way.
 		var logits []float32
 		onRes := false
-		if m.tryClaimResident() {
-			claim := residentImageClaimsOf(spans)
-			// A prompt in (ResidentContextCap, MaxPositions) has passed prepare's MaxPositions check, so residentPrefillSeed
-			// below would die mid-prefill with no CPU fallback (its error just sets g.err and returns). Decline the fast path up
-			// front when it would overrun the cap, falling through to the "not fully reused" path (release resBusy, tower + CPU
-			// prefill + re-claim).
-			if reuseFrom := m.resHost().ReuseLenIn(ids, claim, 0, kvScopeOf(ctx)); reuseFrom >= lastEnd {
+		claim := residentImageClaimsOf(spans)
+		if acq, doneNE, ok := claimVL(m, ctx, ids, claim, g); ok {
+			reuseFrom := acq.Reuse
+			if !kvScopeOf(ctx).NoEvict {
+				reuseFrom = m.resHost().ReuseLenIn(ids, claim, 0, kvScopeOf(ctx))
+			}
+			if reuseFrom >= lastEnd {
 				if ctxCap := m.ResidentContextCap(); ctxCap <= 0 || len(ids) <= ctxCap {
-					// FULL reuse: the image and all before it are resident; reseed inside this claim, with no CPU prefill or tower.
-					g.PrefillReused = reuseFrom             // observable proof the fast path actually fired
-					m.resHost().ForgetIDsIn(kvScopeOf(ctx)) // forget first: from here the cache is mid-write
+					g.PrefillReused = reuseFrom
+					m.resHost().ForgetIDsIn(kvScopeOf(ctx))
 					var err error
-					if logits, err = m.residentPrefillSeed(ctx, ids, reuseFrom, false); err != nil { // no adapter path here yet
+					if logits, err = m.residentPrefillSeed(ctx, ids, reuseFrom, false); err != nil {
+						doneNE()
 						atomic.StoreInt32(&m.resBusy, 0)
-						g.err = err
+						g.err = m.resHost().PrefillPoolErr(kvScopeOf(ctx), err)
 						return
 					}
 					onRes = true
 				}
 			}
-			if !onRes { // not fully reused, or declined by the cap check above: do not hold the claim across the tower call below
+			if !onRes {
+				doneNE()
 				atomic.StoreInt32(&m.resBusy, 0)
 			}
+		} else if g.err != nil {
+			return
 		}
 		if onRes {
 			residentVLDecode(ctx, m, out, g, ids, spans, logits, maxTokens, sp, nil, nil)
@@ -212,14 +203,25 @@ func (m *Model) generateVLSpans(ctx context.Context, ids []int, spans []ImageSpa
 		}
 		if resPrefill != nil {
 			if m.claimResidentSoon(ctx) {
+				_, doneNE, aerr := m.resHost().AcquireVL(ids, nil, kvScopeOf(ctx))
+				if aerr != nil {
+					atomic.StoreInt32(&m.resBusy, 0)
+					g.err = aerr
+					return
+				}
 				logits, _, ferr := resPrefill()
 				if ferr == nil {
 					g.ImgPrefillResident = true
 					residentVLDecode(ctx, m, out, g, ids, spans, logits, maxTokens, sp, nil, nil)
 					return
 				}
+				doneNE()
 				g.ImgPrefillDecline = ferr.Error()
-				atomic.StoreInt32(&m.resBusy, 0) // declined: release before falling through
+				atomic.StoreInt32(&m.resBusy, 0)
+				if m.resHost().PrefillPoolErr(kvScopeOf(ctx), ferr) == ErrKVNoEvictDeclined {
+					g.err = ErrKVNoEvictDeclined
+					return
+				}
 			} else {
 				g.ImgPrefillDecline = "another generation held the resident"
 			}
@@ -237,15 +239,12 @@ func (m *Model) generateVLSpans(ctx context.Context, ids []int, spans []ImageSpa
 		}
 
 		useGPU, gpuPos, committed := false, 0, false
-		if m.tryClaimResident() {
-			// The resident cache is about to hold this turn's image content. If decode completes naturally, residentCommitIDs
-			// below records it and this defer's forget is skipped (committed=true); any other exit (error, cancel, or the
-			// claim or upload never engaging) forgets unconditionally, so a later caller never trusts a stale or half-written
-			// record.
+		if _, doneNE, ok := claimVL(m, ctx, ids, nil, g); ok {
 			defer func() {
 				if !committed {
 					m.resHost().ForgetIDsIn(kvScopeOf(ctx))
 				}
+				doneNE()
 				atomic.StoreInt32(&m.resBusy, 0)
 			}()
 			if uerr := m.residentUploadPrefill(cache); uerr == nil {
@@ -254,7 +253,12 @@ func (m *Model) generateVLSpans(ctx context.Context, ids []int, spans []ImageSpa
 				if c, clamped := m.clampToResidentCap(gpuPos, maxTokens); clamped {
 					maxTokens, g.BudgetClamped = c, true
 				}
+			} else if m.resHost().PrefillPoolErr(kvScopeOf(ctx), uerr) == ErrKVNoEvictDeclined {
+				g.err = ErrKVNoEvictDeclined
+				return
 			}
+		} else if g.err != nil {
+			return
 		}
 
 		g.Budget = maxTokens // publish the effective (possibly clamped) budget so a cap-truncated turn reports finish_reason "length"
@@ -276,17 +280,7 @@ func (m *Model) generateVLSpans(ctx context.Context, ids []int, spans []ImageSpa
 	return out, g
 }
 
-// GenerateQwenVL streams a continuation for a Qwen2.5-VL multimodal prompt. Like GenerateVL, but the merged vision
-// features (the ViT+merger output, [imgLen*HiddenDim]) replace the <image> run at [imgPos,imgPos+imgLen), and rotary
-// positions are m-RoPE, computed from the image grid(s) (gridTHW, t/h/w in patch units; merge = spatial_merge_size;
-// imageToken = the placeholder id). Image tokens attend causally (Qwen's bidirectionality is in the ViT). Decode past
-// the prompt resumes scalar positions at the block max + 1 (the cache's m-RoPE delta). imgHash and the lazy features:
-// see GenerateVL.
-//
-// Resident GPU decode additionally needs MRoPEDecodeAvailable, not only the base ResidentForward GenerateVL uses: decode past
-// an image block needs the rope-angle position (pos+rope.MRoPEDelta) and the KV/attention position (pos) to differ, which
-// only ForwardMRoPE can express. A resident backend without it falls back to the CPU decode loop as if no resident were
-// configured, including for image reuse: that fast path is gated on MRoPEDecodeAvailable too, for the same reason.
+// GenerateQwenVL streams a continuation for a single-image Qwen-VL m-RoPE prompt; see GenerateQwenVLDeepstackSpans.
 func (m *Model) GenerateQwenVL(ctx context.Context, ids []int, imgPos, imgLen int, imgHash uint64, features func() ([]float32, error), gridTHW [][3]int, merge, imageToken, maxTokens int, sp SamplingParams) (<-chan int, *Generation) {
 	return m.GenerateQwenVLDeepstack(ctx, ids, imgPos, imgLen, imgHash, func() ([]float32, [][]float32, error) {
 		f, err := features()
@@ -294,18 +288,15 @@ func (m *Model) GenerateQwenVL(ctx context.Context, ids []int, imgPos, imgLen in
 	}, gridTHW, merge, imageToken, maxTokens, sp)
 }
 
-// GenerateQwenVLDeepstack is GenerateQwenVL for a tower that also returns DeepStack sets (Qwen3-VL): features returns
-// the merged rows and, per early decoder layer, a set of imgLen rows the prefill adds to the image positions' hidden
-// state after that layer. nil sets are GenerateQwenVL. The sets touch only the prefill: a resident whose m-RoPE prefill
-// cannot inject them is not offered it, and the CPU prefill carries them before the usual upload.
+// GenerateQwenVLDeepstack is GenerateQwenVL with optional DeepStack sets (Qwen3-VL) injected after early decoder layers
+// during prefill; nil sets match GenerateQwenVL.
 func (m *Model) GenerateQwenVLDeepstack(ctx context.Context, ids []int, imgPos, imgLen int, imgHash uint64, features func() ([]float32, [][]float32, error), gridTHW [][3]int, merge, imageToken, maxTokens int, sp SamplingParams) (<-chan int, *Generation) {
 	return m.GenerateQwenVLDeepstackSpans(ctx, ids, []ImageSpan{{Pos: imgPos, Len: imgLen, Hash: imgHash}}, features, gridTHW, merge, imageToken, maxTokens, sp)
 }
 
-// GenerateQwenVLDeepstackSpans is GenerateQwenVLDeepstack for several images: spans are the images' placeholder runs in
-// prompt order and gridTHW holds one (t, h, w) per image in the same order, each image its own t = 1 grid, never a pair
-// merged into one (docs/multimodal.md, "Do not pair images"). features returns every span's merged rows concatenated in
-// span order and, per DeepStack layer, a set laid out the same way.
+// GenerateQwenVLDeepstackSpans is GenerateQwenVLDeepstack for several images: spans in prompt order, one (t, h, w) grid
+// per image (docs/multimodal.md, "Do not pair images"), and features concatenated in span order along with any
+// per-layer DeepStack sets.
 func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spans []ImageSpan, features func() ([]float32, [][]float32, error), gridTHW [][3]int, merge, imageToken, maxTokens int, sp SamplingParams) (<-chan int, *Generation) {
 	out := make(chan int)
 	g := &Generation{}
@@ -327,11 +318,7 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 		// never the tower's output — so it's available up front, before any reuse decision.
 		mropeDelta := rope.MRoPEDelta(mropePos, len(ids))
 
-		// A recurrent family (the Gated DeltaNet hybrids) must be refused the positional reuse start and the UploadKV bridge, not
-		// merely not engage them: every resident passes their capability checks, and the bridge copies only layers with KV, so a
-		// DeltaNet layer would decode from a zeroed state, with no error and wrong tokens. Its resident routes are the m-RoPE
-		// prefill where the resident builds the recurrent state itself (ResidentHybridMRoPEPrefill), resumed or over the whole
-		// prompt; otherwise it is CPU prefill + CPU decode (docs/multimodal.md, the Qwen3.x-VL image path record, item 5).
+		// Recurrent families use m-RoPE resident prefill (not positional reuse or UploadKV); see docs/multimodal.md.
 		recurrent := m.hasRecurrentState()
 		vs := vlSpecOf(m, ctx, sp) // the drafter, armed by whichever resident prefill takes the claim
 
@@ -339,25 +326,30 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 		tower := vlprep.OnceFeatures(features)
 		var logits []float32
 		onRes := false
-		if canStep(m.resident, stepBatch{Pass: passToken, In: inMRoPE, Emb: stepProbe}) && !recurrent && m.tryClaimResident() {
+		if canStep(m.resident, stepBatch{Pass: passToken, In: inMRoPE, Emb: stepProbe}) && !recurrent {
 			claim := residentImageClaimsOf(spans)
-			// Same cap decline as GenerateVL's reuse site: a prompt in (ResidentContextCap, MaxPositions) already passed prepare's
-			// MaxPositions check, so residentPrefillSeedMRoPE below would die mid-prefill with no CPU fallback. Decline up front
-			// and fall through to the "not fully reused" release and re-claim path.
-			if reuseFrom := m.resHost().ReuseLenIn(ids, claim, 0, kvScopeOf(ctx)); reuseFrom >= lastEnd {
-				if ctxCap := m.ResidentContextCap(); ctxCap <= 0 || len(ids) <= ctxCap {
-					g.PrefillReused = reuseFrom // observable proof the fast path actually fired
+			if acq, doneNE, ok := claimVL(m, ctx, ids, claim, g); ok {
+				reuseFrom := acq.Reuse
+				if !kvScopeOf(ctx).NoEvict {
+					reuseFrom = m.resHost().ReuseLenIn(ids, claim, 0, kvScopeOf(ctx))
+				}
+				if reuseFrom >= lastEnd && (m.ResidentContextCap() <= 0 || len(ids) <= m.ResidentContextCap()) {
+					g.PrefillReused = reuseFrom
 					m.resHost().ForgetIDsIn(kvScopeOf(ctx))
 					if logits, err = m.residentPrefillSeedMRoPE(ctx, ids, reuseFrom, mropeDelta); err != nil {
+						doneNE()
 						atomic.StoreInt32(&m.resBusy, 0)
-						g.err = err
+						g.err = m.resHost().PrefillPoolErr(kvScopeOf(ctx), err)
 						return
 					}
 					onRes = true
 				}
-			}
-			if !onRes {
-				atomic.StoreInt32(&m.resBusy, 0)
+				if !onRes {
+					doneNE()
+					atomic.StoreInt32(&m.resBusy, 0)
+				}
+			} else if g.err != nil {
+				return
 			}
 		}
 
@@ -398,6 +390,10 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 					m.resHost().ForgetIDsIn(kvScopeOf(ctx))
 					vs.Disarm()
 					atomic.StoreInt32(&m.resBusy, 0)
+					if m.resHost().PrefillPoolErr(kvScopeOf(ctx), ferr) == ErrKVNoEvictDeclined {
+						g.err = ErrKVNoEvictDeclined
+						return
+					}
 				}
 			}
 		}
@@ -411,9 +407,6 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 				g.err = err
 				return
 			}
-			// Resident m-RoPE prefill over the whole prompt, before the CPU's: it needs m-RoPE prefill and decode, HybridMRoPEPrefill for
-			// a recurrent family (which forgets its ids first: a failed prefill has overwritten the state), and for DeepStack sets a
-			// resident that injects them. A decline releases the claim for the CPU; a recurrent success saves its checkpoint.
 			mropeOK := canStep(m.resident, stepBatch{Pass: passRows, In: inMRoPE, Emb: stepProbe, Recurrent: recurrent})
 			deepOK := canStep(m.resident, stepBatch{Pass: passRows, In: inMRoPEDeepstack, Emb: stepProbe, Spans: stepProbeSpan, Recurrent: recurrent})
 			if !resumed && mropeOK && (deep == nil || deepOK) && canStep(m.resident, stepBatch{Pass: passToken, In: inMRoPE, Emb: stepProbe}) && m.tryClaimResident() {
@@ -426,7 +419,7 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 					vs.Fuse(len(ids))
 					g.ImgPrefillResident, g.ImgPrefillDecline, onRes = true, "", true
 					if recurrent {
-						g.CheckpointSave, g.CheckpointSaved = m.resHost().CheckpointSave(ids, kvScopeOf(ctx), nil)
+						m.resHost().ForgetIDsIn(kvScopeOf(ctx))
 					}
 				} else {
 					g.ImgPrefillDecline = ferr.Error()
@@ -451,26 +444,28 @@ func (m *Model) GenerateQwenVLDeepstackSpans(ctx context.Context, ids []int, spa
 			return
 		}
 
-		useGPU := false
-		gpuPos := 0
-		committed := false
-		// Gate the resBusy claim on MRoPEDecodeAvailable support BEFORE claiming — a resident that
-		// cannot do Qwen decode (no m-RoPE support) shouldn't contend with a concurrent
-		// plain-text Generate for a claim it can't use. Safe on a nil m.resident: a type
-		// assertion on a nil interface value just reports ok=false.
-		if canStep(m.resident, stepBatch{Pass: passToken, In: inMRoPE, Emb: stepProbe}) && !recurrent && m.tryClaimResident() {
-			defer func() {
-				if !committed {
-					m.resHost().ForgetIDsIn(kvScopeOf(ctx)) // see GenerateVL's identical comment
+		useGPU, gpuPos, committed := false, 0, false
+		if canStep(m.resident, stepBatch{Pass: passToken, In: inMRoPE, Emb: stepProbe}) && !recurrent {
+			if _, doneNE, ok := claimVL(m, ctx, ids, nil, g); ok {
+				defer func() {
+					if !committed {
+						m.resHost().ForgetIDsIn(kvScopeOf(ctx))
+					}
+					doneNE()
+					atomic.StoreInt32(&m.resBusy, 0)
+				}()
+				if uerr := m.residentUploadPrefill(cache); uerr == nil {
+					useGPU, g.DecodeResident = true, true
+					gpuPos = len(ids)
+					if c, clamped := m.clampToResidentCap(gpuPos, maxTokens); clamped {
+						maxTokens, g.BudgetClamped = c, true
+					}
+				} else if m.resHost().PrefillPoolErr(kvScopeOf(ctx), uerr) == ErrKVNoEvictDeclined {
+					g.err = ErrKVNoEvictDeclined
+					return
 				}
-				atomic.StoreInt32(&m.resBusy, 0)
-			}()
-			if uerr := m.residentUploadPrefill(cache); uerr == nil {
-				useGPU, g.DecodeResident = true, true
-				gpuPos = len(ids)
-				if c, clamped := m.clampToResidentCap(gpuPos, maxTokens); clamped {
-					maxTokens, g.BudgetClamped = c, true
-				}
+			} else if g.err != nil {
+				return
 			}
 		}
 

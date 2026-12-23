@@ -10,7 +10,7 @@
   "programs": [
     "testdata/phi3-tiny"
   ],
-  "deps_hash": "sha256:a710a87aa0901851b40ef9d7c61588c8333af70d629f7421d292f7e634fddb7c",
+  "deps_hash": "sha256:5c9c61d94e88786ddace3cbe6fa226edf467d4e02f34ef526f3f8bb42f696716",
   "status": "validated",
   "validated_at": "47e6915f0",
   "date": "2026-12-04",

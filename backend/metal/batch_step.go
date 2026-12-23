@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 
+	"github.com/townsendmerino/goinfer/backend/metal/kernels"
 	"github.com/townsendmerino/goinfer/internal/runtime/batchplan"
 )
 
@@ -20,6 +21,9 @@ func (r *resident) forwardMultiOut(seqs []batchSeq, out multiOut) (logits [][]fl
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	r.stopExec()
+	if err := r.flushFold(); err != nil {
+		return nil, nil, err
+	}
 	if err := r.kvMapStep(seqs); err != nil { // every row's K/V block, before anything is encoded or reset
 		return nil, nil, err
 	}
@@ -177,9 +181,23 @@ func (s *stepEnc) attnRows(l int, L *residLayer) {
 	g := L.geom
 	// the per-row kernels run as one dispatch over all B rows (batch_rows.go): norm+quant, RoPE, ctx quant,
 	// SwiGLU+quant. The KV store and attention address each sequence's own slot, so they stay per sequence.
+	f16Lane := r.canUseF16Lane(l)
 	if r.q4kLane { // decode's lane (encodeAttentionResidualWith): f32 rows, no activation quantization
 		e.Dispatch(r.pRmsF32OutRows, B*tgReduceNorm, tgReduceNorm, b.xB, L.preNorm, b.axB, r.uH, r.uEps, r.uAddOne)
 		r.q4kStepGemv(e, B, L.qkvSegs, L.qkvBias, b.axB, H, b.qkvB, b.qkvRows, r.uH)
+	} else if f16Lane {
+		ax := b.aT // the lane packs nothing, so the pack buffer holds the rows' half activations: batchMaxSeqs rows of the widest input
+		e.Dispatch(r.pRmsF16Rows, B*tgReduceNorm, tgReduceNorm, b.xB, L.preNorm, ax, r.uH, r.uEps, r.uAddOne)
+		if b.qkvRows%16 == 0 {
+			for m, n := 0, 0; m < B; m += n {
+				n = kernels.W4F16RowRun(B - m)
+				e.Dispatch(r.pQmvF16BiasRows[n], b.qkvRows*4, 64, L.qkvW, L.qkvS, ax.At(2*m*H), L.qkvBias, bufRow(b.qkvB, m, b.qkvRows), r.uH, b.uQKV)
+			}
+		} else { // decode's kernel at this width, which has no rows form
+			for m := range B {
+				e.DispatchTG(r.pSAf16Bias, b.qkvRows*32, 256, H*2, L.qkvW, L.qkvS, ax.At(2*m*H), L.qkvBias, bufRow(b.qkvB, m, b.qkvRows), r.uH)
+			}
+		}
 	} else {
 		e.Dispatch(r.pRmsRows, B*tgReduceNorm, tgReduceNorm, b.xB, L.preNorm, b.aqB, b.aScB, r.uH, r.uEps, r.uAddOne)
 		if s.w8AttnRows {
@@ -240,6 +258,12 @@ func (s *stepEnc) attnRows(l int, L *residLayer) {
 	}
 	if r.q4kLane { // o-proj + residual reads the f32 ctx rows directly
 		r.q4kStepGemv(e, B, L.oSegs, Buffer{}, b.ctxB, nHhd, b.xB, H, g.uNHhd, true)
+	} else if f16Lane {
+		e.Dispatch(r.pF32ToF16, B*nHhd, 256, b.ctxB, b.aT)
+		for m, n := 0, 0; m < B; m += n {
+			n = kernels.W4F16RowRun(B - m)
+			e.Dispatch(r.pQmvF16ResidRows[n], qmvGrid(H, 16, 64), 64, L.oW, L.oS, b.aT.At(2*m*nHhd), bufRow(b.xB, m, H), g.uNHhd, r.uH)
+		}
 	} else {
 		e.Dispatch(r.pQvRows, B*256, 256, b.ctxB, b.cqB, b.cScB, g.uNHhd)
 		if s.w8AttnRows {
@@ -256,7 +280,7 @@ func (s *stepEnc) attnRows(l int, L *residLayer) {
 }
 
 // ffnRows is the step's dense FFN block on one layer.
-func (s *stepEnc) ffnRows(L *residLayer) {
+func (s *stepEnc) ffnRows(l int, L *residLayer) {
 	r, b, e, B := s.r, s.b, s.e, s.B
 	H, I, pack := r.H, r.I, b.packRows
 	const tgb = batchTGBytes
@@ -265,6 +289,16 @@ func (s *stepEnc) ffnRows(L *residLayer) {
 		r.q4kStepGemv(e, B, L.guSegs, Buffer{}, b.axB, H, b.guB, 2*I, r.uH)
 		e.Dispatch(r.pSwF32Rows, B*I, 256, b.guB, b.guB, b.swB, r.uI, r.uAct, b.uM)
 		r.q4kStepGemv(e, B, L.dSegs, Buffer{}, b.swB, I, b.xB, H, r.uI, true)
+		return
+	}
+	if r.canUseF16Lane(l) {
+		// b.guB holds one run's gated rows as halves: its down projection reads them before the next run writes.
+		e.Dispatch(r.pRmsF16Rows, B*tgReduceNorm, tgReduceNorm, b.xB, L.postNorm, b.aT, r.uH, r.uEps, r.uAddOne)
+		for m, n := 0, 0; m < B; m += n {
+			n = kernels.W4F16RowRun(B - m)
+			e.Dispatch(r.pQmvF16SwigluRows[n], qmvGrid(L.ffnI, 16, 128), 128, L.guW, L.guS, b.aT.At(2*m*H), b.guB, r.uH, L.uFFNI, r.uAct)
+			e.Dispatch(r.pQmvF16ResidRows[n], qmvGrid(H, 16, 64), 64, L.dW, L.dS, b.guB, bufRow(b.xB, m, H), L.uFFNI, r.uH)
+		}
 		return
 	}
 	e.Dispatch(r.pRmsRows, B*tgReduceNorm, tgReduceNorm, b.xB, L.postNorm, b.mqB, b.mScB, r.uH, r.uEps, r.uAddOne)
@@ -371,7 +405,7 @@ func (s *stepEnc) layerSteps(l int, L *residLayer) {
 		case stepNonGatedFFN:
 			r.encodeNonGatedFFNRows(e, L, B)
 		case stepDenseFFN:
-			ffnRows(L)
+			ffnRows(l, L)
 		case stepMoE:
 			r.encLayer = l
 			for m := range B { // decode's MoE on each row in turn: norm, route, the k experts and the shared one

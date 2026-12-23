@@ -26,7 +26,7 @@
     },
     {
       "Name": "direct-load",
-      "Usage": "load a plain .gguf straight into the heap instead of through its sidecar .giw cache. On darwin and linux a .gguf resolves to its sidecar by default — this opts back out to the direct-heap-dequant load, which is still the default on other platforms. On Metal and CUDA a .gguf with Q4_K layers already loads directly at --quant q4k when no --quant is given (--quant int4 takes the int4 sidecar instead). Also via GOINFER_GGUF_DIRECT=1. Ignored with -stream-weights, which always needs the sidecar's mmap regardless of platform",
+      "Usage": "load a plain .gguf straight into the heap instead of through its sidecar .giw cache. On darwin and linux a .gguf resolves to its sidecar by default — this opts back out to the direct-heap-dequant load, which is still the default on other platforms. On CUDA a .gguf with Q4_K layers already loads directly at --quant q4k when no --quant is given (--quant int4 takes the int4 sidecar instead); on Metal only a Phi-3 or Phi-4 one does. Also via GOINFER_GGUF_DIRECT=1. Ignored with -stream-weights, which always needs the sidecar's mmap regardless of platform",
       "DefValue": "false",
       "Type": "*flag.boolValue"
     },
@@ -122,13 +122,13 @@
     },
     {
       "Name": "native-dense",
-      "Usage": "keep a GGUF's dense attention and MLP tensors stored as Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS, IQ2_XS or IQ2_S as the file's own blocks, mapped in place, instead of re-quantizing them to --quant: less memory and the file's exact weights, at slower decode and prefill. CPU only (--backend cpu), from the .gguf itself; a file with no such tensor is refused.",
+      "Usage": "keep a GGUF's dense attention and MLP tensors stored as Q2_0, MXFP4, NVFP4, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL or IQ4_XS as the file's own blocks, mapped in place, instead of re-quantizing them to --quant: less memory and the file's exact weights. CPU, Metal and CUDA run all twelve kinds natively (including NVFP4 scalar .scale companions). Read from the .gguf itself; WebGPU and files with no such tensor are refused.",
       "DefValue": "false",
       "Type": "*flag.boolValue"
     },
     {
       "Name": "native-experts",
-      "Usage": "keep a GGUF's low-bit MoE expert tensors (Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S) as the file's own blocks instead of re-quantizing them to --quant. Default: on, for an Inkling 2 GGUF that carries them, on CPU, CUDA and Metal (skipped quietly for other sources). Any other MoE family's GGUF needs an explicit --native-experts=true, and then runs on the CPU. Pass --native-experts=false to force re-quantization to --quant.",
+      "Usage": "keep a GGUF's low-bit MoE expert tensors (Q2_0, MXFP4, NVFP4, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS) as the file's own blocks instead of re-quantizing them to --quant. Default: on, for an Inkling 2 GGUF that carries them, on CPU, CUDA and Metal (all twelve kinds supported; skipped quietly for other sources). Any other MoE family's GGUF needs an explicit --native-experts=true, and then runs on the CPU. Pass --native-experts=false to force re-quantization to --quant.",
       "DefValue": "true",
       "Type": "loadflags.givenBool"
     },
@@ -190,7 +190,7 @@
     },
     {
       "Name": "direct-load",
-      "Usage": "load a plain .gguf straight into the heap instead of through its sidecar .giw cache. On darwin and linux a .gguf resolves to its sidecar by default — this opts back out to the direct-heap-dequant load, which is still the default on other platforms. On Metal and CUDA a .gguf with Q4_K layers already loads directly at --quant q4k when no --quant is given (--quant int4 takes the int4 sidecar instead). Also via GOINFER_GGUF_DIRECT=1. Ignored with -stream-weights, which always needs the sidecar's mmap regardless of platform",
+      "Usage": "load a plain .gguf straight into the heap instead of through its sidecar .giw cache. On darwin and linux a .gguf resolves to its sidecar by default — this opts back out to the direct-heap-dequant load, which is still the default on other platforms. On CUDA a .gguf with Q4_K layers already loads directly at --quant q4k when no --quant is given (--quant int4 takes the int4 sidecar instead); on Metal only a Phi-3 or Phi-4 one does. Also via GOINFER_GGUF_DIRECT=1. Ignored with -stream-weights, which always needs the sidecar's mmap regardless of platform",
       "DefValue": "false",
       "Type": "*flag.boolValue"
     },
@@ -286,13 +286,13 @@
     },
     {
       "Name": "native-dense",
-      "Usage": "keep a GGUF's dense attention and MLP tensors stored as Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS, IQ2_XS or IQ2_S as the file's own blocks, mapped in place, instead of re-quantizing them to --quant: less memory and the file's exact weights, at slower decode and prefill. CPU only (--backend cpu), from the .gguf itself; a file with no such tensor is refused.",
+      "Usage": "keep a GGUF's dense attention and MLP tensors stored as Q2_0, MXFP4, NVFP4, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL or IQ4_XS as the file's own blocks, mapped in place, instead of re-quantizing them to --quant: less memory and the file's exact weights. CPU, Metal and CUDA run all twelve kinds natively (including NVFP4 scalar .scale companions). Read from the .gguf itself; WebGPU and files with no such tensor are refused.",
       "DefValue": "false",
       "Type": "*flag.boolValue"
     },
     {
       "Name": "native-experts",
-      "Usage": "keep a GGUF's low-bit MoE expert tensors (Q2_0, MXFP4, NVFP4, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S) as the file's own blocks instead of re-quantizing them to --quant. Default: on, for an Inkling 2 GGUF that carries them, on CPU, CUDA and Metal (skipped quietly for other sources). Any other MoE family's GGUF needs an explicit --native-experts=true, and then runs on the CPU. Pass --native-experts=false to force re-quantization to --quant.",
+      "Usage": "keep a GGUF's low-bit MoE expert tensors (Q2_0, MXFP4, NVFP4, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS) as the file's own blocks instead of re-quantizing them to --quant. Default: on, for an Inkling 2 GGUF that carries them, on CPU, CUDA and Metal (all twelve kinds supported; skipped quietly for other sources). Any other MoE family's GGUF needs an explicit --native-experts=true, and then runs on the CPU. Pass --native-experts=false to force re-quantization to --quant.",
       "DefValue": "true",
       "Type": "loadflags.givenBool"
     },

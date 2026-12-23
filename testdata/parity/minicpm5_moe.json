@@ -13,7 +13,7 @@
     "decoder/config/mlp_layer_types.go",
     "decoder/minicpm5_slice_test.go"
   ],
-  "deps_hash": "sha256:6809c17af3997b52f83a831cd53acbe2bdc300e12fe773ce6720760f6abbce3f",
+  "deps_hash": "sha256:f2e1dbd000aa8aa87ca39a7c9e195add325a420ba96c54a8cdc9925c7149eaf9",
   "status": "validated",
   "validated_at": "8174c78b5",
   "date": "2026-12-20",

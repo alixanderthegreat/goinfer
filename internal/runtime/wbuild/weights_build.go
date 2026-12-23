@@ -60,12 +60,12 @@ func (b *stBuild) loadLayer(i int) error {
 		if err = loadLFM2Conv(st, i, l, arch, hd, tn); err != nil {
 			return err
 		}
-	} else if arch.Qwen35 != nil && (arch.IsLinearLayer(i) || !arch.Qwen35.PlainFullAttn) {
+	} else if arch.Qwen35 != nil && (arch.IsLinearLayer(i) || arch.SenseNovaLoop != nil || !arch.Qwen35.PlainFullAttn) {
 		// PlainFullAttn (Olmo Hybrid): its full-attention layers are NOT
 		// qwen3.5's own double-width gated softmax attention, so only the
 		// linear (DeltaNet) layers come through here; the rest fall through
 		// to the generic tensorSchema-driven path below (olmo3's own shape).
-		if err = loadQwen35Attn(i, l, arch, hd, tn, loadMatMerged, loadF32Merged, quant, needCanonical, skipRow4, &b.h); err != nil {
+		if err = loadQwen35Attn(i, b.linearLayer(i), l, arch, hd, tn, loadMatMerged, loadF32Merged, quant, needCanonical, skipRow4, &b.h); err != nil {
 			return err
 		}
 	} else if arch.KDA != nil && arch.IsLinearLayer(i) {
@@ -470,8 +470,8 @@ func (b *stBuild) loadGProj(i, lqDim int) (linalg.WeightMat, error) {
 	return m, nil
 }
 
-// loadBlockNorms loads layer i's pre/post attention and MLP norm weights (and LayerNorm biases when present).
-// Parameter-free LayerNorm families (olmo) synthesize unit weights.
+// loadBlockNorms loads layer i's pre/post attention and MLP norm weights (and LayerNorm biases when present), then its
+// SenseNova hyper-connection routers. Parameter-free LayerNorm families (olmo) synthesize unit weights.
 func (b *stBuild) loadBlockNorms(i int, l *darch.LayerWeights) error {
 	s, arch, hd := b.s, b.arch, b.hd
 	preAttn, postAttn, preMLP, postMLP := s.PreAttnNorm, s.PostAttnNorm, s.PreMLPNorm, s.PostMLPNorm
@@ -484,7 +484,7 @@ func (b *stBuild) loadBlockNorms(i int, l *darch.LayerWeights) error {
 		for j := range hd {
 			l.PreAttnNorm[j], l.PreMLPNorm[j] = 1, 1
 		}
-		return nil
+		return b.loadSenseNovaMHC(i, l)
 	}
 	var err error
 	if l.PreAttnNorm, err = b.optNorm(i, preAttn); err != nil {
@@ -521,5 +521,38 @@ func (b *stBuild) loadBlockNorms(i int, l *darch.LayerWeights) error {
 			return err
 		}
 	}
+	return b.loadSenseNovaMHC(i, l)
+}
+
+func (b *stBuild) loadSenseNovaMHC(i int, l *darch.LayerWeights) error {
+	sn := b.arch.SenseNovaLoop
+	if sn == nil || !sn.HasMHC(i) {
+		return nil
+	}
+	outSize, inSize := sn.MHCRouterOutSize(), sn.MHCStreams*b.hd
+	var mhc archparts.SenseNovaMHCLayerWeights
+	var err error
+	if mhc.Attn.Weight, err = b.st.TensorF32(b.tn(i, "mhc_attn.weight"), outSize, inSize); err != nil {
+		return err
+	}
+	if mhc.Attn.Bias, err = b.st.TensorF32(b.tn(i, "mhc_attn.bias"), outSize); err != nil {
+		return err
+	}
+	if mhc.FFN.Weight, err = b.st.TensorF32(b.tn(i, "mhc_ffn.weight"), outSize, inSize); err != nil {
+		return err
+	}
+	if mhc.FFN.Bias, err = b.st.TensorF32(b.tn(i, "mhc_ffn.bias"), outSize); err != nil {
+		return err
+	}
+	l.SenseNovaMHC = &mhc
 	return nil
+}
+
+// linearLayer reports whether layer i is a linear-attention (DeltaNet) layer: SenseNova-Loop's config numbers its looped
+// layers itself, so its config decides; every other family's resolved architecture does.
+func (b *stBuild) linearLayer(i int) bool {
+	if b.arch.SenseNovaLoop != nil {
+		return b.cfg.IsLinearLayer(i)
+	}
+	return b.arch.IsLinearLayer(i)
 }

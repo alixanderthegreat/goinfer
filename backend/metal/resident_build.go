@@ -27,6 +27,7 @@ type residentBuild struct {
 	r                *resident
 	shape            program.Shape
 	pipe             func(name string) Pipeline
+	archive          *BinaryArchive
 	plan             metalCtxPlan // the context this build sizes from (residentPreBuild's, or the zero plan for a direct buildResident)
 	kvSlots          int
 	stepHeadroom     int64
@@ -84,8 +85,9 @@ func (b *residentBuild) compileKernels() error {
 	if err != nil {
 		return err
 	}
+	arch := d.OpenLibraryArchive(libSrc, MSL3_1, preciseMath)
 	pipe := func(name string) Pipeline {
-		p, e := d.NewComputePipeline(lib, name)
+		p, e := d.NewComputePipelineCached(lib, name, arch)
 		if e != nil {
 			panic(fmt.Sprintf("metal pipeline %s: %v", name, e))
 		}
@@ -101,7 +103,7 @@ func (b *residentBuild) compileKernels() error {
 	if r.ctxCap, err = resolveMetalCtxCap(m, b.plan); err != nil {
 		return err
 	}
-	b.bv, b.pipe, b.r, b.attnSoftcap = bv, pipe, r, attnSoftcap
+	b.bv, b.pipe, b.archive, b.r, b.attnSoftcap = bv, pipe, arch, r, attnSoftcap
 	return nil
 }
 
@@ -115,24 +117,14 @@ func (b *residentBuild) bindPipelines() {
 	r.pSA, r.pSABias, r.pSAResid = pipe("gemv_w4a8_sa"), pipe("gemv_w4a8_sa_bias"), pipe("gemv_w4a8_sa_resid")
 	r.pRmsF16 = pipe("rmsnorm_f16_act")
 	r.pF32ToF16 = pipe("f32_to_f16")
-	r.pSAf16, r.pSAf16Bias, r.pSAf16Resid = pipe("gemv_w4f16_sa"), pipe("gemv_w4f16_sa_bias"), pipe("gemv_w4f16_sa_resid")
-	r.decodeLaneW4F16 = modelKnob(m, "GOINFER_METAL_DECODE_LANE") == "w4f16"
-	if r.q4kLane = m.Quant() == "q4k"; r.q4kLane {
-		r.decodeLaneW4F16 = false
-		r.q4kR, r.w8F32R = q4kGemvRows, w8F32GemvRows
-		qr, wr := fmt.Sprint(q4kGemvRows), fmt.Sprint(w8F32GemvRows)
-		r.pQ4K, r.pQ4KResid, r.pQ4KBias = pipe("gemv_q4k_f32_rows"+qr), pipe("gemv_q4k_f32_resid_rows"+qr), pipe("gemv_q4k_f32_bias_rows"+qr)
-		r.pW8F32, r.pW8F32Resid, r.pW8F32Bias = pipe("gemv_w8_f32_rows"+wr), pipe("gemv_w8_f32_resid_rows"+wr), pipe("gemv_w8_f32_bias_rows"+wr)
-		r.pRmsF32Out, r.pSwF32 = pipe("rmsnorm_f32_out"), pipe("swiglu_f32")
-		r.pRmsF32OutRows, r.pSwF32Rows = pipe("mc3_rmsnorm_f32_out_rows"), pipe("mc3_swiglu_f32_rows")
-		for k, p := range map[string]*[3]Pipeline{"q5k": &r.pQ5K, "q6k": &r.pQ6K} {
-			R := map[string]int{"q5k": q5kGemvRows, "q6k": q6kGemvRows}[k]
-			*p = [3]Pipeline{pipe(fmt.Sprintf("gemv_%s_f32_rows%d", k, R)), pipe(fmt.Sprintf("gemv_%s_f32_resid_rows%d", k, R)), pipe(fmt.Sprintf("gemv_%s_f32_bias_rows%d", k, R))}
-		}
-		for B := 1; B <= batchMaxSeqs; B++ {
-			r.pQ4KRows[B], r.pW8F32Rows[B] = pipe(fmt.Sprintf("mc3_gemv_q4k_f32_rows%d", B)), pipe(fmt.Sprintf("mc3_gemv_w8_f32_rows%d", B))
-			r.pQ5KRows[B], r.pQ6KRows[B] = pipe(fmt.Sprintf("mc3_gemv_q5k_f32_rows%d", B)), pipe(fmt.Sprintf("mc3_gemv_q6k_f32_rows%d", B))
-		}
+	r.pSAf16, r.pSAf16Bias = pipe("gemv_w4f16_sa"), pipe("gemv_w4f16_sa_bias")
+	r.pQmvF16BiasExact, r.pQmvF16Resid, r.pQmvF16Swiglu = pipe("gemv_w4f16_qmv_bias_exact"), pipe("gemv_w4f16_qmv_resid"), pipe("gemv_w4f16_qmv_swiglu")
+	r.decodeLaneW4F16 = metalDecodeLaneW4F16(modelKnob(m, "GOINFER_METAL_DECODE_LANE"))
+	if r.q4kLane = usesQ4KLane(m); r.q4kLane {
+		b.bindQ4KLanePipelines()
+	}
+	if r.decodeLaneW4F16 {
+		b.bindW4F16RowsPipelines()
 	}
 	r.pAttnFA, r.pAttnFACombine = pipe("attention_fa"), pipe("attention_fa_combine")
 	r.pAttnFARows, r.pAttnFACombineRows = pipe("mc3_attention_fa_rows"), pipe("mc3_attention_fa_combine_rows")
@@ -163,6 +155,7 @@ func (b *residentBuild) bindPipelines() {
 	r.pMoeBatch[2], r.pMoeBatch[4] = pipe("moe_batch_gemv2"), pipe("moe_batch_gemv4")
 	r.pMoeCombine, r.pMoeCombineAcc = pipe("moe_batch_combine"), pipe("moe_batch_combine_acc")
 	r.pGemvW8, r.pGemvW8Amax = pipe("gemv_w8a8_coal"), pipe("gemv_w8a8_amax")
+	r.pW8Body, r.pW8BodyResid = pipe("gemv_w8a8_body"), pipe("gemv_w8a8_body_resid")
 	if r.q4kLane { // the same buffer order and launch shapes, f32 activations: every head dispatch site runs unchanged
 		r.pGemvW8, r.pGemvW8Amax = pipe("gemv_w8f32_head"), pipe("gemv_w8f32_amax")
 	}
@@ -173,6 +166,7 @@ func (b *residentBuild) bindPipelines() {
 	r.pGumbel1, r.pGumbel2 = pipe("gumbel_stage1"), pipe("gumbel_stage2")
 	r.gumbelNB = gumbelBlocks(V)
 	r.pQKNorm, r.pRmsF32 = pipe("qk_norm"), pipe("rmsnorm_f32")
+	r.pDnQSplit = pipe("delta_qsplit")
 	r.pDnAttnGate, r.pAttnGateHead = pipe("delta_attn_gate"), pipe("delta_attn_gate_head")
 	r.pAttnGateSoftplus, r.pAttnGateSoftplusHead = pipe("attn_gate_softplus"), pipe("attn_gate_softplus_head")
 	r.embedNorm, r.embedNormEps = m.Weights().Arch.EmbedNorm, m.Weights().Arch.EmbedNormEps
@@ -244,22 +238,25 @@ func (b *residentBuild) buildMixers() error {
 	if r.q4, err = buildQwen4(d, m, b.plan, pipe, H, nL, r.preciseMath); err != nil { // Qwen4-MoE; nil otherwise; error ⇒ decline
 		return err
 	}
-	if r.dnet, err = buildDeltaNet(d, m, pipe); err != nil { // Gated-DeltaNet mixer; nil otherwise; error ⇒ decline
+	if r.dnet, err = buildDeltaNet(d, m, pipe); err != nil {
 		return err
 	}
-	if r.sconv, err = buildShortConv(m); err != nil { // LFM2/LFM3 gated short-conv; nil otherwise; error ⇒ decline
+	if err = r.initKDA(m, pipe); err != nil {
+		return err
+	}
+	if r.sconv, err = buildShortConv(m); err != nil {
 		return err
 	}
 	if r.sconv != nil {
 		r.pScStep = pipe("short_conv_step")
 	}
-	if r.mamba, err = buildMamba(m); err != nil { // Mamba-2 mixer; nil otherwise; error ⇒ decline
+	if r.mamba, err = buildMamba(m); err != nil {
 		return err
 	}
 	if r.mamba != nil {
 		r.buildMambaPipes(pipe)
 	}
-	if r.mla, err = buildMLA(m, r.nH, H); err != nil { // MLA; nil otherwise; error ⇒ decline
+	if r.mla, err = buildMLA(m, r.nH, H); err != nil {
 		return err
 	}
 	if r.mla != nil {
@@ -267,12 +264,10 @@ func (b *residentBuild) buildMixers() error {
 		r.mlaS = buildMLAScratch(d, m)
 	}
 	if r.dnet != nil {
-		r.pDnConv, r.pDnGates = pipe("delta_conv"), pipe("delta_gates")
-		r.pDnNorm, r.pDnRule, r.pDnGNorm = pipe("delta_norm"), pipe("delta_rule"), pipe("delta_gnorm")
-		r.pDnQSplit = pipe("delta_qsplit")
-		r.pDnConvSeq, r.pDnGatesRows, r.pDnNormRows = pipe("delta_conv_seq"), pipe("delta_gates_rows"), pipe("delta_norm_rows")
-		r.pDnRuleSeq, r.pDnGNormRows, r.pDnProjW8Rows = pipe("delta_rule_seq"), pipe("delta_gnorm_rows"), pipe("delta_proj_w8_rows")
+		r.pDnConv, r.pDnGates, r.pDnNorm, r.pDnRule, r.pDnGNorm = pipe("delta_conv"), pipe("delta_gates"), pipe("delta_norm"), pipe("delta_rule"), pipe("delta_gnorm")
+		r.pDnConvSeq, r.pDnGatesRows, r.pDnNormRows, r.pDnRuleSeq, r.pDnGNormRows, r.pDnProjW8Rows = pipe("delta_conv_seq"), pipe("delta_gates_rows"), pipe("delta_norm_rows"), pipe("delta_rule_seq"), pipe("delta_gnorm_rows"), pipe("delta_proj_w8_rows")
 		r.pDnRuleSeqTG, r.pDnConvSeqReg = pipe("delta_rule_seq_tg"), pipe("delta_conv_seq_reg")
+		r.pDnConvF32Spec, r.pDnRuleSeqTGSpec = pipe("delta_conv_f32_spec"), pipe("delta_rule_seq_tg_spec")
 	}
 	b.addOne, b.win = addOne, win
 	return nil
@@ -310,6 +305,9 @@ func (b *residentBuild) selectLanes() error {
 				return err
 			}
 		}
+	}
+	if err := b.checkNativeDenseLane(); err != nil {
+		return err
 	}
 	if r.w8Attn {
 		r.decodeLaneW4F16 = false // the f16 lane reads int4 attention weights
@@ -360,11 +358,12 @@ func (b *residentBuild) selectLanes() error {
 		})
 	}
 	if r.q4kLane && !r.q4kLaneShapeOK() {
-		return fmt.Errorf("metal: --quant q4k runs on Metal for the plain dense pre-norm shape only (Phi-3, Llama); this family has a variant the q4k lane does not cover")
+		return fmt.Errorf("metal: --quant q4k and --native-dense run on Metal for the plain dense pre-norm shape only (Phi-3, Llama, Qwen3); this family has a variant the q4k lane does not cover")
 	}
 	r.ksd7Old = ksd7OldDequantForTest
 	r.prefillOK = len(missing) == 0 && !m.HasPerLayerGeometry() &&
 		!(r.moe != nil && r.moe.paged) && dnetOK && !r.kvF32 &&
+		!hasNativeGGMLProj(m) &&
 		!r.attnSink && // gpt-oss's sink and clamped, biased SwiGLU are in no prefill kernel; explicit, so a feature-map edit cannot admit it
 		m.Weights().Arch.Llama4 == nil && // Llama 4 runs sequential Metal decode (post-RoPE QKL2, NoPE AttnTemp, chunked attn, input-scaled MoE)
 		prefillStepsDecline(m.Program()) == "" // a step with no batched block: MLA's latent attention, Gemma 4's MoE block
@@ -476,15 +475,10 @@ func (b *residentBuild) buildLayer(l int) error {
 	mixer, hasFFN := lv.Ops()
 	lb := &layerBuild{l: l, lw: &b.w.Layers[l], lv: lv, mixer: mixer, hasFFN: hasFFN, isAttn: mixer == decoder.MixerAttention}
 	lb.L.ffn = hasFFN
-	if err := b.buildMixer(lb); err != nil {
+	if err := b.buildWeights(lb); err != nil {
 		return err
 	}
-	if err := b.buildFFN(lb); err != nil {
-		return err
-	}
-	if err := b.buildNorms(lb); err != nil {
-		return err
-	}
+	lb.L.loopNorm = b.loopNormAfter(l)
 	if err := b.buildAttnKV(lb); err != nil {
 		return err
 	}
@@ -501,6 +495,7 @@ type layerBuild struct {
 	L              residLayer
 	mixer          decoder.ResidentMixer
 	hasFFN, isAttn bool
+	shared         bool // a looped decoder's later visit: L already holds its first visit's weight buffers (buildWeights)
 	kEqV           bool // false for isDelta (no geometry) and qGate (this family never has K=V); set by buildMixer otherwise
 }
 
@@ -537,15 +532,18 @@ func (b *residentBuild) buildMixer(lb *layerBuild) error {
 	l, lw, lv, L, mixer, isAttn := lb.l, lb.lw, lb.lv, &lb.L, lb.mixer, lb.isAttn
 	isDelta := b.dnetOK && mixer == decoder.MixerDeltaNet
 	if isDelta {
-		// Gated-DeltaNet mixer layer: no attention projections, no KV cache, no geometry at
-		// all — see metal/deltanet.go and residLayer.delta's doc. L.geom stays nil and
-		// r.kc[l]/r.vc[l] stay zero-value; encodeLayer never calls encodeAttention for this
-		// layer, so nothing downstream dereferences them.
+		// Gated-DeltaNet mixer layer (deltanet.go): no KV cache or attention geometry.
 		DL, e := buildDeltaNetLayer(d, m, l, r.dnet, mk)
 		if e != nil {
 			return e
 		}
 		L.delta = DL
+	} else if mixer == decoder.MixerKDA {
+		KL, e := buildKDALayer(d, m, l, r.kda, mk)
+		if e != nil {
+			return e
+		}
+		L.kda = KL
 	} else if mixer == decoder.MixerShortConv {
 		if r.sconv == nil {
 			return fmt.Errorf("metal: layer %d is a short-conv layer but the model gives no LFM2 geometry", l)
@@ -836,9 +834,6 @@ func (b *residentBuild) buildNorms(lb *layerBuild) error {
 			L.uLayerScalar = NewBufferFloatsOn(mem.LineDense, d, []float32{s})
 		}
 	}
-	if lp := bv.Weights().Arch.Loop; lp != nil && !lp.SkipFinalNorm && (l+1)%lp.PhysLayers == 0 && l+1 < r.nL {
-		L.loopNorm = true
-	}
 	if r.pleP > 0 { // Gemma 4 E-model PLE branch weights
 		if lw.PLEGate.Rows() != r.pleP || lw.PLEProj.Rows() != H || len(lw.PostPLENorm) != H {
 			return fmt.Errorf("metal: layer %d: PLE weights %dx? / %dx? / %d, want P=%d and H=%d", l, lw.PLEGate.Rows(), lw.PLEProj.Rows(), len(lw.PostPLENorm), r.pleP, H)
@@ -868,7 +863,7 @@ func (b *residentBuild) buildAttnKV(lb *layerBuild) error {
 		if lp := m.Weights().Arch.Llama4; lp != nil && !lp.UseRope[l] {
 			invf, mscale = make([]float32, len(invf)), 1
 		}
-		if len(invf) > 0 { // GPT-2 (FeatLearnedPos): no RoPE at all, invf is empty — NewBufferFloats panics on empty; L.invf stays unused (rope dispatch is skipped)
+		if len(invf) > 0 && !lb.shared { // GPT-2 (FeatLearnedPos): no RoPE at all, invf is empty — NewBufferFloats panics on empty; L.invf stays unused (rope dispatch is skipped)
 			L.invf = NewBufferFloatsOn(mem.LineDense, d, invf)
 			L.mscale = NewBufferFloatsOn(mem.LineDense, d, []float32{mscale}) // 1.0 for every family without YaRN
 		}
@@ -910,7 +905,7 @@ func (b *residentBuild) buildAttnKV(lb *layerBuild) error {
 			}
 		}
 		L.window = lw2
-		if !L.qGate {
+		if !L.qGate && !lb.shared {
 			// combined qkv bias (zeros where absent) so the fused pSABias GEMV epilogue is
 			// uniform, sized for the full [Q|K|V] concat pSABias expects. qGate's K‖V is only
 			// a 2-way concat (Q is separate — see above), so it dispatches via the no-bias pSA
@@ -1313,7 +1308,7 @@ func (b *residentBuild) sizeDecodeScratch() error {
 	r.attnFAPartialLen = maxAttnFAPartial
 	r.decode = decodeShape{H: H, V: V, I: I, nH: nH, nHhd: maxNHhd, kvDim: maxKvDim, guDim: guDim, faPartial: maxAttnFAPartial,
 		q4k: r.q4kLane, attnScale: m.AttnScale(), normEps: m.NormEps(), postNormEps: m.Weights().Arch.PostEps(m.NormEps()), act: uint32(m.BackendView().GatedAct()), addOne: addOne, window: uint32(win),
-		gumbelNB: r.gumbelNB, nL: nL, pleP: r.pleP, dnet: r.dnet, sconv: r.sconv, mamba: r.mamba, mla: r.mla}
+		gumbelNB: r.gumbelNB, nL: nL, pleP: r.pleP, dnet: r.dnet, kda: r.kda, sconv: r.sconv, mamba: r.mamba, mla: r.mla}
 	if r.layerNormBias {
 		r.decode.lnHasBias = 1
 	}
@@ -1464,16 +1459,14 @@ func (b *residentBuild) pinResidencySet() {
 			r.residency = rs
 		}
 	}
-
 }
 
 // finish records the weight alias, uploads the m-RoPE axis table, builds the per-layer steps, and allocates the recurrent checkpoint and the
 // batched decode step, the last of the build.
 func (b *residentBuild) finish() error {
 	m, d, r := b.m, b.d, b.r
-	alias := b.alias
-	r.alias = alias
-	if line := alias.summary(); line != "" {
+	r.alias = b.alias
+	if line := b.alias.summary(); line != "" {
 		logs.InfoText(line)
 	}
 	// The m-RoPE prefill's per-pair axis table, from the decoder's own layout rule; nil for a model without a
@@ -1487,8 +1480,8 @@ func (b *residentBuild) finish() error {
 			r.mropeAxis = NewBufferUint32sOn(mem.LineDense, d, u)
 		}
 	}
-	if err := r.buildLayerSteps(m.Program()); err != nil {
-		return fmt.Errorf("metal: %w", err)
+	if err := b.finishLayerSteps(); err != nil {
+		return err
 	}
 	r.allocRecurrentCheckpoint(m, b.plan, b.ckptBefore) // the recurrent checkpoint, once the KV and scratch are up (recurrent_checkpoint.go)
 	r.buildBatch()                                      // the batched decode step, when this resident can run one (batch.go)

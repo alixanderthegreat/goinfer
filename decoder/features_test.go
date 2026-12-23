@@ -68,6 +68,7 @@ var archFeatureProfile = map[string][]darch.ResidentFeature{
 	"muse_glimmer":      {darch.FeatAttnOutputGateSigmoid, darch.FeatFinalLogitSoftcap, darch.FeatLogitScale, darch.FeatNoPE, darch.FeatPostNormEps, darch.FeatQKNorm, darch.FeatSandwichNorm, darch.FeatSlidingWindow},
 	"muse_glimmer_text": {darch.FeatAttnOutputGateSigmoid, darch.FeatFinalLogitSoftcap, darch.FeatLogitScale, darch.FeatNoPE, darch.FeatPostNormEps, darch.FeatQKNorm, darch.FeatSandwichNorm, darch.FeatSlidingWindow},
 	"nanbeige":          {darch.FeatLoopedLayers},
+	"sensenova_loop":    {darch.FeatDeltaNet, darch.FeatPartialRotary, darch.FeatQKNorm, darch.FeatRMSAddOne, darch.FeatSenseNovaMHC},
 	// InternLM3 is a llama alias: same descriptor, so the same (empty) feature profile.
 	// Its dynamic-NTK rope resolves to no scaling at all in-window, so it does not even
 	// need FeatRopeMscale.
@@ -172,9 +173,10 @@ var archFeatureProfile = map[string][]darch.ResidentFeature{
 	"lfm3_vl": {darch.FeatAttnOutputGateSigmoid, darch.FeatPartialRotary, darch.FeatPerLayerRoPE, darch.FeatQKNorm, darch.FeatSandwichNorm, darch.FeatShortConv, darch.FeatSlidingWindow},
 	// inkling2_loop: attention-residual blocks, relative-bias attention with short convolutions, SITU MoE, a final softcap and
 	// sliding layers. FeatInkling2 keeps non-table backends from reading it as plain attention+MoE; table backends admit via OpInkling2.
-	"inkling2_loop":    {darch.FeatFinalLogitSoftcap, darch.FeatInkling2, darch.FeatMoE, darch.FeatSlidingWindow},
-	"lfm2_vl":          {darch.FeatQKNorm, darch.FeatShortConv}, // S10: LFM2-VL's text_config is lfm2
-	"qwen3_5_moe_text": {darch.FeatMoE, darch.FeatMoEGatedShared, darch.FeatPartialRotary, darch.FeatQKNorm, darch.FeatRMSAddOne, darch.FeatDeltaNet},
+	"inkling2_loop":      {darch.FeatFinalLogitSoftcap, darch.FeatInkling2, darch.FeatMoE, darch.FeatSlidingWindow},
+	"inkling2_loop_text": {darch.FeatFinalLogitSoftcap, darch.FeatInkling2, darch.FeatMoE, darch.FeatSlidingWindow},
+	"lfm2_vl":            {darch.FeatQKNorm, darch.FeatShortConv}, // S10: LFM2-VL's text_config is lfm2
+	"qwen3_5_moe_text":   {darch.FeatMoE, darch.FeatMoEGatedShared, darch.FeatPartialRotary, darch.FeatQKNorm, darch.FeatRMSAddOne, darch.FeatDeltaNet},
 	// Gemma, VERIFIED against the real checkpoints via RequiredResidentFeatures. gemma4 needs the FINAL-logit softcap (one
 	// host-side tanh, FeatFinalLogitSoftcap), not the attention softcap; its own forward (per-layer head_dim / K=V) is what
 	// the resident geometry bridge addresses, a separate gate from this feature set. Gemma 1 / CodeGemma and Gemma 2
@@ -253,17 +255,19 @@ var admissionGolden = map[string][]string{
 	// mis-shapes q/o). CPU-only until a bridge lands.
 	"laguna": {"metal"},
 	// spark2_5: admitted on cuda, metal, and webgpu (sigmoid attention output gate, exact-erf gated GELU, and mixed-length RoPE).
-	"spark2_5":          {"cuda", "metal", "webgpu"},
-	"olmicro":           {"cuda", "metal", "webgpu"},
-	"muse_glimmer":      {"cuda", "metal", "webgpu"},
-	"muse_glimmer_text": {"cuda", "metal", "webgpu"},
-	"nanbeige":          {"metal"},
-	"lfm2":              {"cuda", "metal", "webgpu"},
-	"inkling2_loop":     {"cuda", "metal"},           // CUDA and Metal implement OpInkling2; WebGPU declines it
-	"lfm2_vl":           {"cuda", "metal", "webgpu"}, // the same lfm2 decoder
-	"lfm3":              {"cuda", "metal", "webgpu"},
-	"lfm3_vl":           {"cuda", "metal", "webgpu"}, // the same lfm3 decoder
-	"gpt2":              {"cuda", "metal", "webgpu"},
+	"spark2_5":           {"cuda", "metal", "webgpu"},
+	"olmicro":            {"cuda", "metal", "webgpu"},
+	"muse_glimmer":       {"cuda", "metal", "webgpu"},
+	"muse_glimmer_text":  {"cuda", "metal", "webgpu"},
+	"nanbeige":           {"metal"},
+	"sensenova_loop":     {}, // FeatSenseNovaMHC undeclared everywhere -- CPU-only looped 2/4-stream mHC
+	"lfm2":               {"cuda", "metal", "webgpu"},
+	"inkling2_loop":      {"cuda", "metal", "webgpu"}, // CUDA, Metal, and WebGPU implement OpInkling2 / FeatInkling2
+	"inkling2_loop_text": {"cuda", "metal", "webgpu"}, // standalone text_config form of inkling2_loop
+	"lfm2_vl":            {"cuda", "metal", "webgpu"}, // the same lfm2 decoder
+	"lfm3":               {"cuda", "metal", "webgpu"},
+	"lfm3_vl":            {"cuda", "metal", "webgpu"}, // the same lfm3 decoder
+	"gpt2":               {"cuda", "metal", "webgpu"},
 	// gpt_oss reaches ALL THREE backends, each on end-to-end evidence: metal on the tiny fixture (TestGptOssResidentParity);
 	// cuda on the real 20B, resident on an 8 GB card through --moe-cache-experts (TestGptOssResidentParityCUDA), the stronger
 	// evidence of the two; webgpu with the sink threaded through every attention kernel plus gpu/moe.go's MoE kernels
@@ -271,7 +275,7 @@ var admissionGolden = map[string][]string{
 	"gpt_oss":          {"cuda", "metal", "webgpu"},
 	"granitemoehybrid": {"cuda", "metal", "webgpu"}, // feature-admitted everywhere; the runner-shape bring-up gate keeps it on the CPU (hardware matrix)
 	"kimi_k2":          {"cuda", "metal", "webgpu"}, // feature-admitted; all three backends now route up to 512 experts
-	"bailing_hybrid":   {},                          // FeatKDA undeclared everywhere -- new this pass
+	"bailing_hybrid":   {"metal"},                   // Metal implements OpKDA + gated OpMLA + MoE
 	"llama-nsa":        {},                          // FeatNSA undeclared everywhere -- CPU-only sparse attention
 	"llama_nsa":        {},                          // underscore alias for llama-nsa
 	// GLM-OCR: every backend has pairwise rope kernels (cuda.TestGlmOcrResidentParityCUDA, metal.TestGlmOcrResidentParityMetal,
@@ -417,7 +421,7 @@ func TestResidentAdmission_matrix(t *testing.T) {
 func TestMetalTable_noOverclaim(t *testing.T) {
 	m := program.Metal
 	kinds := []program.OpKind{program.OpNorm, program.OpProjQKV, program.OpQKNorm, program.OpRope, program.OpAttnTemp,
-		program.OpAttention, program.OpOutGate, program.OpProjO, program.OpFFN, program.OpResidual, program.OpMLA, program.OpMamba2, program.OpDeltaNet,
+		program.OpAttention, program.OpOutGate, program.OpProjO, program.OpFFN, program.OpResidual, program.OpMLA, program.OpMamba2, program.OpDeltaNet, program.OpKDA,
 		program.OpShortConv, program.OpGatedAttn, program.OpGemma4Attn, program.OpGemma4MoE, program.OpPLE, program.OpLayerScale, program.OpInkling2, program.OpQwen4}
 	if !slices.Equal(m.Kinds, kinds) {
 		t.Errorf("metal's kinds are %v, want %v", m.Kinds, kinds)
@@ -500,6 +504,7 @@ func TestResidentBackendFeatures_noOverclaim(t *testing.T) {
 			darch.FeatGatedGELUErf,          // exact-erf gated GELU MLP: kernels.TestGegluErfUp_matchesErf tells erf from tanh; gpu.TestSpark25ResidentParityWebGPU sees SiLU
 			darch.FeatPostNormEps,           // separate epsilon on post-attention / post-MLP sandwich norms (gpu.TestMuseGlimmerResidentParityWebGPU, kernels.TestPostNormEps_decodeAndPrefill)
 			darch.FeatQwen4,                 // Qwen4-MoE: 4-stream HC, GDN + QSA sparse attention, PLE, MoE (webgpu.TestQwen4_webgpuResidentParity)
+			darch.FeatInkling2,              // Inkling 2 / Inkling 2 Loop: AttnRes depth mix, cross-pass controllers, convs, rel-bias+sink attention, SITU MoE (webgpu.TestInkling2_webgpuResidentParity)
 		},
 	}
 	// CUDA's admission reads its operation table; the evidence each
